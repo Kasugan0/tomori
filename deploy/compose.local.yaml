@@ -1,0 +1,63 @@
+services:
+  db:
+    image: postgres:17.12-alpine@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32
+    environment:
+      POSTGRES_USER: tomori
+      POSTGRES_PASSWORD: ${TOMORI_LOCAL_DB_PASSWORD:?Run deploy/init-local-env.py first}
+      POSTGRES_DB: tomori
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${TOMORI_LOCAL_DB_PORT:-25433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomori -d tomori"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  migrate:
+    build:
+      context: ..
+      dockerfile: deploy/backend.Dockerfile
+    environment: &app_environment
+      DATABASE_URL: postgresql+psycopg://tomori:${TOMORI_LOCAL_DB_PASSWORD:?Run deploy/init-local-env.py first}@db:5432/tomori
+      JWT_SECRET_KEY: ${TOMORI_LOCAL_JWT_SECRET:?Run deploy/init-local-env.py first}
+      APP_ENV: development
+      SEED_DEMO: ${TOMORI_LOCAL_SEED_DEMO:-true}
+      UPLOAD_DIR: /app/uploads
+      YOLO_INFERENCE_MODE: auto
+    command: ["uv", "run", "--no-sync", "alembic", "-c", "alembic.ini", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/backend.Dockerfile
+    environment: *app_environment
+    volumes:
+      - uploads:/app/uploads
+    ports:
+      - "127.0.0.1:${TOMORI_LOCAL_BACKEND_PORT:-28141}:18141"
+    command: ["uv", "run", "--no-sync", "uvicorn", "tomori.main:app", "--host", "0.0.0.0", "--port", "18141"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18141/api/v1/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+  frontend:
+    build:
+      context: ..
+      dockerfile: deploy/frontend.Dockerfile
+    ports:
+      - "127.0.0.1:${TOMORI_LOCAL_WEB_PORT:-25173}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+volumes:
+  postgres_data:
+  uploads:

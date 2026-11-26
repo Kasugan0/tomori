@@ -1,0 +1,12 @@
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!alembic.ini
+!src/
+!src/backend/
+!src/backend/**/
+!src/backend/**/*.py
+!migrations/
+!migrations/**/
+!migrations/**/*.py
