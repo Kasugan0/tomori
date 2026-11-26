@@ -48,24 +48,19 @@
 
 ---
 
-## 快速开始（本地数据库栈 + 阶段二应用）
+## 快速开始（本地 Docker Compose）
+
+需要 Docker Engine、Compose 插件、Python 3、网络和足够磁盘空间。首次构建会下载较大的视觉依赖。在仓库根目录执行：
 
 ```bash
-# 1. 拉起本地 PostgreSQL 17.12（127.0.0.1:25432）并校验 tomori_dev / tomori_test 就绪
-./deploy/stack-guard.sh up
-./deploy/stack-guard.sh status
-
-# 2. 同步 Python 依赖并执行 Alembic 异步迁移（需先按 .env.example 配置 .env）
-#    --extra vision 安装视觉依赖组；省略则 YOLO 推理不可用
-uv sync --extra vision
-uv run alembic -c alembic.ini upgrade head
-
-# 3. 启动后端 FastAPI（127.0.0.1:18141）与前端 Vite SPA（127.0.0.1:15173）
-#    uvicorn 前台运行占用当前终端；前端命令需另开一个终端执行
-uv run uvicorn tomori.main:app --host 127.0.0.1 --port 18141
-pnpm --dir src/frontend install   # 首次或依赖变更后执行一次
-pnpm --dir src/frontend dev
+python3 deploy/init-local-env.py
+docker compose -p tomori-local --env-file .env.compose.local -f deploy/compose.local.yaml up --build -d
+docker compose -p tomori-local --env-file .env.compose.local -f deploy/compose.local.yaml ps
 ```
+
+初始化脚本在 `.env.compose.local` 排他创建随机密钥，已有文件不会覆盖；保留配置以便下次访问数据库。默认端口为网页 `25173`、后端 `28141`、数据库 `25433`，仅监听本机；冲突时先修改配置中的对应端口，不要停止其他服务。浏览器打开 `http://127.0.0.1:25173/login`，首次本机演示管理员账号及密码见部署说明的本地启动章节。这是固定演示凭据，不可用于生产或对外开放；已有同名账号不会重置密码。
+
+Compose 使用单独的项目资源，不操作旧 `tomori-postgres` 栈。迁移完成后才启动后端及前端。首次登录、健康检查含义、数据库与上传持久化、独立项目和宿主机开发步骤见 [`docs/08-部署与使用说明.md`](docs/08-部署与使用说明.md)。无定制权重时使用基线视觉模式，不代表已加载训练模型。
 
 > 完整的环境变量说明、静态/测试门禁（`uv run ruff check src tests`、`uv run ruff format --check src tests`、`uv run mypy src/backend/tomori`、`uv run pytest tests/unit`、`pnpm --dir src/frontend typecheck`）、E2E 隔离端口与远端 GPU 训练流程见 [`docs/08-部署与使用说明.md`](docs/08-部署与使用说明.md)。
 

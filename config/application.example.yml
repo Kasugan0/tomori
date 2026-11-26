@@ -1,9 +1,9 @@
 # ============================================================================
 # Tomori (#141 公共照明故障工单系统) — application.example.yml 占位配置模板
 # ----------------------------------------------------------------------------
-# 由 `.env.example` 与 `src/backend/tomori/settings.py` `Settings` 字段一一映射生成的
-# YAML 形态配置模板；所有值均为 `__PLACEHOLDER__`，拷贝为 `application.yml` 后
-# 逐项填入真实值（严禁把真实密钥提交进仓库——`.env`/真实 `application.yml` 已 gitignored）。
+# YAML 形态的字段参考模板，包含运行时配置对应项及部分扩展项。
+# 应用不读取此文件或 `application.yml`；请按部署说明配置仓库根目录 `.env`
+# 和环境变量，不要在此模板中填写或提交真实密钥。
 #
 # 字段↔Settings 映射口径（`src/backend/tomori/settings.py`）：
 #   app.env            <- APP_ENV              app.timezone         <- TZ

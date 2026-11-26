@@ -11,5 +11,5 @@
 ## 与 `.env` 的关系
 
 - `.env.example`（仓库根）：`.env` 文件模板的**权威版本**（含 `DATABASE_URL`/`JWT_*`/`BACKEND_PORT=18141`/`FRONTEND_PORT=15173`/`E2E_*`/`YOLO_*`/`GPU_SSH_*` 全量字段 + 注释）；
-- `config/application.example.yml`：同一组字段的 **YAML 形态**（供 `settings.py` 字段审计与部署参考）；
+- `config/application.example.yml`：包含部分对应字段及扩展项的 **YAML 形态参考**，并非逐字段完整映射，也不能作为运行时配置；
 - 生效配置：**应用只加载 `.env` 与环境变量**（`settings.py` `env_file=".env"`），无 `application.yml` 加载逻辑；**真实值严禁提交**（`.env` 与 `application.yml` 均已 `gitignored`）。
