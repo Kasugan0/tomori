@@ -12,69 +12,27 @@ function goHome(): void {
 </script>
 
 <template>
-  <div class="not-found-page" data-testid="not-found-page">
-    <div class="tomori-card fallback-box">
-      <h2 class="fallback-title">404 · 页面不存在</h2>
-      <p class="fallback-desc">
-        请检查访问路径或返回工作台首页。
-      </p>
-      <p class="fallback-path">
-        请求路径：<code>{{ route.fullPath }}</code>
-      </p>
-      <div class="fallback-actions">
-        <button type="button" class="tomori-btn tomori-btn--primary" @click="goHome">
-          {{ authStore.isAuthenticated ? '返回工作台首页' : '返回登录页' }}
-        </button>
-      </div>
-    </div>
-  </div>
+  <main class="not-found-page" data-testid="not-found-page">
+    <section class="tomori-card fallback-box">
+      <div class="product-name">Tomori · 公共照明运维</div>
+      <div class="status-code" aria-hidden="true">404</div>
+      <h1 class="fallback-title">页面不存在</h1>
+      <p class="fallback-desc">请检查访问路径，或返回工作台选择要处理的任务。</p>
+      <div class="fallback-path"><span>请求路径</span><code>{{ route.fullPath }}</code></div>
+      <button type="button" class="tomori-btn tomori-btn--primary" @click="goHome">{{ authStore.isAuthenticated ? '返回工作台首页' : '返回登录页' }}</button>
+    </section>
+  </main>
 </template>
 
 <style scoped>
-.not-found-page {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background: var(--tomori-bg);
-}
-
-.fallback-box {
-  width: 100%;
-  max-width: 520px;
-  margin-bottom: 0;
-  text-align: center;
-  padding: 32px 24px;
-}
-
-.fallback-title {
-  margin: 0 0 10px;
-  font-size: 20px;
-  color: var(--tomori-text);
-}
-
-.fallback-desc {
-  margin: 0 0 12px;
-  font-size: 14px;
-  color: var(--tomori-text-secondary);
-}
-
-.fallback-path {
-  margin: 0 0 20px;
-  padding: 8px 12px;
-  background: #f5f7fa;
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
-  font-size: 13px;
-  color: var(--tomori-text-muted);
-  word-break: break-all;
-}
-
-.fallback-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 10px;
-}
+.not-found-page { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; background: var(--tomori-bg); }
+.fallback-box { width: 100%; max-width: 620px; margin: 0; padding: 32px; }
+.product-name { color: var(--tomori-text-muted); font-size: 13px; margin-bottom: 32px; }
+.status-code { display: inline-block; color: #0e42d2; background: #e8f3ff; border-radius: 4px; padding: 4px 12px; font-size: 14px; font-weight: 600; }
+.fallback-title { margin: 20px 0 12px; font-size: 24px; font-weight: 600; color: var(--tomori-text); }
+.fallback-desc { margin: 0; font-size: 14px; color: var(--tomori-text-secondary); line-height: 1.8; }
+.fallback-path { display: flex; flex-direction: column; gap: 6px; margin: 24px 0; padding: 16px; background: var(--tomori-surface-muted); border-radius: 6px; font-size: 13px; }
+.fallback-path span { color: var(--tomori-text-muted); }
+.fallback-path code { color: var(--tomori-text); overflow-wrap: anywhere; }
+@media (max-width: 560px) { .not-found-page { padding: 16px; } .fallback-box { padding: 24px; } .fallback-title { font-size: 20px; } }
 </style>

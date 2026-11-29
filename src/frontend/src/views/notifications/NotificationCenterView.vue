@@ -135,193 +135,73 @@ onMounted(() => {
 </script>
 
 <template>
-  <div>
+  <div class="notification-page">
     <div class="tomori-page-header">
-      <h2 class="tomori-page-title">站内通知中心</h2>
-      <div style="display: flex; gap: 8px; flex-wrap: wrap">
-        <button
-          type="button"
-          class="tomori-btn"
-          :class="{ 'tomori-btn--primary': activeTab === 'mine' }"
-          @click="activeTab = 'mine'"
-        >
-          我的通知 ({{ totalMine }})
-        </button>
-        <button
-          v-if="authStore.roleCode === 'ADMIN'"
-          type="button"
-          class="tomori-btn"
-          :class="{ 'tomori-btn--primary': activeTab === 'dead_letters' }"
-          @click="activeTab = 'dead_letters'"
-        >
-          死信队列 ({{ totalDeadLetters }})
-        </button>
-        <button type="button" class="tomori-btn" :disabled="loading" @click="load">刷新</button>
-      </div>
+      <div><h1 class="tomori-page-title">站内通知中心</h1><p class="page-sub">查看与任务相关的消息，跟进工单与派发结果。</p></div>
+      <button type="button" class="tomori-btn" :disabled="loading" @click="load">刷新</button>
     </div>
-
+    <div class="notification-tabs" role="group" aria-label="通知分类">
+      <button type="button" :aria-pressed="activeTab === 'mine'" :class="{ 'is-active': activeTab === 'mine' }" @click="activeTab = 'mine'">我的通知 ({{ totalMine }})</button>
+      <button v-if="authStore.roleCode === 'ADMIN'" type="button" :aria-pressed="activeTab === 'dead_letters'" :class="{ 'is-active': activeTab === 'dead_letters' }" @click="activeTab = 'dead_letters'">死信队列 ({{ totalDeadLetters }})</button>
+    </div>
     <div v-if="activeTab === 'mine'" class="tomori-card filter-row">
-      <el-select
-        v-model="filterRead"
-        :teleported="false"
-        style="width: 140px"
-        @change="() => loadMine(1)"
-      >
-        <el-option label="全部状态" value="all" />
-        <el-option label="仅未读" value="unread" />
-        <el-option label="仅已读" value="read" />
-      </el-select>
-      <input
-        v-model="filterEventType"
-        class="tomori-input"
-        style="width: 220px"
-        placeholder="事件类型 (如 TICKET_DISPATCHED)"
-        @keyup.enter="() => loadMine(1)"
-      />
+      <div class="filter-field">
+        <span class="filter-label">阅读状态</span>
+        <el-select v-model="filterRead" :teleported="false" aria-label="阅读状态" @change="() => loadMine(1)">
+          <el-option label="全部状态" value="all" /><el-option label="仅未读" value="unread" /><el-option label="仅已读" value="read" />
+        </el-select>
+      </div>
+      <label class="filter-field filter-event"><span class="filter-label">事件类型</span><input v-model="filterEventType" class="tomori-input" placeholder="事件类型 (如 TICKET_DISPATCHED)" @keyup.enter="() => loadMine(1)" /></label>
       <button type="button" class="tomori-btn" :disabled="loading" @click="() => loadMine(1)">筛选</button>
     </div>
-
-    <div v-if="loading" class="tomori-card">加载中...</div>
-
+    <div v-else class="queue-note">派发达到重试上限的通知会进入死信队列。可以重试派发，或在核对后人工确认放弃。</div>
+    <div v-if="loading" class="tomori-card empty-box">加载中...</div>
     <div v-else-if="activeTab === 'mine'" class="notif-list">
-      <div v-if="items.length === 0" class="tomori-card">暂无站内通知</div>
-      <div
-        v-for="item in items"
-        :key="item.id"
-        class="tomori-card"
-        :data-testid="`notification-row-${item.id}`"
-      >
-        <div class="notif-head">
-          <div>
-            <el-tag size="small" :type="item.is_read ? 'info' : 'warning'" style="margin-right: 6px">
-              {{ item.is_read ? '已读' : '未读' }}
-            </el-tag>
-            <strong>{{ item.title }}</strong>
-            <code style="margin-left: 8px; font-size: 12px">{{ item.event_type }}</code>
-          </div>
-          <span class="hint-text">{{ formatDateTime(item.created_at) }}</span>
-        </div>
-        <p style="margin: 8px 0; font-size: 13px">{{ item.body }}</p>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap">
-          <button
-            v-if="!item.is_read"
-            type="button"
-            class="tomori-btn"
-            :disabled="actingId === item.id"
-            @click="markRead(item)"
-          >
-            标记已读
-          </button>
-          <button
-            v-if="relatedTarget(item)"
-            type="button"
-            class="tomori-btn"
-            @click="router.push(relatedTarget(item) as string)"
-          >
-            {{ relatedLabel(item) }}
-          </button>
-        </div>
-      </div>
-
-      <div v-if="totalMine > minePageSize" style="display: flex; justify-content: flex-end; margin-top: 8px">
-        <el-pagination
-          v-model:current-page="minePage"
-          :page-size="minePageSize"
-          :total="totalMine"
-          layout="total, prev, pager, next"
-          @current-change="(p: number) => loadMine(p)"
-        />
-      </div>
+      <div v-if="items.length === 0" class="tomori-card empty-box">暂无站内通知</div>
+      <article v-for="item in items" :key="item.id" class="tomori-card notif-card" :class="{ 'is-unread': !item.is_read }" :data-testid="`notification-row-${item.id}`">
+        <div class="notif-head"><div class="notif-title"><el-tag size="small" :type="item.is_read ? 'info' : 'warning'">{{ item.is_read ? '已读' : '未读' }}</el-tag><h2>{{ item.title }}</h2></div><span class="hint-text">{{ formatDateTime(item.created_at) }}</span></div>
+        <p class="notif-body">{{ item.body }}</p>
+        <div class="notif-footer"><code class="event-type">{{ item.event_type }}</code><div class="notif-actions"><button v-if="!item.is_read" type="button" class="tomori-btn" :disabled="actingId === item.id" @click="markRead(item)">标记已读</button><button v-if="relatedTarget(item)" type="button" class="tomori-btn" @click="router.push(relatedTarget(item) as string)">{{ relatedLabel(item) }}</button></div></div>
+      </article>
+      <div v-if="totalMine > minePageSize" class="pagination-wrap"><el-pagination v-model:current-page="minePage" :page-size="minePageSize" :total="totalMine" layout="total, prev, pager, next" @current-change="(p: number) => loadMine(p)" /></div>
     </div>
-
     <div v-else class="notif-list">
-      <div v-if="deadLetters.length === 0" class="tomori-card">暂无死信任务</div>
-      <div
-        v-for="dl in deadLetters"
-        :key="dl.id"
-        class="tomori-card"
-        :data-testid="`notification-row-${dl.id}`"
-      >
-        <div class="notif-head">
-          <div>
-            <el-tag size="small" type="danger" style="margin-right: 6px">DEAD_LETTER</el-tag>
-            <strong>{{ dl.title }}</strong>
-            <code style="margin-left: 8px; font-size: 12px">{{ dl.event_type }}</code>
-            <small style="margin-left: 8px">尝试 {{ dl.attempt_count }}/{{ dl.max_attempts }}</small>
-          </div>
-          <span class="hint-text">{{ formatDateTime(dl.created_at) }}</span>
-        </div>
-        <p style="margin: 6px 0; font-size: 13px">{{ dl.body }}</p>
-        <div v-if="dl.last_error" style="color: var(--tomori-danger); font-size: 12px; margin-bottom: 8px">
-          最近错误：{{ dl.last_error }}
-        </div>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap">
-          <button
-            type="button"
-            class="tomori-btn tomori-btn--primary"
-            data-testid="notification-retry-btn"
-            :disabled="actingId === dl.id"
-            @click="handleRetry(dl)"
-          >
-            重试派发
-          </button>
-          <button
-            type="button"
-            class="tomori-btn"
-            data-testid="notification-acknowledge-btn"
-            :disabled="actingId === dl.id"
-            @click="handleAcknowledge(dl)"
-          >
-            人工确认放弃
-          </button>
-          <button
-            v-if="dl.related_ticket_id"
-            type="button"
-            class="tomori-btn"
-            @click="router.push(`/tickets/${dl.related_ticket_id}`)"
-          >
-            查看工单 #{{ dl.related_ticket_id }}
-          </button>
-        </div>
-      </div>
-
-      <div v-if="totalDeadLetters > deadPageSize" style="display: flex; justify-content: flex-end; margin-top: 8px">
-        <el-pagination
-          v-model:current-page="deadPage"
-          :page-size="deadPageSize"
-          :total="totalDeadLetters"
-          layout="total, prev, pager, next"
-          @current-change="(p: number) => loadDeadLetters(p)"
-        />
-      </div>
+      <div v-if="deadLetters.length === 0" class="tomori-card empty-box">暂无死信任务</div>
+      <article v-for="dl in deadLetters" :key="dl.id" class="tomori-card notif-card" :data-testid="`notification-row-${dl.id}`">
+        <div class="notif-head"><div class="notif-title"><el-tag size="small" type="danger">DEAD_LETTER</el-tag><h2>{{ dl.title }}</h2></div><span class="hint-text">{{ formatDateTime(dl.created_at) }}</span></div>
+        <p class="notif-body">{{ dl.body }}</p>
+        <p v-if="dl.last_error" class="last-error">最近错误：{{ dl.last_error }}</p>
+        <div class="notif-footer"><div class="event-meta"><code class="event-type">{{ dl.event_type }}</code><span class="hint-text">尝试 {{ dl.attempt_count }}/{{ dl.max_attempts }}</span></div><div class="notif-actions"><button type="button" class="tomori-btn tomori-btn--primary" data-testid="notification-retry-btn" :disabled="actingId === dl.id" @click="handleRetry(dl)">重试派发</button><button type="button" class="tomori-btn" data-testid="notification-acknowledge-btn" :disabled="actingId === dl.id" @click="handleAcknowledge(dl)">人工确认放弃</button><button v-if="dl.related_ticket_id" type="button" class="tomori-btn" @click="router.push(`/tickets/${dl.related_ticket_id}`)">查看工单 #{{ dl.related_ticket_id }}</button></div></div>
+      </article>
+      <div v-if="totalDeadLetters > deadPageSize" class="pagination-wrap"><el-pagination v-model:current-page="deadPage" :page-size="deadPageSize" :total="totalDeadLetters" layout="total, prev, pager, next" @current-change="(p: number) => loadDeadLetters(p)" /></div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.filter-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-
-.notif-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.notif-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.hint-text {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
-}
+.notification-page { max-width: 1200px; }
+.page-sub { margin: 4px 0 0; font-size: 13px; color: var(--tomori-text-secondary); }
+.notification-tabs { display: flex; gap: 24px; border-bottom: 1px solid #c9cdd4; margin: 0 0 20px; }
+.notification-tabs button { background: transparent; border: 0; border-bottom: 2px solid transparent; min-height: 44px; padding: 8px 0; font: inherit; color: var(--tomori-text-secondary); cursor: pointer; }
+.notification-tabs button.is-active { border-bottom-color: #165dff; color: #0e42d2; font-weight: 500; }
+.filter-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px; padding: 16px 20px; }
+.filter-field { display: flex; flex-direction: column; gap: 6px; width: 180px; min-width: 0; }
+.filter-event { width: 300px; }
+.filter-label { color: var(--tomori-text-secondary); font-size: 13px; font-weight: 500; }
+.notif-list { display: flex; flex-direction: column; gap: 12px; }
+.notif-card { padding: 20px; margin-bottom: 0; }
+.notif-card.is-unread { border-left: 3px solid #165dff; }
+.notif-head { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+.notif-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.notif-title h2 { margin: 0; font-size: 16px; font-weight: 500; overflow-wrap: anywhere; }
+.notif-body { margin: 12px 0 16px; font-size: 14px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+.notif-footer { display: flex; justify-content: space-between; gap: 12px; align-items: center; flex-wrap: wrap; padding-top: 12px; border-top: 1px solid var(--tomori-border); }
+.notif-actions, .event-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.event-type { font-size: 12px; color: var(--tomori-text-muted); overflow-wrap: anywhere; }
+.hint-text { font-size: 12px; color: var(--tomori-text-muted); font-variant-numeric: tabular-nums; }
+.last-error { margin: 12px 0; padding: 10px 12px; border-radius: 4px; background: #ffece8; color: var(--tomori-danger); font-size: 13px; overflow-wrap: anywhere; }
+.queue-note { color: var(--tomori-text-secondary); font-size: 13px; line-height: 1.7; margin: 0 0 16px; }
+.pagination-wrap { display: flex; justify-content: flex-end; overflow-x: auto; margin-top: 4px; }
+.empty-box { padding: 32px 20px; text-align: center; color: var(--tomori-text-muted); }
+@media (max-width: 560px) { .filter-row { padding: 16px; } .filter-field { width: 100%; } .notif-card { padding: 16px; } .notif-actions button { min-height: 44px; } .pagination-wrap { justify-content: flex-start; } }
 </style>

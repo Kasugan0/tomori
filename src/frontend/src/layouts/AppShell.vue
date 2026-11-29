@@ -14,128 +14,33 @@ interface NavItem {
   id: string
   path: string
   label: string
+  group: 'work' | 'system'
   roles: RoleCode[]
   desktopTestId?: string
   mobileTestId?: string
 }
 
 const DESKTOP_NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', path: '/dashboard', label: '汇总看板', roles: ['ADMIN'] },
-  {
-    id: 'inspection',
-    path: '/inspection/new',
-    label: '巡查报障',
-    roles: ['INSPECTOR'],
-    desktopTestId: 'nav-desktop-inspection',
-  },
-  {
-    id: 'workorders',
-    path: '/tickets',
-    label: '故障工单',
-    roles: ['ADMIN', 'INSPECTOR'],
-    desktopTestId: 'nav-desktop-workorders',
-  },
-  {
-    id: 'dispatch',
-    path: '/dispatch',
-    label: '派工调度',
-    roles: ['ADMIN'],
-    desktopTestId: 'nav-desktop-dispatch',
-  },
-  {
-    id: 'repairs',
-    path: '/repairs',
-    label: '我的维修',
-    roles: ['TECHNICIAN'],
-    desktopTestId: 'nav-desktop-repairs',
-  },
-  {
-    id: 'rules',
-    path: '/admin/rules',
-    label: '业务规则',
-    roles: ['ADMIN'],
-    desktopTestId: 'nav-desktop-rules',
-  },
-  {
-    id: 'regions',
-    path: '/admin/regions',
-    label: '运维区域',
-    roles: ['ADMIN'],
-    desktopTestId: 'nav-desktop-regions',
-  },
-  {
-    id: 'points',
-    path: '/admin/points',
-    label: '照明点位',
-    roles: ['ADMIN'],
-    desktopTestId: 'nav-desktop-points',
-  },
-  {
-    id: 'assets',
-    path: '/admin/assets',
-    label: '设施资产',
-    roles: ['ADMIN'],
-    desktopTestId: 'nav-desktop-assets',
-  },
-  {
-    id: 'scopes',
-    path: '/admin/scopes',
-    label: '区域授权',
-    roles: ['ADMIN'],
-    desktopTestId: 'nav-desktop-scopes',
-  },
-  {
-    id: 'accounts',
-    path: '/admin/accounts',
-    label: '账号权限',
-    roles: ['ADMIN'],
-    desktopTestId: 'nav-desktop-accounts',
-  },
-  {
-    id: 'audit',
-    path: '/audit',
-    label: '操作审计',
-    roles: ['ADMIN'],
-    desktopTestId: 'nav-desktop-audit',
-  },
-  {
-    id: 'notifications',
-    path: '/notifications',
-    label: '站内通知',
-    roles: ['ADMIN', 'INSPECTOR', 'TECHNICIAN'],
-    desktopTestId: 'nav-desktop-notifications',
-  },
+  { id: 'dashboard', path: '/dashboard', label: '汇总看板', group: 'work', roles: ['ADMIN'] },
+  { id: 'inspection', path: '/inspection/new', label: '巡查报障', group: 'work', roles: ['INSPECTOR'], desktopTestId: 'nav-desktop-inspection' },
+  { id: 'workorders', path: '/tickets', label: '故障工单', group: 'work', roles: ['ADMIN', 'INSPECTOR'], desktopTestId: 'nav-desktop-workorders' },
+  { id: 'dispatch', path: '/dispatch', label: '派工调度', group: 'work', roles: ['ADMIN'], desktopTestId: 'nav-desktop-dispatch' },
+  { id: 'repairs', path: '/repairs', label: '我的维修', group: 'work', roles: ['TECHNICIAN'], desktopTestId: 'nav-desktop-repairs' },
+  { id: 'notifications', path: '/notifications', label: '站内通知', group: 'work', roles: ['ADMIN', 'INSPECTOR', 'TECHNICIAN'], desktopTestId: 'nav-desktop-notifications' },
+  { id: 'rules', path: '/admin/rules', label: '业务规则', group: 'system', roles: ['ADMIN'], desktopTestId: 'nav-desktop-rules' },
+  { id: 'regions', path: '/admin/regions', label: '运维区域', group: 'system', roles: ['ADMIN'], desktopTestId: 'nav-desktop-regions' },
+  { id: 'points', path: '/admin/points', label: '照明点位', group: 'system', roles: ['ADMIN'], desktopTestId: 'nav-desktop-points' },
+  { id: 'assets', path: '/admin/assets', label: '设施资产', group: 'system', roles: ['ADMIN'], desktopTestId: 'nav-desktop-assets' },
+  { id: 'scopes', path: '/admin/scopes', label: '区域授权', group: 'system', roles: ['ADMIN'], desktopTestId: 'nav-desktop-scopes' },
+  { id: 'accounts', path: '/admin/accounts', label: '账号权限', group: 'system', roles: ['ADMIN'], desktopTestId: 'nav-desktop-accounts' },
+  { id: 'audit', path: '/audit', label: '操作审计', group: 'system', roles: ['ADMIN'], desktopTestId: 'nav-desktop-audit' },
 ]
 
 const MOBILE_PRIMARY_ITEMS: NavItem[] = [
-  {
-    id: 'inspection',
-    path: '/inspection/new',
-    label: '巡查报障',
-    roles: ['INSPECTOR'],
-    mobileTestId: 'nav-mobile-inspection',
-  },
-  {
-    id: 'workorders',
-    path: '/tickets',
-    label: '工单',
-    roles: ['ADMIN', 'INSPECTOR'],
-    mobileTestId: 'nav-mobile-workorders',
-  },
-  {
-    id: 'repairs',
-    path: '/repairs',
-    label: '维修',
-    roles: ['TECHNICIAN'],
-    mobileTestId: 'nav-mobile-repairs',
-  },
-  {
-    id: 'notifications',
-    path: '/notifications',
-    label: '通知',
-    roles: ['ADMIN', 'INSPECTOR', 'TECHNICIAN'],
-    mobileTestId: 'nav-mobile-notifications',
-  },
+  { id: 'inspection', path: '/inspection/new', label: '巡查报障', group: 'work', roles: ['INSPECTOR'], mobileTestId: 'nav-mobile-inspection' },
+  { id: 'workorders', path: '/tickets', label: '工单', group: 'work', roles: ['ADMIN', 'INSPECTOR'], mobileTestId: 'nav-mobile-workorders' },
+  { id: 'repairs', path: '/repairs', label: '维修', group: 'work', roles: ['TECHNICIAN'], mobileTestId: 'nav-mobile-repairs' },
+  { id: 'notifications', path: '/notifications', label: '通知', group: 'work', roles: ['ADMIN', 'INSPECTOR', 'TECHNICIAN'], mobileTestId: 'nav-mobile-notifications' },
 ]
 
 const route = useRoute()
@@ -152,165 +57,113 @@ const changingPassword = ref(false)
 
 const visibleDesktopNav = computed(() => {
   const role = authStore.roleCode
-  if (!role) return []
-  return DESKTOP_NAV_ITEMS.filter((item) => item.roles.includes(role))
+  return role ? DESKTOP_NAV_ITEMS.filter((item) => item.roles.includes(role)) : []
 })
-
+const navGroups = computed(() => [
+  { key: 'work', title: '工单与现场', items: visibleDesktopNav.value.filter((item) => item.group === 'work') },
+  { key: 'system', title: '基础与策略', items: visibleDesktopNav.value.filter((item) => item.group === 'system') },
+].filter((group) => group.items.length > 0))
 const visibleMobilePrimaryNav = computed(() => {
   const role = authStore.roleCode
-  if (!role) return []
-  return MOBILE_PRIMARY_ITEMS.filter((item) => item.roles.includes(role))
+  return role ? MOBILE_PRIMARY_ITEMS.filter((item) => item.roles.includes(role)) : []
 })
-
 const regionSummary = computed(() => {
-  if (!authStore.scopeAuthorizations.length) {
-    return authStore.roleCode === 'ADMIN' ? '全区域管理员' : '暂无区域授权'
-  }
+  if (!authStore.scopeAuthorizations.length) return authStore.roleCode === 'ADMIN' ? '全区域管理员' : '暂无区域授权'
   const active = authStore.scopeAuthorizations.filter((s) => s.is_active)
-  if (!active.length) return '暂无有效授权'
-  return active
-    .map((s) => `${s.region_name || s.region_code || `区域#${s.region_id}`}(${s.scope_type})`)
-    .join('、')
+  return active.length ? active.map((s) => `${s.region_name || s.region_code || `区域#${s.region_id}`}(${s.scope_type})`).join('、') : '暂无有效授权'
 })
 
-function isActive(path: string): boolean {
-  return route.path === path || route.path.startsWith(`${path}/`)
-}
-
-function go(path: string): void {
-  mobileMoreOpen.value = false
-  bannerStore.clear()
-  void router.push(path)
-}
-
-async function handleLogout(): Promise<void> {
-  mobileMoreOpen.value = false
-  bannerStore.clear()
-  await authStore.logout()
-  await router.replace('/login')
-}
-
+function isActive(path: string): boolean { return route.path === path || route.path.startsWith(`${path}/`) }
+function go(path: string): void { mobileMoreOpen.value = false; bannerStore.clear(); void router.push(path) }
+async function handleLogout(): Promise<void> { mobileMoreOpen.value = false; bannerStore.clear(); await authStore.logout(); await router.replace('/login') }
 async function handleChangePassword(): Promise<void> {
   if (!oldSecret.value || !newSecret.value) return
   changingPassword.value = true
   try {
-    await changePasswordApi({
-      old_password: oldSecret.value,
-      new_password: newSecret.value,
-    })
+    await changePasswordApi({ old_password: oldSecret.value, new_password: newSecret.value })
     passwordDialogVisible.value = false
-    oldSecret.value = ''
-    newSecret.value = ''
+    oldSecret.value = ''; newSecret.value = ''
     ElMessage.success('密码已修改，请重新登录')
     authStore.clearSession()
     await router.replace('/login')
-  } finally {
-    changingPassword.value = false
-  }
+  } finally { changingPassword.value = false }
 }
 </script>
 
 <template>
   <div class="shell-root" :class="{ 'is-mobile': !isDesktop }">
-    <!-- Desktop Sidebar (v-if 互斥挂载 R1) -->
     <aside v-if="isDesktop" class="shell-sidebar">
       <div class="shell-brand">
-        <div class="shell-brand-title">公共照明故障工单</div>
-        <div class="shell-brand-sub">Tomori #141</div>
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <div class="shell-brand-title">公共照明工单</div>
+          <div class="shell-brand-sub">城市路灯巡查与维修</div>
+        </div>
       </div>
 
       <div class="shell-user-card">
-        <div class="shell-user-name">{{ authStore.account?.full_name || authStore.account?.username || '已登录用户' }}</div>
-        <div style="margin-top: 6px">
-          <el-tag
-            data-testid="shell-user-role"
-            :data-role="authStore.roleCode || ''"
-            size="small"
-            type="primary"
-            disable-transitions
-          >
+        <div class="shell-user-row">
+          <div class="shell-user-name">{{ authStore.account?.full_name || authStore.account?.username || '已登录用户' }}</div>
+          <el-tag data-testid="shell-user-role" :data-role="authStore.roleCode || ''" size="small" type="primary" disable-transitions>
             {{ authStore.roleCode ? ROLE_LABELS[authStore.roleCode] : '' }}
           </el-tag>
         </div>
-        <div data-testid="shell-user-regions" class="shell-user-regions">
-          {{ regionSummary }}
-        </div>
+        <div data-testid="shell-user-regions" class="shell-user-regions">{{ regionSummary }}</div>
       </div>
 
-      <nav class="shell-nav">
-        <button
-          v-for="item in visibleDesktopNav"
-          :key="item.id"
-          type="button"
-          class="shell-nav-item"
-          :class="{ 'is-active': isActive(item.path) }"
-          :data-testid="item.desktopTestId"
-          @click="go(item.path)"
-        >
-          {{ item.label }}
-        </button>
+      <nav class="shell-nav" aria-label="主导航">
+        <div v-for="group in navGroups" :key="group.key" class="nav-group">
+          <div v-if="navGroups.length > 1" class="nav-group-title">{{ group.title }}</div>
+          <button
+            v-for="item in group.items"
+            :key="item.id"
+            type="button"
+            class="shell-nav-item"
+            :class="{ 'is-active': isActive(item.path) }"
+            :aria-current="isActive(item.path) ? 'page' : undefined"
+            :data-testid="item.desktopTestId"
+            @click="go(item.path)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
       </nav>
 
       <div class="shell-sidebar-footer">
-        <button type="button" class="tomori-btn" style="width: 100%; margin-bottom: 8px" @click="passwordDialogVisible = true">
-          修改密码
-        </button>
-        <button
-          type="button"
-          class="tomori-btn tomori-btn--danger"
-          style="width: 100%"
-          data-testid="auth-logout-btn"
-          @click="handleLogout"
-        >
-          退出登录
-        </button>
+        <button type="button" class="tomori-btn footer-btn" @click="passwordDialogVisible = true">修改密码</button>
+        <button type="button" class="tomori-btn footer-btn logout-btn" data-testid="auth-logout-btn" @click="handleLogout">退出登录</button>
       </div>
     </aside>
 
-    <!-- Mobile Header (v-else 互斥挂载 R1) -->
     <header v-else class="shell-mobile-header">
-      <div>
-        <div class="shell-mobile-title">公共照明工单</div>
-        <div data-testid="shell-user-regions" class="shell-mobile-sub">
-          {{ regionSummary }}
+      <div class="mobile-brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div class="mobile-brand-text">
+          <div class="shell-mobile-title">公共照明工单</div>
+          <div data-testid="shell-user-regions" class="shell-mobile-sub">{{ regionSummary }}</div>
         </div>
       </div>
-      <div style="display: flex; align-items: center; gap: 8px">
-        <el-tag
-          data-testid="shell-user-role"
-          :data-role="authStore.roleCode || ''"
-          size="small"
-          type="primary"
-          disable-transitions
-        >
+      <div class="mobile-actions">
+        <el-tag data-testid="shell-user-role" :data-role="authStore.roleCode || ''" size="small" type="primary" disable-transitions>
           {{ authStore.roleCode ? ROLE_LABELS[authStore.roleCode] : '' }}
         </el-tag>
-        <button
-          type="button"
-          class="tomori-btn"
-          style="padding: 5px 10px; font-size: 12px"
-          data-testid="auth-logout-btn"
-          @click="handleLogout"
-        >
-          退出
-        </button>
+        <button type="button" class="tomori-btn mobile-logout" data-testid="auth-logout-btn" @click="handleLogout">退出</button>
       </div>
     </header>
 
-    <!-- Main workspace -->
     <main class="shell-main">
       <GlobalErrorBanner />
       <router-view />
     </main>
 
-    <!-- Mobile Bottom Tab Bar (v-if="!isDesktop" 互斥挂载 R1) -->
-    <nav v-if="!isDesktop" class="shell-mobile-tabbar">
+    <nav v-if="!isDesktop" class="shell-mobile-tabbar" aria-label="底部导航">
       <button
         v-for="item in visibleMobilePrimaryNav"
         :key="item.id"
         type="button"
         class="shell-tab-item"
         :class="{ 'is-active': isActive(item.path) }"
+        :aria-current="isActive(item.path) ? 'page' : undefined"
         :data-testid="item.mobileTestId"
         @click="go(item.path)"
       >
@@ -319,241 +172,133 @@ async function handleChangePassword(): Promise<void> {
       <button
         type="button"
         class="shell-tab-item"
+        :class="{ 'is-active': mobileMoreOpen }"
+        :aria-expanded="mobileMoreOpen"
+        aria-controls="mobile-more-menu"
         data-testid="nav-mobile-more"
-        @click="mobileMoreOpen = true"
+        @click="mobileMoreOpen = !mobileMoreOpen"
       >
         更多
       </button>
     </nav>
 
-    <!-- Mobile Drawer (inside AppShell, scoped without Teleport) -->
-    <div v-if="!isDesktop && mobileMoreOpen" class="shell-mobile-drawer-backdrop" @click.self="mobileMoreOpen = false">
-      <div class="shell-mobile-drawer">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px">
-          <strong>工作台菜单（{{ authStore.account?.full_name || authStore.account?.username }}）</strong>
-          <button type="button" class="tomori-btn" style="padding: 4px 10px" @click="mobileMoreOpen = false">关闭</button>
+    <el-dialog v-if="!isDesktop" v-model="mobileMoreOpen" title="工作台菜单" width="min(560px, 94vw)" :teleported="false" :show-close="false">
+      <template #header>
+        <div class="drawer-head">
+          <strong>工作台菜单（{{ authStore.account?.full_name || authStore.account?.username || '已登录用户' }}）</strong>
+          <button type="button" class="tomori-btn drawer-close" @click="mobileMoreOpen = false">关闭</button>
         </div>
-        <div style="font-size: 12px; color: var(--tomori-text-secondary); margin-bottom: 12px">
+      </template>
+      <div id="mobile-more-menu" class="shell-mobile-drawer">
+        <div v-if="authStore.scopeAuthorizations.some((x) => x.is_active)" class="drawer-scopes">
           <div v-for="s in authStore.scopeAuthorizations.filter((x) => x.is_active)" :key="s.id">
             {{ s.region_name || `区域#${s.region_id}` }}：{{ SCOPE_TYPE_LABELS[s.scope_type] }}
           </div>
         </div>
-        <div style="display: flex; flex-direction: column; gap: 8px">
-          <button
-            v-for="item in visibleDesktopNav"
-            :key="item.id"
-            type="button"
-            class="tomori-btn"
-            style="justify-content: flex-start"
-            @click="go(item.path)"
-          >
+        <div class="drawer-links">
+          <button v-for="item in visibleDesktopNav" :key="item.id" type="button" class="drawer-item" :class="{ 'is-active': isActive(item.path) }" @click="go(item.path)">
             {{ item.label }}
           </button>
-          <button type="button" class="tomori-btn" style="justify-content: flex-start" @click="passwordDialogVisible = true">
-            修改密码
-          </button>
+          <button type="button" class="drawer-item" @click="mobileMoreOpen = false; passwordDialogVisible = true">修改密码</button>
         </div>
       </div>
-    </div>
+    </el-dialog>
 
-    <!-- Change Password Dialog (:teleported="false") -->
-    <el-dialog
-      v-model="passwordDialogVisible"
-      title="修改登录密码"
-      width="380px"
-      :teleported="false"
-    >
-      <div style="display: flex; flex-direction: column; gap: 12px">
-        <label>
-          <div style="font-size: 13px; margin-bottom: 4px">原密码</div>
-          <input v-model="oldSecret" type="password" class="tomori-input" placeholder="请输入原密码" />
-        </label>
-        <label>
-          <div style="font-size: 13px; margin-bottom: 4px">新密码（至少 8 位）</div>
-          <input v-model="newSecret" type="password" class="tomori-input" placeholder="请输入新密码" />
-        </label>
+    <el-dialog v-model="passwordDialogVisible" title="修改登录密码" width="min(380px, 92vw)" :teleported="false">
+      <div class="password-form">
+        <label><span>原密码</span><input v-model="oldSecret" type="password" class="tomori-input" placeholder="请输入原密码" /></label>
+        <label><span>新密码（至少 8 位）</span><input v-model="newSecret" type="password" class="tomori-input" placeholder="请输入新密码" /></label>
       </div>
       <template #footer>
         <button type="button" class="tomori-btn" @click="passwordDialogVisible = false">取消</button>
-        <button
-          type="button"
-          class="tomori-btn tomori-btn--primary"
-          :disabled="changingPassword || !oldSecret || newSecret.length < 8"
-          @click="handleChangePassword"
-        >
-          确认修改
-        </button>
+        <button type="button" class="tomori-btn tomori-btn--primary" :disabled="changingPassword || !oldSecret || newSecret.length < 8" @click="handleChangePassword">确认修改</button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <style scoped>
-.shell-root {
-  display: flex;
-  min-height: 100vh;
-}
-
-.shell-root.is-mobile {
-  flex-direction: column;
-  padding-bottom: 64px;
-}
-
+.shell-root { display: flex; min-height: 100vh; background: var(--tomori-bg); }
+.shell-root.is-mobile { flex-direction: column; padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px)); }
 .shell-sidebar {
-  width: 240px;
+  width: 236px;
   flex-shrink: 0;
-  background: #1f2937;
-  color: #f9fafb;
+  background: var(--tomori-surface);
+  border-right: 1px solid var(--tomori-border);
   display: flex;
   flex-direction: column;
   padding: 16px 12px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
 }
-
-.shell-brand {
-  padding: 4px 8px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.shell-brand-title {
-  font-size: 16px;
-  font-weight: 700;
-}
-
-.shell-brand-sub {
-  font-size: 12px;
-  color: #9ca3af;
-}
-
-.shell-user-card {
-  padding: 12px 8px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-  margin-bottom: 10px;
-}
-
-.shell-user-name {
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.shell-user-regions {
-  margin-top: 6px;
-  font-size: 12px;
-  color: #d1d5db;
-  line-height: 1.4;
-}
-
-.shell-nav {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  overflow-y: auto;
-}
-
+.shell-brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 16px; border-bottom: 1px solid var(--tomori-border); }
+.brand-mark { width: 10px; height: 26px; border-radius: 3px; background: linear-gradient(180deg, #ffb65d 0%, #165dff 55%); flex-shrink: 0; }
+.shell-brand-title { font-size: 16px; font-weight: 600; color: var(--tomori-text); line-height: 1.3; }
+.shell-brand-sub { font-size: 12px; color: var(--tomori-text-muted); margin-top: 2px; }
+.shell-user-card { margin: 12px 0; padding: 12px; background: var(--tomori-surface-muted); border-radius: 6px; }
+.shell-user-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.shell-user-name { font-size: 14px; font-weight: 600; color: var(--tomori-text); }
+.shell-user-regions { margin-top: 6px; font-size: 12px; color: var(--tomori-text-secondary); line-height: 1.5; word-break: break-word; }
+.shell-nav { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 4px 0; }
+.nav-group { display: flex; flex-direction: column; gap: 2px; }
+.nav-group-title { padding: 4px 12px; font-size: 12px; color: var(--tomori-text-muted); font-weight: 500; }
 .shell-nav-item {
   width: 100%;
+  min-height: 38px;
   text-align: left;
   background: transparent;
-  border: none;
-  border-radius: 6px;
-  color: #d1d5db;
-  padding: 10px 12px;
-  font-size: 14px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--tomori-text-secondary);
+  padding: 8px 12px;
+  font: inherit;
   cursor: pointer;
 }
-
-.shell-nav-item:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #ffffff;
-}
-
-.shell-nav-item.is-active {
-  background: #2563eb;
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.shell-sidebar-footer {
-  padding-top: 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.shell-main {
-  flex: 1;
-  min-width: 0;
-  padding: 20px;
-}
-
-.shell-root.is-mobile .shell-main {
-  padding: 12px;
-}
-
+.shell-nav-item:hover { background: var(--tomori-surface-muted); color: var(--tomori-text); }
+.shell-nav-item.is-active { background: #e8f3ff; color: #0e42d2; font-weight: 600; }
+.shell-sidebar-footer { padding-top: 12px; border-top: 1px solid var(--tomori-border); display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.footer-btn { padding: 7px 10px; font-size: 13px; }
+.logout-btn { color: var(--tomori-danger); border-color: #f98981; }
+.logout-btn:hover:not(:disabled) { background: #ffece8; border-color: var(--tomori-danger); color: var(--tomori-danger); }
+.shell-main { flex: 1; min-width: 0; padding: 24px; }
+.shell-root.is-mobile .shell-main { padding: 16px 12px; }
 .shell-mobile-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 10px 12px;
-  background: #1f2937;
-  color: #ffffff;
+  background: var(--tomori-surface);
+  border-bottom: 1px solid var(--tomori-border);
 }
-
-.shell-mobile-title {
-  font-size: 15px;
-  font-weight: 700;
-}
-
-.shell-mobile-sub {
-  font-size: 11px;
-  color: #d1d5db;
-  max-width: 210px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
+.mobile-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mobile-brand-text { min-width: 0; }
+.shell-mobile-title { font-size: 15px; font-weight: 600; color: var(--tomori-text); }
+.shell-mobile-sub { font-size: 12px; color: var(--tomori-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mobile-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.mobile-logout { min-height: 32px; padding: 5px 10px; font-size: 12px; }
 .shell-mobile-tabbar {
   position: fixed;
   left: 0;
   right: 0;
   bottom: 0;
-  height: 56px;
-  background: #ffffff;
+  min-height: 56px;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  background: var(--tomori-surface);
   border-top: 1px solid var(--tomori-border);
   display: flex;
   z-index: 40;
 }
-
-.shell-tab-item {
-  flex: 1;
-  border: none;
-  background: transparent;
-  font-size: 13px;
-  color: var(--tomori-text-secondary);
-  cursor: pointer;
-}
-
-.shell-tab-item.is-active {
-  color: var(--tomori-primary);
-  font-weight: 700;
-}
-
-.shell-mobile-drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.45);
-  z-index: 50;
-  display: flex;
-  align-items: flex-end;
-}
-
-.shell-mobile-drawer {
-  width: 100%;
-  max-height: 75vh;
-  overflow-y: auto;
-  background: #ffffff;
-  border-top-left-radius: 12px;
-  border-top-right-radius: 12px;
-  padding: 16px;
-}
+.shell-tab-item { flex: 1; min-height: 48px; border: 0; background: transparent; font: inherit; font-size: 13px; color: var(--tomori-text-secondary); cursor: pointer; }
+.shell-tab-item.is-active { color: #0e42d2; font-weight: 600; background: #f2f7ff; }
+.shell-mobile-drawer { width: 100%; max-height: 65vh; overflow-y: auto; padding: 0 4px calc(8px + env(safe-area-inset-bottom, 0px)); }
+.drawer-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+.drawer-close { min-height: 32px; padding: 4px 10px; }
+.drawer-scopes { font-size: 12px; color: var(--tomori-text-secondary); padding: 10px 12px; background: var(--tomori-surface-muted); border-radius: 6px; margin-bottom: 12px; }
+.drawer-links { display: flex; flex-direction: column; gap: 4px; }
+.drawer-item { width: 100%; min-height: 44px; text-align: left; border: 0; border-radius: 6px; background: var(--tomori-surface-muted); color: var(--tomori-text); padding: 10px 12px; font: inherit; cursor: pointer; }
+.drawer-item.is-active { background: #e8f3ff; color: #0e42d2; font-weight: 600; }
+.password-form { display: flex; flex-direction: column; gap: 12px; }
+.password-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--tomori-text-secondary); }
 </style>
