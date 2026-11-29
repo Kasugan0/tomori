@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from playwright.sync_api import Page
+from playwright.sync_api import Page, expect
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -1000,18 +1000,28 @@ def test_repair_accept_succeeds_despite_refresh_failure(
 
     page.route(ticket_get_pred, _fail_ticket_get)
 
-    with page.expect_response(
-        lambda r: r.url.endswith(f"/dispatches/{did}/accept") and r.request.method == "POST"
-    ) as accept_info:
+    with (
+        page.expect_response(
+            lambda r: r.url.endswith(f"/dispatches/{did}/accept") and r.request.method == "POST"
+        ) as accept_info,
+        page.expect_response(
+            lambda r: ticket_get_pred(r.url) and r.status == 500
+        ) as failed_refresh,
+    ):
         page.get_by_test_id("repair-accept-btn").click()
     assert accept_info.value.status == 200, accept_info.value.text()
+    assert failed_refresh.value.json()["error"]["code"] == "INJECTED_REFRESH"
 
     # 成功态由写响应驱动：成功提示 + 到场打卡可点；POST 仅一次
     page.get_by_text("接单成功").wait_for(state="visible", timeout=15_000)
     assert len(accept_posts) == 1
     assert page.get_by_test_id("repair-arrival-checkin-btn").is_enabled()
     # 刷新失败错误以横幅可见，且不覆盖成功态
-    assert page.locator(".tomori-error-banner, [role='alert']").first.is_visible()
+    banner = page.get_by_test_id("error-banner")
+    expect(banner).to_be_visible()
+    expect(banner).to_have_attribute("data-http-status", "500")
+    expect(banner.get_by_test_id("error-banner-code")).to_have_text("INJECTED_REFRESH")
+    expect(banner.get_by_test_id("error-banner-message")).to_have_text("injected（请求编号：-）")
 
     # 恢复网络后真实后端确认 ACCEPTED
     page.unroute(ticket_get_pred, handler=_fail_ticket_get)

@@ -2,7 +2,7 @@
 
 from typing import Any, cast
 
-from playwright.sync_api import Page
+from playwright.sync_api import Page, expect
 
 from tests.e2e.conftest import login
 
@@ -33,12 +33,18 @@ def test_auth_me_503_keeps_session_and_retries(
         )
 
     page.route(_me_url, _fail)
-    page.reload()
+    with page.expect_response(lambda r: _me_url(r.url) and r.status == 503) as failed_me:
+        page.reload()
+    assert failed_me.value.json()["error"]["code"] == "UPSTREAM_UNAVAILABLE"
     page.wait_for_load_state("networkidle")
     # 保持会话：仍在业务页、token 未清
     assert "/login" not in page.url
     assert _token(page) == token
-    assert page.locator(".tomori-error-banner, [role='alert']").first.is_visible()
+    banner = page.get_by_test_id("error-banner")
+    expect(banner).to_be_visible()
+    expect(banner).to_have_attribute("data-http-status", "503")
+    expect(banner.get_by_test_id("error-banner-code")).to_have_text("UPSTREAM_UNAVAILABLE")
+    expect(banner.get_by_test_id("error-banner-message")).to_have_text("injected（请求编号：-）")
 
     # 恢复后下一次导航成功重试 loadMe
     page.unroute(_me_url, handler=_fail)
