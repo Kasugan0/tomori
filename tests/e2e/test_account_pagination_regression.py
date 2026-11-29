@@ -1,8 +1,9 @@
-"""Account filter loads later pages and reports a later-page failure."""
+"""Audit filters load all account options and send numeric query parameters."""
 
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
-from playwright.sync_api import Page
+from playwright.sync_api import Page, Response, expect
 
 from tests.e2e.conftest import _localhost_client, api_get, api_login, login
 
@@ -50,3 +51,77 @@ def test_account_second_page_option_and_failure(
     page.reload(wait_until="networkidle")
     assert hits
     assert "账号后页错误" in page.get_by_test_id("error-banner-message").inner_text()
+
+
+def test_audit_numeric_filters_send_exact_query_parameters(page: Page, frontend_url: str) -> None:
+    """Number inputs must send GET filters; clearing and reset must omit them."""
+    unexpected: list[str] = []
+
+    def mock_api(route: Any) -> None:
+        request = route.request
+        path = urlsplit(request.url).path
+        if request.method == "GET" and path == "/api/v1/auth/me":
+            route.fulfill(
+                json={
+                    "account": {
+                        "id": 1,
+                        "username": "audit-filter-test",
+                        "full_name": "审计筛选测试",
+                        "role_code": "ADMIN",
+                    },
+                    "role_code": "ADMIN",
+                    "scope_authorizations": [],
+                }
+            )
+        elif request.method == "GET" and path in (
+            "/api/v1/accounts",
+            "/api/v1/audit-logs",
+        ):
+            route.fulfill(json={"items": [], "total": 0, "page": 1, "page_size": 100})
+        else:
+            unexpected.append(f"{request.method} {path}")
+            route.fulfill(status=599, json={"error": {"code": "UNEXPECTED_TEST_REQUEST"}})
+
+    page.route("**/api/v1/**", mock_api)
+    page.add_init_script(
+        "sessionStorage.setItem('tomori_access_token', 'audit-filter-mock');"
+        "sessionStorage.setItem('tomori_role_code', 'ADMIN');"
+    )
+    try:
+        page.goto(f"{frontend_url}/audit", wait_until="networkidle")
+        ticket_id = page.get_by_label("工单 ID", exact=True)
+        status = page.get_by_label("HTTP 状态", exact=True)
+        search = page.get_by_role("button", name="筛选", exact=True)
+        expected_base = {"page": ["1"], "page_size": ["30"]}
+
+        def audit_response(response: Response) -> bool:
+            return (
+                urlsplit(response.url).path == "/api/v1/audit-logs"
+                and response.request.method == "GET"
+            )
+
+        for ticket_value, status_value in (("42", ""), ("", "503"), ("42", "503"), ("", "")):
+            ticket_id.fill(ticket_value)
+            status.fill(status_value)
+            with page.expect_response(audit_response) as response_info:
+                search.click()
+            response = response_info.value
+            expected_query = dict(expected_base)
+            if ticket_value:
+                expected_query["ticket_id"] = [ticket_value]
+            if status_value:
+                expected_query["response_status"] = [status_value]
+            assert response.status == 200
+            assert parse_qs(urlsplit(response.url).query) == expected_query
+
+        ticket_id.fill("73")
+        status.fill("201")
+        with page.expect_response(audit_response) as reset_response:
+            page.get_by_role("button", name="重置", exact=True).click()
+        assert reset_response.value.status == 200
+        assert parse_qs(urlsplit(reset_response.value.url).query) == expected_base
+        expect(ticket_id).to_have_value("")
+        expect(status).to_have_value("")
+        assert not unexpected, unexpected
+    finally:
+        page.unroute("**/api/v1/**", handler=mock_api)
