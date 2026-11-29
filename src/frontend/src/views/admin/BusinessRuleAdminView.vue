@@ -1,456 +1,223 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import {
-  createBusinessRuleVersionApi,
-  listBusinessRulesApi,
-  patchBusinessRuleMetaApi,
-} from '@/api/admin'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { createBusinessRuleVersionApi, listBusinessRulesApi, patchBusinessRuleMetaApi } from '@/api/admin'
 import { isApiError } from '@/shared/api'
-import { ALL_RULE_CODES, RULE_CODE_META } from '@/shared/enums'
+import { ALL_RULE_CODES, FAULT_TYPE_LABELS, ROAD_LEVEL_LABELS } from '@/shared/enums'
 import { formatDateTime } from '@/shared/format'
 import type { BusinessRuleOut, RuleCode } from '@/shared/types'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 
-interface RuleGroup {
-  ruleCode: RuleCode
-  primary: BusinessRuleOut | null
-  versions: BusinessRuleOut[]
+type Value = Record<string, unknown>
+const information: Record<RuleCode, { title: string; subtitle: string; impact: string }> = {
+  grading_rules: { title: '故障优先级', subtitle: '决定工单如何分级', impact: '报障和确认工单时用于自动分级；管理员手动调整优先级不会重新匹配此规则，已有工单也不会自动重新分级。' },
+  sla_policy: { title: '响应与维修时限', subtitle: '决定工单的截止时间', impact: '工单确认时计算截止时间；派工接单时也会参考响应时限。已记录的维修截止时间不会自动重算。' },
+  dispatch_scoring_weights: { title: '维修人员推荐', subtitle: '决定候选人的推荐顺序', impact: '查询候选人时按权重排序；区域授权、人员资格和在途上限仍需单独满足。' },
+  rework_policy: { title: '返修与人工复核', subtitle: '决定何时转入人工复核', impact: '验收驳回时读取当前规则；返修轮次超过上限后转入人工复核。' },
+  ai_candidate_ttl_hours: { title: '待确认候选单', subtitle: '决定候选单何时过期', impact: '后台定期检查，超过时限且仍未确认的候选单会被撤销。' },
 }
-
-const bannerStore = useErrorBannerStore()
-
+const defaults: Record<RuleCode, Value> = {
+  grading_rules: { display_names: { P1: '特急', P2: '加急', P3: '普通', P4: '观察' }, rules: [
+    { rule_id: 'R1_SAFETY_OR_EXPRESS_CRITICAL', priority: 'P1', any: [{ fault_type: 'ELECTRIC_HAZARD' }, { safety_flag: true }, { road_level: 'EXPRESS', asset_importance_in: ['CRITICAL', 'HIGH'] }] },
+    { rule_id: 'R2_EXPRESS_OR_MAIN_CORE_OR_CRITICAL_ASSET', priority: 'P2', any: [{ road_level: 'EXPRESS' }, { road_level: 'MAIN', fault_type_in: ['FIXTURE_DAMAGED', 'LAMP_OUT'] }, { asset_importance_in: ['CRITICAL', 'HIGH'] }] },
+    { rule_id: 'R3_BRANCH_OR_MAIN_MINOR', priority: 'P3', any: [{ road_level: 'BRANCH', fault_type_in: ['LAMP_OUT', 'OCCLUDED', 'FLICKERING', 'FIXTURE_DAMAGED'] }, { road_level: 'MAIN', fault_type_in: ['OCCLUDED', 'FLICKERING', 'OTHER'] }] },
+  ], default_priority: 'P4', default_rule_id: 'R4_FALLBACK_OBSERVATION' },
+  sla_policy: { statutory_deadline_hours: 48, response_minutes: null, emergency_notice_hours: 24, applies_to_priorities: ['P1', 'P2', 'P3', 'P4'] },
+  dispatch_scoring_weights: { weights: { workload: 0.4, skill: 0.35, on_time_rate: 0.25 }, max_recommendations: 10, overload_penalty_factor: 0 },
+  rework_policy: { max_rework_rounds: 2, on_exceed_action: 'FORCE_ADMIN_REVIEW' },
+  ai_candidate_ttl_hours: { ttl_hours: 72 },
+}
+const priority: Record<string, string> = { P1: '特急', P2: '加急', P3: '普通', P4: '观察' }
+const labels: Record<string, string> = { ...FAULT_TYPE_LABELS, ...ROAD_LEVEL_LABELS, CRITICAL: '关键设施', HIGH: '重要设施', NORMAL: '普通设施' }
+const banner = useErrorBannerStore()
 const rules = ref<BusinessRuleOut[]>([])
-const filterRuleCode = ref<RuleCode | ''>('')
+const selected = ref<RuleCode>('grading_rules')
 const loading = ref(false)
+const loadError = ref(false)
 const saving = ref(false)
-const togglingId = ref<number | null>(null)
-const expandedCodes = ref<Record<string, boolean>>({})
-
-const dialogVisible = ref(false)
-const dialogError = ref('')
-const editorMode = ref<'new_version' | 'meta'>('new_version')
-const editingRuleId = ref<number | null>(null)
-const formRuleCode = ref<RuleCode>('grading_rules')
-const formJsonText = ref('')
-const formDescription = ref('')
-const formIsActive = ref(true)
-
-const groupedRules = computed<RuleGroup[]>(() => {
-  const codes = filterRuleCode.value ? [filterRuleCode.value] : ALL_RULE_CODES
-  return codes.map((code) => {
-    const versions = rules.value
-      .filter((r) => r.rule_code === code)
-      .sort((a, b) => b.version - a.version)
-    const active = versions.find((v) => v.is_active) ?? versions[0] ?? null
-    return {
-      ruleCode: code,
-      primary: active,
-      versions,
-    }
-  })
-})
-
+const historyOpen = ref(false)
+const dialog = ref(false)
+const mode = ref<'version' | 'meta'>('version')
+const base = ref<BusinessRuleOut | null>(null)
+const draft = ref<Value>({})
+const description = ref('')
+const active = ref(false)
+const error = ref('')
+const rawEditing = ref(false)
+const rawText = ref('')
+let loadSequence = 0
+const versions = computed(() => rules.value.filter((r) => r.rule_code === selected.value).sort((a, b) => b.version - a.version))
+const current = computed(() => versions.value.find((r) => r.is_active) ?? null)
+const effective = computed(() => current.value?.rule_value ?? defaults[selected.value])
+const obj = (v: unknown): Value => typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Value : {}
+const list = (v: unknown): unknown[] => Array.isArray(v) ? v : []
+const clone = (v: Value): Value => JSON.parse(JSON.stringify(v)) as Value
+const text = (v: unknown): string => v === null || v === undefined ? '未设置' : String(v)
+const numberValue = (v: unknown): string | number => typeof v === 'number' ? v : ''
+const percentage = (v: unknown): string => typeof v === 'number' ? `${Math.round(v * 10000) / 100}%` : '未设置'
+const percentInput = (v: unknown): string | number => typeof v === 'number' ? Math.round(v * 10000) / 100 : ''
+function conditionText(v: unknown): string {
+  const names: Record<string, string> = { fault_type: '故障类型', fault_type_in: '故障类型属于', road_level: '道路等级', road_level_in: '道路等级属于', asset_importance_in: '设施重要度属于', safety_flag: '安全隐患' }
+  const display = (x: unknown): string => typeof x === 'boolean' ? (x ? '有' : '无') : labels[String(x)] ?? String(x)
+  return Object.entries(obj(v)).filter(([, value]) => value !== null).map(([key, value]) => `${names[key] ?? key}：${Array.isArray(value) ? value.map(display).join('、') : display(value)}`).join(' 且 ') || '未设置条件'
+}
+function setField(key: string, value: unknown): void { draft.value = { ...draft.value, [key]: value } }
+function setNumber(key: string, event: Event, nullable = false): void { const v = (event.target as HTMLInputElement).value; setField(key, v === '' ? (nullable ? null : '') : Number(v)) }
+function setWeight(key: string, event: Event): void { const v = (event.target as HTMLInputElement).value; setField('weights', { ...obj(draft.value.weights), [key]: v === '' ? '' : Number(v) / 100 }) }
+function editBranch(index: number, key: string, value: unknown): void { const branches = [...list(draft.value.rules)]; branches[index] = { ...obj(branches[index]), [key]: value }; setField('rules', branches) }
+function editCondition(bi: number, ci: number, key: string, value: unknown): void {
+  const conditions = [...list(obj(list(draft.value.rules)[bi]).any)]
+  const condition = { ...obj(conditions[ci]) }
+  if (value === '') delete condition[key]; else condition[key] = value
+  conditions[ci] = condition
+  editBranch(bi, 'any', conditions)
+}
+function toggleCondition(bi: number, ci: number, key: string, value: string, checked: boolean): void {
+  const condition = obj(list(obj(list(draft.value.rules)[bi]).any)[ci])
+  const values = list(condition[key]).filter((v): v is string => typeof v === 'string')
+  const next = checked ? [...values, value] : values.filter((v) => v !== value)
+  editCondition(bi, ci, key, next.length ? next : '')
+}
+function moveBranch(index: number, delta: number): void { const items = [...list(draft.value.rules)]; const target = index + delta; if (target < 0 || target >= items.length) return; [items[index], items[target]] = [items[target], items[index]]; setField('rules', items) }
 async function load(): Promise<void> {
-  loading.value = true
+  const seq = ++loadSequence
+  loading.value = true; loadError.value = false
   try {
-    const res = await listBusinessRulesApi({ page_size: 100 })
-    rules.value = Array.isArray(res) ? res : res.items
-  } catch {
-    // 全局错误横幅已处理
-  } finally {
-    loading.value = false
-  }
+    const all: BusinessRuleOut[] = []
+    for (let page = 1; ; page++) {
+      const result = await listBusinessRulesApi({ page, page_size: 100 })
+      if (seq !== loadSequence) return
+      if (Array.isArray(result)) { all.push(...result); break }
+      all.push(...result.items)
+      if (all.length >= result.total) break
+      if (!result.items.length) throw new Error('规则列表不完整')
+    }
+    rules.value = all
+  } catch { if (seq === loadSequence) loadError.value = true } finally { if (seq === loadSequence) loading.value = false }
 }
-
-function toggleHistory(code: RuleCode): void {
-  expandedCodes.value[code] = !expandedCodes.value[code]
+function openVersion(rule: BusinessRuleOut | null = current.value): void { base.value = rule; mode.value = 'version'; draft.value = clone(rule?.rule_value ?? defaults[selected.value]); description.value = rule?.description ?? ''; rawEditing.value = false; error.value = ''; dialog.value = true }
+function openMeta(rule: BusinessRuleOut): void { base.value = rule; mode.value = 'meta'; description.value = rule.description ?? ''; active.value = rule.is_active; error.value = ''; dialog.value = true }
+function applyRaw(): boolean { try { const v: unknown = JSON.parse(rawText.value); if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(); draft.value = v as Value; rawEditing.value = false; error.value = ''; return true } catch { error.value = '内容格式有误，请输入完整的 JSON 对象。'; return false } }
+async function confirmAction(message: string, title: string): Promise<boolean> { try { await ElMessageBox.confirm(message, title, { confirmButtonText: '确认', cancelButtonText: '取消', type: 'warning' }); return true } catch { return false } }
+async function toggleVersion(rule: BusinessRuleOut): Promise<void> {
+  if (saving.value || loading.value) return
+  const message = rule.is_active ? `停用版本 ${rule.version} 后，系统将使用默认规则，功能不会关闭。` : `启用版本 ${rule.version} 后，同类当前启用版本将被停用。`
+  saving.value = true
+  try { if (!await confirmAction(message, rule.is_active ? '停用当前版本' : '启用历史版本')) return; await patchBusinessRuleMetaApi(rule.id, { is_active: !rule.is_active }); ElMessage.success(rule.is_active ? '已停用，系统将使用默认规则' : `版本 ${rule.version} 已启用`); await load() } catch (err: unknown) { if (isApiError(err)) banner.showFromApiError(err) } finally { saving.value = false }
 }
-
-function getDefaultTemplate(code: RuleCode): Record<string, unknown> {
-  switch (code) {
-    case 'sla_policy':
-      return {
-        statutory_deadline_hours: 48,
-        response_minutes: null,
-        emergency_notice_hours: 24,
-        applies_to_priorities: ['P1', 'P2', 'P3', 'P4'],
+function validateDraft(): string {
+  const value = draft.value
+  const positiveInt = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+  const id = (v: unknown) => typeof v === 'string' && v.trim().length > 0 && v.length <= 64
+  if (selected.value === 'grading_rules') {
+    if (!list(value.rules).length) return '请至少保留一条分级规则。'
+    const ids = new Set<string>()
+    for (const [bi, item] of list(value.rules).entries()) {
+      const branch = obj(item)
+      if (!id(branch.rule_id)) return `第 ${bi + 1} 条规则：规则标识须为 1 至 64 个字符，不能只填空格。`
+      const normalized = String(branch.rule_id).trim()
+      if (ids.has(normalized)) return `第 ${bi + 1} 条规则：规则标识重复，请使用不同标识。`
+      ids.add(normalized)
+      if (!Object.hasOwn(priority, String(branch.priority))) return `第 ${bi + 1} 条规则：请选择有效优先级。`
+      if (!list(branch.any).length) return `第 ${bi + 1} 条规则：请至少添加一种匹配情形。`
+      for (const [ci, condition] of list(branch.any).entries()) {
+        if (!Object.values(obj(condition)).some((v) => v !== null && v !== undefined && (!Array.isArray(v) || v.length > 0))) return `第 ${bi + 1} 条规则，情形 ${ci + 1}：请至少设置一个条件。`
       }
-    case 'dispatch_scoring_weights':
-      return {
-        weights: { workload: 0.4, skill: 0.35, on_time_rate: 0.25 },
-        max_recommendations: 10,
-      }
-    case 'rework_policy':
-      return { max_rework_rounds: 2, on_exceed_action: 'FORCE_ADMIN_REVIEW' }
-    case 'ai_candidate_ttl_hours':
-      return { ttl_hours: 72 }
-    case 'grading_rules':
-    default:
-      return {
-        display_names: { P1: '特急', P2: '加急', P3: '普通', P4: '观察' },
-        rules: [
-          {
-            rule_id: 'R1_SAFETY_OR_EXPRESS_CRITICAL',
-            priority: 'P1',
-            any: [
-              { fault_type: 'ELECTRIC_HAZARD' },
-              { safety_flag: true },
-              { road_level: 'EXPRESS', asset_importance_in: ['CRITICAL', 'HIGH'] },
-            ],
-          },
-        ],
-        default_priority: 'P4',
-        default_rule_id: 'R4_FALLBACK_OBSERVATION',
-      }
+    }
+    if (!id(value.default_rule_id)) return '未命中时的规则标识须为 1 至 64 个字符，不能只填空格。'
+    if (ids.has(String(value.default_rule_id).trim())) return '未命中时的规则标识不能与分级规则重复。'
+    if (value.default_priority !== 'P4') return '未命中时的优先级必须为 P4 观察。'
   }
-}
-
-function openNewVersion(
-  ruleCode: RuleCode,
-  baseValue?: Record<string, unknown>,
-  baseDesc?: string | null,
-): void {
-  editorMode.value = 'new_version'
-  editingRuleId.value = null
-  dialogError.value = ''
-  formRuleCode.value = ruleCode
-  formJsonText.value = JSON.stringify(baseValue ?? getDefaultTemplate(ruleCode), null, 2)
-  formDescription.value = baseDesc ?? ''
-  dialogVisible.value = true
-}
-
-function openPatchMeta(rule: BusinessRuleOut): void {
-  editorMode.value = 'meta'
-  editingRuleId.value = rule.id
-  dialogError.value = ''
-  formRuleCode.value = rule.rule_code
-  formDescription.value = rule.description ?? ''
-  formIsActive.value = rule.is_active
-  dialogVisible.value = true
-}
-
-async function handleToggleActive(rule: BusinessRuleOut): Promise<void> {
-  togglingId.value = rule.id
-  try {
-    await patchBusinessRuleMetaApi(rule.id, { is_active: !rule.is_active })
-    ElMessage.success(
-      `${rule.rule_code} v${rule.version} 已${rule.is_active ? '停用' : '启用'}`,
-    )
-    await load()
-  } catch (err: unknown) {
-    if (isApiError(err)) bannerStore.showFromApiError(err)
-  } finally {
-    togglingId.value = null
+  if (selected.value === 'sla_policy') {
+    if (!positiveInt(value.statutory_deadline_hours)) return '维修截止时间须为正整数小时。'
+    if (value.response_minutes != null && !positiveInt(value.response_minutes)) return '响应截止时间须为正整数分钟，或留空表示不单独设置。'
   }
+  if (selected.value === 'dispatch_scoring_weights') {
+    const w = obj(value.weights)
+    const values = [w.workload, w.skill, w.on_time_rate]
+    if (values.some((v) => typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) || Math.abs(values.reduce<number>((sum, v) => sum + Number(v), 0) - 1) > 0.000001) return '三个推荐权重须在 0% 至 100% 之间，合计为 100%。'
+    if (value.max_recommendations !== undefined && (!positiveInt(value.max_recommendations) || Number(value.max_recommendations) > 50)) return '最多推荐人数须为 1 至 50 的整数。'
+  }
+  if (selected.value === 'rework_policy' && !positiveInt(value.max_rework_rounds)) return '最多正常返修轮次须为正整数。'
+  if (selected.value === 'ai_candidate_ttl_hours' && !positiveInt(value.ttl_hours)) return '候选单未确认时限须为正整数小时。'
+  return ''
 }
-
-async function handleSave(): Promise<void> {
-  dialogError.value = ''
+function serverError(err: unknown): string {
+  if (!isApiError(err)) return '保存失败，请检查网络后重试。'
+  const issues = err.error.details?.errors
+  if (!Array.isArray(issues)) return err.error.message || '保存失败，请检查填写内容。'
+  const names: Record<string, string> = { rules: '分级规则', any: '匹配情形', rule_id: '规则标识', default_rule_id: '未命中时的规则标识', priority: '优先级', weights: '推荐权重', workload: '工作负载', skill: '技能匹配', on_time_rate: '按时完成率', statutory_deadline_hours: '维修截止时间', response_minutes: '响应截止时间', max_rework_rounds: '返修轮次', ttl_hours: '候选单时限' }
+  return issues.map((issue) => {
+    const value = obj(issue)
+    const path = list(value.loc).map((part) => /^\d+$/.test(String(part)) ? `第 ${Number(part) + 1} 项` : names[String(part)] ?? String(part)).join(' / ')
+    return `${path || '规则内容'}：${text(value.msg)}`
+  }).join('\n') || err.error.message || '规则校验失败。'
+}
+async function save(): Promise<void> {
+  if (saving.value || loading.value) return
+  error.value = ''
+  if (mode.value === 'version' && rawEditing.value && !applyRaw()) return
+  if (mode.value === 'version') {
+    error.value = validateDraft()
+    if (error.value) return
+  }
   saving.value = true
   try {
-    if (editorMode.value === 'new_version') {
-      let parsed: Record<string, unknown>
-      try {
-        const val: unknown = JSON.parse(formJsonText.value)
-        if (typeof val !== 'object' || val === null || Array.isArray(val)) {
-          dialogError.value = 'rule_value 必须是合法的 JSON 对象'
-          return
-        }
-        parsed = val as Record<string, unknown>
-      } catch {
-        dialogError.value = 'JSON 格式错误，请检查括号与逗号'
-        return
-      }
-      await createBusinessRuleVersionApi({
-        rule_code: formRuleCode.value,
-        rule_value: parsed,
-        description: formDescription.value.trim() || null,
-      })
-      ElMessage.success(`已发布 ${formRuleCode.value} 新版本（POST /business-rules）`)
-    } else if (editingRuleId.value !== null) {
-      await patchBusinessRuleMetaApi(editingRuleId.value, {
-        is_active: formIsActive.value,
-        description: formDescription.value.trim() || null,
-      })
-      ElMessage.success('规则状态与描述已更新（PATCH /business-rules/{id}）')
+    if (mode.value === 'version') {
+      if (!await confirmAction('发布后新版本立即生效，同类当前启用版本将被停用。请确认内容与影响。', '确认发布新版本')) return
+      await createBusinessRuleVersionApi({ rule_code: selected.value, rule_value: clone(draft.value), description: description.value.trim() || null }); ElMessage.success('新版本已发布并启用')
+    } else if (base.value) {
+      if (active.value !== base.value.is_active && !await confirmAction(active.value ? '启用此版本会停用同类当前启用版本。' : '停用后系统将使用默认规则。', '确认更改启用状态')) return
+      await patchBusinessRuleMetaApi(base.value.id, { is_active: active.value, description: description.value.trim() || null }); ElMessage.success('版本信息已保存')
     }
-    dialogVisible.value = false
-    await load()
-  } catch (err: unknown) {
-    if (isApiError(err)) {
-      dialogError.value = err.error.message || err.error.code
-      bannerStore.showFromApiError(err)
-    }
-  } finally {
-    saving.value = false
-  }
+    dialog.value = false; await load()
+  } catch (err: unknown) { error.value = serverError(err) } finally { saving.value = false }
 }
-
-onMounted(() => {
-  bannerStore.clear()
-  void load()
-})
+onMounted(() => { banner.clear(); void load() })
 </script>
 
 <template>
-  <div>
-    <div class="tomori-page-header">
-      <h2 class="tomori-page-title">业务规则版本配置（5 类 rule_code · 不可原地修改）</h2>
-      <div style="display: flex; gap: 8px; flex-wrap: wrap">
-        <el-select v-model="filterRuleCode" :teleported="false" clearable placeholder="全部规则编码" style="width: 240px">
-          <el-option
-            v-for="code in ALL_RULE_CODES"
-            :key="code"
-            :label="RULE_CODE_META[code].label"
-            :value="code"
-          />
-        </el-select>
-        <button type="button" class="tomori-btn" :disabled="loading" @click="load">刷新</button>
-        <button
-          type="button"
-          class="tomori-btn tomori-btn--primary"
-          @click="openNewVersion(filterRuleCode || 'grading_rules')"
-        >
-          发布新规则版本 (POST)
-        </button>
-      </div>
+  <main class="rules-page">
+    <header class="page-head"><div><h1>业务规则</h1><p>查看系统如何处理工单，并通过版本管理调整规则。</p></div><button class="tomori-btn" type="button" :disabled="loading || saving" @click="load">{{ loading ? '正在刷新…' : '刷新规则' }}</button></header>
+    <div v-if="loadError" class="notice" role="alert">规则加载不完整，当前状态无法确认。请重新加载后再操作。 <button class="tomori-btn" type="button" @click="load">重新加载</button></div>
+    <div v-else-if="loading && !rules.length" class="notice">正在读取规则和版本…</div>
+    <div v-else class="workspace">
+      <nav class="rule-nav" aria-label="规则类别"><div class="nav-heading">规则类别 <span>{{ ALL_RULE_CODES.length }}</span></div><button v-for="code in ALL_RULE_CODES" :key="code" type="button" class="nav-item" :class="{ selected: selected === code }" :aria-current="selected === code ? 'page' : undefined" @click="selected = code; historyOpen = false"><span class="nav-title">{{ information[code].title }}</span><span class="nav-sub">{{ information[code].subtitle }}</span></button></nav>
+      <section class="rule-content" :data-testid="`rule-row-${selected}`">
+        <div class="rule-heading"><div><div class="status-line"><span class="dot" :class="{ fallback: !current }"></span>{{ current ? `当前启用 · 版本 ${current.version}` : '当前使用系统默认规则' }}</div><h2>{{ information[selected].title }}</h2><p>{{ information[selected].impact }}</p></div><button type="button" class="primary" :disabled="loading || saving" @click="openVersion()">调整并发布新版本</button></div>
+        <div v-if="!current" class="fallback-note">没有启用的自定义版本。系统会使用内置默认值，功能仍会继续运行。</div><div v-else class="version-note">版本 {{ current.version }} 创建于 {{ formatDateTime(current.created_at) }}<span v-if="current.description">　{{ current.description }}</span></div>
+        <section class="effective">
+          <h3>当前规则</h3><p class="section-sub">以下内容{{ current ? '来自当前启用版本' : '为系统内置默认值' }}。</p>
+          <template v-if="selected === 'grading_rules'"><p class="explain">从上到下依次判断，命中第一条即确定优先级。同一条内满足任一情形即可；每个情形中列出的条件须同时满足。</p><ol class="grading-list"><li v-for="(branch, index) in list(effective.rules)" :key="index"><span class="grade-number">{{ index + 1 }}</span><div><strong>{{ text(obj(branch).priority) }} {{ priority[String(obj(branch).priority)] || '' }}</strong><small>规则标识：{{ text(obj(branch).rule_id) }}</small><ul><li v-for="(condition, ci) in list(obj(branch).any)" :key="ci">{{ conditionText(condition) }}</li></ul></div></li></ol><div class="fallback-grade">以上均未命中时：{{ text(effective.default_priority) }} {{ priority[String(effective.default_priority)] || '' }} <small>规则标识：{{ text(effective.default_rule_id) }}</small></div><p class="fine">电气安全隐患或安全标志仍会单独触发安全处置标志。等级显示名称仅保存为配置，不会自动修改页面文案。</p></template>
+          <div v-else-if="selected === 'sla_policy'" class="facts"><div><span>维修截止时间</span><strong>{{ text(effective.statutory_deadline_hours) }} 小时</strong><p>从确认工单开始计算，适用于全部优先级。</p></div><div><span>响应截止时间</span><strong>{{ effective.response_minutes == null ? '不单独设置' : `${text(effective.response_minutes)} 分钟` }}</strong><p>设置时从工单确认开始计算，派工接单期限也参考此值。</p></div><div><span>紧急告知时间</span><strong>{{ text(effective.emergency_notice_hours ?? 24) }} 小时</strong><p>此字段已保存；当前运行逻辑未读取。</p></div></div>
+          <div v-else-if="selected === 'dispatch_scoring_weights'" class="facts"><div><span>工作负载</span><strong>{{ percentage(obj(effective.weights).workload) }}</strong><p>在途任务越少，负载得分越高。</p></div><div><span>技能匹配</span><strong>{{ percentage(obj(effective.weights).skill) }}</strong><p>维修人员技能是否匹配故障类型。</p></div><div><span>按时完成率</span><strong>{{ percentage(obj(effective.weights).on_time_rate) }}</strong><p>无历史记录时按 50% 计算。</p></div><div><span>最多推荐人数</span><strong>{{ text(effective.max_recommendations ?? 10) }} 人</strong><p>仅限制推荐列表数量。</p></div><div><span>超载惩罚系数</span><strong>{{ text(effective.overload_penalty_factor ?? 0) }}</strong><p>当前推荐计算未读取此字段；超出在途上限的人员会被排除。</p></div></div>
+          <div v-else-if="selected === 'rework_policy'" class="statement"><strong>最多正常返修 {{ text(effective.max_rework_rounds) }} 轮</strong><p>验收驳回时，若返修轮次超过此值，工单进入人工复核。</p></div><div v-else class="statement"><strong>超过 {{ text(effective.ttl_hours) }} 小时未确认</strong><p>后台下次扫描时将撤销仍待确认的候选单，并通知报障人。</p></div>
+          <details class="raw"><summary>查看完整规则数据</summary><pre>{{ JSON.stringify(effective, null, 2) }}</pre></details>
+        </section>
+        <section class="versions"><div class="section-header"><div><h3>版本记录</h3><p class="section-sub">发布会生成新版本；原有版本保留，可查看或重新启用。</p></div><button class="text-button" type="button" :aria-expanded="historyOpen" @click="historyOpen = !historyOpen">{{ historyOpen ? '收起版本' : `查看版本（${versions.length}）` }}</button></div><p v-if="!versions.length" class="fine">暂无已保存版本。系统当前使用内置默认值。</p><div v-else-if="historyOpen"><article v-for="version in versions" :key="version.id" class="history-row" :data-testid="`rule-version-${version.id}`"><div><strong>版本 {{ version.version }}</strong><span class="pill">{{ version.is_active ? '启用中' : '已停用' }}</span><p>{{ formatDateTime(version.created_at) }}<template v-if="version.description"> · {{ version.description }}</template></p></div><div class="history-actions"><button type="button" class="text-button" :disabled="saving || loading" @click="openVersion(version)">基于此版本调整</button><button type="button" class="text-button" :disabled="saving || loading" @click="openMeta(version)">编辑说明</button><button type="button" class="text-button" :disabled="saving || loading" @click="toggleVersion(version)">{{ version.is_active ? '停用' : '启用' }}</button></div><details><summary>查看此版本内容</summary><pre>{{ JSON.stringify(version.rule_value, null, 2) }}</pre></details></article></div></section>
+      </section>
     </div>
-
-    <el-alert
-      type="info"
-      :closable="false"
-      show-icon
-      title="规则载荷不可就地覆盖（仅通过 POST /business-rules 提交新版本，PATCH 仅调整 is_active 与 description），保证历史工单分级与派单快照可审计追溯。"
-      style="margin-bottom: 12px"
-    />
-
-    <div v-if="loading" class="tomori-card">加载中...</div>
-
-    <div v-else class="rule-list">
-      <div
-        v-for="group in groupedRules"
-        :key="group.ruleCode"
-        class="tomori-card"
-        :data-testid="`rule-row-${group.ruleCode}`"
-      >
-        <div class="rule-header">
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-            <strong>{{ RULE_CODE_META[group.ruleCode].label }}</strong>
-            <template v-if="group.primary">
-              <el-tag size="small">v{{ group.primary.version }}</el-tag>
-              <el-tag size="small" :type="group.primary.is_active ? 'success' : 'info'">
-                {{ group.primary.is_active ? '当前生效' : '未启用' }}
-              </el-tag>
-            </template>
-            <el-tag v-else size="small" type="warning">尚未配置</el-tag>
-          </div>
-
-          <div style="display: flex; gap: 8px; flex-wrap: wrap">
-            <button
-              type="button"
-              class="tomori-btn tomori-btn--primary"
-              @click="openNewVersion(group.ruleCode, group.primary?.rule_value, group.primary?.description)"
-            >
-              {{ group.primary ? '发布新版本 (POST)' : '创建首版 (POST)' }}
-            </button>
-            <template v-if="group.primary">
-              <button type="button" class="tomori-btn" @click="openPatchMeta(group.primary)">
-                编辑元信息 (PATCH)
-              </button>
-              <button
-                type="button"
-                class="tomori-btn"
-                :class="group.primary.is_active ? 'tomori-btn--danger' : 'tomori-btn--success'"
-                :disabled="togglingId === group.primary.id"
-                @click="handleToggleActive(group.primary)"
-              >
-                {{ group.primary.is_active ? '停用' : '启用' }}
-              </button>
-            </template>
-          </div>
-        </div>
-
-        <p class="rule-summary">
-          {{ group.primary?.description || RULE_CODE_META[group.ruleCode].summary }}
-        </p>
-
-        <template v-if="group.primary">
-          <div class="rule-time">
-            生效时间：{{ formatDateTime(group.primary.effective_from) }} · 创建时间：{{ formatDateTime(group.primary.created_at) }}
-          </div>
-          <pre class="rule-json">{{ JSON.stringify(group.primary.rule_value, null, 2) }}</pre>
-
-          <div v-if="group.versions.length > 1" style="margin-top: 10px">
-            <button
-              type="button"
-              class="tomori-btn"
-              style="padding: 4px 10px; font-size: 12px"
-              @click="toggleHistory(group.ruleCode)"
-            >
-              {{ expandedCodes[group.ruleCode] ? '收起历史版本' : `查看全部版本 (${group.versions.length})` }}
-            </button>
-
-            <div v-if="expandedCodes[group.ruleCode]" class="history-list">
-              <div
-                v-for="ver in group.versions"
-                :key="ver.id"
-                :data-testid="`rule-version-${ver.id}`"
-                class="history-item"
-              >
-                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
-                  <div>
-                    <strong>v{{ ver.version }}</strong>
-                    <el-tag size="small" :type="ver.is_active ? 'success' : 'info'" style="margin-left: 6px">
-                      {{ ver.is_active ? '生效中' : '历史/停用' }}
-                    </el-tag>
-                    <span style="margin-left: 8px; font-size: 12px; color: var(--tomori-text-muted)">
-                      {{ formatDateTime(ver.created_at) }} · {{ ver.description || '无说明' }}
-                    </span>
-                  </div>
-                  <div style="display: flex; gap: 6px">
-                    <button
-                      type="button"
-                      class="tomori-btn"
-                      style="padding: 4px 8px; font-size: 12px"
-                      @click="openNewVersion(ver.rule_code, ver.rule_value, ver.description)"
-                    >
-                      基于此版新建
-                    </button>
-                    <button
-                      type="button"
-                      class="tomori-btn"
-                      style="padding: 4px 8px; font-size: 12px"
-                      @click="openPatchMeta(ver)"
-                    >
-                      编辑元信息
-                    </button>
-                    <button
-                      type="button"
-                      class="tomori-btn"
-                      style="padding: 4px 8px; font-size: 12px"
-                      :disabled="togglingId === ver.id"
-                      @click="handleToggleActive(ver)"
-                    >
-                      {{ ver.is_active ? '停用' : '启用' }}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
+    <el-dialog v-model="dialog" :title="mode === 'version' ? `调整${information[selected].title}` : `编辑版本 ${base?.version}`" width="min(760px, 94vw)" :close-on-click-modal="!saving" :close-on-press-escape="!saving" :show-close="!saving" :teleported="false">
+      <fieldset class="editor" :disabled="saving">
+        <p v-if="mode === 'version'" class="explain">基于{{ base ? `版本 ${base.version}` : '系统默认值' }}创建新版本。发布后立即生效，并停用同类当前版本。</p><p v-else class="explain">只能更改版本说明和启用状态；规则内容不能原地修改。</p><div v-if="error" role="alert" class="dialog-error">{{ error }}</div>
+        <template v-if="mode === 'version' && !rawEditing">
+          <template v-if="selected === 'grading_rules'">
+            <p class="explain">按顺序判断，每条规则只需满足其中一个情形；一个情形中的条件需要同时满足。</p><article v-for="(branch, bi) in list(draft.rules)" :key="bi" class="branch">
+              <div class="branch-head"><strong>第 {{ bi + 1 }} 条</strong><div><button type="button" class="text-button" :disabled="bi === 0" @click="moveBranch(bi, -1)">上移</button><button type="button" class="text-button" :disabled="bi === list(draft.rules).length - 1" @click="moveBranch(bi, 1)">下移</button><button type="button" class="text-button" @click="setField('rules', list(draft.rules).filter((_, i) => i !== bi))">删除</button></div></div><div class="fields"><label>规则标识<input class="tomori-input" :value="obj(branch).rule_id" maxlength="64" @input="editBranch(bi, 'rule_id', ($event.target as HTMLInputElement).value)" /></label><label>命中后的优先级<select class="tomori-select" :value="obj(branch).priority" @change="editBranch(bi, 'priority', ($event.target as HTMLSelectElement).value)"><option v-for="(label, code) in priority" :key="code" :value="code">{{ code }} {{ label }}</option></select></label></div>
+              <div v-for="(condition, ci) in list(obj(branch).any)" :key="ci" class="condition"><div class="branch-head"><strong>情形 {{ ci + 1 }}</strong><button class="text-button" type="button" @click="editBranch(bi, 'any', list(obj(branch).any).filter((_, i) => i !== ci))">删除情形</button></div><div class="fields"><label>故障类型<select class="tomori-select" :value="obj(condition).fault_type ?? ''" @change="editCondition(bi, ci, 'fault_type', ($event.target as HTMLSelectElement).value)"><option value="">不限</option><option v-for="(label, code) in FAULT_TYPE_LABELS" :key="code" :value="code">{{ label }}</option></select></label><label>道路等级<select class="tomori-select" :value="obj(condition).road_level ?? ''" @change="editCondition(bi, ci, 'road_level', ($event.target as HTMLSelectElement).value)"><option value="">不限</option><option v-for="(label, code) in ROAD_LEVEL_LABELS" :key="code" :value="code">{{ label }}</option></select></label><label>安全隐患<select class="tomori-select" :value="obj(condition).safety_flag === true ? 'true' : obj(condition).safety_flag === false ? 'false' : ''" @change="editCondition(bi, ci, 'safety_flag', ($event.target as HTMLSelectElement).value === '' ? '' : ($event.target as HTMLSelectElement).value === 'true')"><option value="">不限</option><option value="true">有</option><option value="false">无</option></select></label></div><fieldset v-for="group in [{ key: 'fault_type_in', title: '故障类型属于', options: FAULT_TYPE_LABELS }, { key: 'road_level_in', title: '道路等级属于', options: ROAD_LEVEL_LABELS }, { key: 'asset_importance_in', title: '设施重要度属于', options: { CRITICAL: '关键', HIGH: '重要', NORMAL: '普通' } }]" :key="group.key" class="check-group"><legend>{{ group.title }}（不选表示不限）</legend><label v-for="(label, code) in group.options" :key="code"><input type="checkbox" :checked="list(obj(condition)[group.key]).includes(code)" @change="toggleCondition(bi, ci, group.key, String(code), ($event.target as HTMLInputElement).checked)" /> {{ label }}</label></fieldset></div><button type="button" class="text-button" @click="editBranch(bi, 'any', [...list(obj(branch).any), {}])">＋ 添加一种情形</button>
+            </article><button type="button" class="tomori-btn" @click="setField('rules', [...list(draft.rules), { rule_id: '', priority: 'P3', any: [{}] }])">添加分级规则</button><div class="fields"><label>未命中时的优先级<input class="tomori-input" value="P4 观察" disabled /></label><label>未命中时的规则标识<input class="tomori-input" :value="draft.default_rule_id" @input="setField('default_rule_id', ($event.target as HTMLInputElement).value)" /></label></div><p class="fine">规则标识用于记录命中结果，必须各不相同。其他字段会随原内容保留。</p>
+          </template>
+          <div v-else-if="selected === 'sla_policy'" class="fields"><label>维修截止时间（小时）<input class="tomori-input" type="number" min="1" step="1" :value="numberValue(draft.statutory_deadline_hours)" @input="setNumber('statutory_deadline_hours', $event)" /><small>从确认工单起算，适用于全部优先级。</small></label><label>响应截止时间（分钟）<input class="tomori-input" type="number" min="1" step="1" :value="numberValue(draft.response_minutes)" placeholder="留空表示不单独设置" @input="setNumber('response_minutes', $event, true)" /><small>留空为不单独设置，不要填写 0。</small></label><p class="fine">紧急告知时间等其他字段会原样保留；当前运行逻辑未读取该字段。</p></div>
+          <div v-else-if="selected === 'dispatch_scoring_weights'" class="fields"><label v-for="item in [{ key: 'workload', label: '工作负载权重' }, { key: 'skill', label: '技能匹配权重' }, { key: 'on_time_rate', label: '按时完成率权重' }]" :key="item.key">{{ item.label }}（%）<input class="tomori-input" type="number" min="0" max="100" step="0.01" :value="percentInput(obj(draft.weights)[item.key])" @input="setWeight(item.key, $event)" /></label><label>最多推荐人数<input class="tomori-input" type="number" min="1" max="50" step="1" :value="numberValue(draft.max_recommendations ?? 10)" @input="setNumber('max_recommendations', $event)" /><small>1 至 50 人；三个权重合计须为 100%。</small></label><p class="fine">超载惩罚系数会原样保留，当前推荐计算未读取该字段。</p></div>
+          <div v-else-if="selected === 'rework_policy'" class="fields"><label>最多正常返修轮次<input class="tomori-input" type="number" min="1" step="1" :value="numberValue(draft.max_rework_rounds)" @input="setNumber('max_rework_rounds', $event)" /><small>超过此轮次后进入人工复核。</small></label></div><div v-else class="fields"><label>候选单未确认时限（小时）<input class="tomori-input" type="number" min="1" step="1" :value="numberValue(draft.ttl_hours)" @input="setNumber('ttl_hours', $event)" /><small>超过时限后由后台扫描撤销。</small></label></div>
         </template>
-      </div>
-    </div>
-
-    <el-dialog
-      v-model="dialogVisible"
-      :title="editorMode === 'new_version' ? `发布新版本：${formRuleCode}` : `更新规则元信息：${formRuleCode}`"
-      width="640px"
-      :teleported="false"
-    >
-      <el-alert
-        v-if="dialogError"
-        type="error"
-        :closable="false"
-        show-icon
-        style="margin-bottom: 12px"
-        :title="dialogError"
-      />
-      <div style="display: flex; flex-direction: column; gap: 12px">
-        <div v-if="editorMode === 'new_version'">
-          <div class="field-label">规则编码 (rule_code)</div>
-          <el-select v-model="formRuleCode" :teleported="false" style="width: 100%">
-            <el-option v-for="code in ALL_RULE_CODES" :key="code" :label="`${code} · ${RULE_CODE_META[code].label}`" :value="code" />
-          </el-select>
-        </div>
-
-        <label v-if="editorMode === 'new_version'">
-          <div class="field-label">规则载荷 JSON (rule_value)</div>
-          <textarea
-            v-model="formJsonText"
-            class="tomori-textarea"
-            style="min-height: 240px; font-family: monospace; font-size: 12px"
-          />
-        </label>
-
-        <label v-if="editorMode === 'meta'" class="tomori-checkbox-label">
-          <input v-model="formIsActive" type="checkbox" class="tomori-checkbox" />
-          <span>启用该规则版本（is_active）</span>
-        </label>
-
-        <label>
-          <div class="field-label">变更说明</div>
-          <input v-model="formDescription" class="tomori-input" placeholder="简述规则变更原因" />
-        </label>
-      </div>
-      <template #footer>
-        <button type="button" class="tomori-btn" @click="dialogVisible = false">取消</button>
-        <button type="button" class="tomori-btn tomori-btn--primary" :disabled="saving" @click="handleSave">
-          {{ editorMode === 'new_version' ? '发布新版本 (POST)' : '保存元信息 (PATCH)' }}
-        </button>
-      </template>
+        <details v-if="mode === 'version'" class="raw"><summary>查看或编辑完整规则数据</summary><p class="fine">表单未展示的字段会保留。直接编辑数据适合熟悉规则结构的管理员。</p><button v-if="!rawEditing" type="button" class="tomori-btn" @click="rawText = JSON.stringify(draft, null, 2); rawEditing = true">编辑完整数据</button><template v-else><textarea v-model="rawText" class="tomori-textarea json-input" aria-label="完整规则数据"></textarea><button type="button" class="tomori-btn" @click="applyRaw">应用数据到表单</button></template><pre v-if="!rawEditing">{{ JSON.stringify(draft, null, 2) }}</pre></details>
+        <label v-if="mode === 'meta'" class="check-line"><input v-model="active" type="checkbox" /> 启用此版本</label><label class="description">{{ mode === 'version' ? '变更说明' : '版本说明' }}<input v-model="description" class="tomori-input" maxlength="512" placeholder="例如：调整维修人员推荐权重" /></label>
+      </fieldset><template #footer><button type="button" class="tomori-btn" :disabled="saving" @click="dialog = false">取消</button> <button type="button" class="primary" :disabled="saving" @click="save">{{ saving ? '正在保存…' : mode === 'version' ? '发布新版本' : '保存说明和状态' }}</button></template>
     </el-dialog>
-  </div>
+  </main>
 </template>
 
 <style scoped>
-.rule-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.rule-header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-}
-
-.rule-summary {
-  margin: 8px 0 4px;
-  font-size: 13px;
-  color: var(--tomori-text-secondary);
-}
-
-.rule-time {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
-  margin-bottom: 8px;
-}
-
-.rule-json {
-  margin: 0;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 4px;
-  padding: 10px;
-  font-size: 12px;
-  overflow-x: auto;
-}
-
-.history-list {
-  margin-top: 8px;
-  border-top: 1px dashed #e5e7eb;
-  padding-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.history-item {
-  padding: 8px 10px;
-  background: #fafafa;
-  border: 1px solid #ebeef5;
-  border-radius: 4px;
-}
-
-.field-label {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 6px;
-  color: var(--tomori-text-secondary);
-}
+.rules-page{color:#18364b;max-width:1500px;margin:0 auto}.page-head{display:flex;justify-content:space-between;align-items:center;gap:20px;margin:4px 0 24px}.page-head h1{font-size:25px;margin:0 0 7px}.page-head p,.rule-heading p,.section-sub{color:#5d7280;margin:0;line-height:1.6;font-size:14px}.workspace{display:grid;grid-template-columns:240px minmax(0,1fr);align-items:start;gap:20px}.rule-nav{background:#e9f1f3;border-radius:10px;padding:14px 10px}.nav-heading{padding:5px 12px 12px;font-size:13px;font-weight:700;color:#5d7280;display:flex;justify-content:space-between}.nav-item{width:100%;display:block;text-align:left;color:#28485a;background:transparent;border:0;border-left:3px solid transparent;border-radius:5px;padding:12px;cursor:pointer}.nav-item.selected{background:#fff;border-left-color:#087c83;color:#075f65}.nav-item:hover{background:#f7fbfb}.nav-title,.nav-sub{display:block}.nav-title{font-size:14px;font-weight:700}.nav-sub{color:#617681;font-size:12px;margin-top:4px}.rule-content{min-width:0;background:#fff;border:1px solid #dce6e8;border-radius:10px;overflow:hidden}.rule-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;padding:28px 30px 20px}.rule-heading h2{font-size:23px;margin:9px 0}.rule-heading p{max-width:64ch}.status-line{font-size:13px;font-weight:700;color:#08766c;display:flex;align-items:center;gap:7px}.dot{width:8px;height:8px;background:#159282;border-radius:50%}.dot.fallback{background:#b87922}.primary{border:1px solid #086e75;border-radius:5px;background:#087c83;color:#fff;padding:11px 17px;font:inherit;font-size:14px;font-weight:700;cursor:pointer;white-space:nowrap}.primary:disabled{opacity:.5;cursor:not-allowed}.version-note,.fallback-note{margin:0 30px;padding:12px 14px;background:#f2f7f7;color:#516b76;font-size:13px;line-height:1.6;border-radius:5px}.fallback-note,.notice{background:#fff7e9;color:#835219}.notice{padding:20px;border-radius:6px}.effective,.versions{padding:26px 30px}.versions{border-top:1px solid #e6edef}.effective h3,.versions h3{margin:0 0 5px;font-size:17px}.section-sub{margin-bottom:20px}.explain,.fine{font-size:13px;line-height:1.7;color:#5d7280}.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:#e5edef;border:1px solid #e5edef;border-radius:8px;overflow:hidden}.facts>div{background:#f8fbfb;padding:18px;min-width:0}.facts span{display:block;font-size:13px;color:#5d7280}.facts strong{display:block;font-size:20px;margin-top:8px}.facts p,.statement p{color:#637984;font-size:12px;line-height:1.6;margin:8px 0 0}.statement{background:#f2f8f7;border-left:3px solid #087c83;padding:20px}.statement strong{font-size:20px}.grading-list{list-style:none;margin:0;padding:0;border-top:1px solid #e6edef}.grading-list>li{display:flex;gap:15px;border-bottom:1px solid #e6edef;padding:16px 0}.grade-number{flex:none;width:28px;height:28px;display:grid;place-items:center;background:#e8f4f3;color:#087c83;border-radius:50%;font-weight:700}.grading-list small,.fallback-grade small{color:#7c8d95;font-size:12px;margin-left:8px;overflow-wrap:anywhere}.grading-list ul{margin:9px 0 0;padding-left:19px;color:#526b78;font-size:13px;line-height:1.9}.fallback-grade{margin-top:14px;padding:12px 15px;background:#f4f7f8;font-size:13px;font-weight:700}.raw{margin-top:20px;color:#526d79;font-size:13px}.raw summary,.history-row summary{cursor:pointer;color:#08767b;font-weight:600}pre{overflow:auto;max-height:300px;padding:14px;background:#f3f7f8;color:#38505c;border-radius:5px;font-size:12px}.section-header,.branch-head{display:flex;justify-content:space-between;align-items:start;gap:12px}.text-button{background:none;border:0;color:#08767b;font:inherit;font-size:13px;font-weight:600;padding:5px;cursor:pointer}.text-button:disabled{color:#a2b2b5;cursor:not-allowed}.history-row{border-top:1px solid #e8eeee;padding:15px 0;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.history-row p{margin:6px 0 0;font-size:12px;color:#71858d}.history-row details{width:100%;font-size:12px}.history-actions{display:flex;flex-wrap:wrap;gap:8px}.pill{display:inline-block;margin-left:9px;padding:3px 7px;border-radius:4px;background:#e5f5f0;color:#08766c;font-size:12px}.editor{max-height:65vh;overflow-y:auto;padding:0 4px;border:0;min-width:0;margin:0}.dialog-error{white-space:pre-line;color:#a43232;background:#fff0ef;padding:10px 12px;margin-bottom:14px}.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:15px 0}.fields label,.description{display:flex;flex-direction:column;gap:6px;color:#244453;font-size:13px;font-weight:600}.fields small{font-weight:400;color:#6a7f89;font-size:12px;line-height:1.6}.description{margin:20px 0 4px}.check-line{display:flex;gap:8px;align-items:center}.json-input{min-height:220px;font-family:monospace;font-size:12px;margin:8px 0}.branch{border:1px solid #dce8e9;border-radius:6px;padding:15px;margin:12px 0}.condition{background:#f5f9f9;border-radius:5px;padding:12px;margin:10px 0}.check-group{border:0;padding:0;margin:12px 0;font-size:12px;color:#536d78}.check-group legend{font-weight:600;margin-bottom:5px}.check-group label{display:inline-flex;align-items:center;margin:4px 12px 4px 0}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #6bbbc0;outline-offset:2px}@media(max-width:900px){.workspace{grid-template-columns:1fr}.rule-nav{display:flex;overflow-x:auto;gap:4px}.nav-heading{display:none}.nav-item{min-width:140px;border-left:0;border-bottom:3px solid transparent}.nav-item.selected{border-bottom-color:#087c83}.facts{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:560px){.page-head,.rule-heading{align-items:stretch;flex-direction:column}.page-head{gap:12px}.page-head button,.rule-heading .primary{align-self:flex-start}.rule-heading,.effective,.versions{padding:20px}.version-note,.fallback-note{margin:0 20px}.facts,.fields{grid-template-columns:1fr}.section-header{flex-direction:column}.grading-list small{display:block;margin:4px 0 0}.editor{max-height:60vh}}
 </style>
