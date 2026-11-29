@@ -119,7 +119,7 @@ onMounted(() => {
 <template>
   <div class="ticket-list-page">
     <div class="tomori-page-header">
-      <h1 class="tomori-page-title">故障工单列表</h1>
+      <div><h1 class="tomori-page-title">故障工单列表</h1><p class="page-sub">按状态、优先级与点位查找工单，进入详情跟进处理。</p></div>
       <button
         type="button"
         class="tomori-btn"
@@ -208,6 +208,7 @@ onMounted(() => {
       </div>
     </section>
 
+    <div class="results-head"><h2>工单记录</h2><span>{{ ticketsStore.loadingList ? '正在更新…' : `共 ${ticketsStore.total} 张工单` }}</span></div>
     <!-- 列表区（v-if / v-else 互斥挂载，确保 workorder-row-* 唯一命中） -->
     <section v-if="isDesktop" class="tomori-card">
       <div v-if="ticketsStore.loadingList" class="list-empty-state">加载中...</div>
@@ -223,7 +224,7 @@ onMounted(() => {
               <th>状态</th>
               <th>标题 / 点位 / 类型</th>
               <th>响应时限</th>
-              <th>48h 修复截止</th>
+              <th>维修截止时间</th>
               <th>返修</th>
               <th>操作</th>
             </tr>
@@ -253,7 +254,7 @@ onMounted(() => {
                 </div>
               </td>
               <td>
-                <div class="cell-title">{{ ticket.title }}</div>
+                <div class="cell-title">{{ ticket.title }}</div><div v-if="ticket.point_code" class="cell-mono point-code">{{ ticket.point_code }}</div>
                 <div class="cell-sub">
                   {{ FAULT_TYPE_LABELS[ticket.fault_type] }}
                   <span v-if="ticket.point_name || ticket.point_code">
@@ -323,8 +324,10 @@ onMounted(() => {
         </div>
         <div class="mobile-card-meta">
           <div>响应时限：{{ formatResponseDeadline(ticket.response_deadline_at) }}</div>
-          <div>48h 截止：{{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}</div>
+          <div>维修截止：{{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}</div>
+          <div v-if="ticket.point_code" class="cell-mono">点位 {{ ticket.point_code }}</div>
         </div>
+        <div class="mobile-footer"><span v-if="isTicketOverdue(ticket)" class="overdue-sub">已超时</span><span v-else class="cell-sub">返修 {{ ticket.rework_count }} 轮</span><button type="button" class="tomori-btn" @click.stop="goDetail(ticket.id)">查看工单</button></div>
       </div>
     </section>
 
@@ -344,150 +347,41 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.filter-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
-}
-
-.filter-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.filter-label {
-  font-size: 12px;
-  color: var(--tomori-text-secondary);
-}
-
-.filter-actions {
-  display: flex;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.table-scroll-wrap {
-  overflow-x: auto;
-}
-
-.workorder-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-
-.workorder-table th,
-.workorder-table td {
-  padding: 10px 12px;
-  border-bottom: 1px solid #ebeef5;
-  text-align: left;
-  vertical-align: middle;
-}
-
-.workorder-table th {
-  background: #fafafa;
-  color: var(--tomori-text-secondary);
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.workorder-table-row {
-  cursor: pointer;
-  transition: background-color 0.15s;
-}
-
-.workorder-table-row:hover {
-  background-color: #f5f7fa;
-}
-
-.workorder-table-row.is-overdue td:first-child {
-  border-left: 3px solid var(--tomori-danger);
-}
-
-.workorder-mobile-card {
-  cursor: pointer;
-}
-
-.workorder-mobile-card.is-overdue {
-  border-color: var(--tomori-danger);
-}
-
-.mobile-card-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.mobile-card-title {
-  font-size: 15px;
-  font-weight: 600;
-  margin-bottom: 4px;
-}
-
-.mobile-card-meta {
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--tomori-text-secondary);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.cell-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 13px;
-  white-space: nowrap;
-}
-
-.cell-title {
-  font-weight: 500;
-  color: var(--tomori-text);
-}
-
-.cell-sub {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
-  margin-top: 2px;
-}
-
-.cell-deadline {
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.cell-center {
-  text-align: center;
-}
-
-.overdue-sub {
-  color: var(--tomori-danger);
-  font-size: 12px;
-  margin-top: 2px;
-}
-
-.rework-pill {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 10px;
-  background: #fef0f0;
-  color: var(--tomori-danger);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.list-empty-state {
-  padding: 28px 12px;
-  text-align: center;
-  color: var(--tomori-text-muted);
-  font-size: 14px;
-}
-
-.pagination-wrap {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 12px;
-}
+.ticket-list-page { min-width: 0; }
+.page-sub { margin: 4px 0 0; font-size: 13px; color: var(--tomori-text-secondary); }
+.filter-card { padding: 20px; }
+.filter-grid { display: grid; grid-template-columns: repeat(3, minmax(120px, 1fr)) minmax(220px, 1.5fr); gap: 16px; }
+.filter-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.filter-label { font-size: 13px; font-weight: 500; color: var(--tomori-text-secondary); }
+.filter-actions { display: flex; gap: 8px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--tomori-border); }
+.results-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 20px 0 10px; }
+.results-head h2 { font-size: 16px; font-weight: 600; margin: 0; }
+.results-head span { font-size: 13px; color: var(--tomori-text-muted); }
+.table-scroll-wrap { overflow-x: auto; }
+.workorder-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.workorder-table th, .workorder-table td { padding: 14px 12px; border-bottom: 1px solid var(--tomori-border); text-align: left; vertical-align: top; }
+.workorder-table th { background: #f2f3f5; color: var(--tomori-text-secondary); font-size: 14px; font-weight: 500; white-space: nowrap; }
+.workorder-table-row { cursor: pointer; transition: background-color 0.15s; }
+.workorder-table-row:hover { background-color: #f7faff; }
+.workorder-table-row.is-overdue td:first-child { border-left: 3px solid var(--tomori-danger); }
+.workorder-mobile-card { cursor: pointer; padding: 16px; }
+.workorder-mobile-card.is-overdue { border-left: 3px solid var(--tomori-danger); }
+.mobile-card-top { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.mobile-card-top > div { flex-wrap: wrap; }
+.mobile-card-title { font-size: 16px; font-weight: 500; margin-bottom: 4px; overflow-wrap: anywhere; }
+.mobile-card-meta { margin-top: 12px; padding: 12px; border-radius: 4px; background: var(--tomori-surface-muted); font-size: 13px; color: var(--tomori-text-secondary); display: flex; flex-direction: column; gap: 6px; }
+.mobile-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.mobile-footer button { min-height: 44px; }
+.cell-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.cell-title { font-weight: 500; color: var(--tomori-text); min-width: 160px; overflow-wrap: anywhere; }
+.cell-sub { font-size: 12px; color: var(--tomori-text-muted); margin-top: 4px; }
+.point-code { margin-top: 4px; color: var(--tomori-text-secondary); }
+.cell-deadline { font-size: 12px; min-width: 158px; font-variant-numeric: tabular-nums; }
+.cell-center { text-align: center; }
+.overdue-sub { color: var(--tomori-danger); font-size: 12px; margin-top: 4px; }
+.rework-pill { display: inline-block; padding: 2px 8px; border-radius: 4px; background: #ffece8; color: var(--tomori-danger); font-size: 12px; font-weight: 500; }
+.list-empty-state { padding: 32px 16px; text-align: center; color: var(--tomori-text-muted); font-size: 14px; }
+.pagination-wrap { display: flex; justify-content: flex-end; margin-top: 16px; overflow-x: auto; }
+@media (max-width: 1199px) { .filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .filter-grid { grid-template-columns: 1fr; } .filter-card { padding: 16px; } .pagination-wrap { justify-content: flex-start; } }
 </style>

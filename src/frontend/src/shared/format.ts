@@ -8,26 +8,21 @@ export function formatDateTime(iso: string | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
-/**
- * 郑州市令第 152 号无分钟级响应时限；response_deadline_at 默认恒为 NULL，界面渲染 "—"。
- */
+
 export function formatResponseDeadline(responseDeadlineAt: string | null | undefined): string {
   if (!responseDeadlineAt) return '—'
   return formatDateTime(responseDeadlineAt)
 }
 
-/**
- * 郑州市令第 152 号第 19 条第 3 款：AI_CANDIDATE_PENDING 期间为 null（待巡查确认），
- * 自确认/建单进入 PENDING_DISPATCH 起写入 T_discover + 48h，不因未接单或改级为 null。
- */
+
 export function formatRepairDeadline(
   repairDeadlineAt: string | null | undefined,
   status?: TicketStatus,
 ): string {
   if (!repairDeadlineAt) {
-    return status === 'AI_CANDIDATE_PENDING' ? '待巡查确认（确认后起算 48h）' : '—'
+    return status === 'AI_CANDIDATE_PENDING' ? '待巡查确认（确认后计算时限）' : '—'
   }
-  return `${formatDateTime(repairDeadlineAt)}（48h 基准）`
+  return formatDateTime(repairDeadlineAt)
 }
 
 export function isDeadlinePast(iso: string | null | undefined): boolean {

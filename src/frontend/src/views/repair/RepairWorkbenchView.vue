@@ -86,7 +86,7 @@ onMounted(() => {
 <template>
   <div class="repair-workbench-page">
     <div class="tomori-page-header">
-      <h1 class="tomori-page-title">我的维修待办</h1>
+      <div><h1 class="tomori-page-title">我的维修待办</h1><p class="page-sub">按优先级和截止时间排列。选择任务后接单、到场并完成现场处置。</p></div>
       <button
         type="button"
         class="tomori-btn"
@@ -148,6 +148,7 @@ onMounted(() => {
           {{ d.ticket_title || `故障维修任务 #${d.id}` }}
         </div>
 
+        <div v-if="d.point_code" class="dispatch-point">点位 {{ d.point_code }}</div>
         <div class="dispatch-sub">
           <span v-if="d.ticket_fault_type">{{ FAULT_TYPE_LABELS[d.ticket_fault_type] }}</span>
           <span v-if="d.point_name || d.point_code">
@@ -159,7 +160,7 @@ onMounted(() => {
         <div class="dispatch-deadlines">
           <div>接单截止：{{ formatDateTime(d.accept_deadline_at) }}</div>
           <div :class="{ 'overdue-text': isDeadlinePast(d.repair_deadline_at) && (d.status === 'PENDING_ACCEPT' || d.status === 'ACCEPTED') }">
-            48h 修复截止：{{ formatRepairDeadline(d.repair_deadline_at, d.ticket_status) }}
+            维修截止：{{ formatRepairDeadline(d.repair_deadline_at, d.ticket_status) }}
             <span
               v-if="isDispatchOverdue(d) && d.repair_deadline_at"
               style="margin-left: 6px"
@@ -169,6 +170,7 @@ onMounted(() => {
           </div>
         </div>
 
+        <p class="next-step">{{ d.status === 'PENDING_ACCEPT' ? '下一步：核对任务并接单' : d.status === 'ACCEPTED' ? '下一步：到场、安全检查与维修记录' : d.status === 'COMPLETED' ? '查看维修结果与工单进展' : '查看派工状态与历史记录' }}</p>
         <div class="dispatch-card-footer">
           <span class="cell-sub">派工单 #{{ d.id }} · {{ formatDateTime(d.dispatched_at) }}</span>
           <button
@@ -186,146 +188,26 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.workbench-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 14px;
-}
-
-.workbench-tab-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 14px;
-  border-radius: 999px;
-  border: 1px solid var(--tomori-border);
-  background: var(--tomori-surface);
-  color: var(--tomori-text-secondary);
-  font-size: 13px;
-  cursor: pointer;
-  font-family: inherit;
-}
-
-.workbench-tab-btn.is-active {
-  background: var(--tomori-primary);
-  border-color: var(--tomori-primary);
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.tab-count {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 10px;
-  background: rgba(0, 0, 0, 0.08);
-  font-size: 12px;
-}
-
-.workbench-tab-btn.is-active .tab-count {
-  background: rgba(255, 255, 255, 0.25);
-}
-
-.dispatch-card-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 12px;
-}
-
-@media (max-width: 767px) {
-  .dispatch-card-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.dispatch-card {
-  margin-bottom: 0;
-  cursor: pointer;
-  border-width: 1px;
-  transition: border-color 0.15s, box-shadow 0.15s;
-}
-
-.dispatch-card:hover {
-  border-color: var(--tomori-primary);
-}
-
-.dispatch-card.is-overdue-card {
-  border: 2px solid var(--tomori-danger);
-}
-
-.dispatch-card-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.dispatch-no-wrap {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.dispatch-tags {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.dispatch-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--tomori-text);
-  margin-bottom: 4px;
-}
-
-.dispatch-sub {
-  font-size: 12px;
-  color: var(--tomori-text-secondary);
-  margin-bottom: 8px;
-}
-
-.dispatch-deadlines {
-  font-size: 12px;
-  color: var(--tomori-text-secondary);
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 8px;
-  background: #f9fafb;
-  border-radius: 4px;
-}
-
-.overdue-text {
-  color: var(--tomori-danger);
-  font-weight: 600;
-}
-
-.dispatch-card-footer {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.cell-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 14px;
-}
-
-.cell-sub {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
-}
-
-.empty-box {
-  padding: 28px 16px;
-  text-align: center;
-  color: var(--tomori-text-muted);
-  font-size: 14px;
-}
+.page-sub { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
+.workbench-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 20px; padding: 4px; background: #e5e6eb; width: fit-content; border-radius: 6px; }
+.workbench-tab-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 8px 14px; border-radius: 4px; border: 0; background: transparent; color: var(--tomori-text-secondary); font: inherit; font-size: 13px; cursor: pointer; }
+.workbench-tab-btn.is-active { background: var(--tomori-surface); color: #0e42d2; font-weight: 500; }
+.tab-count { display: inline-block; padding: 1px 6px; border-radius: 4px; background: #f2f3f5; color: var(--tomori-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.dispatch-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr)); gap: 16px; }
+.dispatch-card { margin-bottom: 0; cursor: pointer; padding: 20px; transition: border-color 0.15s; display: flex; flex-direction: column; }
+.dispatch-card:hover { border-color: #94bfff; }
+.dispatch-card.is-overdue-card { border-left: 3px solid var(--tomori-danger); }
+.dispatch-card-top { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.dispatch-no-wrap, .dispatch-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dispatch-title { font-size: 16px; font-weight: 500; color: var(--tomori-text); margin-bottom: 6px; overflow-wrap: anywhere; }
+.dispatch-point { color: #0e42d2; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; margin: 0 0 4px; overflow-wrap: anywhere; }
+.dispatch-sub { font-size: 13px; color: var(--tomori-text-secondary); margin-bottom: 16px; overflow-wrap: anywhere; }
+.dispatch-deadlines { font-size: 13px; color: var(--tomori-text-secondary); display: flex; flex-direction: column; gap: 6px; padding: 12px; background: var(--tomori-surface-muted); border-radius: 4px; font-variant-numeric: tabular-nums; }
+.overdue-text { color: var(--tomori-danger); font-weight: 500; }
+.next-step { font-size: 13px; color: var(--tomori-text-secondary); margin: 14px 0 0; line-height: 1.7; }
+.dispatch-card-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: auto; padding-top: 16px; }
+.cell-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.cell-sub { font-size: 12px; color: var(--tomori-text-muted); font-variant-numeric: tabular-nums; }
+.empty-box { padding: 32px 16px; text-align: center; color: var(--tomori-text-muted); font-size: 14px; }
+@media (max-width: 767px) { .dispatch-card-grid { grid-template-columns: 1fr; } .dispatch-card { padding: 16px; } .dispatch-card-footer button { min-height: 44px; } .workbench-tab-btn { min-height: 44px; } }
 </style>

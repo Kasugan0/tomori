@@ -326,7 +326,7 @@ async function handleConfirmDispatch(): Promise<void> {
     `工单号：${ticket.ticket_no}`,
     `维修员：${tech.full_name} (${tech.username})`,
     `所属区域：${selectedRegionDisplay.value}`,
-    `48h 法定截止：${formatRepairDeadline(ticket.repair_deadline_at, ticket.status)}`,
+    `维修截止时间：${formatRepairDeadline(ticket.repair_deadline_at, ticket.status)}`,
     reassignMode ? `改派原因：${reassignReason.value.trim()}` : '',
   ]
     .filter(Boolean)
@@ -435,7 +435,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div>
+  <div class="dispatch-page">
     <el-alert v-if="queueStale || (selectedTicket && ticketsStore.staleTicketIds.includes(selectedTicket.id))" type="warning" :closable="false" show-icon>
       操作已成功，但列表或详情刷新失败，显示的信息可能过期。请重新加载后再操作。
       <button type="button" class="tomori-btn" @click="loadQueue">重新加载</button>
@@ -447,8 +447,8 @@ onMounted(async () => {
     <div class="tomori-page-header">
       <div>
         <h2 class="tomori-page-title">区域派单调度台</h2>
-        <div style="font-size: 12px; color: var(--tomori-text-secondary); margin-top: 2px">
-          优先展示待派工 / 返修待派工 · 严格校验区域 REPAIR 授权与在途上限
+        <div class="page-sub">
+          筛选并选择工单，核对区域和截止时间后，选择有授权的维修人员。
         </div>
       </div>
       <button
@@ -471,16 +471,19 @@ onMounted(async () => {
       @close="lastSlaScan = null"
     />
 
+    <div class="dispatch-steps" aria-label="派工步骤"><span><b>01</b> 筛选队列</span><span><b>02</b> 选择工单</span><span><b>03</b> 核对并派工</span></div>
     <el-row :gutter="16">
       <!-- Left: Filters -->
       <el-col :xs="24" :lg="5" style="margin-bottom: 16px">
         <div class="tomori-card">
-          <h3 style="margin: 0 0 12px; font-size: 15px">队列筛选</h3>
+          <div class="panel-heading"><div><h2>队列筛选</h2><p>缩小需要处理的工单范围</p></div><span>01</span></div>
           <div style="display: flex; flex-direction: column; gap: 10px">
-            <el-select v-model="filters.region_id" clearable :teleported="false" placeholder="全部授权区域" style="width: 100%">
+            <div class="field-label">区域</div>
+            <el-select v-model="filters.region_id" aria-label="区域" clearable :teleported="false" placeholder="全部授权区域" style="width: 100%">
               <el-option v-for="r in metadataStore.regions" :key="r.id" :label="r.name" :value="r.id" />
             </el-select>
-            <el-select v-model="filters.priority" clearable :teleported="false" placeholder="全部优先级" style="width: 100%">
+            <div class="field-label">优先级</div>
+            <el-select v-model="filters.priority" aria-label="优先级" clearable :teleported="false" placeholder="全部优先级" style="width: 100%">
               <el-option
                 v-for="p in PRIORITY_META"
                 :key="p.code"
@@ -488,7 +491,8 @@ onMounted(async () => {
                 :value="p.code"
               />
             </el-select>
-            <el-select v-model="filters.status" clearable :teleported="false" placeholder="全部调度态" style="width: 100%">
+            <div class="field-label">调度状态</div>
+            <el-select v-model="filters.status" aria-label="调度状态" clearable :teleported="false" placeholder="全部调度态" style="width: 100%">
               <el-option
                 v-for="st in QUEUE_STATUSES"
                 :key="st"
@@ -496,8 +500,10 @@ onMounted(async () => {
                 :value="st"
               />
             </el-select>
+            <div class="field-label">关键词</div>
             <input
               v-model="filters.keyword"
+              aria-label="关键词"
               type="text"
               class="tomori-input"
               placeholder="工单号 / 标题 / 点位"
@@ -526,10 +532,7 @@ onMounted(async () => {
       <!-- Middle: Queue -->
       <el-col :xs="24" :lg="12" style="margin-bottom: 16px">
         <div class="tomori-card">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px">
-            <h3 style="margin: 0; font-size: 15px">工单队列（{{ queue.length }}）</h3>
-            <span class="hint-text">待派工 / 返修待派工置顶</span>
-          </div>
+          <div class="panel-heading"><div><h2>工单队列（{{ queue.length }}）</h2><p>待派工 / 返修待派工置顶</p></div><span>02</span></div>
           <div v-if="loadingQueue" class="hint-text">加载中...</div>
           <div v-else-if="queue.length === 0" class="hint-text">暂无匹配工单</div>
           <div v-else class="queue-list">
@@ -538,8 +541,13 @@ onMounted(async () => {
               :key="t.id"
               :data-testid="`dispatch-queue-row-${t.ticket_no}`"
               class="queue-row"
+              role="button"
+              tabindex="0"
+              :aria-pressed="selectedTicket?.id === t.id"
               :class="{ 'is-selected': selectedTicket?.id === t.id, 'is-overdue': t.is_sla_overdue }"
               @click="handleSelectTicket(t)"
+              @keydown.enter.prevent="handleSelectTicket(t)"
+              @keydown.space.prevent="handleSelectTicket(t)"
             >
               <div style="display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap">
                 <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
@@ -558,7 +566,7 @@ onMounted(async () => {
               </div>
               <div class="queue-sub">
                 <span>{{ FAULT_TYPE_LABELS[t.fault_type] }} · {{ t.title }}</span>
-                <span>48h 截止：{{ formatRepairDeadline(t.repair_deadline_at, t.status) }}</span>
+                <span>维修截止：{{ formatRepairDeadline(t.repair_deadline_at, t.status) }}</span>
               </div>
             </div>
           </div>
@@ -569,7 +577,7 @@ onMounted(async () => {
       <el-col :xs="24" :lg="7" style="margin-bottom: 16px">
         <div v-if="selectedTicket" class="tomori-card">
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px">
-            <h3 style="margin: 0; font-size: 15px">派工处置 · {{ selectedTicket.ticket_no }}</h3>
+            <div><div class="panel-eyebrow">03 · 核对并派工</div><h2 class="selected-heading">{{ selectedTicket.ticket_no }}</h2></div>
             <router-link :to="`/tickets/${selectedTicket.id}`" class="tomori-btn" style="text-decoration: none; padding: 5px 10px; font-size: 12px">
               工单详情
             </router-link>
@@ -597,7 +605,7 @@ onMounted(async () => {
           <div class="sla-meta-box">
             <div>故障点位：{{ selectedTicket.point_code || `#${selectedTicket.lighting_point_id}` }} {{ selectedTicket.point_name || '' }}</div>
             <div>响应截止：{{ formatResponseDeadline(selectedTicket.response_deadline_at) }}</div>
-            <div>48h 修复截止：{{ formatRepairDeadline(selectedTicket.repair_deadline_at, selectedTicket.status) }}</div>
+            <div>维修截止：{{ formatRepairDeadline(selectedTicket.repair_deadline_at, selectedTicket.status) }}</div>
             <div>确认时间：{{ formatDateTime(selectedTicket.confirmed_at) }}</div>
             <div v-if="loadingDetail" class="hint-text">正在刷新工单详情...</div>
           </div>
@@ -651,7 +659,7 @@ onMounted(async () => {
                   <div class="dispatch-option-row">
                     <span>
                       {{ item.full_name }} ({{ item.username }})
-                      <small style="color: #909399">
+                      <small style="color: var(--tomori-text-muted)">
                         {{ item.active_dispatch_count }}/{{ item.max_active_dispatch }}
                       </small>
                     </span>
@@ -684,7 +692,7 @@ onMounted(async () => {
                   <div class="dispatch-option-row">
                     <span>
                       {{ ex.full_name }} ({{ ex.username }})
-                      <small style="color: #909399">
+                      <small style="color: var(--tomori-text-muted)">
                         {{ ex.active_dispatch_count }}/{{ ex.max_active_dispatch }}
                       </small>
                     </span>
@@ -737,122 +745,39 @@ onMounted(async () => {
             <router-link :to="`/tickets/${selectedTicket.id}`" class="quick-link">人工复核裁决</router-link>
           </div>
         </div>
-        <div v-else class="tomori-card hint-text">请在左侧队列选择一张工单进行派工调度。</div>
+        <div v-else class="tomori-card dispatch-empty"><span class="panel-eyebrow">03 · 核对并派工</span><h2>选择一张工单</h2><p>从队列中选择工单后，可查看点位、时限与区域授权维修人员。</p></div>
       </el-col>
     </el-row>
   </div>
 </template>
 
 <style scoped>
-.hint-text {
-  font-size: 13px;
-  color: var(--tomori-text-muted);
-}
-
-.queue-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.queue-row {
-  border: 1px solid #e5e7eb;
-  border-radius: 6px;
-  padding: 10px 12px;
-  cursor: pointer;
-  transition: border-color 0.2s, background-color 0.2s;
-}
-
-.queue-row:hover {
-  border-color: #93c5fd;
-}
-
-.queue-row.is-selected {
-  border-color: var(--tomori-primary);
-  background: #eff6ff;
-}
-
-.queue-row.is-overdue {
-  border-left: 4px solid var(--tomori-danger);
-}
-
-.queue-sub {
-  display: flex;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--tomori-text-secondary);
-}
-
-.sla-meta-box {
-  background: #f8fafc;
-  border-radius: 4px;
-  padding: 8px 10px;
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--tomori-text-secondary);
-}
-
-.empty-notice {
-  background: #fef0f0;
-  border: 1px solid #fde2e2;
-  color: var(--tomori-danger);
-  border-radius: 4px;
-  padding: 8px 10px;
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 10px;
-}
-
-.excluded-box {
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  border-radius: 4px;
-  padding: 8px 10px;
-  font-size: 12px;
-  color: #991b1b;
-  line-height: 1.6;
-}
-
-.field-label {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 6px;
-  color: var(--tomori-text-secondary);
-}
-
-.quick-links {
-  margin-top: 14px;
-  padding-top: 10px;
-  border-top: 1px solid #ebeef5;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.quick-link {
-  font-size: 12px;
-  color: var(--tomori-primary);
-  text-decoration: none;
-}
-
-.quick-link:hover {
-  text-decoration: underline;
-}
-
-.dispatch-option-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-@media (max-width: 767px) {
-  .dispatch-option-row {
-    flex-wrap: wrap;
-    gap: 4px 8px;
-  }
-}
+.dispatch-page { min-width: 0; }
+.page-sub { color: var(--tomori-text-secondary); font-size: 13px; margin-top: 4px; }
+.dispatch-steps { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 0 0 16px; padding: 14px 20px; border: 1px solid var(--tomori-border); border-radius: 6px; background: var(--tomori-surface); font-size: 13px; color: var(--tomori-text-secondary); }
+.dispatch-steps b { display: inline-block; color: #0e42d2; background: #e8f3ff; font-weight: 500; padding: 3px 6px; border-radius: 4px; margin-right: 6px; font-variant-numeric: tabular-nums; }
+.panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 14px; margin-bottom: 16px; border-bottom: 1px solid var(--tomori-border); }
+.panel-heading h2, .dispatch-empty h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.panel-heading p, .dispatch-empty p { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 12px; line-height: 1.6; }
+.panel-heading > span, .panel-eyebrow { color: #0e42d2; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.selected-heading { margin: 4px 0 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.hint-text { font-size: 13px; color: var(--tomori-text-muted); }
+.queue-list { display: flex; flex-direction: column; gap: 8px; }
+.queue-row { border: 1px solid var(--tomori-border); border-radius: 4px; padding: 14px; cursor: pointer; transition: border-color 0.2s, background-color 0.2s; font-variant-numeric: tabular-nums; }
+.queue-row:hover { border-color: #94bfff; }
+.queue-row.is-selected { border-color: #165dff; background: #e8f3ff; }
+.queue-row.is-overdue { border-left: 4px solid var(--tomori-danger); }
+.queue-sub { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; font-size: 13px; color: var(--tomori-text-secondary); overflow-wrap: anywhere; }
+.sla-meta-box { background: var(--tomori-surface-muted); border-radius: 4px; padding: 12px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.7; color: var(--tomori-text-secondary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.empty-notice { background: #ffece8; border: 1px solid #fdcdc5; color: var(--tomori-danger); border-radius: 4px; padding: 10px 12px; font-size: 13px; font-weight: 500; margin-bottom: 10px; }
+.excluded-box { background: #fff7f5; border: 1px solid #fdcdc5; border-radius: 4px; padding: 10px 12px; font-size: 12px; color: var(--tomori-danger); line-height: 1.7; overflow-wrap: anywhere; }
+.field-label { font-size: 13px; font-weight: 500; margin-bottom: 6px; color: var(--tomori-text-secondary); }
+.panel-heading + div > .field-label { margin: 4px 0 -6px; }
+.quick-links { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--tomori-border); display: flex; flex-wrap: wrap; gap: 10px; }
+.quick-link { font-size: 13px; color: #0e42d2; text-decoration: none; }
+.quick-link:hover { text-decoration: underline; }
+.dispatch-option-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.dispatch-empty { padding: 24px; min-height: 150px; }
+.dispatch-empty h2 { margin-top: 12px; }
+@media (max-width: 767px) { .dispatch-option-row { flex-wrap: wrap; gap: 4px 8px; } .queue-row { padding: 16px; } .dispatch-page :deep(.el-select__wrapper), .dispatch-page .tomori-input, .dispatch-page .tomori-btn { min-height: 44px; } }
 </style>

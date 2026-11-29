@@ -197,7 +197,7 @@ const canSubmit = computed<boolean>(() => {
 })
 
 const submitGateHint = computed<string>(() => {
-  if (!store.lightingPointId) return '请先在 Step 1 选择照明点位'
+  if (!store.lightingPointId) return '请先选择照明点位'
   if (store.hasQualityFail) return '存在图像质量不合格（fail）的巡查照片，请重新上传后再提交'
   if (store.manualMode && store.draftTicket && store.referenceCandidates.some((item) => item.decision !== 'pending')) {
     return '已有参考候选处置，请切回 AI 草稿提交以保存，或重新分析后人工报障'
@@ -564,7 +564,7 @@ async function handleSubmit(): Promise<void> {
 <template>
   <div class="inspection-page">
     <div class="tomori-page-header">
-      <h2 class="tomori-page-title">巡查报障与静态图 AI 候选确认</h2>
+      <div><h1 class="tomori-page-title">巡查报障与静态图 AI 候选确认</h1><p class="page-sub">选择现场点位，核对影像候选，再填写故障详情并提交。</p></div>
       <div class="header-actions">
         <button
           type="button"
@@ -577,9 +577,14 @@ async function handleSubmit(): Promise<void> {
       </div>
     </div>
 
+    <div class="workflow-overview" aria-label="巡查报障流程">
+      <div><span>01</span><strong>选择点位</strong></div><div><span>02</span><strong>上传与分析</strong></div><div><span>03</span><strong>逐条复核</strong></div><div><span>04</span><strong>填写并提交</strong></div>
+      <p>{{ store.manualMode ? '当前：人工填报模式' : '当前：AI 候选确认模式' }}</p>
+    </div>
+
     <!-- Step 1: Point Selection -->
     <div class="tomori-card">
-      <h3 class="section-heading">Step 1 · 选择照明点位与设备上下文</h3>
+      <div class="section-head"><span class="step-index">01</span><div><h2 class="section-heading">选择照明点位</h2><p>确认故障位置，并按需要关联设施资产。</p></div></div>
       <div class="form-grid">
         <div>
           <div class="field-label">照明点位（必填）</div>
@@ -648,9 +653,9 @@ async function handleSubmit(): Promise<void> {
 
     <!-- Step 2 & 3: Static Photo Batch Upload (1..10, <= 15 MiB) & AI Analyze -->
     <div class="tomori-card">
-      <h3 class="section-heading">Step 2 &amp; 3 · 上传静态巡查图片（1–10 张，单张 ≤ 15 MiB）与 AI 分析</h3>
+      <div class="section-head"><span class="step-index">02</span><div><h2 class="section-heading">上传巡查图片并分析</h2><p>可选择 1–10 张静态图片，单张不超过 15 MiB。</p></div></div>
       <p v-if="!store.lightingPointId" class="hint-text" style="margin-top: 0">
-        未选择照明点位时上传控件已禁用，请先在 Step 1 选择照明点位。
+        未选择照明点位时上传控件已禁用，请先选择照明点位。
       </p>
 
       <div class="upload-action-row">
@@ -728,7 +733,7 @@ async function handleSubmit(): Promise<void> {
         style="margin-top: 10px"
       >
         <div>
-          兜底动作：<code>data-fallback-action="MANUAL_REPORT"</code> — 已为您开启人工报障模式，请直接在下方 Step 5 填写故障类型与现场描述后提交（已选图片将随工单上传）。
+          兜底动作：<code>data-fallback-action="MANUAL_REPORT"</code> — 已为您开启人工报障模式，请直接在下方填写故障类型与现场描述后提交（已选图片将随工单上传）。
         </div>
       </el-alert>
 
@@ -745,7 +750,7 @@ async function handleSubmit(): Promise<void> {
 
     <!-- Step 4: Disclaimers + Multi-image Overlay + Candidate Cards -->
     <div class="tomori-card">
-      <h3 class="section-heading">Step 4 · 多图 bbox_norm 叠加预览与候选逐条人工确认</h3>
+      <div class="section-head"><span class="step-index">03</span><div><h2 class="section-heading">核对影像与候选</h2><p>查看图片标记，对故障候选逐条确认、修改或剔除。</p></div></div>
 
       <!-- Always-visible non-collapsible AI safety disclaimers -->
       <el-alert
@@ -998,7 +1003,7 @@ async function handleSubmit(): Promise<void> {
 
     <!-- Step 5: Fault Form & Hard-Gated Submit -->
     <div class="tomori-card">
-      <h3 class="section-heading">Step 5 · 故障详情填报与提交</h3>
+      <div class="section-head"><span class="step-index">04</span><div><h2 class="section-heading">填写故障详情并提交</h2><p>记录现场情况与人工判断依据，核对后提交工单。</p></div></div>
       <div class="form-grid">
         <div>
           <div class="field-label">{{ store.manualMode ? '故障类型' : '工单主故障类型（从保留候选中选择）' }}</div>
@@ -1129,6 +1134,15 @@ async function handleSubmit(): Promise<void> {
   min-width: 0;
 }
 
+.page-sub { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
+.workflow-overview { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding: 16px 20px; margin: 0 0 16px; background: var(--tomori-surface); border: 1px solid var(--tomori-border); border-radius: 6px; }
+.workflow-overview div { display: flex; align-items: center; gap: 8px; }
+.workflow-overview span { color: #0e42d2; background: #e8f3ff; border-radius: 4px; padding: 3px 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.workflow-overview strong { color: var(--tomori-text); font-size: 13px; font-weight: 500; }
+.workflow-overview p { margin: 0 0 0 auto; color: var(--tomori-text-secondary); font-size: 12px; }
+.section-head { display: flex; align-items: flex-start; gap: 12px; border-bottom: 1px solid var(--tomori-border); padding-bottom: 16px; margin-bottom: 16px; }
+.section-head p { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
+.step-index { color: #0e42d2; background: #e8f3ff; border-radius: 4px; padding: 4px 8px; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .header-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1137,20 +1151,20 @@ async function handleSubmit(): Promise<void> {
 }
 
 .section-heading {
-  margin: 0 0 12px;
-  font-size: 15px;
+  margin: 0;
+  font-size: 16px;
   font-weight: 600;
 }
 
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-  gap: 12px;
+  gap: 16px;
 }
 
 .field-label {
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
   margin-bottom: 6px;
   color: var(--tomori-text-secondary);
 }
@@ -1235,9 +1249,9 @@ async function handleSubmit(): Promise<void> {
 }
 
 .notice-box--info {
-  background: #f4f4f5;
-  border: 1px solid #e9e9eb;
-  color: #606266;
+  background: #f2f3f5;
+  border: 1px solid #e5e6eb;
+  color: var(--tomori-text-secondary);
 }
 
 .evidence-viewer-wrap {
@@ -1306,13 +1320,13 @@ async function handleSubmit(): Promise<void> {
 
 .candidate-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 16px;
 }
 
 .candidate-card {
   border-radius: 6px;
-  padding: 12px;
+  padding: 16px;
   background: #ffffff;
   min-width: 0;
 }
@@ -1419,5 +1433,10 @@ async function handleSubmit(): Promise<void> {
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
+}
+@media (max-width: 767px) {
+  .workflow-overview { gap: 10px 16px; padding: 16px; }
+  .workflow-overview p { flex-basis: 100%; margin: 0; }
+  .inspection-page :deep(.el-select__wrapper), .inspection-page .tomori-input, .candidate-actions .tomori-btn, .submit-row .tomori-btn, .upload-action-row .tomori-btn { min-height: 44px; }
 }
 </style>

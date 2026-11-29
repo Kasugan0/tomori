@@ -526,7 +526,7 @@ async function handleRegradeSubmit(): Promise<void> {
     if (!isSameContext(generation, expectedTicketId)) return
     regradeDialogVisible.value = false
     regradeReason.value = ''
-    actionSuccessMessage.value = `优先级已调整为 ${regradePriority.value}（法定 48h 修复截止时间不变）`
+    actionSuccessMessage.value = `优先级已调整为 ${regradePriority.value}（维修截止时间不变）`
   } catch (err: unknown) {
     handleIdempotentError(err, regradeSubmit)
   }
@@ -829,13 +829,13 @@ async function handleSubmitAcceptance(): Promise<void> {
 </script>
 
 <template>
-  <div class="ticket-detail-page">
+  <div class="ticket-detail-page workflow-page">
     <el-alert v-if="detailStale && !ticketsStore.writingTicketIds.includes(ticketId)" type="warning" :closable="false" show-icon>
       操作已成功，但工单详情刷新失败；下方历史记录和关联数据可能不是最新。请重新加载详情后再操作。
       <button type="button" class="tomori-btn" @click="loadDetail">重新加载详情</button>
     </el-alert>
     <div class="tomori-page-header">
-      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+      <div class="page-heading-group">
         <button type="button" class="tomori-btn" @click="router.push('/tickets')">
           返回工单列表
         </button>
@@ -872,7 +872,7 @@ async function handleSubmitAcceptance(): Promise<void> {
 
     <template v-else-if="ticket">
       <!-- 基本信息与 SLA 摘要 -->
-      <section class="tomori-card">
+      <section class="tomori-card ticket-overview">
         <div class="detail-top-bar">
           <div class="detail-no-group">
             <strong data-testid="workorder-detail-no" class="detail-ticket-no">
@@ -898,7 +898,7 @@ async function handleSubmitAcceptance(): Promise<void> {
               size="small"
               disable-transitions
             >
-              SLA 已超时（{{ overdueStage === 'RESPONSE' ? '响应' : '修复 48h' }}）
+              SLA 已超时（{{ overdueStage === 'RESPONSE' ? '响应' : '维修' }}）
             </el-tag>
           </div>
           <div class="detail-actions-inline">
@@ -924,74 +924,82 @@ async function handleSubmitAcceptance(): Promise<void> {
         <h2 class="detail-title">{{ ticket.title }}</h2>
         <p v-if="ticket.description" class="detail-desc">{{ ticket.description }}</p>
 
-        <div class="detail-meta-grid">
-          <div class="meta-cell">
-            <span class="meta-label">故障类型</span>
-            <span class="meta-value">{{ FAULT_TYPE_LABELS[ticket.fault_type] }}</span>
+        <div class="detail-summary-layout">
+          <div class="detail-facts">
+            <div class="detail-location-grid">
+              <div class="meta-cell location-cell">
+                <span class="meta-label">照明点位</span>
+                <span class="meta-value">
+                  {{ ticket.point_name || ticket.point_code || `点位 #${ticket.lighting_point_id}` }}
+                  <span v-if="ticket.point_code" class="cell-sub">（{{ ticket.point_code }}）</span>
+                </span>
+              </div>
+              <div class="meta-cell">
+                <span class="meta-label">所属区域</span>
+                <span class="meta-value">{{ ticket.region_name || `区域 #${ticket.region_id}` }}</span>
+              </div>
+            </div>
+            <div class="detail-meta-grid">
+              <div class="meta-cell">
+                <span class="meta-label">故障类型</span>
+                <span class="meta-value">{{ FAULT_TYPE_LABELS[ticket.fault_type] }}</span>
+              </div>
+              <div class="meta-cell">
+                <span class="meta-label">报障来源</span>
+                <span class="meta-value">{{ ticket.report_source }}</span>
+              </div>
+              <div class="meta-cell">
+                <span class="meta-label">返修次数</span>
+                <span class="meta-value">
+                  <span data-testid="workorder-detail-rework-count">{{ ticket.rework_count }}</span>
+                  <el-tag
+                    v-if="hasReworkThresholdAlert"
+                    type="danger"
+                    size="small"
+                    style="margin-left: 8px"
+                  >
+                    已达返修阈值，本单需管理员强制复核
+                  </el-tag>
+                </span>
+              </div>
+              <div class="meta-cell">
+                <span class="meta-label">拒单累计 / 创建时间</span>
+                <span class="meta-value">
+                  {{ ticket.dispatch_reject_count }} 次 · {{ formatDateTime(ticket.created_at) }}
+                </span>
+              </div>
+            </div>
           </div>
-          <div class="meta-cell">
-            <span class="meta-label">报障来源</span>
-            <span class="meta-value">{{ ticket.report_source }}</span>
-          </div>
-          <div class="meta-cell">
-            <span class="meta-label">所属区域</span>
-            <span class="meta-value">{{ ticket.region_name || `区域 #${ticket.region_id}` }}</span>
-          </div>
-          <div class="meta-cell">
-            <span class="meta-label">照明点位</span>
-            <span class="meta-value">
-              {{ ticket.point_name || ticket.point_code || `点位 #${ticket.lighting_point_id}` }}
-              <span v-if="ticket.point_code" class="cell-sub">（{{ ticket.point_code }}）</span>
-            </span>
-          </div>
-          <div class="meta-cell">
-            <span class="meta-label">响应时限（response_deadline_at）</span>
-            <span
-              data-testid="workorder-detail-response-deadline"
-              :data-overdue="String(ticket.is_sla_overdue && ticket.overdue_stage === 'RESPONSE')"
-              class="meta-value"
-              :class="{ 'is-overdue-text': ticket.is_sla_overdue && ticket.overdue_stage === 'RESPONSE' }"
-            >
-              {{ formatResponseDeadline(ticket.response_deadline_at) }}
-            </span>
-          </div>
-          <div class="meta-cell">
-            <span class="meta-label">法定 48h 修复截止（repair_deadline_at）</span>
-            <span
-              data-testid="workorder-detail-repair-deadline"
-              :data-overdue="String(ticket.is_sla_overdue && ticket.overdue_stage === 'REPAIR')"
-              class="meta-value"
-              :class="{ 'is-overdue-text': ticket.is_sla_overdue && ticket.overdue_stage === 'REPAIR' }"
-            >
-              {{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}
+          <div class="detail-deadlines">
+            <div class="meta-cell">
+              <span class="meta-label">响应截止时间</span>
               <span
-                v-if="isSlaOverdue && ticket.repair_deadline_at"
-                class="is-overdue-text"
-                style="margin-left: 6px; font-size: 12px"
+                data-testid="workorder-detail-response-deadline"
+                :data-overdue="String(ticket.is_sla_overdue && ticket.overdue_stage === 'RESPONSE')"
+                class="meta-value"
+                :class="{ 'is-overdue-text': ticket.is_sla_overdue && ticket.overdue_stage === 'RESPONSE' }"
               >
-                {{ formatOverdueDuration(ticket.repair_deadline_at) }}
+                {{ formatResponseDeadline(ticket.response_deadline_at) }}
               </span>
-            </span>
-          </div>
-          <div class="meta-cell">
-            <span class="meta-label">返修次数</span>
-            <span class="meta-value">
-              <span data-testid="workorder-detail-rework-count">{{ ticket.rework_count }}</span>
-              <el-tag
-                v-if="hasReworkThresholdAlert"
-                type="danger"
-                size="small"
-                style="margin-left: 8px"
+            </div>
+            <div class="meta-cell">
+              <span class="meta-label">维修截止时间</span>
+              <span
+                data-testid="workorder-detail-repair-deadline"
+                :data-overdue="String(ticket.is_sla_overdue && ticket.overdue_stage === 'REPAIR')"
+                class="meta-value"
+                :class="{ 'is-overdue-text': ticket.is_sla_overdue && ticket.overdue_stage === 'REPAIR' }"
               >
-                已达返修阈值，本单需管理员强制复核
-              </el-tag>
-            </span>
-          </div>
-          <div class="meta-cell">
-            <span class="meta-label">拒单累计 / 创建时间</span>
-            <span class="meta-value">
-              {{ ticket.dispatch_reject_count }} 次 · {{ formatDateTime(ticket.created_at) }}
-            </span>
+                {{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}
+                <span
+                  v-if="isSlaOverdue && ticket.repair_deadline_at"
+                  class="is-overdue-text"
+                  style="margin-left: 6px; font-size: 12px"
+                >
+                  {{ formatOverdueDuration(ticket.repair_deadline_at) }}
+                </span>
+              </span>
+            </div>
           </div>
         </div>
 
@@ -1012,580 +1020,599 @@ async function handleSubmitAcceptance(): Promise<void> {
         </div>
       </section>
 
-      <!-- AI 候选草稿人工确认 / 编辑（仅 AI_CANDIDATE_PENDING 且具备 confirm 权限） -->
-      <section v-if="ticket.status === 'AI_CANDIDATE_PENDING' && canConfirmDraft" class="tomori-card">
-        <h3 class="section-heading">AI 候选草稿人工确认与编辑</h3>
-
-        <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
-          AI 候选仅作辅助提示，须由巡查员核对故障类型与现场情况后确认立单（确认后即起算 48h 修复期限）。
-        </el-alert>
-
-        <div v-if="ticket.evidences.length > 0" class="draft-evidences-grid">
-          <div v-for="ev in ticket.evidences" :key="ev.id" class="draft-evidence-card">
-            <AuthImage
-              :evidence-id="ev.id"
-              :variant="ev.annotated_url ? 'annotated' : 'raw'"
-              :alt="`AI 候选证据 #${ev.id}`"
-              aspect-ratio="4 / 3"
-            />
-            <div v-if="ev.ai_is_baseline_mode" class="baseline-note">
-              当前为基线视觉模式（confidence ≤ 0.65），请重点人工核对
-            </div>
-            <div v-if="ev.ai_result_json" class="draft-ai-summary">
-              <div class="cell-sub">{{ ev.ai_result_json.disclaimer }}</div>
-              <div
-                v-for="cand in ev.ai_result_json.candidates"
-                :key="cand.candidate_id"
-                class="draft-cand-row"
-              >
-                <el-tag :type="cand.is_fault_candidate ? 'danger' : 'info'" size="small">
-                  {{ cand.is_fault_candidate ? (cand.candidate_fault_type ? FAULT_TYPE_LABELS[cand.candidate_fault_type] : cand.raw_class) : '正常参照' }}
-                </el-tag>
-                <span>置信度 {{ formatConfidence(cand.fused_confidence) }}</span>
-                <span class="cell-sub">{{ cand.diagnostic_summary }}</span>
-              </div>
-            </div>
+      <div class="detail-workspace">
+        <div class="detail-main">
+          <div class="workspace-heading">
+            <h2>证据与现场处置</h2>
+            <p>核对报障与维修影像，完成当前工单的现场处置。</p>
           </div>
-        </div>
+          <!-- AI 候选草稿人工确认 / 编辑（仅 AI_CANDIDATE_PENDING 且具备 confirm 权限） -->
+          <section v-if="ticket.status === 'AI_CANDIDATE_PENDING' && canConfirmDraft" class="tomori-card">
+            <h3 class="section-heading">AI 候选草稿人工确认与编辑</h3>
 
-        <div class="form-grid" style="margin-top: 12px">
-          <div class="form-field">
-            <label class="filter-label">工单标题（必填）</label>
-            <input v-model="draftTitle" type="text" class="tomori-input" placeholder="请输入工单标题" />
-          </div>
+            <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
+              AI 候选仅作辅助提示，须由巡查员核对故障类型与现场情况后确认立单；确认后计算维修截止时间，以工单记录为准。
+            </el-alert>
 
-          <div class="form-field">
-            <label class="filter-label">故障类型</label>
-            <el-select v-model="draftFaultType" :teleported="false" style="width: 100%">
-              <el-option
-                v-for="opt in faultTypeOptions"
-                :key="opt.value"
-                :label="opt.label"
-                :value="opt.value"
-              />
-            </el-select>
-          </div>
-        </div>
-
-        <div class="form-field" style="margin-top: 10px">
-          <label class="filter-label">现场补充描述</label>
-          <textarea
-            v-model="draftDescription"
-            class="tomori-textarea"
-            placeholder="可补充现场位置、灯杆状况等说明"
-          />
-        </div>
-
-        <div v-if="draftRequiresManualNote" class="form-field" style="margin-top: 10px">
-          <label class="filter-label" style="color: var(--tomori-danger)">
-            人工判定依据（改为「闪烁 / 电气安全隐患」时必填）
-          </label>
-          <textarea
-            v-model="draftManualNote"
-            class="tomori-textarea"
-            placeholder="请填写人工现场观察依据（必填）"
-          />
-        </div>
-
-        <p class="cell-sub">请先保存本页草稿修改，再进入巡查页逐条处置；未保存的修改不会带入。</p>
-        <div class="form-actions-row">
-          <button
-            type="button"
-            class="tomori-btn"
-            :disabled="draftSaving || confirmSubmit.isSubmitting.value || draftTitle.trim().length === 0 || (draftRequiresManualNote && draftManualNote.trim().length === 0)"
-            @click="handleSaveDraft"
-          >
-            {{ draftSaving ? '保存中...' : '保存草稿修改' }}
-          </button>
-          <button
-            type="button"
-            class="tomori-btn tomori-btn--primary"
-            @click="handleConfirmDraft"
-          >
-            逐条处置候选
-          </button>
-        </div>
-      </section>
-
-      <!-- 巡查员验收与证据对照（H 组锚点） -->
-      <section class="tomori-card">
-        <h3 class="section-heading">维修前后证据对照与验收</h3>
-
-        <div data-testid="accept-evidence-compare" class="evidence-compare-grid">
-          <div class="evidence-column">
-            <div class="evidence-col-title">巡查 / 报障前证据（INSPECTION_PHOTO / ANNOTATED_PHOTO）</div>
-            <div v-if="preRepairEvidences.length === 0" class="evidence-empty">暂无巡查证据图</div>
-            <div v-else class="evidence-thumb-list">
-              <div v-for="ev in preRepairEvidences" :key="ev.id" class="evidence-thumb-card">
-                <AuthImage :evidence-id="ev.id" variant="raw" :alt="`巡查原图 #${ev.id}`" aspect-ratio="4 / 3" />
-                <div class="cell-sub" style="margin-top: 4px">
-                  {{ ev.evidence_type }} · #{{ ev.id }} · {{ formatDateTime(ev.created_at) }}
-                </div>
+            <div v-if="ticket.evidences.length > 0" class="draft-evidences-grid">
+              <div v-for="ev in ticket.evidences" :key="ev.id" class="draft-evidence-card">
                 <AuthImage
-                  v-if="ev.annotated_url"
                   :evidence-id="ev.id"
-                  variant="annotated"
-                  :alt="`AI 标注图 #${ev.id}`"
+                  :variant="ev.annotated_url ? 'annotated' : 'raw'"
+                  :alt="`AI 候选证据 #${ev.id}`"
                   aspect-ratio="4 / 3"
-                  style="margin-top: 6px"
                 />
-              </div>
-            </div>
-          </div>
-
-          <div class="evidence-column">
-            <div class="evidence-col-title">维修后 / 验收证据（REPAIR_PHOTO / ACCEPTANCE_PHOTO）</div>
-            <div v-if="postRepairEvidences.length === 0" class="evidence-empty">暂无维修后或验收照片</div>
-            <div v-else class="evidence-thumb-list">
-              <div v-for="ev in postRepairEvidences" :key="ev.id" class="evidence-thumb-card">
-                <AuthImage :evidence-id="ev.id" variant="raw" :alt="`维修验收图 #${ev.id}`" aspect-ratio="4 / 3" />
-                <div class="cell-sub" style="margin-top: 4px">
-                  {{ ev.evidence_type }} · #{{ ev.id }} · {{ formatDateTime(ev.created_at) }}
+                <div v-if="ev.ai_is_baseline_mode" class="baseline-note">
+                  当前为基线视觉模式（confidence ≤ 0.65），请重点人工核对
+                </div>
+                <div v-if="ev.ai_result_json" class="draft-ai-summary">
+                  <div class="cell-sub">{{ ev.ai_result_json.disclaimer }}</div>
+                  <div
+                    v-for="cand in ev.ai_result_json.candidates"
+                    :key="cand.candidate_id"
+                    class="draft-cand-row"
+                  >
+                    <el-tag :type="cand.is_fault_candidate ? 'danger' : 'info'" size="small">
+                      {{ cand.is_fault_candidate ? (cand.candidate_fault_type ? FAULT_TYPE_LABELS[cand.candidate_fault_type] : cand.raw_class) : '正常参照' }}
+                    </el-tag>
+                    <span>置信度 {{ formatConfidence(cand.fused_confidence) }}</span>
+                    <span class="cell-sub">{{ cand.diagnostic_summary }}</span>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
-        </div>
 
-        <!-- 巡查员验收操作区 -->
-        <div v-if="canAcceptTicket" class="acceptance-action-panel">
-          <h4 class="sub-heading">巡查员现场验收结论</h4>
+            <div class="form-grid" style="margin-top: 12px">
+              <div class="form-field">
+                <label class="filter-label">工单标题（必填）</label>
+                <input v-model="draftTitle" type="text" class="tomori-input" placeholder="请输入工单标题" />
+              </div>
 
-          <!-- 可选 1..10 张验收附图上传 -->
-          <div class="upload-box">
-            <label class="filter-label">可选上传验收照片（1–10 张静态 JPEG/PNG/WebP，单张 ≤ 15 MiB）</label>
-            <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px">
-              <input
-                ref="acceptFileInputRef"
-                type="file"
-                multiple
-                accept="image/jpeg,image/png,image/webp"
-                @change="onAcceptanceFilesChange"
+              <div class="form-field">
+                <label class="filter-label">故障类型</label>
+                <el-select v-model="draftFaultType" :teleported="false" style="width: 100%">
+                  <el-option
+                    v-for="opt in faultTypeOptions"
+                    :key="opt.value"
+                    :label="opt.label"
+                    :value="opt.value"
+                  />
+                </el-select>
+              </div>
+            </div>
+
+            <div class="form-field" style="margin-top: 10px">
+              <label class="filter-label">现场补充描述</label>
+              <textarea
+                v-model="draftDescription"
+                class="tomori-textarea"
+                placeholder="可补充现场位置、灯杆状况等说明"
               />
+            </div>
+
+            <div v-if="draftRequiresManualNote" class="form-field" style="margin-top: 10px">
+              <label class="filter-label" style="color: var(--tomori-danger)">
+                人工判定依据（改为「闪烁 / 电气安全隐患」时必填）
+              </label>
+              <textarea
+                v-model="draftManualNote"
+                class="tomori-textarea"
+                placeholder="请填写人工现场观察依据（必填）"
+              />
+            </div>
+
+            <p class="cell-sub">请先保存本页草稿修改，再进入巡查页逐条处置；未保存的修改不会带入。</p>
+            <div class="form-actions-row">
               <button
-                v-if="pendingAcceptFiles.length > 0"
                 type="button"
                 class="tomori-btn"
-                :disabled="acceptPhotoUploading || ticketWriteBlocked"
-                @click="handleManualUploadAcceptPhotos"
+                :disabled="draftSaving || confirmSubmit.isSubmitting.value || draftTitle.trim().length === 0 || (draftRequiresManualNote && draftManualNote.trim().length === 0)"
+                @click="handleSaveDraft"
               >
-                {{ acceptPhotoUploading ? '上传中...' : `立即上传 (${pendingAcceptFiles.length} 张)` }}
+                {{ draftSaving ? '保存中...' : '保存草稿修改' }}
+              </button>
+              <button
+                type="button"
+                class="tomori-btn tomori-btn--primary"
+                @click="handleConfirmDraft"
+              >
+                逐条处置候选
               </button>
             </div>
-            <div v-if="uploadedAcceptEvidenceIds.length > 0" class="hint-text" style="margin-top: 4px">
-              本会话已上传待绑定验收照片 {{ uploadedAcceptEvidenceIds.length }} 张（页面刷新后暂存不保留；已上传文件在上方证据对照区查看，重新上传会新增附件）
-            </div>
-            <div v-if="acceptPhotoError" class="tomori-field-error">{{ acceptPhotoError }}</div>
-            <ul v-if="pendingAcceptFiles.length > 0" class="pending-file-list">
-              <li v-for="(file, idx) in pendingAcceptFiles" :key="`${file.name}-${idx}`" class="pending-file-item">
-                <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
-                <button type="button" class="tomori-btn" style="padding: 2px 8px; font-size: 12px" @click="removePendingAcceptFile(idx)">
-                  移除
-                </button>
-              </li>
-            </ul>
-          </div>
+          </section>
 
-          <div class="accept-decision-buttons">
-            <button
-              type="button"
-              data-testid="accept-pass-btn"
-              class="tomori-btn"
-              :class="{ 'tomori-btn--success': acceptDecision === 'APPROVED' }"
-              @click="selectAcceptDecision('APPROVED')"
-            >
-              验收通过（APPROVED）
-            </button>
-            <button
-              type="button"
-              data-testid="accept-reject-btn"
-              class="tomori-btn"
-              :class="{ 'tomori-btn--danger': acceptDecision === 'REJECTED' }"
-              @click="selectAcceptDecision('REJECTED')"
-            >
-              驳回返修（REJECTED）
-            </button>
-          </div>
+          <!-- 巡查员验收与证据对照（H 组锚点） -->
+          <section class="tomori-card">
+            <h3 class="section-heading">维修前后证据对照与验收</h3>
 
-          <el-alert
-            v-if="acceptDecision === 'APPROVED'"
-            type="warning"
-            :closable="false"
-            show-icon
-            style="margin-top: 10px"
-          >
-            通过后工单将关闭，不可再次返修
-          </el-alert>
+            <div data-testid="accept-evidence-compare" class="evidence-compare-grid">
+              <div class="evidence-column">
+                <div class="evidence-col-title">巡查 / 报障前证据（INSPECTION_PHOTO / ANNOTATED_PHOTO）</div>
+                <div v-if="preRepairEvidences.length === 0" class="evidence-empty">暂无巡查证据图</div>
+                <div v-else class="evidence-thumb-list">
+                  <div v-for="ev in preRepairEvidences" :key="ev.id" class="evidence-thumb-card">
+                    <AuthImage :evidence-id="ev.id" variant="raw" :alt="`巡查原图 #${ev.id}`" aspect-ratio="4 / 3" />
+                    <div class="cell-sub" style="margin-top: 4px">
+                      {{ ev.evidence_type }} · #{{ ev.id }} · {{ formatDateTime(ev.created_at) }}
+                    </div>
+                    <AuthImage
+                      v-if="ev.annotated_url"
+                      :evidence-id="ev.id"
+                      variant="annotated"
+                      :alt="`AI 标注图 #${ev.id}`"
+                      aspect-ratio="4 / 3"
+                      style="margin-top: 6px"
+                    />
+                  </div>
+                </div>
+              </div>
 
-          <div class="form-field" style="margin-top: 10px">
-            <textarea
-              v-model="acceptComment"
-              data-testid="accept-comment-input"
-              class="tomori-textarea"
-              placeholder="验收意见（驳回返修时必填）"
-            />
-          </div>
-
-          <div class="form-actions-row">
-            <button
-              type="button"
-              data-testid="accept-submit-btn"
-              class="tomori-btn tomori-btn--primary"
-              :disabled="!canSubmitAcceptance"
-              @click="handleSubmitAcceptance"
-            >
-              {{ acceptSubmit.isSubmitting.value ? '提交中...' : '提交验收结论' }}
-            </button>
-          </div>
-        </div>
-
-        <!-- 驳回后同事务生成的返修单即时回显（不依赖 canAcceptTicket，状态切换后仍可见） -->
-        <el-alert
-          v-if="lastReworkCreated"
-          data-testid="acceptance-rework-created"
-          :data-round-no="String(lastReworkCreated.round_no)"
-          type="warning"
-          :closable="false"
-          show-icon
-          style="margin-top: 12px"
-        >
-          <template #title>
-            已生成第 {{ lastReworkCreated.round_no }} 轮返修单（{{ lastReworkCreated.rework_no }}）
-          </template>
-          <div v-if="lastReworkCreated.requires_manual_review">
-            已超返修轮次阈值，工单已进入等待管理员复核态（MANUAL_REVIEW）
-          </div>
-          <div v-else>
-            已自动生成返修单，工单将重新进入派工（REWORK_PENDING_DISPATCH）
-          </div>
-        </el-alert>
-      </section>
-
-      <!-- 返修历史 -->
-      <section class="tomori-card">
-        <h3 class="section-heading">返修历史（{{ ticket.rework_orders.length }}）</h3>
-        <div data-testid="rework-history-list" class="rework-history-list">
-          <div v-if="ticket.rework_orders.length === 0" class="evidence-empty">
-            暂无返修记录
-          </div>
-          <div
-            v-for="(rw, idx) in ticket.rework_orders"
-            :key="rw.id"
-            :data-testid="`rework-item-${idx}`"
-            class="rework-item-card"
-          >
-            <div class="rework-item-head">
-              <strong class="cell-mono">{{ rw.rework_no }}</strong>
-              <span>第 {{ rw.round_no }} 轮</span>
-              <StatusTag :status="rw.status" kind="rework" />
-              <el-tag v-if="rw.requires_manual_review" type="danger" size="small">
-                超阈值强制复核
-              </el-tag>
-            </div>
-            <div class="rework-item-reason">驳回原因：{{ rw.reject_reason }}</div>
-            <div v-if="rw.manual_review_decision" class="cell-sub" style="margin-top: 4px">
-              复核结论：{{ rw.manual_review_decision }}
-              <span v-if="rw.manual_review_note"> · {{ rw.manual_review_note }}</span>
-              <span v-if="rw.manual_review_decided_at">（{{ formatDateTime(rw.manual_review_decided_at) }}）</span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- 管理员异常升级与人工复核裁决 -->
-      <section v-if="authStore.roleCode === 'ADMIN'" class="tomori-card">
-        <h3 class="section-heading">管理员改派与人工复核</h3>
-
-        <div class="escalation-toolbar">
-          <button
-            type="button"
-            data-testid="escalation-reassign-btn"
-            class="tomori-btn tomori-btn--warning"
-            :disabled="!canReassignTicket"
-            @click="openReassignDialog"
-          >
-            改派 / 超时升级改派
-          </button>
-          <button
-            type="button"
-            data-testid="escalation-manual-review-btn"
-            class="tomori-btn"
-            :disabled="ticket.status !== 'MANUAL_REVIEW'"
-            @click="focusResolveSection"
-          >
-            进入人工复核裁决
-          </button>
-        </div>
-
-        <div class="review-resolve-panel">
-          <div class="filter-label" style="margin-bottom: 8px">
-            复核裁决选项（仅 MANUAL_REVIEW 状态可提交，不提供默认选中，须显式选择）
-          </div>
-          <div class="radio-group-vertical">
-            <label
-              v-for="opt in resolutionOptions"
-              :key="opt.value"
-              class="tomori-checkbox-label"
-              :class="{ 'is-disabled': !canReviewResolve }"
-            >
-              <input
-                v-model="resolveResolution"
-                type="radio"
-                name="review-resolution"
-                :value="opt.value"
-                :disabled="!canReviewResolve"
-              />
-              <span>{{ opt.label }}</span>
-            </label>
-          </div>
-
-          <div class="form-field" style="margin-top: 10px">
-            <label class="filter-label">
-              复核裁决理由（必填；选择 SPECIAL_CLOSE 时至少 10 个字）
-            </label>
-            <textarea
-              ref="resolveReasonInputRef"
-              v-model="resolveReason"
-              data-testid="escalation-resolve-reason-input"
-              class="tomori-textarea"
-              :disabled="!canReviewResolve"
-              placeholder="请填写人工复核裁决理由"
-            />
-            <div
-              v-if="resolveResolution === 'SPECIAL_CLOSE' && resolveReason.trim().length > 0 && resolveReason.trim().length < 10"
-              class="tomori-field-error"
-            >
-              特批关闭结案（SPECIAL_CLOSE）理由不得少于 10 个字（当前 {{ resolveReason.trim().length }} 字）
-            </div>
-          </div>
-
-          <div v-if="isSpecialClose" class="urge-fields-block">
-            <div class="form-field">
-              <label class="filter-label">督促时间（必填；本地时间，提交时转为 UTC）</label>
-              <input
-                v-model="resolveUrgedAt"
-                type="datetime-local"
-                data-testid="escalation-urged-at-input"
-                class="tomori-input"
-                :disabled="!canReviewResolve"
-              />
+              <div class="evidence-column">
+                <div class="evidence-col-title">维修后 / 验收证据（REPAIR_PHOTO / ACCEPTANCE_PHOTO）</div>
+                <div v-if="postRepairEvidences.length === 0" class="evidence-empty">暂无维修后或验收照片</div>
+                <div v-else class="evidence-thumb-list">
+                  <div v-for="ev in postRepairEvidences" :key="ev.id" class="evidence-thumb-card">
+                    <AuthImage :evidence-id="ev.id" variant="raw" :alt="`维修验收图 #${ev.id}`" aspect-ratio="4 / 3" />
+                    <div class="cell-sub" style="margin-top: 4px">
+                      {{ ev.evidence_type }} · #{{ ev.id }} · {{ formatDateTime(ev.created_at) }}
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <div class="form-field">
-              <label class="filter-label">受督促单位（必填，不超过 128 字）</label>
-              <input
-                v-model="resolveUrgedUnit"
-                type="text"
-                maxlength="128"
-                data-testid="escalation-urged-unit-input"
-                class="tomori-input"
-                :disabled="!canReviewResolve"
-                placeholder="填写受督促单位名称"
-              />
-            </div>
+            <!-- 巡查员验收操作区 -->
+            <div v-if="canAcceptTicket" class="acceptance-action-panel">
+              <h4 class="sub-heading">巡查员现场验收结论</h4>
 
-            <div class="form-field">
-              <label class="filter-label">督促凭证附件（必填，至少 1 张静态图片，≤15 MiB/张）</label>
-              <input
-                ref="urgeFileInputRef"
-                type="file"
-                multiple
-                accept="image/jpeg,image/png,image/webp"
-                data-testid="escalation-urge-evidence-input"
-                :disabled="!canReviewResolve || urgeEvidenceUploading"
-                @change="onUrgeFilesChange"
-              />
-              <ul v-if="pendingUrgeFiles.length > 0" class="pending-file-list">
-                <li
-                  v-for="(file, idx) in pendingUrgeFiles"
-                  :key="`urge-${file.name}-${idx}`"
-                  class="pending-file-item"
-                >
-                  <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
+              <!-- 可选 1..10 张验收附图上传 -->
+              <div class="upload-box">
+                <label class="filter-label">可选上传验收照片（1–10 张静态 JPEG/PNG/WebP，单张 ≤ 15 MiB）</label>
+                <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px">
+                  <input
+                    ref="acceptFileInputRef"
+                    type="file"
+                    multiple
+                    accept="image/jpeg,image/png,image/webp"
+                    @change="onAcceptanceFilesChange"
+                  />
                   <button
+                    v-if="pendingAcceptFiles.length > 0"
                     type="button"
                     class="tomori-btn"
-                    style="padding: 2px 8px; font-size: 12px"
-                    @click="removePendingUrgeFile(idx)"
+                    :disabled="acceptPhotoUploading || ticketWriteBlocked"
+                    @click="handleManualUploadAcceptPhotos"
                   >
-                    移除
+                    {{ acceptPhotoUploading ? '上传中...' : `立即上传 (${pendingAcceptFiles.length} 张)` }}
                   </button>
-                </li>
-              </ul>
-              <div v-if="uploadedUrgeEvidenceIds.length > 0" class="hint-text" style="margin-top: 4px">
-                本会话已上传督促凭证 {{ uploadedUrgeEvidenceIds.length }} 份（页面刷新后暂存不保留；已上传文件在下方证据对照区查看，重新上传会新增附件）
+                </div>
+                <div v-if="uploadedAcceptEvidenceIds.length > 0" class="hint-text" style="margin-top: 4px">
+                  本会话已上传待绑定验收照片 {{ uploadedAcceptEvidenceIds.length }} 张（页面刷新后暂存不保留；已上传文件在上方证据对照区查看，重新上传会新增附件）
+                </div>
+                <div v-if="acceptPhotoError" class="tomori-field-error">{{ acceptPhotoError }}</div>
+                <ul v-if="pendingAcceptFiles.length > 0" class="pending-file-list">
+                  <li v-for="(file, idx) in pendingAcceptFiles" :key="`${file.name}-${idx}`" class="pending-file-item">
+                    <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
+                    <button type="button" class="tomori-btn" style="padding: 2px 8px; font-size: 12px" @click="removePendingAcceptFile(idx)">
+                      移除
+                    </button>
+                  </li>
+                </ul>
               </div>
-              <div v-if="urgeEvidenceError" class="tomori-field-error">{{ urgeEvidenceError }}</div>
-              <div
-                v-else-if="uploadedUrgeEvidenceIds.length + pendingUrgeFiles.length === 0"
-                class="hint-text"
+
+              <div class="accept-decision-buttons">
+                <button
+                  type="button"
+                  data-testid="accept-pass-btn"
+                  class="tomori-btn"
+                  :class="{ 'tomori-btn--success': acceptDecision === 'APPROVED' }"
+                  @click="selectAcceptDecision('APPROVED')"
+                >
+                  验收通过（APPROVED）
+                </button>
+                <button
+                  type="button"
+                  data-testid="accept-reject-btn"
+                  class="tomori-btn"
+                  :class="{ 'tomori-btn--danger': acceptDecision === 'REJECTED' }"
+                  @click="selectAcceptDecision('REJECTED')"
+                >
+                  驳回返修（REJECTED）
+                </button>
+              </div>
+
+              <el-alert
+                v-if="acceptDecision === 'APPROVED'"
+                type="warning"
+                :closable="false"
+                show-icon
+                style="margin-top: 10px"
               >
-                未提供督促凭证时不可提交特批关闭；若页面曾刷新，本会话暂存不会保留，历史附件可在详情证据区查看，需要重新选择文件上传（会新增附件）
+                通过后工单将关闭，不可再次返修
+              </el-alert>
+
+              <div class="form-field" style="margin-top: 10px">
+                <textarea
+                  v-model="acceptComment"
+                  data-testid="accept-comment-input"
+                  class="tomori-textarea"
+                  placeholder="验收意见（驳回返修时必填）"
+                />
+              </div>
+
+              <div class="form-actions-row">
+                <button
+                  type="button"
+                  data-testid="accept-submit-btn"
+                  class="tomori-btn tomori-btn--primary"
+                  :disabled="!canSubmitAcceptance"
+                  @click="handleSubmitAcceptance"
+                >
+                  {{ acceptSubmit.isSubmitting.value ? '提交中...' : '提交验收结论' }}
+                </button>
               </div>
             </div>
-          </div>
 
-          <div class="form-actions-row">
-            <button
-              type="button"
-              data-testid="escalation-resolve-btn"
-              class="tomori-btn tomori-btn--primary"
-              :disabled="!canSubmitResolve"
-              @click="handleReviewResolve"
+            <!-- 驳回后同事务生成的返修单即时回显（不依赖 canAcceptTicket，状态切换后仍可见） -->
+            <el-alert
+              v-if="lastReworkCreated"
+              data-testid="acceptance-rework-created"
+              :data-round-no="String(lastReworkCreated.round_no)"
+              type="warning"
+              :closable="false"
+              show-icon
+              style="margin-top: 12px"
             >
-              {{ resolveSubmit.isSubmitting.value ? '裁决中...' : '提交人工复核裁决' }}
-            </button>
+              <template #title>
+                已生成第 {{ lastReworkCreated.round_no }} 轮返修单（{{ lastReworkCreated.rework_no }}）
+              </template>
+              <div v-if="lastReworkCreated.requires_manual_review">
+                已超返修轮次阈值，工单已进入等待管理员复核态（MANUAL_REVIEW）
+              </div>
+              <div v-else>
+                已自动生成返修单，工单将重新进入派工（REWORK_PENDING_DISPATCH）
+              </div>
+            </el-alert>
+          </section>
+        </div>
+        <aside class="detail-sidebar">
+          <div class="workspace-heading">
+            <h2>工单管理</h2>
+            <p>根据当前状态进行改派、复核或撤销。</p>
           </div>
-        </div>
-      </section>
+          <!-- 管理员异常升级与人工复核裁决 -->
+          <section v-if="authStore.roleCode === 'ADMIN'" class="tomori-card">
+            <h3 class="section-heading">管理员改派与人工复核</h3>
 
-      <!-- 派工前撤销误报（保持 DOM 可见 + disabled，符合 §8.5 / R6） -->
-      <section class="tomori-card">
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
-          <h3 class="section-heading" style="margin: 0">派工前撤销误报</h3>
-          <button
-            type="button"
-            data-testid="workorder-cancel-btn"
-            class="tomori-btn tomori-btn--danger"
-            :disabled="!canCancelTicket"
-            @click="focusCancelReason"
-          >
-            撤销误报
-          </button>
-        </div>
-        <div class="cell-sub" style="margin-top: 6px">
-          仅 AI_CANDIDATE_PENDING / PENDING_DISPATCH 状态（且巡查员仅可撤销本人报障）允许撤销；REWORK_PENDING_DISPATCH 不可撤销，需由管理员走人工复核裁决。
-        </div>
-        <div class="form-field" style="margin-top: 10px">
-          <textarea
-            ref="cancelReasonInputRef"
-            v-model="cancelReason"
-            data-testid="workorder-cancel-reason-input"
-            class="tomori-textarea"
-            :disabled="!canCancelTicket"
-            placeholder="请填写撤销误报原因（必填）"
-          />
-        </div>
-        <div class="form-actions-row">
-          <button
-            type="button"
-            data-testid="workorder-cancel-confirm-btn"
-            class="tomori-btn tomori-btn--danger"
-            :disabled="!canCancelTicket || cancelReason.trim().length === 0 || cancelSubmit.isSubmitting.value"
-            @click="handleCancelConfirm"
-          >
-            {{ cancelSubmit.isSubmitting.value ? '撤销中...' : '确认撤销' }}
-          </button>
-        </div>
-      </section>
-
-      <!-- 维修过程与安全检查记录汇总 -->
-      <section class="tomori-card">
-        <h3 class="section-heading">维修过程与耗材记录（{{ ticket.repair_processes.length }}）</h3>
-        <div v-if="ticket.repair_processes.length === 0" class="evidence-empty">
-          暂无维修完工记录
-        </div>
-        <div v-else class="process-list">
-          <div v-for="proc in ticket.repair_processes" :key="proc.id" class="process-card">
-            <div class="process-header">
-              <strong>维修记录 #{{ proc.id }}</strong>
-              <el-tag :type="proc.electrical_safety_checked ? 'success' : 'danger'" size="small">
-                {{ proc.electrical_safety_checked ? '电气安全六件套已确认' : '未完成安全检查' }}
-              </el-tag>
-              <span class="cell-sub">到场：{{ formatDateTime(proc.arrived_at) }}</span>
-            </div>
-            <div class="safety-flags-row">
-              <el-tag
-                v-for="item in SAFETY_CHECKLIST_ITEMS"
-                :key="item.key"
-                :type="proc.safety_checklist_json?.[item.key] ? 'success' : 'info'"
-                size="small"
+            <div class="escalation-toolbar">
+              <button
+                type="button"
+                data-testid="escalation-reassign-btn"
+                class="tomori-btn tomori-btn--warning"
+                :disabled="!canReassignTicket"
+                @click="openReassignDialog"
               >
-                {{ item.label }}
-              </el-tag>
+                改派 / 超时升级改派
+              </button>
+              <button
+                type="button"
+                data-testid="escalation-manual-review-btn"
+                class="tomori-btn"
+                :disabled="ticket.status !== 'MANUAL_REVIEW'"
+                @click="focusResolveSection"
+              >
+                进入人工复核裁决
+              </button>
             </div>
-            <div class="process-field"><strong>安全说明：</strong>{{ proc.safety_note }}</div>
-            <div v-if="proc.root_cause" class="process-field"><strong>故障根因：</strong>{{ proc.root_cause }}</div>
-            <div class="process-field"><strong>维修过程：</strong>{{ proc.repair_summary }}</div>
-            <div v-if="proc.materials && proc.materials.length > 0" class="process-field">
-              <strong>使用耗材：</strong>
-              <span>
-                {{
-                  proc.materials
-                    .map((m) => `${m.material_name} (${m.material_code}) × ${m.quantity} ${m.unit}`)
-                    .join('；')
-                }}
-              </span>
-            </div>
-          </div>
-        </div>
-      </section>
 
-      <!-- 派工记录与验收记录 -->
-      <section class="tomori-card">
-        <h3 class="section-heading">派工与验收历史</h3>
-        <div class="two-col-history">
-          <div>
-            <h4 class="sub-heading">派工记录（{{ ticket.dispatches.length }}）</h4>
-            <div v-if="ticket.dispatches.length === 0" class="evidence-empty">暂无派工记录</div>
-            <div v-for="d in ticket.dispatches" :key="d.id" class="history-item">
-              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
-                <span>
-                  派工 #{{ d.id }} · {{ d.technician_full_name || d.technician_username || `维修员#${d.technician_account_id}` }}
-                </span>
-                <StatusTag :status="d.status" kind="dispatch" />
+            <div class="review-resolve-panel">
+              <div class="filter-label" style="margin-bottom: 8px">
+                复核裁决选项（仅 MANUAL_REVIEW 状态可提交，不提供默认选中，须显式选择）
               </div>
-              <div class="cell-sub">
-                派单：{{ formatDateTime(d.dispatched_at) }} · 接单截止：{{ formatDateTime(d.accept_deadline_at) }}
+              <div class="radio-group-vertical">
+                <label
+                  v-for="opt in resolutionOptions"
+                  :key="opt.value"
+                  class="tomori-checkbox-label"
+                  :class="{ 'is-disabled': !canReviewResolve }"
+                >
+                  <input
+                    v-model="resolveResolution"
+                    type="radio"
+                    name="review-resolution"
+                    :value="opt.value"
+                    :disabled="!canReviewResolve"
+                  />
+                  <span>{{ opt.label }}</span>
+                </label>
               </div>
-              <div v-if="d.reject_reason" class="cell-sub" style="color: var(--tomori-danger)">
-                拒单原因：{{ d.reject_reason }}
+
+              <div class="form-field" style="margin-top: 10px">
+                <label class="filter-label">
+                  复核裁决理由（必填；选择 SPECIAL_CLOSE 时至少 10 个字）
+                </label>
+                <textarea
+                  ref="resolveReasonInputRef"
+                  v-model="resolveReason"
+                  data-testid="escalation-resolve-reason-input"
+                  class="tomori-textarea"
+                  :disabled="!canReviewResolve"
+                  placeholder="请填写人工复核裁决理由"
+                />
+                <div
+                  v-if="resolveResolution === 'SPECIAL_CLOSE' && resolveReason.trim().length > 0 && resolveReason.trim().length < 10"
+                  class="tomori-field-error"
+                >
+                  特批关闭结案（SPECIAL_CLOSE）理由不得少于 10 个字（当前 {{ resolveReason.trim().length }} 字）
+                </div>
               </div>
-              <div v-if="d.escalate_reason" class="cell-sub" style="color: var(--tomori-warning)">
-                升级原因：{{ d.escalate_reason }}
+
+              <div v-if="isSpecialClose" class="urge-fields-block">
+                <div class="form-field">
+                  <label class="filter-label">督促时间（必填；本地时间，提交时转为 UTC）</label>
+                  <input
+                    v-model="resolveUrgedAt"
+                    type="datetime-local"
+                    data-testid="escalation-urged-at-input"
+                    class="tomori-input"
+                    :disabled="!canReviewResolve"
+                  />
+                </div>
+
+                <div class="form-field">
+                  <label class="filter-label">受督促单位（必填，不超过 128 字）</label>
+                  <input
+                    v-model="resolveUrgedUnit"
+                    type="text"
+                    maxlength="128"
+                    data-testid="escalation-urged-unit-input"
+                    class="tomori-input"
+                    :disabled="!canReviewResolve"
+                    placeholder="填写受督促单位名称"
+                  />
+                </div>
+
+                <div class="form-field">
+                  <label class="filter-label">督促凭证附件（必填，至少 1 张静态图片，≤15 MiB/张）</label>
+                  <input
+                    ref="urgeFileInputRef"
+                    type="file"
+                    multiple
+                    accept="image/jpeg,image/png,image/webp"
+                    data-testid="escalation-urge-evidence-input"
+                    :disabled="!canReviewResolve || urgeEvidenceUploading"
+                    @change="onUrgeFilesChange"
+                  />
+                  <ul v-if="pendingUrgeFiles.length > 0" class="pending-file-list">
+                    <li
+                      v-for="(file, idx) in pendingUrgeFiles"
+                      :key="`urge-${file.name}-${idx}`"
+                      class="pending-file-item"
+                    >
+                      <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
+                      <button
+                        type="button"
+                        class="tomori-btn"
+                        style="padding: 2px 8px; font-size: 12px"
+                        @click="removePendingUrgeFile(idx)"
+                      >
+                        移除
+                      </button>
+                    </li>
+                  </ul>
+                  <div v-if="uploadedUrgeEvidenceIds.length > 0" class="hint-text" style="margin-top: 4px">
+                    本会话已上传督促凭证 {{ uploadedUrgeEvidenceIds.length }} 份（页面刷新后暂存不保留；已上传文件在下方证据对照区查看，重新上传会新增附件）
+                  </div>
+                  <div v-if="urgeEvidenceError" class="tomori-field-error">{{ urgeEvidenceError }}</div>
+                  <div
+                    v-else-if="uploadedUrgeEvidenceIds.length + pendingUrgeFiles.length === 0"
+                    class="hint-text"
+                  >
+                    未提供督促凭证时不可提交特批关闭；若页面曾刷新，本会话暂存不会保留，历史附件可在详情证据区查看，需要重新选择文件上传（会新增附件）
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-actions-row">
+                <button
+                  type="button"
+                  data-testid="escalation-resolve-btn"
+                  class="tomori-btn tomori-btn--primary"
+                  :disabled="!canSubmitResolve"
+                  @click="handleReviewResolve"
+                >
+                  {{ resolveSubmit.isSubmitting.value ? '裁决中...' : '提交人工复核裁决' }}
+                </button>
               </div>
             </div>
-          </div>
+          </section>
 
-          <div>
-            <h4 class="sub-heading">验收记录（{{ ticket.acceptances.length }}）</h4>
-            <div v-if="ticket.acceptances.length === 0" class="evidence-empty">暂无验收记录</div>
-            <div v-for="acc in ticket.acceptances" :key="acc.id" class="history-item">
-              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
-                <span>验收 #{{ acc.id }}</span>
-                <el-tag :type="acc.decision === 'APPROVED' ? 'success' : 'danger'" size="small">
-                  {{ acc.decision === 'APPROVED' ? '验收通过 (APPROVED)' : '驳回返修 (REJECTED)' }}
+          <!-- 派工前撤销误报（保持 DOM 可见 + disabled，符合 §8.5 / R6） -->
+          <section class="tomori-card">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+              <h3 class="section-heading" style="margin: 0">派工前撤销误报</h3>
+              <button
+                type="button"
+                data-testid="workorder-cancel-btn"
+                class="tomori-btn tomori-btn--danger"
+                :disabled="!canCancelTicket"
+                @click="focusCancelReason"
+              >
+                撤销误报
+              </button>
+            </div>
+            <div class="cell-sub" style="margin-top: 6px">
+              仅 AI_CANDIDATE_PENDING / PENDING_DISPATCH 状态（且巡查员仅可撤销本人报障）允许撤销；REWORK_PENDING_DISPATCH 不可撤销，需由管理员走人工复核裁决。
+            </div>
+            <div class="form-field" style="margin-top: 10px">
+              <textarea
+                ref="cancelReasonInputRef"
+                v-model="cancelReason"
+                data-testid="workorder-cancel-reason-input"
+                class="tomori-textarea"
+                :disabled="!canCancelTicket"
+                placeholder="请填写撤销误报原因（必填）"
+              />
+            </div>
+            <div class="form-actions-row">
+              <button
+                type="button"
+                data-testid="workorder-cancel-confirm-btn"
+                class="tomori-btn tomori-btn--danger"
+                :disabled="!canCancelTicket || cancelReason.trim().length === 0 || cancelSubmit.isSubmitting.value"
+                @click="handleCancelConfirm"
+              >
+                {{ cancelSubmit.isSubmitting.value ? '撤销中...' : '确认撤销' }}
+              </button>
+            </div>
+          </section>
+        </aside>
+      </div>
+
+      <div class="history-heading">
+        <h2>处置历史</h2>
+        <p>追溯返修、维修过程、派工验收与操作记录。</p>
+      </div>
+      <div class="detail-history-layout">
+        <!-- 返修历史 -->
+        <section class="tomori-card">
+          <h3 class="section-heading">返修历史（{{ ticket.rework_orders.length }}）</h3>
+          <div data-testid="rework-history-list" class="rework-history-list">
+            <div v-if="ticket.rework_orders.length === 0" class="evidence-empty">
+              暂无返修记录
+            </div>
+            <div
+              v-for="(rw, idx) in ticket.rework_orders"
+              :key="rw.id"
+              :data-testid="`rework-item-${idx}`"
+              class="rework-item-card"
+            >
+              <div class="rework-item-head">
+                <strong class="cell-mono">{{ rw.rework_no }}</strong>
+                <span>第 {{ rw.round_no }} 轮</span>
+                <StatusTag :status="rw.status" kind="rework" />
+                <el-tag v-if="rw.requires_manual_review" type="danger" size="small">
+                  超阈值强制复核
                 </el-tag>
               </div>
-              <div class="cell-sub">时间：{{ formatDateTime(acc.accepted_at) }}</div>
-              <div v-if="acc.comment" class="cell-sub">意见：{{ acc.comment }}</div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- 操作审计时间线 -->
-      <section class="tomori-card">
-        <h3 class="section-heading">操作审计时间线（{{ ticket.timeline.length }}）</h3>
-        <div v-if="ticket.timeline.length === 0" class="evidence-empty">暂无审计记录</div>
-        <div v-else class="timeline-list">
-          <div v-for="entry in ticket.timeline" :key="entry.id" class="timeline-row">
-            <div class="timeline-dot" />
-            <div class="timeline-body">
-              <div class="timeline-head">
-                <strong>{{ entry.action }}</strong>
-                <span class="cell-sub">
-                  {{ entry.actor_username || 'SYSTEM' }}
-                  <span v-if="entry.actor_role_code">
-                    （{{ ROLE_LABELS[entry.actor_role_code] }}）
-                  </span>
-                </span>
-                <span class="cell-sub">{{ formatDateTime(entry.created_at) }}</span>
+              <div class="rework-item-reason">驳回原因：{{ rw.reject_reason }}</div>
+              <div v-if="rw.manual_review_decision" class="cell-sub" style="margin-top: 4px">
+                复核结论：{{ rw.manual_review_decision }}
+                <span v-if="rw.manual_review_note"> · {{ rw.manual_review_note }}</span>
+                <span v-if="rw.manual_review_decided_at">（{{ formatDateTime(rw.manual_review_decided_at) }}）</span>
               </div>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
+
+        <!-- 维修过程与安全检查记录汇总 -->
+        <section class="tomori-card">
+          <h3 class="section-heading">维修过程与耗材记录（{{ ticket.repair_processes.length }}）</h3>
+          <div v-if="ticket.repair_processes.length === 0" class="evidence-empty">
+            暂无维修完工记录
+          </div>
+          <div v-else class="process-list">
+            <div v-for="proc in ticket.repair_processes" :key="proc.id" class="process-card">
+              <div class="process-header">
+                <strong>维修记录 #{{ proc.id }}</strong>
+                <el-tag :type="proc.electrical_safety_checked ? 'success' : 'danger'" size="small">
+                  {{ proc.electrical_safety_checked ? '电气安全六件套已确认' : '未完成安全检查' }}
+                </el-tag>
+                <span class="cell-sub">到场：{{ formatDateTime(proc.arrived_at) }}</span>
+              </div>
+              <div class="safety-flags-row">
+                <el-tag
+                  v-for="item in SAFETY_CHECKLIST_ITEMS"
+                  :key="item.key"
+                  :type="proc.safety_checklist_json?.[item.key] ? 'success' : 'info'"
+                  size="small"
+                >
+                  {{ item.label }}
+                </el-tag>
+              </div>
+              <div class="process-field"><strong>安全说明：</strong>{{ proc.safety_note }}</div>
+              <div v-if="proc.root_cause" class="process-field"><strong>故障根因：</strong>{{ proc.root_cause }}</div>
+              <div class="process-field"><strong>维修过程：</strong>{{ proc.repair_summary }}</div>
+              <div v-if="proc.materials && proc.materials.length > 0" class="process-field">
+                <strong>使用耗材：</strong>
+                <span>
+                  {{
+                    proc.materials
+                      .map((m) => `${m.material_name} (${m.material_code}) × ${m.quantity} ${m.unit}`)
+                      .join('；')
+                  }}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 派工记录与验收记录 -->
+        <section class="tomori-card">
+          <h3 class="section-heading">派工与验收历史</h3>
+          <div class="two-col-history">
+            <div>
+              <h4 class="sub-heading">派工记录（{{ ticket.dispatches.length }}）</h4>
+              <div v-if="ticket.dispatches.length === 0" class="evidence-empty">暂无派工记录</div>
+              <div v-for="d in ticket.dispatches" :key="d.id" class="history-item">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+                  <span>
+                    派工 #{{ d.id }} · {{ d.technician_full_name || d.technician_username || `维修员#${d.technician_account_id}` }}
+                  </span>
+                  <StatusTag :status="d.status" kind="dispatch" />
+                </div>
+                <div class="cell-sub">
+                  派单：{{ formatDateTime(d.dispatched_at) }} · 接单截止：{{ formatDateTime(d.accept_deadline_at) }}
+                </div>
+                <div v-if="d.reject_reason" class="cell-sub" style="color: var(--tomori-danger)">
+                  拒单原因：{{ d.reject_reason }}
+                </div>
+                <div v-if="d.escalate_reason" class="cell-sub" style="color: var(--tomori-warning)">
+                  升级原因：{{ d.escalate_reason }}
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <h4 class="sub-heading">验收记录（{{ ticket.acceptances.length }}）</h4>
+              <div v-if="ticket.acceptances.length === 0" class="evidence-empty">暂无验收记录</div>
+              <div v-for="acc in ticket.acceptances" :key="acc.id" class="history-item">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+                  <span>验收 #{{ acc.id }}</span>
+                  <el-tag :type="acc.decision === 'APPROVED' ? 'success' : 'danger'" size="small">
+                    {{ acc.decision === 'APPROVED' ? '验收通过 (APPROVED)' : '驳回返修 (REJECTED)' }}
+                  </el-tag>
+                </div>
+                <div class="cell-sub">时间：{{ formatDateTime(acc.accepted_at) }}</div>
+                <div v-if="acc.comment" class="cell-sub">意见：{{ acc.comment }}</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 操作审计时间线 -->
+        <section class="tomori-card">
+          <h3 class="section-heading">操作审计时间线（{{ ticket.timeline.length }}）</h3>
+          <div v-if="ticket.timeline.length === 0" class="evidence-empty">暂无审计记录</div>
+          <div v-else class="timeline-list">
+            <div v-for="entry in ticket.timeline" :key="entry.id" class="timeline-row">
+              <div class="timeline-dot" />
+              <div class="timeline-body">
+                <div class="timeline-head">
+                  <strong>{{ entry.action }}</strong>
+                  <span class="cell-sub">
+                    {{ entry.actor_username || 'SYSTEM' }}
+                    <span v-if="entry.actor_role_code">
+                      （{{ ROLE_LABELS[entry.actor_role_code] }}）
+                    </span>
+                  </span>
+                  <span class="cell-sub">{{ formatDateTime(entry.created_at) }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
 
       <!-- 手工调级弹窗 (:teleported="false") -->
       <el-dialog
@@ -1595,7 +1622,7 @@ async function handleSubmitAcceptance(): Promise<void> {
         :teleported="false"
       >
         <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
-          依据郑州市令第 152 号 48 小时基线，调整优先级不重置或顺延法定修复截止时间。
+          郑州市令第 152 号规定 48 小时修复基线；本单以已记录的维修截止时间为准，调整优先级不会重置或顺延。
         </el-alert>
         <div class="form-field">
           <label class="filter-label">目标优先级</label>
@@ -1743,384 +1770,208 @@ async function handleSubmitAcceptance(): Promise<void> {
 </template>
 
 <style scoped>
-.state-box {
-  padding: 28px 16px;
-  text-align: center;
-  color: var(--tomori-text-secondary);
-}
-
-.detail-top-bar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.detail-no-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.detail-ticket-no {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 16px;
-}
-
-.detail-actions-inline {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.detail-title {
-  margin: 4px 0 8px;
-  font-size: 17px;
-  font-weight: 600;
-}
-
-.detail-desc {
-  margin: 0 0 12px;
-  font-size: 14px;
-  color: var(--tomori-text-secondary);
-  line-height: 1.5;
-}
-
-.detail-meta-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px 16px;
-  padding-top: 10px;
-  border-top: 1px solid #ebeef5;
-}
-
-.meta-cell {
+.ticket-detail-page {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 24px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
-.meta-label {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
+.ticket-detail-page .tomori-page-header,
+.ticket-detail-page .tomori-card {
+  margin-bottom: 0;
 }
 
-.meta-value {
-  font-size: 13px;
-  color: var(--tomori-text);
-  font-weight: 500;
-}
-
-.is-overdue-text {
-  color: var(--tomori-danger);
-  font-weight: 600;
-}
-
-.status-note-box {
-  margin-top: 12px;
-  padding: 10px 12px;
-  background: #f4f4f5;
+.ticket-detail-page .tomori-card {
+  min-width: 0;
+  padding: 24px;
   border-radius: 4px;
-  font-size: 13px;
+  box-shadow: none;
 }
 
-.manual-review-banner {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: 4px;
-  border: 1px solid #fab6b6;
-  background: #fef0f0;
-  color: #c45656;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.section-heading {
-  margin: 0 0 12px;
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.sub-heading {
-  margin: 0 0 8px;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.draft-evidences-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
-}
-
-.draft-evidence-card {
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
-  padding: 10px;
-}
-
-.baseline-note {
-  margin-top: 6px;
-  padding: 4px 8px;
-  border-radius: 4px;
-  background: #fdf6ec;
-  color: #b88230;
-  font-size: 12px;
-}
-
-.draft-ai-summary {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.draft-cand-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.form-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 12px;
-}
-
-.form-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.filter-label {
-  font-size: 12px;
-  color: var(--tomori-text-secondary);
-}
-
-.form-actions-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.evidence-compare-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 16px;
-}
-
-.evidence-column {
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
-  padding: 12px;
-  background: #fafafa;
-}
-
-.evidence-col-title {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 10px;
-}
-
-.evidence-thumb-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.evidence-thumb-card {
-  background: #ffffff;
-  border: 1px solid #ebeef5;
-  border-radius: 4px;
-  padding: 8px;
-}
-
-.evidence-empty {
-  padding: 16px 8px;
-  text-align: center;
-  color: var(--tomori-text-muted);
-  font-size: 13px;
-}
-
-.acceptance-action-panel {
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid #ebeef5;
-}
-
-.upload-box {
-  padding: 10px 12px;
-  border: 1px dashed var(--tomori-border);
-  border-radius: 6px;
-  margin-bottom: 12px;
-}
-
-.pending-file-list {
-  list-style: none;
-  padding: 0;
-  margin: 8px 0 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.pending-file-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.accept-decision-buttons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.rework-history-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.rework-item-card {
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
-  padding: 10px 12px;
-}
-
-.rework-item-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-  font-size: 13px;
-}
-
-.rework-item-reason {
-  font-size: 13px;
-  color: var(--tomori-text-secondary);
-}
-
-.escalation-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-bottom: 14px;
-}
-
-.review-resolve-panel {
-  padding-top: 12px;
-  border-top: 1px solid #ebeef5;
-}
-
-.urge-fields-block {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border: 1px dashed var(--tomori-border);
-  border-radius: 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.radio-group-vertical {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.process-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.process-card {
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
-  padding: 12px;
-}
-
-.process-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.safety-flags-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-
-.process-field {
-  font-size: 13px;
-  line-height: 1.5;
-  margin-top: 4px;
-}
-
-.two-col-history {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 16px;
-}
-
-.history-item {
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
-  padding: 8px 10px;
-  margin-bottom: 8px;
-  font-size: 13px;
-}
-
-.timeline-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.timeline-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-}
-
-.timeline-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--tomori-primary);
-  margin-top: 6px;
-  flex-shrink: 0;
-}
-
+.page-heading-group,
+.detail-top-bar,
+.detail-no-group,
+.detail-actions-inline,
+.form-actions-row,
+.accept-decision-buttons,
+.escalation-toolbar,
+.rework-item-head,
+.process-header,
+.safety-flags-row,
 .timeline-head {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
   align-items: center;
-  font-size: 13px;
+  gap: 8px;
+  min-width: 0;
 }
 
-.cell-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+.page-heading-group { gap: 16px; }
+.ticket-detail-page .tomori-page-title { font-size: 20px; font-weight: 500; }
+.detail-top-bar { justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.detail-ticket-no { font-size: 16px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.detail-title { margin: 0 0 8px; font-size: 20px; line-height: 1.4; font-weight: 500; }
+.detail-desc { max-width: 80ch; margin: 0 0 24px; color: var(--tomori-text-secondary); line-height: 1.7; }
+
+.detail-summary-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 0.45fr);
+  gap: 24px;
+  padding-top: 24px;
+  border-top: 1px solid var(--tomori-border);
 }
 
-.cell-sub {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
+.detail-location-grid,
+.detail-meta-grid,
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 16px 24px;
+  min-width: 0;
+}
+
+.detail-meta-grid { margin-top: 24px; }
+.meta-cell,
+.form-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.meta-label,
+.filter-label { color: var(--tomori-text-secondary); font-size: 14px; line-height: 1.5; }
+.meta-value { color: var(--tomori-text); font-size: 14px; }
+.location-cell .meta-value { font-size: 16px; font-weight: 500; }
+.detail-deadlines { display: grid; align-content: start; gap: 24px; padding: 16px; background: var(--tomori-surface-muted); border-left: 2px solid var(--tomori-border); }
+.is-overdue-text { color: var(--tomori-danger); font-weight: 500; }
+
+.status-note-box,
+.manual-review-banner { margin-top: 16px; padding: 12px 16px; border-radius: 4px; font-size: 14px; }
+.status-note-box { background: var(--tomori-surface-muted); color: var(--tomori-text-secondary); }
+.manual-review-banner { border: 1px solid #fdcdc5; background: #ffece8; color: var(--tomori-danger); }
+
+.detail-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 336px;
+  align-items: start;
+  gap: 24px;
+}
+
+.detail-main,
+.detail-sidebar { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.workspace-heading h2,
+.history-heading h2 { margin: 0; font-size: 16px; line-height: 1.5; font-weight: 500; }
+.workspace-heading p,
+.history-heading p { margin: 4px 0 0; color: var(--tomori-text-muted); font-size: 14px; }
+.section-heading { margin: 0 0 16px; font-size: 16px; line-height: 1.5; font-weight: 500; }
+.sub-heading { margin: 0 0 12px; font-size: 14px; line-height: 1.5; font-weight: 500; }
+
+.draft-evidences-grid,
+.evidence-compare-grid,
+.two-col-history {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 24px;
+  min-width: 0;
+}
+
+.draft-evidence-card { min-width: 0; }
+.baseline-note { margin-top: 8px; padding: 8px 12px; border-radius: 4px; background: #fff7e8; color: var(--tomori-warning); font-size: 12px; }
+.draft-ai-summary { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.draft-cand-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 14px; }
+.form-actions-row { margin-top: 16px; }
+.evidence-column { min-width: 0; padding: 0; }
+.evidence-col-title { margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--tomori-border); font-size: 14px; font-weight: 500; }
+.evidence-thumb-list { display: flex; flex-direction: column; gap: 16px; }
+.evidence-thumb-card { min-width: 0; }
+.evidence-empty { padding: 24px 16px; background: var(--tomori-surface-muted); border-radius: 4px; text-align: center; color: var(--tomori-text-muted); font-size: 14px; }
+.acceptance-action-panel { margin-top: 24px; padding-top: 24px; border-top: 1px solid var(--tomori-border); }
+
+.upload-box,
+.urge-fields-block { margin-bottom: 16px; padding: 16px; border: 1px dashed #c9cdd4; border-radius: 4px; background: var(--tomori-surface-muted); }
+.upload-box:focus-within,
+.urge-fields-block:focus-within { border-color: var(--tomori-primary); }
+.urge-fields-block { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
+.pending-file-list { display: flex; flex-direction: column; gap: 8px; list-style: none; padding: 0; margin: 12px 0 0; }
+.pending-file-item { display: flex; justify-content: space-between; align-items: center; gap: 16px; min-width: 0; font-size: 14px; }
+.pending-file-item > span { min-width: 0; flex: 1; }
+.pending-file-item > button { flex-shrink: 0; }
+.hint-text { color: var(--tomori-text-secondary); font-size: 12px; line-height: 1.6; }
+
+.escalation-toolbar { margin-bottom: 16px; }
+.review-resolve-panel { padding-top: 16px; border-top: 1px solid var(--tomori-border); }
+.radio-group-vertical { display: flex; flex-direction: column; gap: 8px; }
+.radio-group-vertical .tomori-checkbox-label { min-height: 40px; align-items: center; padding: 8px 0; }
+.radio-group-vertical input[type='radio'] { width: 16px; height: 16px; flex-shrink: 0; margin: 0; accent-color: var(--tomori-primary); }
+
+.detail-history-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 24px; }
+.detail-history-layout > .tomori-card:nth-child(n + 3) { grid-column: 1 / -1; }
+.rework-history-list,
+.process-list { display: flex; flex-direction: column; gap: 0; }
+.rework-item-card,
+.process-card,
+.history-item { min-width: 0; padding: 16px 0; border-bottom: 1px solid var(--tomori-border); font-size: 14px; }
+.rework-item-card:first-child,
+.process-card:first-child,
+.history-item:first-of-type { padding-top: 0; }
+.rework-item-card:last-child,
+.process-card:last-child,
+.history-item:last-child { padding-bottom: 0; border-bottom: 0; }
+.rework-item-head,
+.process-header { margin-bottom: 8px; }
+.rework-item-reason { color: var(--tomori-text-secondary); }
+.safety-flags-row { margin-bottom: 12px; }
+.process-field { margin-top: 8px; font-size: 14px; line-height: 1.7; }
+
+.timeline-list { display: flex; flex-direction: column; gap: 0; }
+.timeline-row { position: relative; display: flex; align-items: flex-start; gap: 16px; min-width: 0; padding-bottom: 24px; }
+.timeline-row::before { position: absolute; top: 12px; bottom: 0; left: 3px; width: 1px; background: var(--tomori-border); content: ''; }
+.timeline-row:last-child { padding-bottom: 0; }
+.timeline-row:last-child::before { display: none; }
+.timeline-dot { position: relative; width: 8px; height: 8px; border: 2px solid var(--tomori-primary); border-radius: 50%; background: var(--tomori-surface); margin-top: 6px; flex-shrink: 0; }
+.timeline-body { min-width: 0; }
+.timeline-head { gap: 8px 16px; font-size: 14px; }
+.cell-mono { font-variant-numeric: tabular-nums; }
+.cell-sub { font-size: 12px; color: var(--tomori-text-muted); line-height: 1.6; }
+.ticket-detail-page strong { font-weight: 500; }
+
+.ticket-detail-page .tomori-btn { min-height: 40px; white-space: normal; line-height: 1.5; }
+.ticket-detail-page .tomori-input,
+.ticket-detail-page .tomori-select { min-height: 40px; }
+.ticket-detail-page input[type='file'] { width: 100%; max-width: 100%; min-height: 40px; font: inherit; color: var(--tomori-text-secondary); }
+.ticket-detail-page input[type='file']::file-selector-button { min-height: 40px; margin-right: 12px; padding: 8px 12px; border: 1px solid #c9cdd4; border-radius: 4px; background: var(--tomori-surface); color: var(--tomori-text); font: inherit; cursor: pointer; }
+.ticket-detail-page :deep(.el-alert) { min-width: 0; }
+.ticket-detail-page :deep(.el-alert__title),
+.ticket-detail-page :deep(.el-alert__description) { font-size: 14px; line-height: 1.6; }
+.state-box { padding: 32px 24px; text-align: center; color: var(--tomori-text-secondary); }
+
+@media (max-width: 1199px) {
+  .detail-workspace { grid-template-columns: minmax(0, 1fr); }
+  .detail-sidebar { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); align-items: start; }
+  .detail-sidebar > .workspace-heading { grid-column: 1 / -1; }
+}
+
+@media (max-width: 767px) {
+  .ticket-detail-page { gap: 16px; }
+  .ticket-detail-page .tomori-card { padding: 16px; }
+  .ticket-detail-page .tomori-page-header { align-items: flex-start; }
+  .page-heading-group { align-items: flex-start; gap: 8px; }
+  .detail-summary-layout,
+  .detail-history-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .detail-summary-layout { padding-top: 16px; }
+  .detail-deadlines { gap: 16px; }
+  .detail-meta-grid { margin-top: 16px; }
+  .detail-history-layout > .tomori-card:nth-child(n + 3) { grid-column: auto; }
+  .detail-workspace { gap: 24px; }
+  .evidence-compare-grid,
+  .two-col-history { gap: 24px; }
+  .detail-actions-inline { width: 100%; }
+  .detail-actions-inline > button,
+  .form-actions-row > button,
+  .accept-decision-buttons > button { flex: 1 1 auto; }
+  .detail-sidebar .escalation-toolbar > button { width: 100%; }
+  .ticket-detail-page .tomori-btn,
+  .ticket-detail-page .tomori-input,
+  .ticket-detail-page .tomori-select,
+  .ticket-detail-page input[type='file'],
+  .ticket-detail-page input[type='file']::file-selector-button,
+  .radio-group-vertical .tomori-checkbox-label { min-height: 44px; }
 }
 </style>

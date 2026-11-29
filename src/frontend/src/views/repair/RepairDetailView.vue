@@ -530,9 +530,9 @@ async function handleEscalateSubmit(): Promise<void> {
 </script>
 
 <template>
-  <div class="repair-detail-page">
+  <div class="repair-detail-page workflow-page">
     <div class="tomori-page-header">
-      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+      <div class="page-heading-group">
         <button type="button" class="tomori-btn" @click="router.push('/repairs')">
           返回维修待办
         </button>
@@ -564,9 +564,9 @@ async function handleEscalateSubmit(): Promise<void> {
 
     <template v-else-if="dispatch">
       <!-- 派工与工单摘要 -->
-      <section class="tomori-card" :class="{ 'is-overdue-card': isOverdue }">
+      <section class="tomori-card repair-overview" :class="{ 'is-overdue-card': isOverdue }">
         <div class="detail-header-row">
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <div class="detail-status-group">
             <strong class="cell-mono">{{ dispatch.ticket_no || ticketDetail?.ticket_no || `工单 #${dispatch.ticket_id}` }}</strong>
             <PriorityTag :priority="dispatch.ticket_priority ?? ticketDetail?.priority ?? null" />
             <StatusTag :status="dispatch.status" kind="dispatch" />
@@ -578,411 +578,429 @@ async function handleEscalateSubmit(): Promise<void> {
         <h2 class="detail-title">{{ dispatch.ticket_title || ticketDetail?.title || '故障维修任务' }}</h2>
         <p v-if="ticketDetail?.description" class="detail-desc">{{ ticketDetail.description }}</p>
 
-        <div class="meta-grid">
-          <div class="meta-item">
-            <span class="meta-label">故障类型</span>
-            <span>{{ FAULT_TYPE_LABELS[dispatch.ticket_fault_type ?? ticketDetail?.fault_type ?? 'OTHER'] }}</span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-label">点位 / 区域</span>
-            <span>
-              {{ dispatch.point_name || ticketDetail?.point_name || dispatch.point_code || `点位 #${ticketDetail?.lighting_point_id ?? ''}` }}
-              · {{ dispatch.region_name || ticketDetail?.region_name || `区域 #${dispatch.region_id}` }}
-            </span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-label">接单截止</span>
-            <span>{{ formatDateTime(dispatch.accept_deadline_at) }}</span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-label">法定 48h 修复截止</span>
-            <span :class="{ 'overdue-text': isOverdue }">
-              {{ formatRepairDeadline(dispatch.repair_deadline_at ?? ticketDetail?.repair_deadline_at, dispatch.ticket_status ?? ticketDetail?.status) }}
-              <span v-if="isOverdue && (dispatch.repair_deadline_at ?? ticketDetail?.repair_deadline_at)">
-                （{{ formatOverdueDuration(dispatch.repair_deadline_at ?? ticketDetail?.repair_deadline_at) }}）
+        <div class="repair-overview-layout">
+          <div class="site-facts">
+            <div class="meta-item location-item">
+              <span class="meta-label">点位 / 区域</span>
+              <span>
+                {{ dispatch.point_name || ticketDetail?.point_name || dispatch.point_code || `点位 #${ticketDetail?.lighting_point_id ?? ''}` }}
+                · {{ dispatch.region_name || ticketDetail?.region_name || `区域 #${dispatch.region_id}` }}
               </span>
-            </span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">故障类型</span>
+              <span>{{ FAULT_TYPE_LABELS[dispatch.ticket_fault_type ?? ticketDetail?.fault_type ?? 'OTHER'] }}</span>
+            </div>
           </div>
-        </div>
-
-        <!-- 巡查报障现场照片参照 -->
-        <div v-if="ticketDetail && ticketDetail.evidences.length > 0" class="ref-evidences">
-          <div class="meta-label" style="margin-bottom: 6px">现场报障影像参照</div>
-          <div class="ref-evidences-grid">
-            <div v-for="ev in ticketDetail.evidences" :key="ev.id" class="ref-evidence-item">
-              <AuthImage :evidence-id="ev.id" variant="raw" :alt="`现场照片 #${ev.id}`" aspect-ratio="4 / 3" />
+          <div class="deadline-facts">
+            <div class="meta-item">
+              <span class="meta-label">接单截止</span>
+              <span>{{ formatDateTime(dispatch.accept_deadline_at) }}</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">维修截止时间</span>
+              <span :class="{ 'overdue-text': isOverdue }">
+                {{ formatRepairDeadline(dispatch.repair_deadline_at ?? ticketDetail?.repair_deadline_at, dispatch.ticket_status ?? ticketDetail?.status) }}
+                <span v-if="isOverdue && (dispatch.repair_deadline_at ?? ticketDetail?.repair_deadline_at)">
+                  （{{ formatOverdueDuration(dispatch.repair_deadline_at ?? ticketDetail?.repair_deadline_at) }}）
+                </span>
+              </span>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- 接单 / 拒单操作区（PENDING_ACCEPT） -->
-      <section v-if="dispatch.status === 'PENDING_ACCEPT'" class="tomori-card">
-        <h3 class="section-heading">待接单处置</h3>
-        <div class="action-buttons-row">
-          <button
-            type="button"
-            data-testid="repair-accept-btn"
-            class="tomori-btn tomori-btn--primary action-touch-btn"
-            :disabled="acceptSubmit.isSubmitting.value || rejectSubmit.isSubmitting.value"
-            @click="handleAccept"
-          >
-            {{ acceptSubmit.isSubmitting.value ? '接单中...' : '确认接单' }}
-          </button>
-          <button
-            type="button"
-            data-testid="repair-reject-btn"
-            class="tomori-btn tomori-btn--danger action-touch-btn"
-            :disabled="acceptSubmit.isSubmitting.value || rejectSubmit.isSubmitting.value"
-            @click="rejectBoxVisible = !rejectBoxVisible"
-          >
-            拒单退回
-          </button>
-        </div>
-
-        <div v-if="rejectBoxVisible" class="reject-panel">
-          <label class="meta-label">拒单原因（至少 2 个字，必填）</label>
-          <textarea
-            v-model="rejectReason"
-            data-testid="repair-reject-reason-input"
-            class="tomori-textarea"
-            placeholder="请填写拒单原因（必填）"
-          />
-          <div
-            v-if="rejectReason.trim().length === 1"
-            class="tomori-field-error"
-          >
-            拒单原因至少需要 2 个字符
+      <div class="repair-workspace">
+        <div class="repair-steps">
+          <div class="workspace-heading">
+            <h2>现场处置</h2>
+            <p>依次完成到场登记、安全核验和维修记录，提交后进入验收。</p>
           </div>
-          <div style="margin-top: 10px">
-            <button
-              type="button"
-              data-testid="repair-reject-confirm-btn"
-              class="tomori-btn tomori-btn--danger action-touch-btn"
-              :disabled="rejectReason.trim().length < 2 || rejectSubmit.isSubmitting.value"
-              @click="handleReject"
-            >
-              {{ rejectSubmit.isSubmitting.value ? '提交拒单...' : '确认拒单' }}
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <!-- 到场打卡 -->
-      <section class="tomori-card">
-        <div class="checkin-row">
-          <div>
-            <h3 class="section-heading" style="margin-bottom: 4px">步骤 1：到场打卡</h3>
-            <div class="cell-sub">
-              <template v-if="arrivedAt">
-                已登记到场时间：<strong>{{ formatDateTime(arrivedAt) }}</strong>
-              </template>
-              <template v-else-if="existingProcess">
-                历史到场时间：{{ formatDateTime(existingProcess.arrived_at) }}
-              </template>
-              <template v-else>
-                接单后抵达照明点位请先打卡记录到场时间
-              </template>
+          <!-- 接单 / 拒单操作区（PENDING_ACCEPT） -->
+          <section v-if="dispatch.status === 'PENDING_ACCEPT'" class="tomori-card">
+            <h3 class="section-heading">待接单处置</h3>
+            <div class="action-buttons-row">
+              <button
+                type="button"
+                data-testid="repair-accept-btn"
+                class="tomori-btn tomori-btn--primary action-touch-btn"
+                :disabled="acceptSubmit.isSubmitting.value || rejectSubmit.isSubmitting.value"
+                @click="handleAccept"
+              >
+                {{ acceptSubmit.isSubmitting.value ? '接单中...' : '确认接单' }}
+              </button>
+              <button
+                type="button"
+                data-testid="repair-reject-btn"
+                class="tomori-btn tomori-btn--danger action-touch-btn"
+                :disabled="acceptSubmit.isSubmitting.value || rejectSubmit.isSubmitting.value"
+                @click="rejectBoxVisible = !rejectBoxVisible"
+              >
+                拒单退回
+              </button>
             </div>
-          </div>
-          <button
-            type="button"
-            data-testid="repair-arrival-checkin-btn"
-            class="tomori-btn tomori-btn--primary action-touch-btn"
-            :disabled="dispatch.status !== 'ACCEPTED'"
-            @click="handleArrivalCheckin"
-          >
-            {{ arrivedAt ? '已到场打卡' : '到场打卡' }}
-          </button>
-        </div>
-      </section>
 
-      <!-- 电气安全检查六件套硬门禁（原生 checkbox） -->
-      <el-card data-testid="repair-safety-block" class="safety-card">
-        <template #header>
-          <div style="font-weight: 600; font-size: 15px">
-            步骤 2：现场断电与电气安全检查确认（必填硬门禁）
-          </div>
-        </template>
-
-        <el-alert type="warning" :closable="false" show-icon style="margin-bottom: 14px">
-          AI 识别不能替代现场断电与电气安全检查，必须逐项人工确认
-        </el-alert>
-
-        <!-- 总开关 -->
-        <div
-          class="safety-master-row"
-          :class="{ 'is-missing-error': missingSafetyItems.includes('electrical_safety_checked') }"
-        >
-          <label class="tomori-checkbox-label" :class="{ 'is-disabled': !isAccepted }">
-            <input
-              v-model="electricalSafetyChecked"
-              type="checkbox"
-              class="tomori-checkbox"
-              data-testid="repair-safety-checkbox"
-              :disabled="!isAccepted"
-            />
-            <strong>已完成现场断电隔离与安全准备（勾选后方可逐项核验下列 5 项）</strong>
-          </label>
-        </div>
-
-        <!-- 5 项逐条核验 -->
-        <div class="safety-items-list">
-          <div
-            v-for="item in SAFETY_CHECKLIST_ITEMS"
-            :key="item.key"
-            class="safety-item-row"
-            :class="{ 'is-missing-error': missingSafetyItems.includes(item.key) }"
-          >
-            <label
-              class="tomori-checkbox-label"
-              :class="{ 'is-disabled': !isAccepted || !electricalSafetyChecked }"
-            >
-              <input
-                v-model="checklist[item.key]"
-                type="checkbox"
-                class="tomori-checkbox"
-                :data-testid="item.testid"
-                :disabled="!isAccepted || !electricalSafetyChecked"
+            <div v-if="rejectBoxVisible" class="reject-panel">
+              <label class="meta-label">拒单原因（至少 2 个字，必填）</label>
+              <textarea
+                v-model="rejectReason"
+                data-testid="repair-reject-reason-input"
+                class="tomori-textarea"
+                placeholder="请填写拒单原因（必填）"
               />
-              <span>{{ item.label }}</span>
-            </label>
-          </div>
-        </div>
-
-        <!-- 安全检查说明 -->
-        <div
-          class="safety-note-wrap"
-          :class="{ 'is-missing-error': missingSafetyItems.includes('safety_note') }"
-        >
-          <label class="meta-label">现场断电与验电安全说明（必填）</label>
-          <textarea
-            v-model="safetyNote"
-            data-testid="repair-safety-note-input"
-            class="tomori-textarea"
-            :disabled="!isAccepted"
-            placeholder="现场断电与验电安全说明（必填）"
-          />
-        </div>
-      </el-card>
-
-      <!-- 维修过程、耗材与完工照片 -->
-      <section class="tomori-card">
-        <h3 class="section-heading">步骤 3：维修处置、耗材与现场完工照片</h3>
-
-        <div class="form-field">
-          <label class="meta-label">故障根因（可选）</label>
-          <input
-            v-model="rootCause"
-            type="text"
-            data-testid="repair-root-cause-input"
-            class="tomori-input"
-            :disabled="!isAccepted"
-            placeholder="故障根因（如：驱动电源烧毁）"
-          />
-        </div>
-
-        <div class="form-field" style="margin-top: 12px">
-          <label class="meta-label">维修过程与处置描述（必填）</label>
-          <textarea
-            v-model="repairSummary"
-            data-testid="repair-process-note-input"
-            class="tomori-textarea"
-            :disabled="!isAccepted"
-            placeholder="维修过程与处置描述（必填）"
-          />
-        </div>
-
-        <!-- 耗材明细 -->
-        <div class="materials-block">
-          <div class="materials-head">
-            <span class="meta-label" style="font-weight: 600; color: var(--tomori-text)">
-              耗材使用明细（数量必须 &gt; 0）
-            </span>
-            <button
-              type="button"
-              data-testid="repair-material-add-btn"
-              class="tomori-btn"
-              style="padding: 6px 12px; font-size: 13px"
-              :disabled="!isAccepted"
-              @click="addMaterial"
-            >
-              + 添加耗材
-            </button>
-          </div>
-
-          <div v-if="hasDuplicateManualMaterialCodes" class="tomori-field-error">
-            同一维修单内手工填写的耗材编码不能重复
-          </div>
-
-          <div v-if="materials.length === 0" class="cell-sub" style="margin-top: 6px">
-            如本次维修未使用耗材，可直接留空；如需登记请点击「添加耗材」。
-          </div>
-
-          <div v-for="(mat, idx) in materials" :key="idx" class="material-row-card">
-            <div class="material-row-grid">
-              <div class="form-field">
-                <label class="meta-label">耗材编码（可选）</label>
-                <input
-                  v-model="mat.material_code"
-                  type="text"
-                  :data-testid="`repair-material-code-${idx}`"
-                  class="tomori-input"
-                  :disabled="!isAccepted"
-                  placeholder="编码(如 LED-DRV-150)"
-                />
+              <div
+                v-if="rejectReason.trim().length === 1"
+                class="tomori-field-error"
+              >
+                拒单原因至少需要 2 个字符
               </div>
-
-              <div class="form-field">
-                <label class="meta-label">材料名称（必填）</label>
-                <input
-                  v-model="mat.material_name"
-                  type="text"
-                  :data-testid="`repair-material-name-${idx}`"
-                  class="tomori-input"
-                  :disabled="!isAccepted"
-                  placeholder="材料名称"
-                />
-              </div>
-
-              <div class="form-field">
-                <label class="meta-label">数量（&gt; 0）</label>
-                <input
-                  v-model.number="mat.quantity"
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  :data-testid="`repair-material-qty-${idx}`"
-                  class="tomori-input"
-                  :disabled="!isAccepted"
-                />
-              </div>
-
-              <div class="form-field">
-                <label class="meta-label">单位</label>
-                <select
-                  v-model="mat.unit"
-                  :data-testid="`repair-material-unit-${idx}`"
-                  class="tomori-select"
-                  :disabled="!isAccepted"
-                >
-                  <option v-for="u in MATERIAL_UNITS" :key="u.value" :value="u.value">
-                    {{ u.label }}
-                  </option>
-                </select>
-              </div>
-
-              <div class="material-remove-wrap">
+              <div style="margin-top: 10px">
                 <button
                   type="button"
-                  :data-testid="`repair-material-remove-${idx}`"
-                  class="tomori-btn tomori-btn--danger"
-                  style="padding: 8px 12px"
-                  :disabled="!isAccepted"
-                  @click="removeMaterial(idx)"
+                  data-testid="repair-reject-confirm-btn"
+                  class="tomori-btn tomori-btn--danger action-touch-btn"
+                  :disabled="rejectReason.trim().length < 2 || rejectSubmit.isSubmitting.value"
+                  @click="handleReject"
                 >
-                  删除
+                  {{ rejectSubmit.isSubmitting.value ? '提交拒单...' : '确认拒单' }}
                 </button>
               </div>
             </div>
-            <div v-if="hasMaterialRowError(mat)" class="tomori-field-error">
-              {{ hasMaterialRowError(mat) }}
-            </div>
-          </div>
-        </div>
+          </section>
 
-        <!-- 维修后照片上传（1..10 张 <= 15 MiB） -->
-        <div class="upload-box">
-          <label class="meta-label">可选上传维修完工照片（1–10 张静态 JPEG/PNG/WebP，单张 ≤ 15 MiB）</label>
-          <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px">
-            <input
-              ref="repairFileInputRef"
-              type="file"
-              multiple
-              accept="image/jpeg,image/png,image/webp"
-              :disabled="!isAccepted"
-              @change="onRepairFilesChange"
-            />
-            <button
-              v-if="pendingRepairFiles.length > 0"
-              type="button"
-              class="tomori-btn"
-              :disabled="!isAccepted || repairPhotoUploading"
-              @click="handleManualUploadRepairPhotos"
-            >
-              {{ repairPhotoUploading ? '上传中...' : `上传维修照片 (${pendingRepairFiles.length} 张)` }}
-            </button>
-          </div>
-          <div v-if="repairPhotoError" class="tomori-field-error">{{ repairPhotoError }}</div>
-          <ul v-if="pendingRepairFiles.length > 0" class="pending-file-list">
-            <li v-for="(file, idx) in pendingRepairFiles" :key="`${file.name}-${idx}`" class="pending-file-item">
-              <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
+          <!-- 到场打卡 -->
+          <section class="tomori-card">
+            <div class="checkin-row">
+              <div>
+                <h3 class="section-heading" style="margin-bottom: 4px">步骤 1：到场打卡</h3>
+                <div class="cell-sub">
+                  <template v-if="arrivedAt">
+                    已登记到场时间：<strong>{{ formatDateTime(arrivedAt) }}</strong>
+                  </template>
+                  <template v-else-if="existingProcess">
+                    历史到场时间：{{ formatDateTime(existingProcess.arrived_at) }}
+                  </template>
+                  <template v-else>
+                    接单后抵达照明点位请先打卡记录到场时间
+                  </template>
+                </div>
+              </div>
               <button
                 type="button"
-                class="tomori-btn"
-                style="padding: 2px 8px; font-size: 12px"
-                :disabled="!isAccepted"
-                @click="removePendingRepairFile(idx)"
+                data-testid="repair-arrival-checkin-btn"
+                class="tomori-btn tomori-btn--primary action-touch-btn"
+                :disabled="dispatch.status !== 'ACCEPTED'"
+                @click="handleArrivalCheckin"
               >
-                移除
+                {{ arrivedAt ? '已到场打卡' : '到场打卡' }}
               </button>
-            </li>
-          </ul>
-        </div>
+            </div>
+          </section>
 
-        <!-- 硬门禁提交与异常升级 -->
-        <div v-if="completeDisabledReasons.length > 0 && isAccepted" class="gate-hints-box">
-          待满足以下门禁条件后方可提交完工：{{ completeDisabledReasons.join('；') }}
-        </div>
+          <!-- 电气安全检查六件套硬门禁（原生 checkbox） -->
+          <el-card data-testid="repair-safety-block" class="safety-card">
+            <template #header>
+              <h3 class="section-heading">
+                步骤 2：现场断电与电气安全检查确认（必填硬门禁）
+              </h3>
+            </template>
 
-        <div class="submit-footer-bar">
-          <button
-            type="button"
-            data-testid="repair-complete-submit-btn"
-            class="tomori-btn tomori-btn--success action-touch-btn"
-            :disabled="!canSubmitComplete"
-            @click="handleComplete"
-          >
-            {{ completeSubmit.isSubmitting.value ? '提交完工中...' : '提交维修完工（进入待验收）' }}
-          </button>
-          <button
-            type="button"
-            data-testid="repair-escalate-btn"
-            class="tomori-btn tomori-btn--warning action-touch-btn"
-            :disabled="!isAccepted"
-            @click="openEscalateDialog"
-          >
-            无法现场处置 / 异常升级
-          </button>
-        </div>
-      </section>
+            <el-alert type="warning" :closable="false" show-icon style="margin-bottom: 14px">
+              AI 识别不能替代现场断电与电气安全检查，必须逐项人工确认
+            </el-alert>
 
-      <!-- 已提交完工记录回显 -->
-      <section v-if="existingProcess" class="tomori-card">
-        <h3 class="section-heading">本次完工记录（#{{ existingProcess.id }}）</h3>
-        <div class="meta-grid">
-          <div class="meta-item">
-            <span class="meta-label">到场时间</span>
-            <span>{{ formatDateTime(existingProcess.arrived_at) }}</span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-label">电气安全核验</span>
-            <span>{{ existingProcess.electrical_safety_checked ? '全部 6 件套已确认' : '未完成' }}</span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-label">安全说明</span>
-            <span>{{ existingProcess.safety_note }}</span>
-          </div>
-          <div v-if="existingProcess.root_cause" class="meta-item">
-            <span class="meta-label">故障根因</span>
-            <span>{{ existingProcess.root_cause }}</span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-label">维修总结</span>
-            <span>{{ existingProcess.repair_summary }}</span>
-          </div>
+            <div class="safety-review-grid">
+              <div class="safety-checklist">
+                <!-- 总开关 -->
+                <div
+                  class="safety-master-row"
+                  :class="{ 'is-missing-error': missingSafetyItems.includes('electrical_safety_checked') }"
+                >
+                  <label class="tomori-checkbox-label" :class="{ 'is-disabled': !isAccepted }">
+                    <input
+                      v-model="electricalSafetyChecked"
+                      type="checkbox"
+                      class="tomori-checkbox"
+                      data-testid="repair-safety-checkbox"
+                      :disabled="!isAccepted"
+                    />
+                    <strong>已完成现场断电隔离与安全准备（勾选后方可逐项核验下列 5 项）</strong>
+                  </label>
+                </div>
+
+                <!-- 5 项逐条核验 -->
+                <div class="safety-items-list">
+                  <div
+                    v-for="item in SAFETY_CHECKLIST_ITEMS"
+                    :key="item.key"
+                    class="safety-item-row"
+                    :class="{ 'is-missing-error': missingSafetyItems.includes(item.key) }"
+                  >
+                    <label
+                      class="tomori-checkbox-label"
+                      :class="{ 'is-disabled': !isAccepted || !electricalSafetyChecked }"
+                    >
+                      <input
+                        v-model="checklist[item.key]"
+                        type="checkbox"
+                        class="tomori-checkbox"
+                        :data-testid="item.testid"
+                        :disabled="!isAccepted || !electricalSafetyChecked"
+                      />
+                      <span>{{ item.label }}</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 安全检查说明 -->
+              <div
+                class="safety-note-wrap"
+                :class="{ 'is-missing-error': missingSafetyItems.includes('safety_note') }"
+              >
+                <label class="meta-label">现场断电与验电安全说明（必填）</label>
+                <textarea
+                  v-model="safetyNote"
+                  data-testid="repair-safety-note-input"
+                  class="tomori-textarea"
+                  :disabled="!isAccepted"
+                  placeholder="现场断电与验电安全说明（必填）"
+                />
+              </div>
+            </div>
+          </el-card>
+
+          <!-- 维修过程、耗材与完工照片 -->
+          <section class="tomori-card">
+            <h3 class="section-heading">步骤 3：维修处置、耗材与现场完工照片</h3>
+
+            <div class="repair-description-grid">
+              <div class="form-field">
+                <label class="meta-label">故障根因（可选）</label>
+                <input
+                  v-model="rootCause"
+                  type="text"
+                  data-testid="repair-root-cause-input"
+                  class="tomori-input"
+                  :disabled="!isAccepted"
+                  placeholder="故障根因（如：驱动电源烧毁）"
+                />
+              </div>
+
+              <div class="form-field" style="margin-top: 12px">
+                <label class="meta-label">维修过程与处置描述（必填）</label>
+                <textarea
+                  v-model="repairSummary"
+                  data-testid="repair-process-note-input"
+                  class="tomori-textarea"
+                  :disabled="!isAccepted"
+                  placeholder="维修过程与处置描述（必填）"
+                />
+              </div>
+            </div>
+
+            <!-- 耗材明细 -->
+            <div class="materials-block">
+              <div class="materials-head">
+                <span class="materials-title">
+                  耗材使用明细（数量必须 &gt; 0）
+                </span>
+                <button
+                  type="button"
+                  data-testid="repair-material-add-btn"
+                  class="tomori-btn"
+                  style="padding: 6px 12px; font-size: 13px"
+                  :disabled="!isAccepted"
+                  @click="addMaterial"
+                >
+                  + 添加耗材
+                </button>
+              </div>
+
+              <div v-if="hasDuplicateManualMaterialCodes" class="tomori-field-error">
+                同一维修单内手工填写的耗材编码不能重复
+              </div>
+
+              <div v-if="materials.length === 0" class="cell-sub" style="margin-top: 6px">
+                如本次维修未使用耗材，可直接留空；如需登记请点击「添加耗材」。
+              </div>
+
+              <div v-for="(mat, idx) in materials" :key="idx" class="material-row-card">
+                <div class="material-row-grid">
+                  <div class="form-field">
+                    <label class="meta-label">耗材编码（可选）</label>
+                    <input
+                      v-model="mat.material_code"
+                      type="text"
+                      :data-testid="`repair-material-code-${idx}`"
+                      class="tomori-input"
+                      :disabled="!isAccepted"
+                      placeholder="编码(如 LED-DRV-150)"
+                    />
+                  </div>
+
+                  <div class="form-field">
+                    <label class="meta-label">材料名称（必填）</label>
+                    <input
+                      v-model="mat.material_name"
+                      type="text"
+                      :data-testid="`repair-material-name-${idx}`"
+                      class="tomori-input"
+                      :disabled="!isAccepted"
+                      placeholder="材料名称"
+                    />
+                  </div>
+
+                  <div class="form-field">
+                    <label class="meta-label">数量（&gt; 0）</label>
+                    <input
+                      v-model.number="mat.quantity"
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      :data-testid="`repair-material-qty-${idx}`"
+                      class="tomori-input"
+                      :disabled="!isAccepted"
+                    />
+                  </div>
+
+                  <div class="form-field">
+                    <label class="meta-label">单位</label>
+                    <select
+                      v-model="mat.unit"
+                      :data-testid="`repair-material-unit-${idx}`"
+                      class="tomori-select"
+                      :disabled="!isAccepted"
+                    >
+                      <option v-for="u in MATERIAL_UNITS" :key="u.value" :value="u.value">
+                        {{ u.label }}
+                      </option>
+                    </select>
+                  </div>
+
+                  <div class="material-remove-wrap">
+                    <button
+                      type="button"
+                      :data-testid="`repair-material-remove-${idx}`"
+                      class="tomori-btn tomori-btn--danger"
+                      style="padding: 8px 12px"
+                      :disabled="!isAccepted"
+                      @click="removeMaterial(idx)"
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+                <div v-if="hasMaterialRowError(mat)" class="tomori-field-error">
+                  {{ hasMaterialRowError(mat) }}
+                </div>
+              </div>
+            </div>
+
+            <!-- 维修后照片上传（1..10 张 <= 15 MiB） -->
+            <div class="upload-box">
+              <label class="meta-label">可选上传维修完工照片（1–10 张静态 JPEG/PNG/WebP，单张 ≤ 15 MiB）</label>
+              <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px">
+                <input
+                  ref="repairFileInputRef"
+                  type="file"
+                  multiple
+                  accept="image/jpeg,image/png,image/webp"
+                  :disabled="!isAccepted"
+                  @change="onRepairFilesChange"
+                />
+                <button
+                  v-if="pendingRepairFiles.length > 0"
+                  type="button"
+                  class="tomori-btn"
+                  :disabled="!isAccepted || repairPhotoUploading"
+                  @click="handleManualUploadRepairPhotos"
+                >
+                  {{ repairPhotoUploading ? '上传中...' : `上传维修照片 (${pendingRepairFiles.length} 张)` }}
+                </button>
+              </div>
+              <div v-if="repairPhotoError" class="tomori-field-error">{{ repairPhotoError }}</div>
+              <ul v-if="pendingRepairFiles.length > 0" class="pending-file-list">
+                <li v-for="(file, idx) in pendingRepairFiles" :key="`${file.name}-${idx}`" class="pending-file-item">
+                  <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
+                  <button
+                    type="button"
+                    class="tomori-btn"
+                    style="padding: 2px 8px; font-size: 12px"
+                    :disabled="!isAccepted"
+                    @click="removePendingRepairFile(idx)"
+                  >
+                    移除
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            <!-- 硬门禁提交与异常升级 -->
+            <div v-if="completeDisabledReasons.length > 0 && isAccepted" class="gate-hints-box">
+              待满足以下门禁条件后方可提交完工：{{ completeDisabledReasons.join('；') }}
+            </div>
+
+            <div class="submit-footer-bar">
+              <button
+                type="button"
+                data-testid="repair-complete-submit-btn"
+                class="tomori-btn tomori-btn--success action-touch-btn"
+                :disabled="!canSubmitComplete"
+                @click="handleComplete"
+              >
+                {{ completeSubmit.isSubmitting.value ? '提交完工中...' : '提交维修完工（进入待验收）' }}
+              </button>
+              <button
+                type="button"
+                data-testid="repair-escalate-btn"
+                class="tomori-btn tomori-btn--warning action-touch-btn"
+                :disabled="!isAccepted"
+                @click="openEscalateDialog"
+              >
+                无法现场处置 / 异常升级
+              </button>
+            </div>
+          </section>
         </div>
-      </section>
+        <aside class="repair-reference">
+          <!-- 巡查报障现场照片参照 -->
+          <div v-if="ticketDetail && ticketDetail.evidences.length > 0" class="tomori-card ref-evidences">
+            <h3 class="section-heading">现场报障影像参照</h3>
+            <div class="ref-evidences-grid">
+              <div v-for="ev in ticketDetail.evidences" :key="ev.id" class="ref-evidence-item">
+                <AuthImage :evidence-id="ev.id" variant="raw" :alt="`现场照片 #${ev.id}`" aspect-ratio="4 / 3" />
+              </div>
+            </div>
+          </div>
+          <!-- 已提交完工记录回显 -->
+          <section v-if="existingProcess" class="tomori-card">
+            <h3 class="section-heading">本次完工记录（#{{ existingProcess.id }}）</h3>
+            <div class="meta-grid">
+              <div class="meta-item">
+                <span class="meta-label">到场时间</span>
+                <span>{{ formatDateTime(existingProcess.arrived_at) }}</span>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">电气安全核验</span>
+                <span>{{ existingProcess.electrical_safety_checked ? '全部 6 件套已确认' : '未完成' }}</span>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">安全说明</span>
+                <span>{{ existingProcess.safety_note }}</span>
+              </div>
+              <div v-if="existingProcess.root_cause" class="meta-item">
+                <span class="meta-label">故障根因</span>
+                <span>{{ existingProcess.root_cause }}</span>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">维修总结</span>
+                <span>{{ existingProcess.repair_summary }}</span>
+              </div>
+            </div>
+          </section>
+        </aside>
+      </div>
 
       <!-- 异常升级弹窗 (:teleported="false") -->
       <el-dialog
@@ -1019,243 +1037,131 @@ async function handleEscalateSubmit(): Promise<void> {
 </template>
 
 <style scoped>
-.state-box {
-  padding: 28px 16px;
-  text-align: center;
-  color: var(--tomori-text-secondary);
-}
-
-.is-overdue-card {
-  border: 2px solid var(--tomori-danger);
-}
-
-.detail-header-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-}
-
-.detail-title {
-  margin: 4px 0 6px;
-  font-size: 17px;
-  font-weight: 600;
-}
-
-.detail-desc {
-  margin: 0 0 10px;
-  font-size: 13px;
-  color: var(--tomori-text-secondary);
-}
-
-.meta-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 10px 14px;
-  font-size: 13px;
-}
-
-.meta-item {
+.repair-detail-page {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 24px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
-.meta-label {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
+.repair-detail-page .tomori-page-header,
+.repair-detail-page .tomori-card { margin-bottom: 0; }
+.repair-detail-page .tomori-card { min-width: 0; padding: 24px; border-radius: 4px; box-shadow: none; }
+.repair-detail-page .tomori-page-title { font-size: 20px; font-weight: 500; }
+.page-heading-group,
+.detail-header-row,
+.detail-status-group,
+.action-buttons-row,
+.checkin-row,
+.materials-head,
+.submit-footer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.page-heading-group { gap: 16px; }
+.detail-header-row { justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.detail-header-row .cell-mono { font-size: 16px; font-weight: 500; }
+.detail-title { margin: 0 0 8px; font-size: 20px; line-height: 1.4; font-weight: 500; }
+.detail-desc { max-width: 80ch; margin: 0 0 24px; color: var(--tomori-text-secondary); font-size: 14px; line-height: 1.7; }
+.is-overdue-card { border-left: 3px solid var(--tomori-danger); }
+
+.repair-overview-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; padding-top: 24px; border-top: 1px solid var(--tomori-border); }
+.site-facts { display: grid; align-content: start; gap: 16px; min-width: 0; }
+.deadline-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 16px; min-width: 0; padding: 16px; background: var(--tomori-surface-muted); border-left: 2px solid var(--tomori-border); }
+.meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 16px 24px; font-size: 14px; }
+.meta-item,
+.form-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.meta-label { color: var(--tomori-text-secondary); font-size: 14px; line-height: 1.5; }
+.location-item > span:last-child { font-size: 16px; font-weight: 500; }
+.overdue-text { color: var(--tomori-danger); font-weight: 500; }
+
+.repair-workspace { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 24px; }
+.repair-steps,
+.repair-reference { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.repair-reference:empty { display: none; }
+.workspace-heading h2 { margin: 0; font-size: 16px; line-height: 1.5; font-weight: 500; }
+.workspace-heading p { margin: 4px 0 0; color: var(--tomori-text-muted); font-size: 14px; }
+.section-heading { margin: 0 0 16px; font-size: 16px; line-height: 1.5; font-weight: 500; }
+.ref-evidences-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 16px; }
+.ref-evidence-item { min-width: 0; }
+.action-buttons-row { gap: 8px; }
+.reject-panel { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--tomori-border); }
+.checkin-row { justify-content: space-between; gap: 16px; }
+
+.safety-card { min-width: 0; border: 1px solid var(--tomori-border); border-radius: 4px; box-shadow: none; overflow: visible; }
+.safety-card :deep(.el-card__header) { padding: 16px 24px; background: var(--tomori-surface-muted); border-bottom: 1px solid var(--tomori-border); }
+.safety-card :deep(.el-card__body) { padding: 24px; }
+.safety-card .section-heading { margin: 0; }
+.safety-review-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
+.safety-checklist { min-width: 0; }
+.safety-master-row { margin-bottom: 8px; padding: 12px 16px; border-left: 3px solid var(--tomori-warning); border-radius: 4px; background: #fff7e8; }
+.safety-items-list { display: flex; flex-direction: column; gap: 0; }
+.safety-item-row { padding: 4px 0; border-bottom: 1px solid var(--tomori-border); }
+.safety-item-row:last-child { border-bottom: 0; }
+.safety-card .tomori-checkbox-label { width: 100%; min-height: 44px; align-items: flex-start; padding: 8px 0; }
+.safety-note-wrap { display: flex; flex-direction: column; gap: 8px; padding: 16px; border: 1px solid var(--tomori-border); border-radius: 4px; background: var(--tomori-surface-muted); }
+.safety-note-wrap .tomori-textarea { min-height: 128px; }
+.is-missing-error { outline: 1px solid var(--tomori-danger); outline-offset: -1px; background: #ffece8; }
+.repair-description-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+
+.materials-block { margin-top: 24px; border-top: 1px solid var(--tomori-border); }
+.materials-head { justify-content: space-between; gap: 16px; padding: 12px 16px; background: var(--tomori-bg); }
+.materials-title { color: var(--tomori-text); font-size: 14px; font-weight: 500; }
+.material-row-card { margin-top: 0; padding: 16px 0; border-bottom: 1px solid var(--tomori-border); }
+.material-row-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 16px; align-items: end; min-width: 0; }
+.material-remove-wrap { display: flex; align-items: flex-end; justify-content: flex-end; }
+.upload-box { margin-top: 24px; padding: 16px; border: 1px dashed #c9cdd4; border-radius: 4px; background: var(--tomori-surface-muted); }
+.upload-box:focus-within { border-color: var(--tomori-primary); }
+.pending-file-list { display: flex; flex-direction: column; gap: 8px; padding: 0; margin: 12px 0 0; list-style: none; }
+.pending-file-item { display: flex; justify-content: space-between; align-items: center; gap: 16px; min-width: 0; font-size: 14px; }
+.pending-file-item > span { min-width: 0; flex: 1; }
+.pending-file-item > button { flex-shrink: 0; }
+.gate-hints-box { margin-top: 16px; padding: 12px 16px; border-left: 3px solid var(--tomori-warning); border-radius: 4px; background: #fff7e8; color: var(--tomori-warning); font-size: 14px; line-height: 1.7; }
+.submit-footer-bar { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--tomori-border); gap: 8px; }
+.cell-mono { font-variant-numeric: tabular-nums; }
+.cell-sub { font-size: 12px; color: var(--tomori-text-muted); line-height: 1.6; }
+.repair-detail-page strong { font-weight: 500; }
+
+.repair-detail-page .tomori-btn { min-height: 40px; white-space: normal; line-height: 1.5; }
+.repair-detail-page .tomori-input,
+.repair-detail-page .tomori-select { min-height: 40px; }
+.repair-detail-page input[type='file'] { width: 100%; max-width: 100%; min-height: 40px; font: inherit; color: var(--tomori-text-secondary); }
+.repair-detail-page input[type='file']::file-selector-button { min-height: 40px; margin-right: 12px; padding: 8px 12px; border: 1px solid #c9cdd4; border-radius: 4px; background: var(--tomori-surface); color: var(--tomori-text); font: inherit; cursor: pointer; }
+.repair-detail-page :deep(.el-alert) { min-width: 0; }
+.repair-detail-page :deep(.el-alert__title),
+.repair-detail-page :deep(.el-alert__description) { font-size: 14px; line-height: 1.6; }
+.state-box { padding: 32px 24px; text-align: center; color: var(--tomori-text-secondary); }
+
+@media (min-width: 1200px) {
+  .repair-workspace:has(.repair-reference > .tomori-card) { grid-template-columns: minmax(0, 1fr) 304px; }
 }
 
-.overdue-text {
-  color: var(--tomori-danger);
-  font-weight: 600;
+@media (min-width: 1600px) {
+  .safety-review-grid { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+  .repair-description-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); align-items: start; }
+  .repair-description-grid > .form-field { margin-top: 0 !important; }
 }
 
-.ref-evidences {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid #ebeef5;
-}
-
-.ref-evidences-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 8px;
-}
-
-.ref-evidence-item {
-  border-radius: 4px;
-  overflow: hidden;
-}
-
-.section-heading {
-  margin: 0 0 12px;
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.action-buttons-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.action-touch-btn {
-  min-height: 40px;
-}
-
-.reject-panel {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid #ebeef5;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.checkin-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.safety-card {
-  margin-bottom: 16px;
-  border: 2px solid #e6a23c;
-}
-
-.safety-master-row {
-  padding: 10px 12px;
-  border: 1px solid #faecd8;
-  background: #fdf6ec;
-  border-radius: 6px;
-  margin-bottom: 12px;
-}
-
-.safety-items-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-bottom: 14px;
-}
-
-.safety-item-row {
-  padding: 8px 12px;
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
-  background: #ffffff;
-}
-
-.safety-note-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-}
-
-.is-missing-error {
-  border: 2px solid var(--tomori-danger) !important;
-  background: #fef0f0 !important;
-}
-
-.form-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.materials-block {
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid #ebeef5;
-}
-
-.materials-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.material-row-card {
-  margin-top: 10px;
-  padding: 10px;
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
-  background: #fafafa;
-}
-
-.material-row-grid {
-  display: grid;
-  grid-template-columns: 1fr 1.2fr 0.7fr 0.9fr auto;
-  gap: 8px;
-  align-items: end;
+@media (min-width: 768px) and (max-width: 1199px) {
+  .repair-reference { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); align-items: start; }
 }
 
 @media (max-width: 767px) {
-  .material-row-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.material-remove-wrap {
-  display: flex;
-  align-items: flex-end;
-}
-
-.upload-box {
-  margin-top: 16px;
-  padding: 10px 12px;
-  border: 1px dashed var(--tomori-border);
-  border-radius: 6px;
-}
-
-.pending-file-list {
-  list-style: none;
-  padding: 0;
-  margin: 8px 0 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.pending-file-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.gate-hints-box {
-  margin-top: 14px;
-  padding: 8px 12px;
-  border-radius: 4px;
-  background: #f4f4f5;
-  color: var(--tomori-text-secondary);
-  font-size: 12px;
-}
-
-.submit-footer-bar {
-  margin-top: 14px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.cell-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
-
-.cell-sub {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
+  .repair-detail-page { gap: 16px; }
+  .repair-detail-page .tomori-card,
+  .safety-card :deep(.el-card__body) { padding: 16px; }
+  .safety-card :deep(.el-card__header) { padding: 16px; }
+  .repair-detail-page .tomori-page-header { align-items: flex-start; }
+  .page-heading-group { align-items: flex-start; gap: 8px; }
+  .repair-overview-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; padding-top: 16px; }
+  .repair-workspace { gap: 24px; }
+  .safety-review-grid { gap: 16px; }
+  .material-row-grid { grid-template-columns: minmax(0, 1fr); }
+  .action-buttons-row > button,
+  .submit-footer-bar > button { flex: 1 1 auto; }
+  .checkin-row > button { width: 100%; }
+  .repair-detail-page .tomori-btn,
+  .repair-detail-page .tomori-input,
+  .repair-detail-page .tomori-select,
+  .repair-detail-page input[type='file'],
+  .repair-detail-page input[type='file']::file-selector-button { min-height: 44px; }
 }
 </style>
