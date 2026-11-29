@@ -1,39 +1,45 @@
-@startuml report-sequence
-!theme plain
-title #141 AI 报障时序（upload → vision → confirm → dispatch）
-
-actor INSPECTOR as I
-participant "FastAPI /tickets/ai-candidates" as api
-participant "media.py 白名单" as media
-participant "vision.whitelist" as wl
-participant "VisionClient" as vc
-participant "mapping" as map
-participant "fault_tickets" as db
-participant "audit_logs" as audit
-participant "notification_tasks" as notif
-
-I -> api : POST /tickets/ai-candidates (1-10 图, 幂等键)
-api -> media : 文件大小 ≤15MiB / 格式/像素校验
-media -> wl : 魔数 → 多帧/视频 → 40MP → EXIF → 解码
-wl -> api : 415 UNSUPPORTED_IMAGE_FORMAT（若不符）
-api -> vc : analyze(images, scene_lighting_hint)
-vc -> vc : whitelist 四层 → ONNX nc=3 + OpenCV 融合
-vc -> map : raw_class → candidate_fault_type / visual_signal_state / is_fault_candidate
-map --> vc : NORMAL_LIT / LAMP_OUT / FIXTURE_DAMAGED / null
-api -> db : INSERT fault_tickets(AI_CANDIDATE_PENDING) + fault_evidences(若候选 ≥1)
-api -> audit : audit_logs(AI_CANDIDATE_GENERATED)
-api -> notif : notification_tasks(TICKET_*)
-api --> I : 200 {ticket | {evidences}} (幂等键回写)
-
-I -> api : POST /tickets/{id}/confirm (confirmed_by_inspector=true, Idempotency-Key)
-api -> db : UPDATE fault_tickets → PENDING_DISPATCH + grading_snapshot_json + repair_deadline_at(+48h)
-api -> audit : TICKET_CONFIRMED + TICKET_GRADED
-api -> notif : DISPATCH_PENDING
-api --> I : 200 分级完成
-
-I -> api : POST /tickets/{id}/dispatch (ADMIN, Idempotency-Key)
-api -> db : INSERT dispatch_records + UPDATE fault_tickets → DISPATCHED
-api -> audit : TICKET_DISPATCHED
-api -> notif : TICKET_DISPATCHED → TECHNICIAN
-api --> I : 200 派工完成
+@startuml
+title 静态图片报障与工单闭环（主要分支）
+actor 巡查员 as I
+actor 管理员 as A
+actor 维修员 as T
+participant "API / 服务" as API
+participant 视觉模块 as V
+database PostgreSQL as DB
+I -> API : POST /api/v1/tickets/ai-candidates\nIdempotency-Key + 图片
+API -> V : 校验并分析静态图片
+alt 视觉不可用、超时或推理失败
+ V --> API : 视觉错误
+ API --> I : 503；MANUAL_REPORT，需重新提交
+ I -> API : POST /api/v1/tickets\nIdempotency-Key + 人工报障
+ API -> DB : 创建人工工单并分级
+else 分析成功
+ V --> API : 候选或正常参照
+ alt 没有故障候选
+  API -> DB : 保存证据
+  API --> I : 返回证据；无工单
+ else 有故障候选
+  API -> DB : 保存证据与待确认工单
+  API --> I : 返回候选及工单
+  I -> API : POST /api/v1/tickets/{id}/confirm\nIdempotency-Key + 候选处置
+  API -> DB : 确认、分级并保存快照
+ end
+end
+opt 存在已确认或人工报障的工单
+A -> API : POST /api/v1/tickets/{id}/dispatch\nIdempotency-Key
+API -> DB : 检查资格与授权并派工
+T -> API : POST /api/v1/dispatches/{id}/accept\nIdempotency-Key
+T -> API : POST /api/v1/dispatches/{id}/complete\nIdempotency-Key + 电气安全检查
+API -> DB : 记录维修结果
+I -> API : POST /api/v1/tickets/{id}/acceptance\nIdempotency-Key
+alt 验收通过
+ API -> DB : 关闭工单
+else 验收不通过
+ API -> DB : 返修或人工复核
+end
+end
+note over API,DB
+示意主要成功路径；权限、并发和异常条件
+以接口和服务实现为准。
+end note
 @enduml

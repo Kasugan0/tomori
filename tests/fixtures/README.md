@@ -1,27 +1,35 @@
-# 共享测试输入（tests/fixtures/）
+# 共享测试样本（`tests/fixtures/`）
 
-本目录归拢跨 `unit`/`integration`/`e2e` 共用的**静态**测试输入（二进制媒体样图与负向媒体样本）。程序化生成器（运行时 `PIL` 出图）仍在 `tests/integration/conftest.py`，本目录放可审计的静态副本。
+本目录存放只读静态媒体样本（有效位图、边界/负向媒体文件与夜间亮灯样图），用于手工接口调试、离线视觉核验或独立复现，无需在运行前依赖 Pillow 动态生成。
 
-## 清单
+> **与自动化测试的关系**：当前 `tests/unit/`、`tests/integration/`、`tests/e2e/` 中的自动化测试**不直接读取本目录文件**，而是在运行时通过代码生成字节载荷——共用生成器位于 `tests/integration/conftest.py`（`make_static_image`、`make_night_normal_lit_png`、`make_occluded_fault_png`、`make_animated_bytes`、`make_minimal_png_with_dimensions`），`tests/e2e/conftest.py` 复用这些函数并在会话临时目录中落盘 `e2e_upload_files`（`night_normal_lit.png`、`occluded_fault.png`、`repair_photo.jpg`、`acceptance_photo.jpg`）。本目录中的 4 个合成 PNG 文件与对应生成器保持字节级一致。
 
-| 文件 | 类型 | 用途 |
+## 文件清单
+
+### 顶层静态样本（7 个文件）
+
+| 文件 | 大小与实测属性 | 说明与对应校验口径 |
 |---|---|---|
-| `valid_static.png` | PNG 902B | `make_static_image` 等价的静态有效图（`160×160`，对角线调色板）——上传/媒体正路径通用输入 |
-| `night_normal_lit.png` | PNG 1.4KB | `make_night_normal_lit_png` 等价：夜景亮灯参照（`streetlight_on → NORMAL_LIT`，`D-30` `is_fault_candidate=false`） |
-| `occluded_fault.png` | PNG 1.4KB | `make_occluded_fault_png` 等价：绿植遮挡类故障输入（`streetlight_occluded`/`is_fault_candidate=true`） |
-| `minimal_40mp.png` | PNG 67B | 仅含 `IHDR`/`IDAT`/`IEND` 的合法 PNG，`IHDR` 声明 `8000×5000`（40MP）——`make_minimal_png_with_dimensions` 等价的超像素上限守护输入 |
-| `corrupt_truncated.jpg` | JPEG 头 36B | 截断 JPEG（仅 `FF D8 FF E0` + 垫零）——解码失败的负向媒体输入 |
-| `sample.svg` | SVG 154B | 矢量非位图输入——扩展名/MIME 白名单负向用例（`ALLOWED_IMAGE_EXTENSIONS` 不含 svg） |
-| `sample.mp4` | MP4 头 56B | `ftyp` 视频容器头——非图像扩展名负向用例（守 `N1`：不接受视频） |
-| `d30_samples/` | JPG+txt | 远端 D1 实拉 3 张夜间 `lamp_on` 样图（`10_01751`/`10_01606`/`10_01453`，`mean_v=19–33`），供 `client.py` 实权重 `D-30` 契约验收 |
+| `valid_static.png` | `902 B`，PNG `160×160` RGB | 与 `make_static_image("PNG")` 字节一致；合法单帧静态图片正路径样本 |
+| `night_normal_lit.png` | `1,415 B`，PNG `400×400` RGB | 与 `make_night_normal_lit_png()` 字节一致（暗背景 + 中央白色亮块）；基线视觉识别为夜间正常亮灯参照（`streetlight_on` → `NORMAL_LIT`，`is_fault_candidate=false`） |
+| `occluded_fault.png` | `1,414 B`，PNG `400×400` RGB | 与 `make_occluded_fault_png()` 字节一致（暗背景 + 中央绿色块）；基线视觉识别为绿植遮挡故障候选（`streetlight_occluded`，`is_fault_candidate=true`） |
+| `minimal_40mp.png` | `67 B`，PNG `IHDR` 声明 `8000×5000` | 仅含 `IHDR`/`IDAT`/`IEND` 的最小 PNG，与 `make_minimal_png_with_dimensions(8000, 5000)` 字节一致，恰位于 `MAX_IMAGE_PIXELS = 40,000,000` 边界（注：白名单与媒体服务拦截条件为严格大于 `> 40,000,000` 像素或单边 `> 12,000`，触发 `422 IMAGE_PIXEL_LIMIT_EXCEEDED` 的自动化测试在运行时动态生成 `8001×5000`、`8000×5001` 或 `12001×10`） |
+| `corrupt_truncated.jpg` | `36 B`，`FF D8 FF E0` 头 + 零填充 | 截断损坏的 JPEG 字节，Pillow 无法识别，对应 `415 UNSUPPORTED_IMAGE_FORMAT` 负向样本 |
+| `sample.svg` | `154 B`，XML/SVG 文本（`64×64`） | 非位图矢量输入；允许的静态图扩展名仅 `.jpg`/`.jpeg`/`.png`/`.webp`，对应 `415 UNSUPPORTED_IMAGE_FORMAT` 负向样本 |
+| `sample.mp4` | `56 B`，MP4 `ftypmp42` + `mdat` 头 | 视频容器头样本；系统拒绝视频与实时流输入，对应 `415 MEDIA_VIDEO_STREAM_FORBIDDEN` 负向样本 |
 
-## 与程序化生成器的关系
+### 夜间亮灯实拍样图（`d30_samples/`，3 组共 6 个文件）
 
-- 本目录静态文件**只读**，供无需 `PIL` 上下文的测试或文档审计直接引用；
-- 运行时生成器（`make_static_image`/`make_night_normal_lit_png`/`make_occluded_fault_png`/`make_animated_bytes`/`make_minimal_png_with_dimensions`）仍是集成/E2E 的权威输入，本目录文件与它们保持同口径；
-- `d30_samples/` 为 `task-166` 实权重验收留存的样图副本（原始位于 `./vision/reports/streetlight_v1/d30_samples/`，gitignored 运行时产物；此处为固化副本）。
+用于离线或手工核验视觉推理在真实夜间亮灯场景下返回非故障参照（`streetlight_on` → `NORMAL_LIT`，`is_fault_candidate=false`）。配套 `.txt` 为 YOLO 格式标注，全部标注框类别均为 `0`（`streetlight_on` / `lamp_on`）。
 
-## 使用约定
+| 图像文件 | 图像属性 | 配套标注文件 | 标注框数（均为类 `0`） |
+|---|---|---|---:|
+| `d30_samples/10_01453.jpg` | `105,457 B`，JPEG `1280×720` RGB | `d30_samples/10_01453.txt`（`117 B`） | 3 |
+| `d30_samples/10_01606.jpg` | `92,842 B`，JPEG `1280×720` RGB | `d30_samples/10_01606.txt`（`78 B`） | 2 |
+| `d30_samples/10_01751.jpg` | `66,417 B`，JPEG `1280×720` RGB | `d30_samples/10_01751.txt`（`39 B`） | 1 |
 
-- **新增共享输入请先落此目录并更新本表**，避免在 `conftest.py` 内嵌散件；
-- 密钥/令牌类敏感值一律 `__PLACEHOLDER__`；`d30_samples/*.txt` 为配套 YOLO 标签（类 `0`=`lamp_on`）。
+## 维护约定
+
+- 本目录文件保持**只读**，不要在测试运行期原地修改或写入临时产物。
+- 新增静态共享样本时，同步补充上表的文件大小、格式/尺寸与对应校验口径。
+- 不要在本目录存放任何真实密钥、令牌或个人隐私图片。
