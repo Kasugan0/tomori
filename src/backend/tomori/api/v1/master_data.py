@@ -10,7 +10,6 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query, Response, status
-from pydantic import ValidationError
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,17 +48,16 @@ from tomori.schemas.master_data import (
     MaintenanceRegionOut,
     RegionCreateIn,
     RegionUpdateIn,
-    validate_rule_value,
 )
 from tomori.services.auth import get_authorized_region_ids
 from tomori.services.exceptions import (
-    INVALID_RULE_PAYLOAD,
     POINT_HAS_ACTIVE_TICKET,
     RESOURCE_NOT_FOUND,
     RULE_VALUE_IMMUTABLE,
     VALIDATION_ERROR,
     AppError,
 )
+from tomori.services.grading import validate_rule_payload
 
 router = APIRouter(tags=["master-data"])
 
@@ -687,23 +685,7 @@ async def create_business_rule(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> BusinessRuleOut:
-    try:
-        validate_rule_value(payload.rule_code, payload.rule_value)
-    except ValidationError as exc:
-        raise AppError(
-            INVALID_RULE_PAYLOAD,
-            f"业务规则 {payload.rule_code} 载荷语义校验失败",
-            {
-                "rule_code": payload.rule_code,
-                "errors": [
-                    {
-                        "loc": [str(part) for part in e.get("loc", ())],
-                        "msg": str(e.get("msg", "")),
-                    }
-                    for e in exc.errors()
-                ],
-            },
-        ) from exc
+    rule_value = validate_rule_payload(payload.rule_code, payload.rule_value)
 
     # 行锁该 rule_code 历史版本，避免并发发布算出相同 version 或撞 uq_business_rules_code_active
     existing_rows = (
@@ -722,7 +704,7 @@ async def create_business_rule(
     new_rule = BusinessRule(
         rule_code=payload.rule_code,
         version=max_version + 1,
-        rule_value=payload.rule_value,
+        rule_value=rule_value,
         description=payload.description,
         is_active=True,
         effective_from=datetime.now(UTC),
@@ -777,6 +759,7 @@ async def patch_business_rule(
         )
 
     if payload.is_active is True and not rule.is_active:
+        validate_rule_payload(rule.rule_code, rule.rule_value)
         others = (
             await session.scalars(
                 select(BusinessRule)
