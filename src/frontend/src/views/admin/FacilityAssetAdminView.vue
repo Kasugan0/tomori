@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '@/styles/admin.css'
 import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -181,132 +182,160 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div>
-    <div class="tomori-page-header">
-      <h2 class="tomori-page-title">设施资产台账</h2>
+  <div class="admin-page admin-page--assets">
+    <header class="admin-page-header">
+      <div class="admin-heading">
+        <h2 class="tomori-page-title">设施资产台账</h2>
+        <p class="admin-page-description">围绕照明点位维护设施及备件档案，记录型号、铭牌功率与资产重要度。</p>
+      </div>
       <button type="button" class="tomori-btn tomori-btn--primary" @click="openCreate">新增资产</button>
-    </div>
+    </header>
 
-    <el-alert
-      type="info"
-      :closable="false"
-      show-icon
-      title="额定功率 rated_power_w 仅作铭牌属性与备件录入，系统内不做任何能耗 / 负荷 / 电费计算或预测（硬红线 N3）。"
-      style="margin-bottom: 12px"
-    />
-
-    <div class="tomori-card filter-row">
-      <el-select
-        v-model="filters.lighting_point_id"
-        placeholder="全部照明点位"
-        clearable
-        filterable
-        :teleported="false"
-        style="width: 240px"
-      >
-        <el-option
-          v-for="p in metadataStore.points"
-          :key="p.id"
-          :label="`${p.point_code} · ${p.name}`"
-          :value="p.id"
-        />
-      </el-select>
-      <el-select v-model="filters.asset_type" placeholder="全部资产类型" clearable :teleported="false" style="width: 150px">
-        <el-option
-          v-for="(label, code) in ASSET_TYPE_LABELS"
-          :key="code"
-          :label="label"
-          :value="code"
-        />
-      </el-select>
-      <el-select v-model="filters.importance" placeholder="全部重要度" clearable :teleported="false" style="width: 180px">
-        <el-option
-          v-for="(label, code) in ASSET_IMPORTANCE_LABELS"
-          :key="code"
-          :label="label"
-          :value="code"
-        />
-      </el-select>
-      <button type="button" class="tomori-btn tomori-btn--primary" :disabled="loading" @click="handleSearch">查询</button>
-      <button type="button" class="tomori-btn" @click="handleReset">重置</button>
-      <span class="hint-text">共 {{ total }} 项资产</span>
-    </div>
-
-    <div class="tomori-card" style="padding: 0; overflow-x: auto">
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>资产编码</th>
-            <th>名称</th>
-            <th>所属点位</th>
-            <th>类型</th>
-            <th>型号</th>
-            <th>额定功率（仅铭牌）</th>
-            <th>重要度</th>
-            <th>状态</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="loading">
-            <td colspan="9" style="text-align: center">加载中...</td>
-          </tr>
-          <tr v-else-if="assets.length === 0">
-            <td colspan="9" style="text-align: center">暂无资产数据</td>
-          </tr>
-          <tr v-for="asset in assets" v-else :key="asset.id" :data-testid="`asset-row-${asset.id}`">
-            <td><code>{{ asset.asset_code }}</code></td>
-            <td>{{ asset.name }}</td>
-            <td>{{ asset.point_code || `点位#${asset.lighting_point_id}` }}</td>
-            <td>{{ ASSET_TYPE_LABELS[asset.asset_type] }}</td>
-            <td>{{ asset.model_spec ?? '—' }}</td>
-            <td>{{ asset.rated_power_w !== null && asset.rated_power_w !== undefined ? `${asset.rated_power_w} W` : '—' }}</td>
-            <td>
-              <el-tag
-                size="small"
-                :type="asset.importance === 'CRITICAL' ? 'danger' : asset.importance === 'HIGH' ? 'warning' : 'info'"
-              >
-                {{ ASSET_IMPORTANCE_LABELS[asset.importance] }}
-              </el-tag>
-            </td>
-            <td>{{ ASSET_STATUS_LABELS[asset.status] }}</td>
-            <td>
-              <button type="button" class="tomori-btn" @click="openEdit(asset)">编辑</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div v-if="total > pageSize" style="display: flex; justify-content: flex-end; margin-top: 12px">
-      <el-pagination
-        v-model:current-page="page"
-        :page-size="pageSize"
-        :total="total"
-        layout="total, prev, pager, next"
-        @current-change="(p: number) => load(p)"
+    <section class="admin-panel admin-filters" aria-labelledby="asset-filter-title">
+      <div class="admin-section-heading">
+        <h3 id="asset-filter-title">定位资产</h3>
+        <p class="admin-section-hint">按所属点位、资产类型与重要度查询台账。</p>
+      </div>
+      <div class="filter-row">
+        <div class="filter-field filter-field--wide">
+          <label id="asset-point-filter-label" class="filter-label">照明点位</label>
+          <el-select
+            v-model="filters.lighting_point_id"
+            placeholder="全部照明点位"
+            clearable
+            filterable
+            :teleported="false"
+            aria-label="照明点位"
+          >
+            <el-option
+              v-for="p in metadataStore.points"
+              :key="p.id"
+              :label="`${p.point_code} · ${p.name}`"
+              :value="p.id"
+            />
+          </el-select>
+        </div>
+        <div class="filter-field filter-field--compact">
+          <label id="asset-type-filter-label" class="filter-label">资产类型</label>
+          <el-select v-model="filters.asset_type" placeholder="全部资产类型" clearable :teleported="false" aria-label="资产类型">
+            <el-option
+              v-for="(label, code) in ASSET_TYPE_LABELS"
+              :key="code"
+              :label="label"
+              :value="code"
+            />
+          </el-select>
+        </div>
+        <div class="filter-field">
+          <label id="asset-importance-filter-label" class="filter-label">资产重要度</label>
+          <el-select v-model="filters.importance" placeholder="全部重要度" clearable :teleported="false" aria-label="资产重要度">
+            <el-option
+              v-for="(label, code) in ASSET_IMPORTANCE_LABELS"
+              :key="code"
+              :label="label"
+              :value="code"
+            />
+          </el-select>
+        </div>
+        <div class="filter-actions">
+          <button type="button" class="tomori-btn tomori-btn--primary" :disabled="loading" @click="handleSearch">查询</button>
+          <button type="button" class="tomori-btn" @click="handleReset">重置</button>
+        </div>
+      </div>
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        title="额定功率仅用于记录铭牌属性与备件信息，不用于能耗、负荷、电费计算或预测。"
+        class="admin-notice"
       />
-    </div>
+    </section>
+
+    <section class="admin-panel admin-results" aria-labelledby="asset-results-title" :aria-busy="loading">
+      <div class="admin-result-header">
+        <div class="admin-result-heading">
+          <h3 id="asset-results-title">资产明细</h3>
+          <p>资产重要度用于故障分级。</p>
+        </div>
+        <span v-if="!loading" class="admin-result-total">共 <strong>{{ total }}</strong> 项资产</span>
+      </div>
+      <div class="admin-table-scroll" role="region" aria-label="设施资产台账，可横向滚动查看全部字段与操作" tabindex="0">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">资产编码</th>
+              <th scope="col">名称</th>
+              <th scope="col">所属点位</th>
+              <th scope="col">类型</th>
+              <th scope="col">型号</th>
+              <th scope="col">额定功率（仅铭牌）</th>
+              <th scope="col">重要度</th>
+              <th scope="col">状态</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="loading">
+              <td colspan="9" class="admin-table-state" role="status">正在加载资产台账…</td>
+            </tr>
+            <tr v-else-if="assets.length === 0">
+              <td colspan="9" class="admin-table-state"><strong>暂无资产数据</strong><p>调整筛选条件，或通过“新增资产”录入设施档案。</p></td>
+            </tr>
+            <tr v-for="asset in assets" v-else :key="asset.id" :data-testid="`asset-row-${asset.id}`">
+              <td><code>{{ asset.asset_code }}</code></td>
+              <td class="cell-primary">{{ asset.name }}</td>
+              <td><code>{{ asset.point_code || `点位#${asset.lighting_point_id}` }}</code></td>
+              <td>{{ ASSET_TYPE_LABELS[asset.asset_type] }}</td>
+              <td>{{ asset.model_spec ?? '—' }}</td>
+              <td class="numeric">{{ asset.rated_power_w !== null && asset.rated_power_w !== undefined ? `${asset.rated_power_w} W` : '—' }}</td>
+              <td>
+                <el-tag
+                  size="small"
+                  :type="asset.importance === 'CRITICAL' ? 'danger' : asset.importance === 'HIGH' ? 'warning' : 'info'"
+                >
+                  {{ ASSET_IMPORTANCE_LABELS[asset.importance] }}
+                </el-tag>
+              </td>
+              <td>{{ ASSET_STATUS_LABELS[asset.status] }}</td>
+              <td>
+                <button type="button" class="tomori-btn admin-row-action" @click="openEdit(asset)">编辑</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-if="total > pageSize" class="admin-pagination">
+        <el-pagination
+          v-model:current-page="page"
+          :page-size="pageSize"
+          :total="total"
+          layout="total, prev, pager, next"
+          @current-change="(p: number) => load(p)"
+        />
+      </div>
+    </section>
 
     <el-dialog
       v-model="dialogVisible"
       :title="editing ? '编辑设施资产' : '新增设施资产'"
-      width="540px"
+      width="640px"
       :teleported="false"
     >
+      <p class="admin-dialog-intro">资产编码与所属照明点位在创建后不可修改。额定功率仅记录铭牌值。</p>
       <div class="dialog-grid">
         <label>
           <div class="field-label">资产编码</div>
           <input v-model="form.asset_code" class="tomori-input" :disabled="Boolean(editing)" placeholder="如 ASSET-LED-001" />
         </label>
         <div>
-          <div class="field-label">所属照明点位</div>
+          <div id="asset-form-point-label" class="field-label">所属照明点位</div>
           <el-select
             v-model="form.lighting_point_id"
             :teleported="false"
             :disabled="Boolean(editing)"
             style="width: 100%"
             filterable
+            aria-label="所属照明点位"
           >
             <el-option
               v-for="p in metadataStore.points"
@@ -317,8 +346,8 @@ onMounted(async () => {
           </el-select>
         </div>
         <div>
-          <div class="field-label">资产类型</div>
-          <el-select v-model="form.asset_type" :teleported="false" style="width: 100%">
+          <div id="asset-form-type-label" class="field-label">资产类型</div>
+          <el-select v-model="form.asset_type" :teleported="false" style="width: 100%" aria-label="资产类型">
             <el-option
               v-for="(label, code) in ASSET_TYPE_LABELS"
               :key="code"
@@ -340,8 +369,8 @@ onMounted(async () => {
           <input v-model="form.rated_power_w" type="number" min="0" step="0.1" class="tomori-input" />
         </label>
         <div>
-          <div class="field-label">重要度（分级关键输入）</div>
-          <el-select v-model="form.importance" :teleported="false" style="width: 100%">
+          <div id="asset-form-importance-label" class="field-label">重要度（分级关键输入）</div>
+          <el-select v-model="form.importance" :teleported="false" style="width: 100%" aria-label="重要度（分级关键输入）">
             <el-option
               v-for="(label, code) in ASSET_IMPORTANCE_LABELS"
               :key="code"
@@ -355,8 +384,8 @@ onMounted(async () => {
           <input v-model="form.installed_at" type="date" class="tomori-input" />
         </label>
         <div v-else>
-          <div class="field-label">资产状态</div>
-          <el-select v-model="form.status" :teleported="false" style="width: 100%">
+          <div id="asset-form-status-label" class="field-label">资产状态</div>
+          <el-select v-model="form.status" :teleported="false" style="width: 100%" aria-label="资产状态">
             <el-option
               v-for="(label, code) in ASSET_STATUS_LABELS"
               :key="code"
@@ -365,7 +394,7 @@ onMounted(async () => {
             />
           </el-select>
         </div>
-        <label style="grid-column: 1 / -1">
+        <label class="field-full">
           <div class="field-label">说明</div>
           <textarea v-model="form.description" class="tomori-textarea" />
         </label>
@@ -377,50 +406,3 @@ onMounted(async () => {
     </el-dialog>
   </div>
 </template>
-
-<style scoped>
-.filter-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-
-.hint-text {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-
-.data-table th,
-.data-table td {
-  padding: 10px 12px;
-  border-bottom: 1px solid #ebeef5;
-  text-align: left;
-  white-space: nowrap;
-}
-
-.data-table th {
-  background: #fafafa;
-  font-weight: 600;
-  color: var(--tomori-text-secondary);
-}
-
-.dialog-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
-}
-
-.field-label {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 6px;
-  color: var(--tomori-text-secondary);
-}
-</style>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '@/styles/admin.css'
 import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -205,115 +206,148 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div>
-    <div class="tomori-page-header">
-      <h2 class="tomori-page-title">照明点位档案管理</h2>
+  <div class="admin-page admin-page--points">
+    <header class="admin-page-header">
+      <div class="admin-heading">
+        <h2 class="tomori-page-title">照明点位档案管理</h2>
+        <p class="admin-page-description">按区域和道路查找照明点位，维护位置、灯头数量与运行状态，为故障定位提供依据。</p>
+      </div>
       <button type="button" class="tomori-btn tomori-btn--primary" @click="openCreate">新增照明点位</button>
-    </div>
+    </header>
 
-    <div class="tomori-card filter-row">
-      <el-select
-        v-model="filters.region_id"
-        placeholder="全部区域"
-        clearable
-        :teleported="false"
-        style="width: 200px"
-      >
-        <el-option
-          v-for="r in metadataStore.regions"
-          :key="r.id"
-          :label="r.name"
-          :value="r.id"
-        />
-      </el-select>
-      <el-select v-model="filters.status" placeholder="全部状态" clearable :teleported="false" style="width: 140px">
-        <el-option
-          v-for="(label, code) in POINT_STATUS_LABELS"
-          :key="code"
-          :label="label"
-          :value="code"
-        />
-      </el-select>
-      <input
-        v-model="filters.keyword"
-        class="tomori-input"
-        style="width: 220px"
-        placeholder="点位编码 / 名称 / 道路"
-        @keyup.enter="handleSearch"
-      />
-      <button type="button" class="tomori-btn tomori-btn--primary" :disabled="loading" @click="handleSearch">查询</button>
-      <button type="button" class="tomori-btn" @click="handleReset">重置</button>
-      <span class="hint-text">共 {{ total }} 个点位</span>
-    </div>
-
-    <div class="tomori-card" style="padding: 0; overflow-x: auto">
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>点位编码</th>
-            <th>点位名称</th>
-            <th>所属区域</th>
-            <th>道路 / 等级</th>
-            <th>灯头数</th>
-            <th>供电</th>
-            <th>状态</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="loading">
-            <td colspan="8" style="text-align: center">加载中...</td>
-          </tr>
-          <tr v-else-if="points.length === 0">
-            <td colspan="8" style="text-align: center">暂无点位数据</td>
-          </tr>
-          <tr
-            v-for="point in points"
-            v-else
-            :key="point.id"
-            :data-testid="`point-row-${point.point_code}`"
+    <section class="admin-panel admin-filters" aria-labelledby="point-filter-title">
+      <div class="admin-section-heading">
+        <h3 id="point-filter-title">筛选点位</h3>
+        <p class="admin-section-hint">组合区域、状态与关键词后查询。</p>
+      </div>
+      <div class="filter-row">
+        <div class="filter-field">
+          <label id="point-region-filter-label" class="filter-label">区域范围</label>
+          <el-select
+            v-model="filters.region_id"
+            placeholder="全部区域"
+            clearable
+            :teleported="false"
+            aria-label="区域范围"
           >
-            <td><code>{{ point.point_code }}</code></td>
-            <td>{{ point.name }}</td>
-            <td>{{ point.region_name || `区域#${point.region_id}` }}</td>
-            <td>{{ point.road_name }} / {{ ROAD_LEVEL_LABELS[point.road_level] }}</td>
-            <td>{{ point.lamp_count }}</td>
-            <td>{{ POWER_SUPPLY_LABELS[point.power_supply_type] }}</td>
-            <td>
-              <el-tag size="small" :type="point.status === 'IN_SERVICE' ? 'success' : 'info'">
-                {{ POINT_STATUS_LABELS[point.status] }}
-              </el-tag>
-            </td>
-            <td>
-              <button type="button" class="tomori-btn" @click="openEdit(point)">编辑</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+            <el-option
+              v-for="r in metadataStore.regions"
+              :key="r.id"
+              :label="r.name"
+              :value="r.id"
+            />
+          </el-select>
+        </div>
+        <div class="filter-field filter-field--compact">
+          <label id="point-status-filter-label" class="filter-label">点位状态</label>
+          <el-select v-model="filters.status" placeholder="全部状态" clearable :teleported="false" aria-label="点位状态">
+            <el-option
+              v-for="(label, code) in POINT_STATUS_LABELS"
+              :key="code"
+              :label="label"
+              :value="code"
+            />
+          </el-select>
+        </div>
+        <div class="filter-field filter-field--wide">
+          <label class="filter-label" for="point-keyword">点位关键词</label>
+          <input
+            id="point-keyword"
+            v-model="filters.keyword"
+            class="tomori-input"
+            placeholder="点位编码 / 名称 / 道路"
+            @keyup.enter="handleSearch"
+          />
+        </div>
+        <div class="filter-actions">
+          <button type="button" class="tomori-btn tomori-btn--primary" :disabled="loading" @click="handleSearch">查询</button>
+          <button type="button" class="tomori-btn" @click="handleReset">重置</button>
+        </div>
+      </div>
+    </section>
 
-    <div v-if="total > pageSize" style="display: flex; justify-content: flex-end; margin-top: 12px">
-      <el-pagination
-        v-model:current-page="page"
-        :page-size="pageSize"
-        :total="total"
-        layout="total, prev, pager, next"
-        @current-change="(p: number) => load(p)"
-      />
-    </div>
+    <section class="admin-panel admin-results" aria-labelledby="point-results-title" :aria-busy="loading">
+      <div class="admin-result-header">
+        <div class="admin-result-heading">
+          <h3 id="point-results-title">照明点位</h3>
+          <p>查看点位归属、道路等级与供电属性。</p>
+        </div>
+        <span v-if="!loading" class="admin-result-total">共 <strong>{{ total }}</strong> 个点位</span>
+      </div>
+      <div class="admin-table-scroll" role="region" aria-label="照明点位列表，可横向滚动查看全部字段与操作" tabindex="0">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">点位编码</th>
+              <th scope="col">点位名称</th>
+              <th scope="col">所属区域</th>
+              <th scope="col">道路 / 等级</th>
+              <th scope="col">灯头数</th>
+              <th scope="col">供电</th>
+              <th scope="col">状态</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="loading">
+              <td colspan="8" class="admin-table-state" role="status">正在加载照明点位…</td>
+            </tr>
+            <tr v-else-if="points.length === 0">
+              <td colspan="8" class="admin-table-state"><strong>暂无点位数据</strong><p>调整筛选条件，或通过“新增照明点位”建立档案。</p></td>
+            </tr>
+            <tr
+              v-for="point in points"
+              v-else
+              :key="point.id"
+              :data-testid="`point-row-${point.point_code}`"
+            >
+              <td><code>{{ point.point_code }}</code></td>
+              <td class="cell-primary">{{ point.name }}</td>
+              <td>{{ point.region_name || `区域#${point.region_id}` }}</td>
+              <td>
+                <div class="cell-stack">
+                  <span>{{ point.road_name }}</span>
+                  <span class="cell-secondary">{{ ROAD_LEVEL_LABELS[point.road_level] }}</span>
+                </div>
+              </td>
+              <td class="numeric">{{ point.lamp_count }}</td>
+              <td>{{ POWER_SUPPLY_LABELS[point.power_supply_type] }}</td>
+              <td>
+                <el-tag size="small" :type="point.status === 'IN_SERVICE' ? 'success' : 'info'">
+                  {{ POINT_STATUS_LABELS[point.status] }}
+                </el-tag>
+              </td>
+              <td>
+                <button type="button" class="tomori-btn admin-row-action" @click="openEdit(point)">编辑</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-if="total > pageSize" class="admin-pagination">
+        <el-pagination
+          v-model:current-page="page"
+          :page-size="pageSize"
+          :total="total"
+          layout="total, prev, pager, next"
+          @current-change="(p: number) => load(p)"
+        />
+      </div>
+    </section>
 
     <el-dialog
       v-model="dialogVisible"
       :title="editing ? '编辑照明点位' : '新增照明点位'"
-      width="560px"
+      width="640px"
       :teleported="false"
     >
+      <p class="admin-dialog-intro">道路等级用于故障分级；供电方式仅记录设施属性，不提供供电控制。</p>
       <el-alert
         v-if="dialogError"
         type="error"
         :closable="false"
         show-icon
-        style="margin-bottom: 12px"
+        class="dialog-error"
         :title="dialogError"
       />
       <div class="dialog-grid">
@@ -322,8 +356,8 @@ onMounted(async () => {
           <input v-model="form.point_code" class="tomori-input" :disabled="Boolean(editing)" placeholder="如 SL-WH-HGY-00187" />
         </label>
         <div>
-          <div class="field-label">所属区域</div>
-          <el-select v-model="form.region_id" :teleported="false" style="width: 100%">
+          <div id="point-form-region-label" class="field-label">所属区域</div>
+          <el-select v-model="form.region_id" :teleported="false" style="width: 100%" aria-label="所属区域">
             <el-option v-for="r in metadataStore.regions" :key="r.id" :label="r.name" :value="r.id" />
           </el-select>
         </div>
@@ -336,8 +370,8 @@ onMounted(async () => {
           <input v-model="form.road_name" class="tomori-input" placeholder="如 雄楚大道" />
         </label>
         <div>
-          <div class="field-label">道路等级（故障分级关键输入）</div>
-          <el-select v-model="form.road_level" :teleported="false" style="width: 100%">
+          <div id="point-road-level-label" class="field-label">道路等级（故障分级关键输入）</div>
+          <el-select v-model="form.road_level" :teleported="false" style="width: 100%" aria-label="道路等级（故障分级关键输入）">
             <el-option
               v-for="(label, code) in ROAD_LEVEL_LABELS"
               :key="code"
@@ -363,8 +397,8 @@ onMounted(async () => {
           <input v-model="form.install_height_m" type="number" step="0.1" class="tomori-input" />
         </label>
         <div>
-          <div class="field-label">供电方式（纯属性，无控制能力）</div>
-          <el-select v-model="form.power_supply_type" :teleported="false" style="width: 100%">
+          <div id="point-power-label" class="field-label">供电方式（纯属性，无控制能力）</div>
+          <el-select v-model="form.power_supply_type" :teleported="false" style="width: 100%" aria-label="供电方式（纯属性，无控制能力）">
             <el-option
               v-for="(label, code) in POWER_SUPPLY_LABELS"
               :key="code"
@@ -374,8 +408,8 @@ onMounted(async () => {
           </el-select>
         </div>
         <div v-if="editing">
-          <div class="field-label">点位状态</div>
-          <el-select v-model="form.status" :teleported="false" style="width: 100%">
+          <div id="point-form-status-label" class="field-label">点位状态</div>
+          <el-select v-model="form.status" :teleported="false" style="width: 100%" aria-label="点位状态">
             <el-option
               v-for="(label, code) in POINT_STATUS_LABELS"
               :key="code"
@@ -384,7 +418,7 @@ onMounted(async () => {
             />
           </el-select>
         </div>
-        <label style="grid-column: 1 / -1">
+        <label class="field-full">
           <div class="field-label">说明</div>
           <textarea v-model="form.description" class="tomori-textarea" />
         </label>
@@ -396,50 +430,3 @@ onMounted(async () => {
     </el-dialog>
   </div>
 </template>
-
-<style scoped>
-.filter-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-
-.hint-text {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-
-.data-table th,
-.data-table td {
-  padding: 10px 12px;
-  border-bottom: 1px solid #ebeef5;
-  text-align: left;
-  white-space: nowrap;
-}
-
-.data-table th {
-  background: #fafafa;
-  font-weight: 600;
-  color: var(--tomori-text-secondary);
-}
-
-.dialog-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
-}
-
-.field-label {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 6px;
-  color: var(--tomori-text-secondary);
-}
-</style>

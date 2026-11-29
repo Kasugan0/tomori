@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '@/styles/admin.css'
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -184,119 +185,158 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div>
-    <div class="tomori-page-header">
-      <h2 class="tomori-page-title">业务范围授权管理（区域 × 账号）</h2>
+  <div class="admin-page admin-page--scopes">
+    <header class="admin-page-header">
+      <div class="admin-heading">
+        <h2 class="tomori-page-title">业务范围授权管理（区域 × 账号）</h2>
+        <p class="admin-page-description">为账号授予指定区域的巡检、维修或管理权限，并维护授权生效时间与有效期限。</p>
+      </div>
       <button type="button" class="tomori-btn tomori-btn--primary" @click="openGrantDialog">新增区域授权</button>
-    </div>
+    </header>
 
-    <div class="tomori-card filter-row">
-      <el-select v-model="filters.account_id" clearable filterable :teleported="false" placeholder="全部账号" style="width: 210px">
-        <el-option
-          v-for="acc in metadataStore.accounts"
-          :key="acc.id"
-          :label="`${acc.full_name} (${acc.username})`"
-          :value="acc.id"
+    <section class="admin-panel admin-filters" aria-labelledby="scope-filter-title">
+      <div class="admin-section-heading">
+        <h3 id="scope-filter-title">筛选授权范围</h3>
+        <p class="admin-section-hint">按账号、区域、授权类型与状态组合查询。</p>
+      </div>
+      <div class="filter-row">
+        <div class="filter-field">
+          <label id="scope-account-filter-label" class="filter-label">授权账号</label>
+          <el-select v-model="filters.account_id" clearable filterable :teleported="false" placeholder="全部账号" aria-label="授权账号">
+            <el-option
+              v-for="acc in metadataStore.accounts"
+              :key="acc.id"
+              :label="`${acc.full_name} (${acc.username})`"
+              :value="acc.id"
+            />
+          </el-select>
+        </div>
+        <div class="filter-field">
+          <label id="scope-region-filter-label" class="filter-label">区域范围</label>
+          <el-select v-model="filters.region_id" clearable :teleported="false" placeholder="全部区域" aria-label="区域范围">
+            <el-option v-for="r in metadataStore.regions" :key="r.id" :label="r.name" :value="r.id" />
+          </el-select>
+        </div>
+        <div class="filter-field">
+          <label id="scope-type-filter-label" class="filter-label">授权类型</label>
+          <el-select v-model="filters.scope_type" clearable :teleported="false" placeholder="全部授权类型" aria-label="授权类型">
+            <el-option
+              v-for="(label, code) in SCOPE_TYPE_LABELS"
+              :key="code"
+              :label="label"
+              :value="code"
+            />
+          </el-select>
+        </div>
+        <div class="filter-field filter-field--compact">
+          <label id="scope-active-filter-label" class="filter-label">授权状态</label>
+          <el-select v-model="filters.is_active" :teleported="false" aria-label="授权状态">
+            <el-option label="全部状态" value="all" />
+            <el-option label="仅有效" value="true" />
+            <el-option label="仅已停用" value="false" />
+          </el-select>
+        </div>
+        <div class="filter-actions">
+          <button type="button" class="tomori-btn tomori-btn--primary" :disabled="loading" @click="handleSearch">查询</button>
+          <button type="button" class="tomori-btn" @click="handleReset">重置</button>
+        </div>
+      </div>
+      <p class="admin-context-note">软停用会使授权失效，授权记录与历史派单引用仍然保留。</p>
+    </section>
+
+    <section class="admin-panel admin-results" aria-labelledby="scope-results-title" :aria-busy="loading">
+      <div class="admin-result-header">
+        <div class="admin-result-heading">
+          <h3 id="scope-results-title">授权记录</h3>
+          <p>同时核对授权状态与有效期。</p>
+        </div>
+        <span v-if="!loading" class="admin-result-total">共 <strong>{{ total }}</strong> 条授权</span>
+      </div>
+      <div class="admin-table-scroll" role="region" aria-label="区域业务授权列表，可横向滚动查看全部字段与操作" tabindex="0">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">授权ID</th>
+              <th scope="col">账号</th>
+              <th scope="col">运维区域</th>
+              <th scope="col">权限类型</th>
+              <th scope="col">有效期</th>
+              <th scope="col">状态</th>
+              <th scope="col">备注</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="loading">
+              <td colspan="8" class="admin-table-state" role="status">正在加载授权记录…</td>
+            </tr>
+            <tr v-else-if="scopes.length === 0">
+              <td colspan="8" class="admin-table-state"><strong>暂无授权记录</strong><p>调整账号或授权状态，或通过“新增区域授权”授予权限。</p></td>
+            </tr>
+            <tr
+              v-for="scope in scopes"
+              v-else
+              :key="scope.id"
+              :data-testid="`scope-row-${scope.account_id}-${scope.region_id}-${scope.scope_type}`"
+            >
+              <td class="numeric">{{ scope.id }}</td>
+              <td>
+                <div v-if="accountMap.get(scope.account_id)" class="cell-stack">
+                  <span>{{ accountMap.get(scope.account_id)?.full_name }}</span>
+                  <code class="cell-secondary">{{ accountMap.get(scope.account_id)?.username }}</code>
+                </div>
+                <template v-else>#{{ scope.account_id }}</template>
+              </td>
+              <td class="cell-primary">{{ scope.region_name || regionMap.get(scope.region_id) || `区域#${scope.region_id}` }}</td>
+              <td><code>{{ scope.scope_type }}</code></td>
+              <td class="timestamp">
+                <div class="cell-stack">
+                  <span>{{ formatDateTime(scope.valid_from) }} 起</span>
+                  <span class="cell-secondary">{{ scope.valid_to ? `${formatDateTime(scope.valid_to)} 止` : '长期有效' }}</span>
+                </div>
+              </td>
+              <td>
+                <el-tag size="small" :type="scope.is_active ? 'success' : 'info'">
+                  {{ scope.is_active ? '有效' : '已停用' }}
+                </el-tag>
+              </td>
+              <td class="cell-description">{{ scope.remark || '—' }}</td>
+              <td>
+                <button
+                  v-if="scope.is_active"
+                  type="button"
+                  class="tomori-btn tomori-btn--danger admin-row-action"
+                  @click="handleDeactivate(scope)"
+                >
+                  软停用 (DELETE)
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-if="total > pageSize" class="admin-pagination">
+        <el-pagination
+          v-model:current-page="page"
+          :page-size="pageSize"
+          :total="total"
+          layout="total, prev, pager, next"
+          @current-change="(p: number) => load(p)"
         />
-      </el-select>
-      <el-select v-model="filters.region_id" clearable :teleported="false" placeholder="全部区域" style="width: 180px">
-        <el-option v-for="r in metadataStore.regions" :key="r.id" :label="r.name" :value="r.id" />
-      </el-select>
-      <el-select v-model="filters.scope_type" clearable :teleported="false" placeholder="全部授权类型" style="width: 190px">
-        <el-option
-          v-for="(label, code) in SCOPE_TYPE_LABELS"
-          :key="code"
-          :label="label"
-          :value="code"
-        />
-      </el-select>
-      <el-select v-model="filters.is_active" :teleported="false" style="width: 130px">
-        <el-option label="全部状态" value="all" />
-        <el-option label="仅有效" value="true" />
-        <el-option label="仅已停用" value="false" />
-      </el-select>
-      <button type="button" class="tomori-btn tomori-btn--primary" :disabled="loading" @click="handleSearch">查询</button>
-      <button type="button" class="tomori-btn" @click="handleReset">重置</button>
-    </div>
+      </div>
+    </section>
 
-    <div class="tomori-card" style="padding: 0; overflow-x: auto">
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>授权ID</th>
-            <th>账号</th>
-            <th>运维区域</th>
-            <th>权限类型</th>
-            <th>有效期</th>
-            <th>状态</th>
-            <th>备注</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="loading">
-            <td colspan="8" style="text-align: center">加载中...</td>
-          </tr>
-          <tr v-else-if="scopes.length === 0">
-            <td colspan="8" style="text-align: center">暂无授权记录</td>
-          </tr>
-          <tr
-            v-for="scope in scopes"
-            v-else
-            :key="scope.id"
-            :data-testid="`scope-row-${scope.account_id}-${scope.region_id}-${scope.scope_type}`"
-          >
-            <td>{{ scope.id }}</td>
-            <td>
-              <template v-if="accountMap.get(scope.account_id)">
-                {{ accountMap.get(scope.account_id)?.full_name }}
-                <code>({{ accountMap.get(scope.account_id)?.username }})</code>
-              </template>
-              <template v-else>#{{ scope.account_id }}</template>
-            </td>
-            <td>{{ scope.region_name || regionMap.get(scope.region_id) || `区域#${scope.region_id}` }}</td>
-            <td><code>{{ scope.scope_type }}</code></td>
-            <td>{{ formatDateTime(scope.valid_from) }} ~ {{ scope.valid_to ? formatDateTime(scope.valid_to) : '长期有效' }}</td>
-            <td>
-              <el-tag size="small" :type="scope.is_active ? 'success' : 'info'">
-                {{ scope.is_active ? '有效' : '已停用' }}
-              </el-tag>
-            </td>
-            <td>{{ scope.remark || '—' }}</td>
-            <td>
-              <button
-                v-if="scope.is_active"
-                type="button"
-                class="tomori-btn tomori-btn--danger"
-                @click="handleDeactivate(scope)"
-              >
-                软停用 (DELETE)
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div v-if="total > pageSize" style="display: flex; justify-content: flex-end; margin-top: 12px">
-      <el-pagination
-        v-model:current-page="page"
-        :page-size="pageSize"
-        :total="total"
-        layout="total, prev, pager, next"
-        @current-change="(p: number) => load(p)"
-      />
-    </div>
-
-    <el-dialog v-model="dialogVisible" title="授予区域业务授权" width="480px" :teleported="false">
-      <div style="display: flex; flex-direction: column; gap: 12px">
+    <el-dialog v-model="dialogVisible" title="授予区域业务授权" width="560px" :teleported="false">
+      <p class="admin-dialog-intro">选择账号与运维区域后确认授权类型。生效时间留空表示立即生效，过期时间留空表示长期有效。</p>
+      <div class="dialog-grid dialog-grid--single">
         <div>
-          <div class="field-label">被授权账号</div>
+          <div id="scope-form-account-label" class="field-label">被授权账号</div>
           <el-select
             v-model="form.account_id"
             filterable
             :teleported="false"
             style="width: 100%"
+            aria-label="被授权账号"
             @change="handleAccountPick"
           >
             <el-option
@@ -308,14 +348,14 @@ onMounted(async () => {
           </el-select>
         </div>
         <div>
-          <div class="field-label">运维区域</div>
-          <el-select v-model="form.region_id" :teleported="false" style="width: 100%">
+          <div id="scope-form-region-label" class="field-label">运维区域</div>
+          <el-select v-model="form.region_id" :teleported="false" style="width: 100%" aria-label="运维区域">
             <el-option v-for="r in metadataStore.regions" :key="r.id" :label="`${r.name} (${r.region_code})`" :value="r.id" />
           </el-select>
         </div>
         <div>
-          <div class="field-label">授权类型 (scope_type)</div>
-          <el-select v-model="form.scope_type" :teleported="false" style="width: 100%">
+          <div id="scope-form-type-label" class="field-label">授权类型 (scope_type)</div>
+          <el-select v-model="form.scope_type" :teleported="false" style="width: 100%" aria-label="授权类型 (scope_type)">
             <el-option
               v-for="(label, code) in SCOPE_TYPE_LABELS"
               :key="code"
@@ -344,39 +384,3 @@ onMounted(async () => {
     </el-dialog>
   </div>
 </template>
-
-<style scoped>
-.filter-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-
-.data-table th,
-.data-table td {
-  padding: 10px 12px;
-  border-bottom: 1px solid #ebeef5;
-  text-align: left;
-  white-space: nowrap;
-}
-
-.data-table th {
-  background: #fafafa;
-  font-weight: 600;
-  color: var(--tomori-text-secondary);
-}
-
-.field-label {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 6px;
-  color: var(--tomori-text-secondary);
-}
-</style>
