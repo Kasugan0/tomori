@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import jwt
@@ -257,19 +258,39 @@ async def authenticate_account(
 _DEMO_SEED_ADVISORY_LOCK_KEY: int = 0x544F4D4F_52495344
 
 
-async def seed_demo_data(session: AsyncSession) -> dict[str, int]:
+async def seed_demo_data(
+    session: AsyncSession,
+    *,
+    include_scenarios: bool | None = None,
+    upload_dir: Path | None = None,
+    demo_assets_dir: Path | None = None,
+) -> dict[str, int]:
     """幂等写入本地演示/E2E 初始化账号、角色、区域、授权、照明点位与设施资产。
 
     - 在当前 PostgreSQL 事务内获取固定 key 的事务级咨询锁 `pg_advisory_xact_lock`，消除并发竞态。
     - 若对应编码/用户名已存在则跳过（缺失 `AccountRole` 时幂等补齐），可安全重复调用。
     - 账号密码均由 pwdlib[argon2] 加密存储。
+    - 在非 `production`、非 `test` 环境下默认追加真实图片演示场景（`seed_demo_scenarios`），
+      也可由 `include_scenarios` 显式开关。
     """
     await session.execute(
         text("SELECT pg_advisory_xact_lock(:lock_key)"),
         {"lock_key": _DEMO_SEED_ADVISORY_LOCK_KEY},
     )
     roles = {r.code: r for r in (await session.scalars(select(Role))).all()}
-    created_counts = {"regions": 0, "accounts": 0, "scopes": 0, "points": 0, "assets": 0}
+    created_counts = {
+        "regions": 0,
+        "accounts": 0,
+        "scopes": 0,
+        "points": 0,
+        "assets": 0,
+        "tickets": 0,
+        "evidences": 0,
+        "dispatches": 0,
+        "repairs": 0,
+        "acceptances": 0,
+        "files_written": 0,
+    }
 
     # 1. 运维区域
     hq = await session.scalar(
@@ -373,15 +394,23 @@ async def seed_demo_data(session: AsyncSession) -> dict[str, int]:
 
     # 3. 区域范围授权
     admin_acc = accounts_by_name["admin"]
-    scope_specs = [
-        (accounts_by_name["inspector1"].id, jinshui.id, "INSPECT"),
-        (accounts_by_name["tech1"].id, jinshui.id, "REPAIR"),
-        (accounts_by_name["tech2"].id, jinshui.id, "REPAIR"),
-        (accounts_by_name["tech2"].id, zhengdong.id, "REPAIR"),
-        (admin_acc.id, jinshui.id, "MANAGE"),
-        (admin_acc.id, zhengdong.id, "MANAGE"),
-    ]
-    for acc_id, reg_id, stype in scope_specs:
+    regions_by_code: dict[str, MaintenanceRegion] = {
+        "ZZ-HQ-01": hq,
+        "ZZ-JS-01": jinshui,
+        "ZZ-ZD-01": zhengdong,
+    }
+    scope_specs: tuple[tuple[str, str, str], ...] = (
+        ("inspector1", "ZZ-JS-01", "INSPECT"),
+        ("tech1", "ZZ-JS-01", "REPAIR"),
+        ("tech2", "ZZ-JS-01", "REPAIR"),
+        ("tech2", "ZZ-ZD-01", "REPAIR"),
+        ("admin", "ZZ-JS-01", "MANAGE"),
+        ("admin", "ZZ-ZD-01", "MANAGE"),
+    )
+    scopes_by_key: dict[tuple[str, str, str], ScopeAuthorization] = {}
+    for uname, rcode, stype in scope_specs:
+        acc_id = accounts_by_name[uname].id
+        reg_id = regions_by_code[rcode].id
         existing_scope = await session.scalar(
             select(ScopeAuthorization).where(
                 ScopeAuthorization.account_id == acc_id,
@@ -391,17 +420,18 @@ async def seed_demo_data(session: AsyncSession) -> dict[str, int]:
             )
         )
         if existing_scope is None:
-            session.add(
-                ScopeAuthorization(
-                    account_id=acc_id,
-                    region_id=reg_id,
-                    scope_type=stype,
-                    is_active=True,
-                    granted_by_account_id=admin_acc.id,
-                    remark="Initial demo bootstrap",
-                )
+            existing_scope = ScopeAuthorization(
+                account_id=acc_id,
+                region_id=reg_id,
+                scope_type=stype,
+                is_active=True,
+                granted_by_account_id=admin_acc.id,
+                remark="Initial demo bootstrap",
             )
+            session.add(existing_scope)
+            await session.flush()
             created_counts["scopes"] += 1
+        scopes_by_key[(uname, rcode, stype)] = existing_scope
 
     # 4. 照明点位与设施资产
     point_specs = (
@@ -459,21 +489,45 @@ async def seed_demo_data(session: AsyncSession) -> dict[str, int]:
         ("AST-ZZ-JS-0002-C1", "SL-ZZ-JS-0002", "CONTROL_BOX", "快速路配电箱 A1", "CRITICAL"),
         ("AST-ZZ-ZD-0001-L1", "SL-ZZ-ZD-0001", "LUMINAIRE", "80W LED 景观支路灯具", "NORMAL"),
     )
+    assets_by_code: dict[str, FacilityAsset] = {}
     for acode, pcode, atype, aname, imp in asset_specs:
         asset = await session.scalar(select(FacilityAsset).where(FacilityAsset.asset_code == acode))
         if asset is None:
-            session.add(
-                FacilityAsset(
-                    asset_code=acode,
-                    lighting_point_id=points_by_code[pcode].id,
-                    asset_type=atype,
-                    name=aname,
-                    rated_power_w=Decimal("150.00"),
-                    importance=imp,
-                    status="IN_SERVICE",
-                )
+            asset = FacilityAsset(
+                asset_code=acode,
+                lighting_point_id=points_by_code[pcode].id,
+                asset_type=atype,
+                name=aname,
+                rated_power_w=Decimal("150.00"),
+                importance=imp,
+                status="IN_SERVICE",
             )
+            session.add(asset)
+            await session.flush()
             created_counts["assets"] += 1
+        assets_by_code[acode] = asset
 
     await session.flush()
+
+    should_seed_scenarios = (
+        include_scenarios
+        if include_scenarios is not None
+        else get_settings().app_env.strip().lower() not in {"test", "production"}
+    )
+    if should_seed_scenarios:
+        from tomori.services.demo_seed import seed_demo_scenarios
+
+        scenario_counts = await seed_demo_scenarios(
+            session,
+            regions=regions_by_code,
+            accounts=accounts_by_name,
+            scopes=scopes_by_key,
+            points=points_by_code,
+            assets=assets_by_code,
+            upload_dir=upload_dir,
+            demo_assets_dir=demo_assets_dir,
+        )
+        for key, value in scenario_counts.items():
+            created_counts[key] = created_counts.get(key, 0) + value
+
     return created_counts

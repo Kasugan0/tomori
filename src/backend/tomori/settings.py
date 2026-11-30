@@ -84,6 +84,7 @@ class Settings(BaseSettings):
 
     # ── Static Inspection & Repair Photo Storage ──
     upload_dir: Path = Path("./uploads")
+    demo_assets_dir: Path | None = None
     max_upload_size_mb: int = Field(default=15, ge=1)
     allowed_image_extensions: str = "jpg,jpeg,png,webp"
 

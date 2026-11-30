@@ -40,6 +40,11 @@ services:
       SEED_DEMO: ${SEED_DEMO:-true}
       DATABASE_URL: postgresql+psycopg://${TOMORI_PG_USER:-tomori}:${TOMORI_PG_PASSWORD:-tomori_dev_password}@db:5432/${TOMORI_PG_DB:-tomori_dev}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-replace-with-local-dev-secret-at-least-32-bytes}
+      UPLOAD_DIR: /app/uploads
+      MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-15}
+      ALLOWED_IMAGE_EXTENSIONS: ${ALLOWED_IMAGE_EXTENSIONS:-jpg,jpeg,png,webp}
+    volumes:
+      - uploads:/app/uploads
     command: ["tomori", "init-db"]
     depends_on:
       db:

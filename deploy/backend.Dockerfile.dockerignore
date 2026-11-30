@@ -2,6 +2,15 @@
 !pyproject.toml
 !uv.lock
 !README.md
+!assets/
+!assets/demo/
+!assets/demo/**/
+!assets/demo/**/*.jpg
+!assets/demo/**/*.jpeg
+!assets/demo/**/*.png
+!assets/demo/**/*.webp
+!assets/demo/**/*.json
+!assets/demo/**/*.txt
 !alembic.ini
 !src/
 !src/backend/
