@@ -6,14 +6,13 @@ Tomori 为公共照明巡查、维修与验收提供一套工单流程。巡查�
 
 ## 快速体验
 
-本机需安装 Docker 和 Compose 插件，并有 Python 3 运行配置生成脚本。在仓库根目录执行：
+本机仅需安装 Docker 和 Compose 插件（无需预先创建 `.env` 或运行额外初始化脚本）。在仓库根目录执行：
 
 ```bash
-python3 deploy/init-local-env.py
-docker compose -p tomori-local --env-file .env.compose.local -f deploy/compose.local.yaml up --build -d
+docker compose up -d
 ```
 
-访问 `http://127.0.0.1:25173/login`。首次构建需下载镜像和依赖，时间取决于网络。完整的账号、配置、端口、停止及数据保留方法见 [部署与使用说明](docs/08-部署与使用说明.md)。这套配置面向本机演示，不是生产部署方案。
+服务就绪后访问 `http://127.0.0.1:15173/login`，在线接口文档可直接经统一入口访问 `http://127.0.0.1:15173/api/docs`（如需等待全部健康检查完成再返回，可执行 `docker compose up -d --wait`；首次构建需下载基础镜像与依赖，耗时取决于网络）。完整的演示账号、宿主机开发方式、自定义 ONNX 权重热挂载、端口自定义、停止及数据保留方法见 [部署与使用说明](docs/08-部署与使用说明.md)。这套配置面向本机演示与开发，不是生产部署方案。
 
 ## 使用场景
 
