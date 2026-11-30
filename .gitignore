@@ -62,6 +62,15 @@ audits/
 .env.*.local
 !.env.example
 
+# Local YAML config (keep config/application.example.yml tracked)
+application.yml
+application.local.yml
+config/application.yml
+config/application.yaml
+config/*.local.yml
+config/*.local.yaml
+!config/application.example.yml
+
 # Logs & OS / editor temporary files
 *.log
 .DS_Store

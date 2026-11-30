@@ -12,7 +12,7 @@ Tomori 文档按业务、设计、实现与验证组织。初次体验从部署�
 | [06 接口设计](06-接口设计.md) | 前后端开发 | API、权限、幂等和错误契约 |
 | [07 测试说明](07-测试说明.md) | 测试、开发 | 测试入口、隔离条件与模型评估边界 |
 | [08 部署与使用说明](08-部署与使用说明.md) | 运维、体验者 | 单命令容器部署、宿主机开发、模型热挂载、备份与角色操作 |
-| [09 需求追踪表](09-需求追踪表.md) | 产品、测试、审阅者 | 需求到实现与测试的追踪 |
+| [09 需求追踪表](09-需求追踪表.md) | 产品、测试、审阅者 | 需求到设计、实现与测试的追踪 |
 
 ## 事实来源
 
@@ -24,6 +24,10 @@ Tomori 文档按业务、设计、实现与验证组织。初次体验从部署�
 | API 契约 | [接口设计](06-接口设计.md)，以路由与 schema 为准 |
 | 测试执行和模型评估范围 | [测试说明](07-测试说明.md) |
 | 启动、配置和使用 | [部署与使用说明](08-部署与使用说明.md) |
+
+配置键的纯占位参考见 [application.example.yml](../config/application.example.yml)，实际配置参考 [.env.example](../.env.example) 并通过环境变量或 `.env` 提供；运行时不自动加载 YAML。
+
+[rental-sequence.puml](diagrams/rental-sequence.puml) 是模板指定的顺序图路径，引用唯一业务图源 [report-sequence.puml](diagrams/report-sequence.puml)，内容是公共照明故障报障、派工和验收，不涉及租车业务；既有渲染图见 [SVG](images/report-sequence.svg)。修改时序内容时维护 `report-sequence.puml`，再按需渲染。两份图源文件应保留在同一目录，以便 PlantUML 解析相对引用。[order-state.puml](diagrams/order-state.puml) 描述工单及关联实体的状态流转。非功能约束与核验方法见[需求规格](02-需求规格说明.md#非功能需求与核验说明)。
 
 图源存放在 [diagrams](diagrams/)，渲染图存放在 [images](images/)；业务用例、架构、领域模型、数据模型、流程与状态机分别在相关正文中引用。界面截图记录了[管理员看板](images/screenshots/admin-health-notifications.png)、[待派工详情](images/screenshots/workorder-full-flow.png)、[夜间正常亮灯参照](images/screenshots/ai-candidates-d30.png)和[视觉不可用时的人工填报](images/screenshots/vision-disabled-fallback.png)。截图使用演示数据，不代表现场识别效果或全流程验收。
 

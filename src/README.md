@@ -42,6 +42,12 @@ src/
 - [`../compose.yaml`](../compose.yaml) 与 `../deploy/`：本地容器栈与运维辅助脚本。
 - `../tests/`：单元测试、集成测试、端到端测试及测试夹具。
 
+## 全栈体验与构建
+
+在仓库根目录运行 `docker compose up -d` 启动全栈；源码更新后可用 `docker compose up -d --build` 重建镜像。环境、初始化和访问步骤见[部署与使用说明](../docs/08-部署与使用说明.md)。
+
+仓库根目录的 [pyproject.toml](../pyproject.toml) 声明 `src/backend` 为 Python 包根，`uv sync` 在仓库根目录安装项目及所选依赖；它服务于宿主机开发与容器构建，不需要在 `src/backend/` 再建构建清单。前端构建使用 `pnpm --dir src/frontend build`。
+
 ## 基础开发命令
 
 完整环境准备、数据库初始化、迁移与运行验收步骤请以[部署与使用说明](../docs/08-部署与使用说明.md)为准；以下仅列出针对本目录源码的常用安装与本地命令：

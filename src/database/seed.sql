@@ -1,8 +1,10 @@
 -- ============================================================================
 -- Tomori (#141 公共照明故障工单系统) — 演示种子数据（seed.sql）
 -- ----------------------------------------------------------------------------
--- 与 `src/backend/tomori/services/auth.py:seed_demo_data()` 口径一致的纯 SQL 版
--- （供 `schema.sql` 直建库后一次性导入；所有写入均幂等 `ON CONFLICT DO NOTHING`）。
+-- 仅供隔离、无并发写入的演示数据库在 `schema.sql` 建表后初始化或重复导入。
+-- 禁止用于生产环境或存在并发写入的数据库；应用部署使用 `tomori init-db` / `tomori seed-demo`。
+-- 与应用级 `tomori seed-demo` 独立维护：演示口令、第 3 资产额定功率不同，
+-- 且本文件额外提供 2 张示例工单；冲突记录保留原值，不同步已有数据。
 --
 -- 内容：3 角色 / 3 运维区域（1 市 + 2 片区）/ 4 演示账号（ADMIN×1 INSPECTOR×1
 -- TECHNICIAN×2）/ 6 条范围授权 / 5 条业务规则（与迁移 `0004` 相同 JSONB）/
@@ -10,12 +12,12 @@
 --
 -- 演示口令：所有账号共享 argon2id 哈希，明文 `demo-2026-tomori`（仅限本地演示，
 -- 生产环境必须替换）。令牌/密钥类敏感值一律写 `__PLACEHOLDER__`，不写真值。
--- 使用：psql -h 127.0.0.1 -p 25432 -U tomori -d <db> -f src/database/seed.sql
+-- 使用：psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 25432 -U tomori -d <db> -f src/database/seed.sql
 -- ============================================================================
 
 BEGIN;
 
--- 1. roles（迁移 0001 bulk_insert 的同构等价，供 schema.sql 直建库使用）
+-- 1. roles（角色编码与迁移 0001 一致，名称与描述独立维护）
 INSERT INTO roles (code, name, description) VALUES
   ('ADMIN',      '系统运维管理员', '全域配置/工单与派单管理'),
   ('INSPECTOR',  '巡查员',         '现场巡查上报与 AI 候选确认'),
@@ -55,7 +57,8 @@ INSERT INTO scope_authorizations (account_id, region_id, scope_type, is_active, 
   ((SELECT id FROM accounts WHERE username='tech2'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-JS-01'), 'REPAIR',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap'),
   ((SELECT id FROM accounts WHERE username='tech2'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-ZD-01'), 'REPAIR',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap'),
   ((SELECT id FROM accounts WHERE username='admin'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-JS-01'), 'MANAGE',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap'),
-  ((SELECT id FROM accounts WHERE username='admin'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-ZD-01'), 'MANAGE',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap');
+  ((SELECT id FROM accounts WHERE username='admin'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-ZD-01'), 'MANAGE',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap')
+ON CONFLICT (account_id, region_id, scope_type) WHERE is_active = true DO NOTHING;
 
 -- 6. business_rules（与迁移 0004 _SEED_RULES 完全相同 JSONB，version=1, is_active=true）
 INSERT INTO business_rules (rule_code, version, rule_value, description, is_active) VALUES
@@ -130,13 +133,27 @@ ON CONFLICT (ticket_no) DO NOTHING;
 
 COMMIT;
 
--- 序列校准：自增 id 已按现值推进，避免手工 INSERT id 后重复
-SELECT setval(pg_get_serial_sequence('roles', 'id'), (SELECT COALESCE(MAX(id),1) FROM roles));
-SELECT setval(pg_get_serial_sequence('maintenance_regions', 'id'), (SELECT COALESCE(MAX(id),1) FROM maintenance_regions));
-SELECT setval(pg_get_serial_sequence('accounts', 'id'), (SELECT COALESCE(MAX(id),1) FROM accounts));
-SELECT setval(pg_get_serial_sequence('account_roles', 'id'), (SELECT COALESCE(MAX(id),1) FROM account_roles));
-SELECT setval(pg_get_serial_sequence('scope_authorizations', 'id'), (SELECT COALESCE(MAX(id),1) FROM scope_authorizations));
-SELECT setval(pg_get_serial_sequence('business_rules', 'id'), (SELECT COALESCE(MAX(id),1) FROM business_rules));
-SELECT setval(pg_get_serial_sequence('lighting_points', 'id'), (SELECT COALESCE(MAX(id),1) FROM lighting_points));
-SELECT setval(pg_get_serial_sequence('facility_assets', 'id'), (SELECT COALESCE(MAX(id),1) FROM facility_assets));
-SELECT setval(pg_get_serial_sequence('fault_tickets', 'id'), (SELECT COALESCE(MAX(id),1) FROM fault_tickets));
+-- 仅向上校准序列；无并发写入是前提，此操作不对并发取号提供串行锁。
+DO $$
+DECLARE
+    table_name text;
+    sequence_name text;
+    max_id bigint;
+    sequence_value bigint;
+    sequence_called boolean;
+BEGIN
+    FOREACH table_name IN ARRAY ARRAY[
+        'roles', 'maintenance_regions', 'accounts', 'account_roles',
+        'scope_authorizations', 'business_rules', 'lighting_points',
+        'facility_assets', 'fault_tickets'
+    ] LOOP
+        sequence_name := pg_get_serial_sequence(table_name, 'id');
+        EXECUTE format('SELECT max(id) FROM %I', table_name) INTO max_id;
+        EXECUTE format('SELECT last_value, is_called FROM %s', sequence_name)
+            INTO sequence_value, sequence_called;
+        IF max_id > sequence_value OR (max_id = sequence_value AND NOT sequence_called) THEN
+            PERFORM setval(sequence_name::regclass, max_id, true);
+        END IF;
+    END LOOP;
+END
+$$;

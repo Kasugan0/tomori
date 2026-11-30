@@ -1,0 +1,4 @@
+@startuml
+' 模板指定文件名；业务内容统一维护于 report-sequence.puml。
+!include report-sequence.puml
+@enduml
