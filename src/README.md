@@ -65,6 +65,7 @@ uv sync --project src/backend --extra vision
 
 # 数据库迁移与可选演示数据初始化（受 SEED_DEMO 与 APP_ENV 控制）
 uv run --project src/backend tomori init-db
+# 可选档位：--profile basic 或 --profile rich；默认读取 SEED_DEMO_PROFILE（rich）
 
 # 前端依赖安装（pnpm）
 pnpm --dir src/frontend install
@@ -87,7 +88,7 @@ pnpm --dir src/frontend lint
 ## 目录约束与边界
 
 - **单一 Python 导入路径**：后端源码统一从 `tomori.*` 导入，包根位于 `src/backend/tomori/`。
-- **启动无隐式写入**：Web 应用 `lifespan` 仅管理后台异步扫描与通知循环，不在服务进程启动时隐式执行迁移或演示种子；数据库迁移与演示初始化统一由 `tomori init-db` / `tomori seed-demo` 显式执行。
+- **启动无隐式写入**：Web 应用 `lifespan` 仅管理后台异步扫描与通知循环，不在服务进程启动时隐式执行迁移或演示种子；数据库迁移与演示初始化统一由 `tomori init-db` / `tomori seed-demo` 显式执行。已有同名实体缺少来源标记时拒绝复用，参见[数据设计](../docs/05-数据设计.md#演示图片与模拟工单)。
 - **视觉依赖按需隔离**：`tomori.vision` 通过包级 `__getattr__` 与函数内按需导入隔离视觉可选依赖，未安装视觉依赖组时仍可导入核心后端模块；模型权重可放在 `src/backend/deploy/weights/`，训练报告与宿主机上传文件路径由配置决定（路径与配置见[部署与使用说明](../docs/08-部署与使用说明.md)）。
 - **唯一事实来源**：端点数量、表与约束计数、状态机转移表、测试规模等可变或细粒度统计不在此目录说明中重复维护，均以对应文档为准。
 

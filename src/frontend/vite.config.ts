@@ -11,6 +11,7 @@ export default defineConfig(({ mode }) => {
   const apiTarget = env.VITE_API_TARGET || process.env.VITE_API_TARGET || `http://127.0.0.1:${backendPort}`
 
   return {
+    cacheDir: process.env.VITE_CACHE_DIR || undefined,
     plugins: [vue()],
     resolve: {
       alias: {

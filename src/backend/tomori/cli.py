@@ -7,6 +7,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 from alembic import command
 from alembic.config import Config
@@ -14,6 +15,8 @@ from alembic.config import Config
 from tomori.db import session as db_session_mod
 from tomori.services.auth import seed_demo_data
 from tomori.settings import Settings, get_settings
+
+DemoSeedProfile = Literal["basic", "rich"]
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +53,11 @@ def run_upgrade_head(settings: Settings, *, alembic_ini: str | None = None) -> N
     command.upgrade(alembic_cfg, "head")
 
 
-async def _seed_demo_once() -> dict[str, int]:
+async def _seed_demo_once(*, profile: DemoSeedProfile | None = None) -> dict[str, int]:
     session_factory = db_session_mod.get_async_sessionmaker()
     try:
         async with session_factory() as session, session.begin():
-            return await seed_demo_data(session)
+            return await seed_demo_data(session, profile=profile)
     finally:
         await db_session_mod.get_engine().dispose()
         db_session_mod.get_engine.cache_clear()
@@ -65,7 +68,11 @@ def _is_production(settings: Settings) -> bool:
     return settings.app_env.strip().lower() == "production"
 
 
-def _cmd_init_db(*, alembic_ini: str | None = None) -> int:
+def _cmd_init_db(
+    *,
+    alembic_ini: str | None = None,
+    profile: DemoSeedProfile | None = None,
+) -> int:
     settings = get_settings()
     if settings.seed_demo and _is_production(settings):
         logger.error(
@@ -80,18 +87,18 @@ def _cmd_init_db(*, alembic_ini: str | None = None) -> int:
         logger.info("SEED_DEMO is false; skipping demo data seeding")
         return 0
 
-    counts = asyncio.run(_seed_demo_once())
+    counts = asyncio.run(_seed_demo_once(profile=profile))
     logger.info("Demo data seeded successfully: %s", counts)
     return 0
 
 
-def _cmd_seed_demo() -> int:
+def _cmd_seed_demo(*, profile: DemoSeedProfile | None = None) -> int:
     settings = get_settings()
     if _is_production(settings):
         logger.error("Refusing to run seed-demo in production (APP_ENV=production)")
         return 1
 
-    counts = asyncio.run(_seed_demo_once())
+    counts = asyncio.run(_seed_demo_once(profile=profile))
     logger.info("Demo data seeded successfully: %s", counts)
     return 0
 
@@ -112,10 +119,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit path to alembic.ini",
     )
+    init_parser.add_argument(
+        "--profile",
+        choices=("basic", "rich"),
+        default=None,
+        help="Optional demo seed profile override (basic or rich; defaults to SEED_DEMO_PROFILE)",
+    )
 
-    subparsers.add_parser(
+    seed_parser = subparsers.add_parser(
         "seed-demo",
-        help="Idempotently seed demo regions, accounts, authorizations, points, and assets",
+        help="Idempotently seed demo accounts, assets, and scenarios",
+    )
+    seed_parser.add_argument(
+        "--profile",
+        choices=("basic", "rich"),
+        default=None,
+        help="Demo seed profile (basic or rich; defaults to SEED_DEMO_PROFILE)",
     )
     return parser
 
@@ -130,9 +149,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.subcommand == "init-db":
-            code = _cmd_init_db(alembic_ini=args.alembic_ini)
+            code = _cmd_init_db(alembic_ini=args.alembic_ini, profile=args.profile)
         elif args.subcommand == "seed-demo":
-            code = _cmd_seed_demo()
+            code = _cmd_seed_demo(profile=args.profile)
         else:  # pragma: no cover - guarded by argparse required=True
             parser.error(f"Unknown subcommand: {args.subcommand}")
             return 2

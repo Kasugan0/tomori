@@ -134,7 +134,7 @@ async function handleSave(): Promise<void> {
     ElMessage.warning('点位名称与道路名称必填')
     return
   }
-  const heightTrimmed = form.value.install_height_m.trim()
+  const heightTrimmed = String(form.value.install_height_m).trim()
   const parsedHeight = heightTrimmed === '' ? null : Number(heightTrimmed)
   if (parsedHeight !== null && Number.isNaN(parsedHeight)) {
     ElMessage.warning('安装高度格式不正确')

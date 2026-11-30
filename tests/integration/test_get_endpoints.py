@@ -211,11 +211,42 @@ async def test_get_list_ordering_stability_and_filter_parameters(
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    # Ordering stability on /tickets (id-asc or id-desc: whatever impl, stable across calls)
-    r_t1 = await api_client.get("/api/v1/tickets", headers=admin_hdr)
-    r_t2 = await api_client.get("/api/v1/tickets", headers=admin_hdr)
-    assert r_t1.status_code == r_t2.status_code == 200
-    assert [t["id"] for t in r_t1.json()["items"]] == [t["id"] for t in r_t2.json()["items"]]
+    points = (await api_client.get("/api/v1/lighting-points", headers=insp_hdr)).json()["items"]
+    point = next(p for p in points if p["point_code"] == "SL-ZZ-JS-0001")
+    ticket_ids = []
+    for index, fault in enumerate(("LAMP_OUT", "FIXTURE_DAMAGED")):
+        created = await api_client.post(
+            "/api/v1/tickets",
+            json={
+                "lighting_point_id": point["id"],
+                "fault_type": fault,
+                "title": f"排序验证 {index}",
+                "safety_flag": False,
+            },
+            headers={**insp_hdr, "Idempotency-Key": new_idem_key("ordering")},
+        )
+        assert created.status_code == 201, created.text
+        ticket_ids.append(created.json()["id"])
+    assert ticket_ids[0] < ticket_ids[1]
+    for order, expected in (("asc", ticket_ids), ("desc", ticket_ids[::-1])):
+        response = await api_client.get(
+            "/api/v1/tickets",
+            params={"sort": "id", "order": order, "page_size": 100},
+            headers=admin_hdr,
+        )
+        assert response.status_code == 200
+        ids = [t["id"] for t in response.json()["items"]]
+        assert [ticket_id for ticket_id in ids if ticket_id in ticket_ids] == expected
+
+    failed = await api_client.post(
+        "/api/v1/auth/login", json={"username": "inspector1", "password": "invalid"}
+    )
+    assert failed.status_code == 401
+    all_audits = await api_client.get("/api/v1/audit-logs?page_size=100", headers=admin_hdr)
+    assert all_audits.status_code == 200
+    audit_rows = all_audits.json()["items"]
+    failed_id = next(a["id"] for a in audit_rows if a["action"] == "LOGIN_FAILED")
+    other_id = next(a["id"] for a in audit_rows if a["action"] == "TICKET_CREATED")
 
     # Filter: /audit-logs?action=LOGIN_FAILED only returns matching actions
     r_aud = await api_client.get(
@@ -224,14 +255,35 @@ async def test_get_list_ordering_stability_and_filter_parameters(
     assert r_aud.status_code == 200
     aud_body = r_aud.json()
     _assert_paginated(aud_body)
+    audit_ids = {a["id"] for a in aud_body["items"]}
+    assert failed_id in audit_ids
+    assert other_id not in audit_ids
     assert all(a["action"] == "LOGIN_FAILED" for a in aud_body["items"])
 
-    # Filter: /facility-assets?asset_type=POLE filters (if any POLE exists) — at least
-    # every returned row must match the filter predicate
+    asset_ids = {}
+    for asset_type in ("POLE", "LUMINAIRE"):
+        created = await api_client.post(
+            "/api/v1/facility-assets",
+            json={
+                "asset_code": f"P1-FILTER-{asset_type}",
+                "lighting_point_id": point["id"],
+                "asset_type": asset_type,
+                "name": f"过滤 {asset_type}",
+                "importance": "HIGH",
+            },
+            headers=admin_hdr,
+        )
+        assert created.status_code == 201, created.text
+        asset_ids[asset_type] = created.json()["id"]
+
+    # Filter: /facility-assets?asset_type=POLE
     r_fa = await api_client.get(
         "/api/v1/facility-assets?asset_type=POLE&page_size=100", headers=admin_hdr
     )
     assert r_fa.status_code == 200
+    filtered_asset_ids = {a["id"] for a in r_fa.json()["items"]}
+    assert asset_ids["POLE"] in filtered_asset_ids
+    assert asset_ids["LUMINAIRE"] not in filtered_asset_ids
     assert all(a["asset_type"] == "POLE" for a in r_fa.json()["items"])
 
     # Filter: /notifications?is_read=false — seed one notification then check filter
@@ -265,30 +317,48 @@ async def test_get_list_ordering_stability_and_filter_parameters(
         headers=admin_hdr,
     )
     assert r_sc.status_code == 200
-    assert all(s["account_id"] == tech1["id"] for s in r_sc.json()["items"])
+    scopes = r_sc.json()["items"]
+    assert scopes
+    assert all(scope["account_id"] == tech1["id"] for scope in scopes)
+    all_scopes = await api_client.get(
+        "/api/v1/scope-authorizations?page_size=100", headers=admin_hdr
+    )
+    assert all_scopes.status_code == 200
+    other_ids = {
+        scope["id"] for scope in all_scopes.json()["items"] if scope["account_id"] != tech1["id"]
+    }
+    assert other_ids
+    assert not ({scope["id"] for scope in scopes} & other_ids)
 
 
-async def test_notifications_are_per_user_scoped(api_client: AsyncClient) -> None:
-    """GET /notifications returns only the caller's own notifications."""
-    admin_hdr = await auth_headers_for(api_client, "admin")
-    insp_hdr = await auth_headers_for(api_client, "inspector1")
-    tech1_hdr = await auth_headers_for(api_client, "tech1")
-
-    r_insp = await api_client.get("/api/v1/notifications?page_size=100", headers=insp_hdr)
-    assert r_insp.status_code == 200
-    _assert_paginated(r_insp.json())
-
-    r_tech = await api_client.get("/api/v1/notifications?page_size=100", headers=tech1_hdr)
-    assert r_tech.status_code == 200
-    insp_ids = {n["id"] for n in r_insp.json()["items"]}
-    tech_ids = {n["id"] for n in r_tech.json()["items"]}
-    assert insp_ids.isdisjoint(tech_ids)  # recipients don't overlap
-
-    # admin also sees only own notifications (no global view on this endpoint)
-    r_admin = await api_client.get("/api/v1/notifications?page_size=100", headers=admin_hdr)
-    assert r_admin.status_code == 200
-    admin_ids = {n["id"] for n in r_admin.json()["items"]}
-    assert admin_ids.isdisjoint(insp_ids) or not insp_ids
+async def test_notifications_are_per_user_scoped(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    """Each role sees its own seeded notification, never another recipient's."""
+    keys = ("admin", "inspector1", "tech1")
+    headers = {key: await auth_headers_for(api_client, key) for key in keys}
+    ids: dict[str, int] = {}
+    async with AsyncSession(async_engine, expire_on_commit=False) as session, session.begin():
+        for key in keys:
+            account = await session.scalar(select(Account).where(Account.username == key))
+            assert account is not None
+            task = create_notification_task(
+                session,
+                recipient_account_id=account.id,
+                event_type="AI_CANDIDATE_CREATED",
+                channel="IN_APP",
+                title=f"recipient-{key}",
+                body="scope check",
+            )
+            await session.flush()
+            ids[key] = task.id
+    for key in keys:
+        response = await api_client.get("/api/v1/notifications?page_size=100", headers=headers[key])
+        assert response.status_code == 200, response.text
+        _assert_paginated(response.json())
+        seen = {item["id"] for item in response.json()["items"]}
+        assert ids[key] in seen
+        assert not (seen & (set(ids.values()) - {ids[key]}))
 
 
 async def test_health_endpoint_structure_and_vision_degraded_modes(

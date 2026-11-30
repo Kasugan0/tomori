@@ -533,16 +533,19 @@ def _render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
         lines.append("| 维度 | min | median | mean | p95 | max |")
         lines.append("|---|---:|---:|---:|---:|---:|")
-        for label, key in (("宽 (px)", "width"), ("高 (px)", "height"), ("长宽比", "aspect_ratio")):
-            d = res[key]
-            lines.append(
-                f"| {label} | {d['min']} | {d['median']} | {d['mean']} | {d['p95']} | {d['max']} |"
+        for label, key in (
+            ("宽 (px)", "width"),
+            ("高 (px)", "height"),
+            ("长宽比", "aspect_ratio"),
+            ("体积 (B)", "file_bytes"),
+        ):
+            distribution = res[key]
+            values = (
+                [str(distribution[k]) for k in ("min", "median", "mean", "p95", "max")]
+                if distribution["count"]
+                else ["—"] * 5
             )
-        fb = res["file_bytes"]
-        lines.append(
-            f"| 体积 (B) | {fb['min']} | {fb['median']} | "
-            f"{fb['mean']} | {fb['p95']} | {fb['max']} |"
-        )
+            lines.append(f"| {label} | {' | '.join(values)} |")
         lines.append("")
         lines.append("| 关键占比 | 数值 |")
         lines.append("|---|---:|")
@@ -636,10 +639,13 @@ def _render_markdown(report: dict[str, Any]) -> str:
             )
             lines.append("")
             gs = gr["video_group_size"]
-            lines.append(
-                f"每组帧数：min `{gs['min']}` / median `{gs['median']}` / "
-                f"mean `{gs['mean']}` / p95 `{gs['p95']}` / max `{gs['max']}`"
-            )
+            if gs["count"]:
+                lines.append(
+                    f"每组帧数：min `{gs['min']}` / median `{gs['median']}` / "
+                    f"mean `{gs['mean']}` / p95 `{gs['p95']}` / max `{gs['max']}`"
+                )
+            else:
+                lines.append("每组帧数：无数据")
             lines.append("")
             lines.append("| `video_id` | 帧数 |")
             lines.append("|---|---:|")
@@ -867,11 +873,11 @@ def run_eda(
         "datasets": datasets,
         "imgsz_comparison": imgsz_comparison,
     }
+    json_text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    markdown_text = _render_markdown(payload)
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "dataset_eda.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    (output_dir / "dataset-eda-report.md").write_text(_render_markdown(payload), encoding="utf-8")
+    (output_dir / "dataset_eda.json").write_text(json_text, encoding="utf-8")
+    (output_dir / "dataset-eda-report.md").write_text(markdown_text, encoding="utf-8")
     return payload
 
 

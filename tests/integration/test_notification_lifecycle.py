@@ -249,3 +249,41 @@ async def test_retry_on_non_dead_letter_returns_422_and_illegal_transitions(
     r_sent = await api_client.post(f"/api/v1/notifications/{pending_id}/retry", headers=admin_hdr)
     assert r_sent.status_code == 422
     assert _err(r_sent)["code"] == "INVALID_STATE_TRANSITION"
+
+
+async def test_notifications_isolate_three_recipients_and_reject_cross_user_read(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    headers = {
+        key: await auth_headers_for(api_client, key) for key in ("admin", "inspector1", "tech1")
+    }
+    ids: dict[str, int] = {}
+    async with AsyncSession(async_engine, expire_on_commit=False) as session, session.begin():
+        for key in headers:
+            account = await session.scalar(select(Account).where(Account.username == key))
+            assert account is not None
+            task = create_notification_task(
+                session,
+                recipient_account_id=account.id,
+                event_type="AI_CANDIDATE_CREATED",
+                channel="IN_APP",
+                title=f"scope-{key}",
+                body="scope test",
+            )
+            await session.flush()
+            ids[key] = task.id
+    for key, auth in headers.items():
+        result = await api_client.get("/api/v1/notifications?page_size=100", headers=auth)
+        assert result.status_code == 200, result.text
+        seen = {item["id"] for item in result.json()["items"]}
+        assert ids[key] in seen
+        assert not (seen & (set(ids.values()) - {ids[key]}))
+    forbidden = await api_client.post(
+        f"/api/v1/notifications/{ids['tech1']}/read", headers=headers["inspector1"]
+    )
+    assert forbidden.status_code == 403
+    assert _err(forbidden)["code"] == "FORBIDDEN_ROLE"
+    async with AsyncSession(async_engine) as session:
+        target = await session.get(NotificationTask, ids["tech1"])
+        assert target is not None
+        assert target.is_read is False and target.read_at is None

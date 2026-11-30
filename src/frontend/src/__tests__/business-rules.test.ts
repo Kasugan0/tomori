@@ -1,0 +1,325 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
+import { ElMessageBox } from 'element-plus'
+import BusinessRuleAdminView from '@/views/admin/BusinessRuleAdminView.vue'
+import { apiClient } from '@/shared/api'
+import { pinia } from '@/stores/pinia'
+
+const originalAdapter = apiClient.defaults.adapter
+let writes: Array<{ method: string | undefined, url: string | undefined, body: unknown }>
+let rejectSave = false
+let savedRules: Array<Record<string, unknown>> = []
+beforeEach(() => {
+  writes = []
+  rejectSave = false
+  savedRules = []
+  vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
+  apiClient.defaults.adapter = async config => {
+    const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
+    if (config.method !== 'get') writes.push({ method: config.method, url: config.url, body })
+    if (config.method === 'post' && rejectSave) {
+      const response: AxiosResponse = { data: { error: { code: 'VALIDATION_ERROR', message: '规则无效', details: { errors: [{ loc: ['statutory_deadline_hours'], msg: '不可用' }] } } }, status: 422, statusText: 'Invalid', headers: new AxiosHeaders(), config }
+      throw new AxiosError('invalid', undefined, config, undefined, response)
+    }
+    const data = config.method === 'get' ? { items: savedRules, total: savedRules.length, page: 1, page_size: 100 } : { id: 1 }
+    return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+  }
+})
+afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks() })
+
+async function openRules() {
+  const wrapper = mount(BusinessRuleAdminView, { global: { plugins: [pinia], stubs: {
+    ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /><slot name="footer" /></div>' },
+  } } })
+  await flushPromises()
+  return wrapper
+}
+
+describe('business rule versions', () => {
+  it('preserves rule edits when publication is cancelled and publishes only after confirmation', async () => {
+    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    const deadline = wrapper.findAll('input[type="number"]')[0]
+    await deadline.setValue('36')
+    const publish = wrapper.findAll('button').find(button => button.text() === '发布新版本')!
+    await publish.trigger('click')
+    await flushPromises()
+    expect(writes).toEqual([])
+    expect((deadline.element as HTMLInputElement).value).toBe('36')
+    await publish.trigger('click')
+    await flushPromises()
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toMatchObject({ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36 } } })
+    wrapper.unmount()
+  })
+
+  it('loads an array response and displays its active version', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url === '/business-rules' && config.method === 'get') response.data = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: true, created_at: '2026-01-01T00:00:00Z' }]
+      return response
+    }
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    expect(wrapper.text()).toContain('当前启用 · 版本 2')
+    expect(wrapper.text()).toContain('36 小时')
+    expect(wrapper.text()).toContain('不单独设置')
+    expect(writes).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('saves a missing version description without changing activation', async () => {
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: false, created_at: '2026-01-01T00:00:00Z' }]
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === '编辑说明')!.trigger('click')
+    const input = wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]')
+    expect((input.element as HTMLInputElement).value).toBe('')
+    await input.setValue('历史说明')
+    await wrapper.findAll('button').find(button => button.text() === '保存说明和状态')!.trigger('click')
+    await flushPromises()
+    expect(ElMessageBox.confirm).not.toHaveBeenCalled()
+    expect(writes).toEqual([{ method: 'patch', url: '/business-rules/8', body: { description: '历史说明', is_active: false } }])
+    wrapper.unmount()
+  })
+
+  it('keeps metadata edits open if activation confirmation is cancelled', async () => {
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: false, created_at: '2026-01-01T00:00:00Z' }]
+    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === '编辑说明')!.trigger('click')
+    await wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]').setValue('保留的说明')
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    await wrapper.findAll('button').find(button => button.text() === '保存说明和状态')!.trigger('click')
+    await flushPromises()
+    expect(writes).toHaveLength(0)
+    expect((wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]').element as HTMLInputElement).value).toBe('保留的说明')
+    wrapper.unmount()
+  })
+
+  it('shows the exact nested rule location when publication is rejected', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'post') {
+        const response: AxiosResponse = { data: { error: { code: 'VALIDATION_ERROR', message: '规则无效', details: { errors: [{ loc: ['rules', 0, 'any', 1, 'fault_type'], msg: '条件不合法' }] } } }, status: 422, statusText: 'Invalid', headers: new AxiosHeaders(), config }
+        throw new AxiosError('invalid', undefined, config, undefined, response)
+      }
+      return next(config)
+    }
+    const wrapper = await openRules()
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('分级规则 / 第 1 项 / 匹配情形 / 第 2 项 / fault_type：条件不合法')
+    expect(wrapper.findAll('button').some(button => button.text() === '发布新版本')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('publishes an SLA version without a separate response deadline', async () => {
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: 30, emergency_notice_hours: 24 }, description: '现行规则', is_active: true, created_at: '2026-01-01T00:00:00Z' }]
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    expect(wrapper.text()).toContain('现行规则')
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    await wrapper.get('input[placeholder="留空表示不单独设置"]').setValue('')
+    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    await flushPromises()
+    expect(writes[0]).toMatchObject({ method: 'post', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36, response_minutes: null, emergency_notice_hours: 24 } } })
+    wrapper.unmount()
+  })
+
+  it('blocks editing an incomplete rules list and recovers on reload', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let first = true
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.method === 'get' && first) {
+        first = false
+        response.data = { items: [], total: 1, page: 1, page_size: 100 }
+      }
+      return response
+    }
+    const wrapper = await openRules()
+    expect(wrapper.get('[role="alert"]').text()).toContain('规则加载不完整')
+    expect(wrapper.findAll('button').some(button => button.text() === '调整并发布新版本')).toBe(false)
+    await wrapper.findAll('button').find(button => button.text() === '重新加载')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.findAll('button').some(button => button.text() === '调整并发布新版本')).toBe(true)
+    expect(writes).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it.each([[true, '停用', false], [false, '启用', true]] as const)('confirms before changing a version with active=%s', async (active, action, expected) => {
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: active, created_at: '2026-01-01T00:00:00Z' }]
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === action)!.trigger('click')
+    await flushPromises()
+    expect(ElMessageBox.confirm).toHaveBeenCalledOnce()
+    expect(writes).toEqual([{ method: 'patch', url: '/business-rules/8', body: { is_active: expected } }])
+    wrapper.unmount()
+  })
+
+  it('publishes recommendation weights as fractions and preserves extra policy fields', async () => {
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('维修人员推荐'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    const numbers = wrapper.findAll('input[type="number"]')
+    const publish = wrapper.findAll('button').find(button => button.text() === '发布新版本')!
+    await numbers[0].setValue('')
+    await publish.trigger('click')
+    expect(wrapper.text()).toContain('推荐权重须在')
+    expect(writes).toHaveLength(0)
+    await numbers[0].setValue('50')
+    await numbers[1].setValue('30')
+    await numbers[2].setValue('20')
+    await numbers[3].setValue('')
+    await publish.trigger('click')
+    expect(wrapper.text()).toContain('最多推荐人数须为')
+    expect(writes).toHaveLength(0)
+    await numbers[3].setValue('8')
+    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    await flushPromises()
+    expect(writes[0]).toMatchObject({ method: 'post', body: { rule_code: 'dispatch_scoring_weights', rule_value: { weights: { workload: 0.5, skill: 0.3, on_time_rate: 0.2 }, max_recommendations: 8, overload_penalty_factor: 0 } } })
+    wrapper.unmount()
+  })
+
+  it('adds and orders a grading branch with an explicit condition', async () => {
+    const wrapper = await openRules()
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '添加分级规则')!.trigger('click')
+    const publish = wrapper.findAll('button').find(button => button.text() === '发布新版本')!
+    await publish.trigger('click')
+    expect(wrapper.text()).toContain('规则标识须为')
+    let branch = wrapper.findAll('.branch').at(-1)!
+    await branch.get('input[maxlength="64"]').setValue('R_NEW')
+    await publish.trigger('click')
+    expect(wrapper.text()).toContain('请至少设置一个条件')
+    const importance = branch.findAll('.check-group').at(-1)!.find('input[type="checkbox"]')
+    await importance.setValue(true)
+    await importance.setValue(false)
+    await publish.trigger('click')
+    expect(wrapper.text()).toContain('请至少设置一个条件')
+    await importance.setValue(true)
+    const conditions = branch.get('.condition').findAll('select')
+    await conditions[0].setValue('LAMP_OUT')
+    await conditions[1].setValue('MAIN')
+    await conditions[2].setValue('false')
+    await branch.findAll('button').find(button => button.text() === '上移')!.trigger('click')
+    branch = wrapper.findAll('.branch')[2]
+    expect((branch.get('input[maxlength="64"]').element as HTMLInputElement).value).toBe('R_NEW')
+    await publish.trigger('click')
+    await flushPromises()
+    expect(writes[0]).toMatchObject({ method: 'post', body: { rule_code: 'grading_rules', rule_value: { rules: [expect.anything(), expect.anything(), { rule_id: 'R_NEW', priority: 'P3', any: [{ asset_importance_in: ['CRITICAL'], fault_type: 'LAMP_OUT', road_level: 'MAIN', safety_flag: false }] }, expect.anything()] } } })
+    wrapper.unmount()
+  })
+
+  it('edits a historical version description and confirms activation', async () => {
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: '旧说明', is_active: false, created_at: '2026-01-01T00:00:00Z' }]
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === '编辑说明')!.trigger('click')
+    await wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]').setValue('新说明')
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    await wrapper.findAll('button').find(button => button.text() === '保存说明和状态')!.trigger('click')
+    await flushPromises()
+    expect(ElMessageBox.confirm).toHaveBeenCalledOnce()
+    expect(writes[0]).toMatchObject({ method: 'patch', url: '/business-rules/8', body: { description: '新说明', is_active: true } })
+    wrapper.unmount()
+  })
+
+  it('does not change an enabled version when confirmation is cancelled', async () => {
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: true, created_at: '2026-01-01T00:00:00Z' }]
+    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === '停用')!.trigger('click')
+    await flushPromises()
+    expect(writes).toHaveLength(0)
+    expect(wrapper.text()).toContain('当前启用 · 版本 2')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['故障优先级', { rules: [] }, '请至少保留一条分级规则'],
+    ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P1', any: [{ safety_flag: true }] }, { rule_id: ' R1 ', priority: 'P2', any: [{ safety_flag: false }] }] }, '规则标识重复'],
+    ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P9', any: [{ safety_flag: true }] }] }, '请选择有效优先级'],
+    ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P1', any: [] }] }, '请至少添加一种匹配情形'],
+    ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P1', any: [{}] }] }, '请至少设置一个条件'],
+    ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P1', any: [{ safety_flag: false }] }], default_rule_id: ' ' }, '未命中时的规则标识须为'],
+    ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P1', any: [{ safety_flag: false }] }], default_rule_id: ' R1 ', default_priority: 'P4' }, '未命中时的规则标识不能与分级规则重复'],
+    ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P1', any: [{ safety_flag: false }] }], default_rule_id: 'DEFAULT', default_priority: 'P3' }, '未命中时的优先级必须为 P4'],
+    ['响应与维修时限', { statutory_deadline_hours: 24, response_minutes: 0 }, '响应截止时间须为正整数分钟'],
+    ['响应与维修时限', { statutory_deadline_hours: 24, response_minutes: 1.5 }, '响应截止时间须为正整数分钟'],
+    ['维修人员推荐', { weights: { workload: 0.5, skill: 0.3, on_time_rate: 0.3 } }, '合计为 100%'],
+    ['维修人员推荐', { weights: { workload: -0.1, skill: 0.5, on_time_rate: 0.6 } }, '推荐权重须在'],
+    ['维修人员推荐', { weights: { workload: 0.5, skill: 0.3, on_time_rate: 0.2 }, max_recommendations: 51 }, '最多推荐人数须为 1 至 50'],
+    ['维修人员推荐', { weights: { workload: 0.5, skill: 0.3, on_time_rate: 0.2 }, max_recommendations: 1.5 }, '最多推荐人数须为 1 至 50'],
+    ['返修与人工复核', { max_rework_rounds: 0 }, '最多正常返修轮次须为正整数'],
+    ['待确认候选单', { ttl_hours: 0 }, '候选单未确认时限须为正整数小时'],
+  ] as const)('prevents publication of invalid %s settings', async (title, value, expectedError) => {
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes(title))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '编辑完整数据')!.trigger('click')
+    await wrapper.get('textarea[aria-label="完整规则数据"]').setValue(JSON.stringify(value))
+    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    expect(wrapper.text()).toContain(expectedError)
+    expect(writes).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('validates SLA fields and publishes a new version preserving other settings', async () => {
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    const numbers = wrapper.findAll('input[type="number"]')
+    await numbers[0].setValue('0')
+    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    expect(wrapper.text()).toContain('维修截止时间须为正整数')
+    expect(writes).toHaveLength(0)
+    await numbers[0].setValue('36')
+    await numbers[1].setValue('45')
+    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    await flushPromises()
+    expect(writes[0]).toMatchObject({ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36, response_minutes: 45, emergency_notice_hours: 24 } } })
+    wrapper.unmount()
+  })
+
+  it('retains the editor and reports server-side field validation', async () => {
+    rejectSave = true
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('维修截止时间：不可用')
+    expect(wrapper.findAll('button').some(button => button.text() === '发布新版本')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each(['[', '[]', 'null', '1', '"text"'])('rejects invalid raw rule data %s instead of publishing', async raw => {
+    const wrapper = await openRules()
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '编辑完整数据')!.trigger('click')
+    await wrapper.get('textarea[aria-label="完整规则数据"]').setValue(raw)
+    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    expect(wrapper.text()).toContain('请输入完整的 JSON 对象')
+    expect(writes).toHaveLength(0)
+    wrapper.unmount()
+  })
+})

@@ -8,7 +8,8 @@
 --
 -- 内容：3 角色 / 3 运维区域（1 市 + 2 片区）/ 4 演示账号（ADMIN×1 INSPECTOR×1
 -- TECHNICIAN×2）/ 6 条范围授权 / 5 条业务规则（与迁移 `0004` 相同 JSONB）/
--- 3 照明点位 / 3 设施资产 / 2 张示例工单（巡查员人工 + AI 候选）。
+-- 3 照明点位 / 4 设施资产 / 2 张示例工单（巡查员人工 + 模拟候选）。
+-- 区域、点位、设施、工单及关联均为教学模拟，不代表实际位置或现场情况。
 --
 -- 演示口令：所有账号共享 argon2id 哈希，明文 `demo-2026-tomori`（仅限本地演示，
 -- 生产环境必须替换）。令牌/密钥类敏感值一律写 `__PLACEHOLDER__`，不写真值。
@@ -86,10 +87,11 @@ INSERT INTO lighting_points (point_code, region_id, name, road_name, road_level,
   ('SL-ZZ-ZD-0001', (SELECT id FROM maintenance_regions WHERE region_code='ZZ-ZD-01'), '商务内环路如意湖东侧支路第5杆', '商务内环路', 'BRANCH',  113.7312340, 34.7721230, 2, 'GRID', 'IN_SERVICE')
 ON CONFLICT (point_code) DO NOTHING;
 
--- 8. facility_assets（3 资产）
+-- 8. facility_assets（4 资产，含供模拟灭灯候选关联的灯具）
 INSERT INTO facility_assets (asset_code, lighting_point_id, asset_type, name, rated_power_w, importance, status) VALUES
   ('AST-ZZ-JS-0001-L1', (SELECT id FROM lighting_points WHERE point_code='SL-ZZ-JS-0001'), 'LUMINAIRE',   '150W LED 主路灯具',   150.00, 'HIGH',     'IN_SERVICE'),
   ('AST-ZZ-JS-0002-C1', (SELECT id FROM lighting_points WHERE point_code='SL-ZZ-JS-0002'), 'CONTROL_BOX', '快速路配电箱 A1',     150.00, 'CRITICAL', 'IN_SERVICE'),
+  ('AST-ZZ-JS-0002-L1', (SELECT id FROM lighting_points WHERE point_code='SL-ZZ-JS-0002'), 'LUMINAIRE', '[演示模拟] 快速路灯具', 150.00, 'HIGH', 'IN_SERVICE'),
   ('AST-ZZ-ZD-0001-L1', (SELECT id FROM lighting_points WHERE point_code='SL-ZZ-ZD-0001'), 'LUMINAIRE',   '80W LED 景观支路灯具', 80.00,  'NORMAL',   'IN_SERVICE')
 ON CONFLICT (asset_code) DO NOTHING;
 
@@ -109,7 +111,7 @@ VALUES
    '花园路杆位灭灯（夜间整排不亮）', '巡查员夜巡发现该杆位双灯全灭，怀疑灯头烧损。', 'PENDING_DISPATCH', 'P2', 65.00,
    (SELECT id FROM accounts WHERE username='inspector1'), true,
    (SELECT id FROM accounts WHERE username='inspector1'), now() - interval '2 hours',
-   now() + interval '4 hours', now() + interval '48 hours')
+   NULL, now() + interval '46 hours')
 ON CONFLICT (ticket_no) DO NOTHING;
 
 -- 9b. AI 视觉识别候选单（AI_CANDIDATE_PENDING，待巡查员确认）
@@ -123,12 +125,12 @@ VALUES
   ('FT-2026-0002',
    (SELECT id FROM maintenance_regions WHERE region_code='ZZ-JS-01'),
    (SELECT id FROM lighting_points WHERE point_code='SL-ZZ-JS-0002'),
-   (SELECT id FROM facility_assets WHERE asset_code='AST-ZZ-JS-0002-C1'),
+   (SELECT id FROM facility_assets WHERE asset_code='AST-ZZ-JS-0002-L1'),
    'AI_CANDIDATE', 'LAMP_OUT',
-   'AI 巡查照片识别：中州大道杆位疑似灯具损坏', 'YOLO26s 夜间样图识别置信度 0.87，待巡查员现场确认。', 'AI_CANDIDATE_PENDING', NULL,
+   '[演示模拟] 中州大道疑似灭灯候选', '教学用模拟候选，未执行模型推理，待巡查员现场确认。', 'AI_CANDIDATE_PENDING', NULL,
    (SELECT id FROM accounts WHERE username='inspector1'), false,
-   '{"detected_classes":["streetlight_damaged"],"fusion":"consistent"}'::jsonb, 0.870,
-   now() + interval '4 hours', now() + interval '48 hours')
+   '{"detected_classes":["streetlight_off"],"simulation":true}'::jsonb, NULL,
+   NULL, NULL)
 ON CONFLICT (ticket_no) DO NOTHING;
 
 COMMIT;

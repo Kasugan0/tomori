@@ -639,11 +639,11 @@ async def verify_technician_eligible(
     """
     ts = ensure_utc(now)
 
-    # FOR UPDATE：并发派工按维修员账号行锁串行化，防止两事务同时通过在途计数校验超上限
+    # 保持容量校验串行，同时兼容通知外键对账号的 KEY SHARE 锁。
     account = await session.scalar(
         select(Account)
         .where(Account.id == technician_account_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
     if account is None:

@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Response, expect
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -537,25 +537,110 @@ def test_sla_scan_overdue_badges_and_notifications_visible(
         {"past": past, "a": tid_rw, "b": tid_mrv},
     )
 
+    expected_statuses = {tid_rw: "REWORK_PENDING_DISPATCH", tid_mrv: "MANUAL_REVIEW"}
+    before: dict[int, dict[str, Any]] = {}
+    for ticket_id, expected_status in expected_statuses.items():
+        response = api_get(backend, admin_t, f"/api/v1/tickets/{ticket_id}")
+        assert response.status_code == 200, response.text
+        before[ticket_id] = response.json()
+        assert before[ticket_id]["id"] == ticket_id
+        assert before[ticket_id]["status"] == expected_status
+        deadline = datetime.fromisoformat(
+            before[ticket_id]["repair_deadline_at"].replace("Z", "+00:00")
+        )
+        assert deadline < datetime.now(UTC)
+    print(
+        "SLA pre-scan:",
+        {
+            tid: {
+                key: row[key]
+                for key in ("id", "status", "repair_deadline_at", "is_sla_overdue", "overdue_stage")
+            }
+            for tid, row in before.items()
+        },
+    )
+
     login(page, frontend_url, "admin")
     page.goto(f"{frontend_url}/dispatch", wait_until="networkidle")
     with page.expect_response(
-        lambda resp: resp.url.endswith("/sla/scan") and resp.status == 200,
+        lambda resp: resp.request.method == "POST" and resp.url.endswith("/sla/scan"),
         timeout=15000,
-    ):
+    ) as scanned:
         page.get_by_test_id("sla-scan-trigger-btn").first.click()
+    assert scanned.value.status == 200, scanned.value.text()
+    scan_counts = scanned.value.json()
+    print("SLA scan response:", scan_counts)
+    assert all(
+        isinstance(scan_counts[key], int) and scan_counts[key] >= 0
+        for key in ("marked_overdue", "timeout_reassigned", "notifications_created")
+    )
 
-    # Overdue badge visible on the ticket detail page
-    page.goto(f"{frontend_url}/tickets/{tid_rw}", wait_until="networkidle")
-    page.get_by_test_id("workorder-sla-overdue-badge").wait_for()
-    page.goto(f"{frontend_url}/tickets/{tid_mrv}", wait_until="networkidle")
-    page.get_by_test_id("workorder-sla-overdue-badge").wait_for()
+    ui_details: dict[int, dict[str, Any]] = {}
+    for ticket_id in expected_statuses:
+
+        def matches_ticket(resp: Response, *, expected_id: int = ticket_id) -> bool:
+            return resp.request.method == "GET" and resp.url.endswith(
+                f"/api/v1/tickets/{expected_id}"
+            )
+
+        with page.expect_response(matches_ticket) as fetched:
+            page.goto(f"{frontend_url}/tickets/{ticket_id}", wait_until="networkidle")
+        assert fetched.value.status == 200, fetched.value.text()
+        ui_details[ticket_id] = fetched.value.json()
+        assert ui_details[ticket_id]["id"] == ticket_id
+        expect(page.get_by_test_id("workorder-detail-no")).to_have_text(
+            before[ticket_id]["ticket_no"]
+        )
+        page.get_by_test_id("workorder-sla-overdue-badge").wait_for()
     page.get_by_test_id("workorder-manual-review-notice").wait_for()
 
-    # API-level scan result: both marked
-    detail = api_get(backend, admin_t, f"/api/v1/tickets/{tid_mrv}").json()
-    assert detail["is_sla_overdue"] is True
-    assert detail["status"] == "MANUAL_REVIEW"
+    after: dict[int, dict[str, Any]] = {}
+    audits: dict[int, list[dict[str, Any]]] = {}
+    for ticket_id in expected_statuses:
+        response = api_get(backend, admin_t, f"/api/v1/tickets/{ticket_id}")
+        assert response.status_code == 200, response.text
+        after[ticket_id] = response.json()
+        audit_response = api_get(
+            backend,
+            admin_t,
+            f"/api/v1/audit-logs?ticket_id={ticket_id}&action=SLA_TIMEOUT_MARKED&page_size=100",
+        )
+        assert audit_response.status_code == 200, audit_response.text
+        audits[ticket_id] = audit_response.json()["items"]
+    print(
+        "SLA UI details:",
+        {
+            tid: {
+                key: row[key]
+                for key in ("id", "status", "repair_deadline_at", "is_sla_overdue", "overdue_stage")
+            }
+            for tid, row in ui_details.items()
+        },
+    )
+    print(
+        "SLA post-scan:",
+        {
+            tid: {
+                key: row[key]
+                for key in ("id", "status", "repair_deadline_at", "is_sla_overdue", "overdue_stage")
+            }
+            for tid, row in after.items()
+        },
+    )
+    print(
+        "SLA timeout audit IDs:", {tid: [row["id"] for row in rows] for tid, rows in audits.items()}
+    )
+    for ticket_id, expected_status in expected_statuses.items():
+        assert after[ticket_id]["id"] == ticket_id
+        assert after[ticket_id]["status"] == expected_status
+        assert after[ticket_id]["is_sla_overdue"] is True
+        assert after[ticket_id]["overdue_stage"] == "REPAIR"
+        assert any(
+            row["ticket_id"] == ticket_id
+            and row["action"] == "SLA_TIMEOUT_MARKED"
+            and row["business_snapshot_json"]["overdue_stage"] == "REPAIR"
+            for row in audits[ticket_id]
+        )
 
 
 def test_forbidden_page_shows_role_target_and_back_button(

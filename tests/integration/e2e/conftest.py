@@ -32,9 +32,10 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -304,7 +305,9 @@ def backend_server(e2e_baseline: str) -> Iterator[str]:
             raise RuntimeError(f"后端进程已回收但端口 {E2E_BACKEND_PORT} 仍在监听（僵尸进程）")
 
 
-def _start_frontend(*, port: int, api_target: str, log_name: str) -> subprocess.Popen[bytes]:
+def _start_frontend(
+    *, port: int, api_target: str, log_name: str, cache_dir: Path
+) -> subprocess.Popen[bytes]:
     """Spawn the real Vite dev server on `port`, proxying `/api/v1` to `api_target`."""
     if shutil.which("pnpm") is None:
         raise RuntimeError("未找到 pnpm，无法启动 E2E 前端")
@@ -315,6 +318,7 @@ def _start_frontend(*, port: int, api_target: str, log_name: str) -> subprocess.
 
     env = dict(os.environ)
     env["VITE_API_TARGET"] = api_target
+    env["VITE_CACHE_DIR"] = str(cache_dir)
     proc = _spawn(
         [
             "pnpm",
@@ -342,11 +346,14 @@ def _start_frontend(*, port: int, api_target: str, log_name: str) -> subprocess.
 
 
 @pytest.fixture(scope="session")
-def frontend_server(backend_server: str) -> Iterator[str]:
+def frontend_server(backend_server: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """Start the real Vite dev server on 15174 proxying to the auto-mode backend."""
     _ = backend_server
     proc = _start_frontend(
-        port=E2E_FRONTEND_PORT, api_target=E2E_BACKEND_URL, log_name="frontend.log"
+        port=E2E_FRONTEND_PORT,
+        api_target=E2E_BACKEND_URL,
+        log_name="frontend.log",
+        cache_dir=tmp_path_factory.mktemp("vite-auto"),
     )
     try:
         yield E2E_FRONTEND_URL
@@ -357,7 +364,9 @@ def frontend_server(backend_server: str) -> Iterator[str]:
 
 
 @pytest.fixture(scope="session")
-def strict_vision_frontend(strict_vision_backend: str) -> Iterator[str]:
+def strict_vision_frontend(
+    strict_vision_backend: str, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[str]:
     """Real Vite dev server on 15175 proxying to the `strict_custom` backend on 18143."""
     _ = strict_vision_backend
     if _port_is_listening(STRICT_VISION_FRONTEND_PORT):
@@ -366,6 +375,7 @@ def strict_vision_frontend(strict_vision_backend: str) -> Iterator[str]:
         port=STRICT_VISION_FRONTEND_PORT,
         api_target=STRICT_VISION_BACKEND_URL,
         log_name="frontend-strict-vision.log",
+        cache_dir=tmp_path_factory.mktemp("vite-strict"),
     )
     try:
         yield STRICT_VISION_FRONTEND_URL
@@ -442,19 +452,89 @@ def frontend_url(frontend_server: str) -> str:
     return frontend_server
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[Any]
+) -> Generator[None, Any, Any]:
+    report = yield
+    if report.when == "call":
+        item.stash[_E2E_CALL_FAILED] = report.failed
+    return report
+
+
+_E2E_CALL_FAILED = pytest.StashKey[bool]()
+
+
 @pytest.fixture(autouse=True)
 def _artifact_capture(
     request: pytest.FixtureRequest,
     page: Page,
     e2e_artifacts: Path,
 ) -> Iterator[None]:
-    """Always persist exactly one screenshot per test -> `artifacts N == collected N`."""
+    """Save screenshots and secret-free structural diagnostics for failed calls."""
+    events: list[dict[str, str]] = []
+    page.on(
+        "console",
+        lambda message: (
+            events.append({"event": "console_error"}) if message.type == "error" else None
+        ),
+    )
+    page.on("pageerror", lambda _error: events.append({"event": "pageerror"}))
+    page.on(
+        "requestfailed",
+        lambda failed: events.append(
+            {
+                "event": "requestfailed",
+                "method": failed.method,
+                "resource_type": failed.resource_type,
+            }
+        ),
+    )
     yield
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", request.node.nodeid)[-120:]
     try:
         page.screenshot(path=str(e2e_artifacts / f"{safe}.png"), full_page=True)
-    except Exception as exc:  # an artifact failure must never mask the real verdict
-        print(f"[e2e] artifact screenshot skipped for {request.node.nodeid}: {exc!r}")
+    except Exception as exc:
+        print(f"[e2e] artifact screenshot skipped for {request.node.nodeid}: {type(exc).__name__}")
+    if not request.node.stash.get(_E2E_CALL_FAILED, False):
+        return
+    try:
+        parts = urlsplit(page.url)
+        allowed = {
+            "login",
+            "dashboard",
+            "inspection",
+            "new",
+            "tickets",
+            "repairs",
+            "dispatch",
+            "403",
+        }
+        path = "/".join(
+            part if part in allowed else "<id>" if part.isdecimal() else "<redacted>"
+            for part in parts.path.split("/")
+            if part
+        )
+        host = parts.hostname if parts.hostname in {"127.0.0.1", "localhost"} else "<external>"
+        port = f":{parts.port}" if parts.port else ""
+        diagnostic = {"url": f"{parts.scheme}://{host}{port}/{path}", "events": events}
+        (e2e_artifacts / f"{safe}.diagnostic.json").write_text(
+            json.dumps(diagnostic, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        structure = page.evaluate("""() => {
+          const root = document.documentElement.cloneNode(true);
+          for (const node of root.querySelectorAll('script,style')) node.remove();
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          const texts = []; while (walker.nextNode()) texts.push(walker.currentNode);
+          for (const text of texts) text.textContent = '';
+          for (const element of [root, ...root.querySelectorAll('*')]) {
+            for (const attr of [...element.attributes]) element.removeAttribute(attr.name);
+          }
+          return root.outerHTML;
+        }""")
+        (e2e_artifacts / f"{safe}.structure.html").write_text(structure, encoding="utf-8")
+    except Exception as exc:
+        print(f"[e2e] diagnostic capture skipped: {type(exc).__name__}")
 
 
 # ── interaction helpers (testids are the frozen contract) ────────────────────

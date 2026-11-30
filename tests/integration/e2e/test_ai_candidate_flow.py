@@ -24,9 +24,10 @@ from __future__ import annotations
 import re
 
 import pytest
-from playwright.sync_api import Page
+from playwright.sync_api import Page, Route, expect
 
 from integration.e2e.conftest import (
+    LOG_DIR,
     _localhost_client,
     api_login,
     create_lighting_point,
@@ -192,8 +193,16 @@ def test_ai_candidates_endpoint_contract_via_direct_api(
     assert payload["evidences"][0]["evidence_type"] == "INSPECTION_PHOTO"
     assert payload["evidences"][0]["ticket_id"] is None, "step 10 孤儿证据 ticket_id 必须为 NULL"
 
-    with _localhost_client() as client:
-        unauth = client.get(f"{backend_server}/api/v1/lighting-points")
+    with (
+        _localhost_client() as client,
+        open(str(e2e_upload_files["night_normal_lit"]), "rb") as handle,
+    ):
+        unauth = client.post(
+            f"{backend_server}/api/v1/tickets/ai-candidates",
+            headers={"Idempotency-Key": "e2e-ai-unauth-0001"},
+            data={"lighting_point_id": str(point_id), "scene_lighting_hint": "night"},
+            files=[("files", ("night.png", handle.read(), "image/png"))],
+        )
     assert unauth.status_code == 401
     assert unauth.json()["error"]["code"] == "TOKEN_MISSING"
 
@@ -225,10 +234,23 @@ def test_multi_image_upload_creates_evidence_tabs(
     point_code = f"SL-E2E-MULTI-{scene_hint.upper()}"
     create_lighting_point(backend_server, admin_token, point_code=point_code)
 
+    page.add_init_script("""(() => {
+      const original = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function(body) {
+        if (body instanceof FormData && body.has('scene_lighting_hint')) {
+          window.__e2eSceneHint = body.get('scene_lighting_hint');
+        }
+        return original.apply(this, arguments);
+      };
+    })()""")
     page.set_viewport_size({"width": 1440, "height": 900})
     login(page, frontend_url, "inspector1")
     page.wait_for_url("**/inspection/new", timeout=20_000)
     select_option(page, "inspection-pole-select", f"inspection-pole-option-{point_code}")
+    lighting = page.get_by_text("巡查光照提示", exact=True).locator("..")
+    lighting.locator(".el-select__wrapper").click()
+    labels = {"night": "夜间 (night)", "auto": "自动测光 (auto)"}
+    lighting.get_by_role("option", name=labels[scene_hint]).click()
     page.get_by_test_id("inspection-photo-input").set_input_files(
         [
             str(e2e_upload_files["night_normal_lit"]),
@@ -240,6 +262,7 @@ def test_multi_image_upload_creates_evidence_tabs(
     ) as analyze_info:
         page.get_by_test_id("inspection-ai-analyze-btn").click()
     response = analyze_info.value
+    assert page.evaluate("() => window.__e2eSceneHint") == scene_hint
     assert response.status in {200, 201}, response.text()
     body = response.json()
     assert len(body["evidences"]) == 2
@@ -249,6 +272,135 @@ def test_multi_image_upload_creates_evidence_tabs(
     assert page.get_by_test_id("inspection-candidates-list").is_visible()
     tabs = page.get_by_role("button", name=re.compile(r"^第 \d+ 张$"))
     assert tabs.count() == 2, tabs.count()
+    evidence_ids = [item["id"] for item in body["evidences"]]
+    assert evidence_ids[0] != evidence_ids[1]
+    image = page.locator(".evidence-viewer-wrap img.auth-image-el")
+    expect(image).to_be_visible(timeout=20_000)
+    assert image.evaluate("img => img.naturalWidth") > 0
+    first_src = image.get_attribute("src")
+    assert first_src and first_src.startswith("blob:")
+
+    second_path = f"**/api/v1/evidence/{evidence_ids[1]}/raw"
+
+    def fail_second(route: Route) -> None:
+        route.fulfill(status=500, content_type="application/json", body='{"error":"failed"}')
+
+    page.route(second_path, fail_second)
+    with page.expect_response(
+        lambda result: result.url.endswith(f"/evidence/{evidence_ids[1]}/raw")
+    ) as failed:
+        tabs.nth(1).click()
+    assert failed.value.status == 500
+    expect(page.locator(".evidence-viewer-wrap")).to_contain_text("暂无图像或无权访问")
+    with page.expect_response(
+        lambda result: result.url.endswith(f"/evidence/{evidence_ids[0]}/raw")
+    ) as restored:
+        tabs.nth(0).click()
+    assert restored.value.status == 200
+    expect(image).to_be_visible(timeout=20_000)
+    assert image.evaluate("img => img.naturalWidth") > 0
+    page.unroute(second_path, fail_second)
+    with page.expect_response(
+        lambda result: result.url.endswith(f"/evidence/{evidence_ids[1]}/raw")
+    ) as second:
+        tabs.nth(1).click()
+    assert second.value.status == 200
+    expect(image).to_be_visible(timeout=20_000)
+    assert image.evaluate("img => img.naturalWidth") > 0
+    assert image.get_attribute("src") != first_src
+    expected_boxes = sum(
+        bool(candidate["is_fault_candidate"])
+        for candidate in body["evidences"][1]["ai_result_json"]["candidates"]
+    )
+    expect(page.locator('[data-testid^="inspection-candidate-bbox-"]')).to_have_count(
+        expected_boxes
+    )
+
+
+def test_corrupt_stored_evidence_shows_placeholder_and_revokes_blob(
+    page: Page,
+    frontend_url: str,
+    backend_server: str,
+    e2e_upload_files: dict[str, object],
+) -> None:
+    admin_token = api_login(backend_server, "admin")
+    point_code = "SL-E2E-CORRUPT-MEDIA"
+    create_lighting_point(backend_server, admin_token, point_code=point_code)
+    page.add_init_script("""(() => {
+      window.__e2eCreatedBlobs = [];
+      window.__e2eRevokedBlobs = [];
+      const create = URL.createObjectURL;
+      const revoke = URL.revokeObjectURL;
+      URL.createObjectURL = function(blob) {
+        const url = create.call(this, blob);
+        window.__e2eCreatedBlobs.push({url, size: blob.size});
+        return url;
+      };
+      URL.revokeObjectURL = function(url) {
+        window.__e2eRevokedBlobs.push(url);
+        return revoke.call(this, url);
+      };
+    })()""")
+    login(page, frontend_url, "inspector1")
+    select_option(page, "inspection-pole-select", f"inspection-pole-option-{point_code}")
+    page.get_by_test_id("inspection-photo-input").set_input_files(
+        [str(e2e_upload_files["night_normal_lit"]), str(e2e_upload_files["occluded_fault"])]
+    )
+    with page.expect_response(
+        lambda response: (
+            response.request.method == "POST"
+            and response.url.endswith("/api/v1/tickets/ai-candidates")
+        )
+    ) as analyzed:
+        page.get_by_test_id("inspection-ai-analyze-btn").click()
+    assert analyzed.value.status in {200, 201}, analyzed.value.text()
+    evidences = analyzed.value.json()["evidences"]
+    assert len(evidences) == 2 and evidences[0]["id"] != evidences[1]["id"]
+    tabs = page.get_by_role("button", name=re.compile(r"^第 \d+ 张$"))
+    expect(tabs).to_have_count(2)
+    viewer = page.locator(".evidence-viewer-wrap")
+    image = viewer.locator("img.auth-image-el")
+    expect(image).to_be_visible(timeout=20_000)
+    assert image.evaluate("img => img.naturalWidth") > 0
+
+    upload_dir = (LOG_DIR / "uploads").resolve()
+    raw_path = (upload_dir / evidences[1]["storage_path"]).resolve()
+    assert raw_path.is_relative_to(upload_dir) and raw_path.is_file()
+    original = raw_path.read_bytes()
+    corrupted = b"invalid image data for browser decoding"
+    try:
+        raw_path.write_bytes(corrupted)
+        with page.expect_response(
+            lambda response: (
+                response.request.method == "GET"
+                and response.url.endswith(f"/api/v1/evidence/{evidences[1]['id']}/raw")
+            )
+        ) as fetched:
+            tabs.nth(1).click()
+        assert fetched.value.status == 200
+        assert fetched.value.body() == corrupted
+        expect(viewer).to_contain_text("暂无图像或无权访问", timeout=20_000)
+        expect(image).to_have_count(0)
+        page.wait_for_function(
+            """(size) => {
+          const matching = window.__e2eCreatedBlobs.filter(blob => blob.size === size);
+          return matching.length === 1 && window.__e2eRevokedBlobs.includes(matching[0].url);
+        }""",
+            arg=len(corrupted),
+        )
+    finally:
+        raw_path.write_bytes(original)
+
+    with page.expect_response(
+        lambda response: (
+            response.request.method == "GET"
+            and response.url.endswith(f"/api/v1/evidence/{evidences[0]['id']}/raw")
+        )
+    ) as restored:
+        tabs.nth(0).click()
+    assert restored.value.status == 200
+    expect(image).to_be_visible(timeout=20_000)
+    assert image.evaluate("img => img.naturalWidth") > 0
 
 
 def test_ai_candidates_503_anchor_exists_once_on_page(

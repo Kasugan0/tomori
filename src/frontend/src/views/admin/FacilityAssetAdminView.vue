@@ -125,7 +125,7 @@ async function handleSave(): Promise<void> {
     ElMessage.warning('资产名称必填')
     return
   }
-  const powerTrimmed = form.value.rated_power_w.trim()
+  const powerTrimmed = String(form.value.rated_power_w).trim()
   const parsedPower = powerTrimmed === '' ? null : Number(powerTrimmed)
   if (parsedPower !== null && (Number.isNaN(parsedPower) || parsedPower < 0)) {
     ElMessage.warning('额定功率须为非负数')

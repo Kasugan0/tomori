@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # ── 代码常量（不入 .env，全仓单一事实源，见 docs/DESIGN.md §1.1） ──
@@ -41,7 +41,15 @@ class Settings(BaseSettings):
     # 演示种子开关（SEED_DEMO）：仅演示/测试环境显式开启，
     # 生产缺省关闭以避免启动时创建固定凭据账号
     seed_demo: bool = False
+    seed_demo_profile: Literal["basic", "rich"] = "rich"
     tz: str = "Asia/Shanghai"
+
+    @field_validator("seed_demo_profile", mode="before")
+    @classmethod
+    def _normalize_seed_demo_profile(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
     # ── PostgreSQL & psycopg v3 ──
     tomori_pg_host: str = "127.0.0.1"

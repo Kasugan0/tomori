@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import auth_headers_for, new_idem_key
 from tomori.models.account import Account
-from tomori.services.state_machine import create_notification_task
+from tomori.services.state_machine import create_notification_task, transition_notification
 
 
 def _paginated(body: dict[str, Any]) -> None:
@@ -49,6 +49,38 @@ async def test_audit_logs_multi_filter_combination_and_date_boundaries(
         json={"username": "inspector1", "password": "wrong-secret-x"},
     )
 
+    points = (await api_client.get("/api/v1/lighting-points", headers=insp_hdr)).json()["items"]
+    point = next(p for p in points if p["point_code"] == "SL-ZZ-JS-0001")
+    ticket_ids = []
+    for actor, label, fault in (
+        (insp_hdr, "target", "LAMP_OUT"),
+        (admin_hdr, "other-actor", "FIXTURE_DAMAGED"),
+    ):
+        created = await api_client.post(
+            "/api/v1/tickets",
+            json={
+                "lighting_point_id": point["id"],
+                "fault_type": fault,
+                "title": f"审计组合 {label}",
+                "safety_flag": False,
+            },
+            headers={**actor, "Idempotency-Key": new_idem_key("audit-combo")},
+        )
+        assert created.status_code == 201, created.text
+        ticket_ids.append(created.json()["id"])
+
+    audit_ids = []
+    for ticket_id in ticket_ids:
+        response = await api_client.get(
+            "/api/v1/audit-logs",
+            params={"ticket_id": ticket_id, "action": "TICKET_CREATED"},
+            headers=admin_hdr,
+        )
+        assert response.status_code == 200
+        rows = response.json()["items"]
+        assert len(rows) == 1
+        audit_ids.append(rows[0]["id"])
+
     # 1) action+actor_account_id+resource_type AND-combination
     r_combo = await api_client.get(
         "/api/v1/audit-logs?action=TICKET_CREATED&resource_type=FAULT_TICKET"
@@ -58,6 +90,10 @@ async def test_audit_logs_multi_filter_combination_and_date_boundaries(
     assert r_combo.status_code == 200
     combo = r_combo.json()
     _paginated(combo)
+    combo_ids = {row["id"] for row in combo["items"]}
+    assert audit_ids[0] in combo_ids
+    assert audit_ids[1] not in combo_ids
+    assert combo["total"] == len(combo["items"])
     for row in combo["items"]:
         assert row["action"] == "TICKET_CREATED"
         assert row["resource_type"] == "FAULT_TICKET"
@@ -76,8 +112,25 @@ async def test_audit_logs_multi_filter_combination_and_date_boundaries(
         headers=admin_hdr,
     )
     assert r_win.status_code == 200
+    failed_rows = r_win.json()["items"]
     assert r_win.json()["total"] >= 1
-    assert all(a["action"] == "LOGIN_FAILED" for a in r_win.json()["items"])
+    assert failed_rows
+    assert all(a["action"] == "LOGIN_FAILED" for a in failed_rows)
+    failed_id = failed_rows[0]["id"]
+
+    # Exercise each dimension independently with both matching and excluded IDs.
+    for params, expected_id, excluded_id in (
+        ({"action": "TICKET_CREATED"}, audit_ids[0], failed_id),
+        ({"resource_type": "FAULT_TICKET"}, audit_ids[0], failed_id),
+        ({"actor_account_id": inspector["id"]}, audit_ids[0], audit_ids[1]),
+    ):
+        filtered = await api_client.get(
+            "/api/v1/audit-logs", params={**params, "page_size": 100}, headers=admin_hdr
+        )
+        assert filtered.status_code == 200, filtered.text
+        filtered_ids = {row["id"] for row in filtered.json()["items"]}
+        assert expected_id in filtered_ids
+        assert excluded_id not in filtered_ids
 
     r_future = await api_client.get(
         "/api/v1/audit-logs",
@@ -94,12 +147,16 @@ async def test_audit_logs_multi_filter_combination_and_date_boundaries(
     )
     assert r_nonstr.status_code == 200
 
-    # 4) response_status filter isolates 2xx rows
+    # 4) response_status filter includes the created ticket and excludes failed login.
     r_2xx = await api_client.get(
-        "/api/v1/audit-logs?response_status=200&page_size=50", headers=admin_hdr
+        "/api/v1/audit-logs?response_status=201&page_size=100", headers=admin_hdr
     )
     assert r_2xx.status_code == 200
-    assert all(a["response_status"] == 200 for a in r_2xx.json()["items"])
+    status_rows = r_2xx.json()["items"]
+    status_ids = {row["id"] for row in status_rows}
+    assert audit_ids[0] in status_ids
+    assert failed_id not in status_ids
+    assert all(row["response_status"] == 201 for row in status_rows)
 
     # 5) ticket_id filter on nonexistent ticket -> empty
     r_tid = await api_client.get("/api/v1/audit-logs?ticket_id=999999", headers=admin_hdr)
@@ -137,10 +194,26 @@ async def test_notifications_is_read_event_type_combination_and_unknown_param_bo
             title="P2 过滤组合-已读",
             body="已派工通知",
         )
+        dead_letter = create_notification_task(
+            s,
+            recipient_account_id=inspector.id,
+            event_type="TICKET_DISPATCHED",
+            channel="EMAIL",
+            title="P2 过滤组合-死信",
+            body="配送失败进入死信",
+        )
         await s.flush()
-        n1_id, n2_id = n1.id, n2.id
+        n1_id, n2_id, dead_id = n1.id, n2.id, dead_letter.id
         n2.is_read = True
         n2.read_at = datetime.now(UTC)
+        await transition_notification(s, dead_letter, to_status="PROCESSING")
+        await transition_notification(
+            s,
+            dead_letter,
+            to_status="DEAD_LETTER",
+            attempt_count=dead_letter.max_attempts,
+            last_error="test delivery failure",
+        )
 
     # is_read=false + event_type=AI_CANDIDATE_CREATED -> only n1 matches
     r = await api_client.get(
@@ -176,8 +249,12 @@ async def test_notifications_is_read_event_type_combination_and_unknown_param_bo
         headers=await auth_headers_for(api_client, "admin"),
     )
     assert dead.status_code == 200
-    _paginated(dead.json())
-    assert all(n["status"] == "DEAD_LETTER" for n in dead.json()["items"])
+    dead_body = dead.json()
+    _paginated(dead_body)
+    dead_ids = {n["id"] for n in dead_body["items"]}
+    assert dead_id in dead_ids
+    assert n1_id not in dead_ids and n2_id not in dead_ids
+    assert all(n["status"] == "DEAD_LETTER" for n in dead_body["items"])
 
 
 async def test_facility_assets_asset_type_point_importance_combination(

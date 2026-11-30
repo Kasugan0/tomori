@@ -27,7 +27,7 @@ def test_preserves_pytest_and_release_failures(
     def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         if "collect" in command:
             (dest / "collection.json").write_text(
-                json.dumps({"items": {"a": "sync", "b": "async"}, "errors": []}),
+                json.dumps({"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}),
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(command, 0)
@@ -43,6 +43,43 @@ def test_preserves_pytest_and_release_failures(
     assert "async" not in states
 
 
+def test_seed_group_failure_is_reported_and_lock_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dest = tmp_path / "result"
+    monkeypatch.setattr(sys, "argv", ["run_split", "--log-dir", str(dest)])
+    seen: list[tuple[str, str]] = []
+    releases: list[str] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "collect" in command:
+            (dest / "collection.json").write_text(
+                json.dumps({"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(command, 0)
+        manifest = Path(command[command.index("--manifest") + 1])
+        group = manifest.parent.name
+        assert json.loads(manifest.read_text(encoding="utf-8")) == {
+            {"sync": "a", "async": "b", "seed": "c"}[group]: group
+        }
+        seen.append((group, kwargs["env"]["TOMORI_E2E_SEED_GROUP"]))
+        return subprocess.CompletedProcess(command, 7 if group == "seed" else 0)
+
+    def fake_release(**_kwargs: Any) -> int:
+        releases.append("released")
+        return 0
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(e2e_guard, "claim_e2e", lambda **_kw: 0)
+    monkeypatch.setattr(e2e_guard, "release_e2e", fake_release)
+    assert run_split.main() == 1
+    states = json.loads((dest / "exit-codes.json").read_text(encoding="utf-8"))
+    assert seen == [("sync", "0"), ("async", "0"), ("seed", "1")]
+    assert states["seed"] == {"claim": 0, "pytest": 7, "release": 0}
+    assert len(releases) == 3
+
+
 def test_exception_still_releases_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dest = tmp_path / "result"
     monkeypatch.setattr(sys, "argv", ["run_split", "--log-dir", str(dest)])
@@ -51,7 +88,7 @@ def test_exception_still_releases_guard(tmp_path: Path, monkeypatch: pytest.Monk
     def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         if "collect" in command:
             (dest / "collection.json").write_text(
-                json.dumps({"items": {"a": "sync", "b": "async"}, "errors": []}),
+                json.dumps({"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}),
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(command, 0)
@@ -92,7 +129,7 @@ def test_state_write_error_still_releases_guard(
     def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         if "collect" in command:
             (dest / "collection.json").write_text(
-                json.dumps({"items": {"a": "sync", "b": "async"}, "errors": []}),
+                json.dumps({"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}),
                 encoding="utf-8",
             )
         return subprocess.CompletedProcess(command, 0)

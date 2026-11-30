@@ -270,8 +270,9 @@ async def run_idempotent(
                 extra.user_agent = user_agent[:256] if user_agent else None
                 session.add(extra)
             await session.flush()
-
-        await session.commit()
+            await session.commit()
+        else:
+            await session.rollback()
 
         headers: dict[str, str] = {"X-Request-Id": request_id}
         if outcome.location:

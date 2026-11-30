@@ -30,6 +30,11 @@ function revoke(): void {
   objectUrl.value = null
 }
 
+function handleImageError(): void {
+  revoke()
+  loadFailed.value = true
+}
+
 async function loadImage(): Promise<void> {
   revoke()
   loadFailed.value = false
@@ -79,6 +84,7 @@ onUnmounted(() => {
       :src="objectUrl"
       :alt="alt"
       class="auth-image-el"
+      @error="handleImageError"
     />
     <div v-else class="auth-image-placeholder">
       {{ loadFailed ? '暂无图像或无权访问' : '无图像' }}

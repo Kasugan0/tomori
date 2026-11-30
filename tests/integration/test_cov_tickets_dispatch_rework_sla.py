@@ -1,0 +1,1246 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from integration.conftest import (
+    auth_headers_for,
+    make_night_normal_lit_png,
+    make_static_image,
+    new_idem_key,
+)
+from integration.test_api_state_machine import (
+    SAFETY_OK,
+    _accept_and_complete,
+    _create_manual_ticket,
+    _dispatch_to_tech1,
+)
+from integration.test_candidate_decisions_persistence import (
+    _fault_cands,
+    _point_id,
+    _two_evidence_draft,
+)
+from tomori.models.acceptance_record import AcceptanceRecord
+from tomori.models.account import Account
+from tomori.models.audit_log import AuditLog
+from tomori.models.dispatch_record import DispatchRecord
+from tomori.models.facility_asset import FacilityAsset
+from tomori.models.fault_evidence import FaultEvidence
+from tomori.models.fault_ticket import FaultTicket
+from tomori.models.lighting_point import LightingPoint
+from tomori.models.material_usage import MaterialUsage
+from tomori.models.notification_task import NotificationTask
+from tomori.models.repair_process import RepairProcess
+from tomori.models.rework_order import ReworkOrder
+from tomori.models.scope_authorization import ScopeAuthorization
+from tomori.schemas.dispatch import CompleteRepairIn
+from tomori.services import dispatch as dispatch_service
+from tomori.services import rework as rework_service
+from tomori.services.sla import run_sla_scan
+from tomori.services.state_machine import transition_ticket
+from tomori.workers.notifier import process_due_notifications_once
+
+
+async def test_ticket_list_combined_filters_and_role_scope(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    technician = await auth_headers_for(api_client, "tech1")
+    since = datetime.now(UTC) - timedelta(minutes=1)
+    chosen = await _create_manual_ticket(api_client, inspector, fault_type="LAMP_OUT")
+    other = await _create_manual_ticket(api_client, inspector, fault_type="OCCLUDED")
+    ticket_id = int(chosen["id"])
+    await _dispatch_to_tech1(api_client, admin, ticket_id)
+    async with AsyncSession(async_engine) as session:
+        tech = await session.scalar(select(Account).where(Account.username == "tech1"))
+        reporter = await session.scalar(select(Account).where(Account.username == "inspector1"))
+        assert tech is not None and reporter is not None
+        tech_id, reporter_id = tech.id, reporter.id
+
+    params = {
+        "status": "DISPATCHED",
+        "priority": chosen["priority"],
+        "fault_type": "LAMP_OUT",
+        "region_id": chosen["region_id"],
+        "lighting_point_id": chosen["lighting_point_id"],
+        "reporter_account_id": reporter_id,
+        "technician_account_id": tech_id,
+        "is_sla_overdue": "false",
+        "created_from": since.isoformat(),
+        "created_to": (datetime.now(UTC) + timedelta(minutes=1)).isoformat(),
+        "keyword": chosen["ticket_no"],
+    }
+    filtered = await api_client.get("/api/v1/tickets", params=params, headers=admin)
+    assert filtered.status_code == 200, filtered.text
+    assert filtered.json()["total"] == 1
+    assert [item["id"] for item in filtered.json()["items"]] == [ticket_id]
+    for headers in (inspector, technician):
+        visible = await api_client.get("/api/v1/tickets", headers=headers)
+        assert visible.status_code == 200, visible.text
+        assert {ticket_id, int(other["id"])} <= {row["id"] for row in visible.json()["items"]}
+
+    async with AsyncSession(async_engine) as session, session.begin():
+        await session.execute(
+            update(ScopeAuthorization)
+            .where(ScopeAuthorization.account_id.in_([reporter_id, tech_id]))
+            .values(is_active=False)
+        )
+    denied_inspector = await api_client.get("/api/v1/tickets", headers=inspector)
+    assert denied_inspector.status_code == 200
+    assert denied_inspector.json()["total"] == 0
+    assigned_technician = await api_client.get("/api/v1/tickets", headers=technician)
+    assert assigned_technician.status_code == 200
+    assert [row["id"] for row in assigned_technician.json()["items"]] == [ticket_id]
+    allowed = await api_client.get(f"/api/v1/tickets/{ticket_id}", headers=technician)
+    assert allowed.status_code == 200 and allowed.json()["id"] == ticket_id
+    forbidden = await api_client.get(f"/api/v1/tickets/{other['id']}", headers=technician)
+    assert forbidden.status_code == 403
+    assert forbidden.json()["error"]["code"] == "FORBIDDEN_REGION_SCOPE"
+    denied = await api_client.get(f"/api/v1/tickets/{ticket_id}", headers=inspector)
+    assert denied.status_code == 403
+
+
+async def test_ticket_evidence_api_rejects_invalid_files_and_broken_paths(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    url = f"/api/v1/tickets/{ticket_id}/evidences"
+    image = make_static_image("JPEG")
+    bad_type = await api_client.post(
+        url,
+        data={"evidence_type": "UNKNOWN"},
+        files={"files": ("image.jpg", image, "image/jpeg")},
+        headers=inspector,
+    )
+    assert bad_type.status_code == 422
+    assert bad_type.json()["error"]["code"] == "VALIDATION_ERROR"
+    no_files = await api_client.post(
+        url, data={"evidence_type": "INSPECTION_PHOTO"}, headers=inspector
+    )
+    assert no_files.status_code == 422
+    uploaded = await api_client.post(
+        url,
+        data={"evidence_type": "INSPECTION_PHOTO"},
+        files={"files": ("image.jpg", image, "image/jpeg")},
+        headers=inspector,
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    evidence_id = int(uploaded.json()[0]["id"])
+    listing = await api_client.get(url, headers=inspector)
+    assert listing.status_code == 200
+    assert [row["id"] for row in listing.json()] == [evidence_id]
+    raw = await api_client.get(f"/api/v1/evidence/{evidence_id}/raw", headers=inspector)
+    assert raw.status_code == 200 and raw.headers["content-type"].startswith("image/jpeg")
+    annotated = await api_client.get(f"/api/v1/evidence/{evidence_id}/annotated", headers=inspector)
+    assert annotated.status_code == 404
+    assert annotated.json()["error"]["code"] == "EVIDENCE_NOT_ANNOTATED"
+    async with AsyncSession(async_engine) as session, session.begin():
+        evidence = await session.get(FaultEvidence, evidence_id)
+        assert evidence is not None
+        evidence.storage_path = "../outside.jpg"
+    traversal = await api_client.get(f"/api/v1/evidence/{evidence_id}/raw", headers=inspector)
+    assert traversal.status_code == 422
+    assert traversal.json()["error"]["code"] == "VALIDATION_ERROR"
+    async with AsyncSession(async_engine) as session, session.begin():
+        evidence = await session.get(FaultEvidence, evidence_id)
+        assert evidence is not None
+        evidence.storage_path = "missing/absent.jpg"
+    missing = await api_client.get(f"/api/v1/evidence/{evidence_id}/raw", headers=inspector)
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+
+
+async def test_edit_ai_draft_rejects_invalid_asset_without_partial_write(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    point_id = await _point_id(api_client, inspector, "SL-ZZ-JS-0001")
+    draft = await _two_evidence_draft(api_client, inspector, point_id)
+    ticket_id = int(draft["ticket"]["id"])
+    old_title = draft["ticket"]["title"]
+    rejected = await api_client.patch(
+        f"/api/v1/tickets/{ticket_id}",
+        json={"title": "不应保存", "facility_asset_id": 999999999},
+        headers=inspector,
+    )
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "VALIDATION_ERROR"
+    async with AsyncSession(async_engine) as session:
+        unchanged = await session.get(FaultTicket, ticket_id)
+        assert unchanged is not None and unchanged.title == old_title
+    updated = await api_client.patch(
+        f"/api/v1/tickets/{ticket_id}",
+        json={
+            "title": "人工修订草稿",
+            "description": "现场复核记录",
+            "fault_type": "FLICKERING",
+            "manual_note": "人工核验发现频闪",
+        },
+        headers=inspector,
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["title"] == "人工修订草稿"
+    assert updated.json()["description"] == "现场复核记录"
+    assert updated.json()["fault_type"] == "FLICKERING"
+    assert updated.json()["report_source"] == "MANUAL_INSPECT"
+
+
+async def test_confirm_ai_candidate_records_manual_priority_override(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    point_id = await _point_id(api_client, inspector, "SL-ZZ-JS-0001")
+    draft = await _two_evidence_draft(api_client, inspector, point_id)
+    ticket_id = int(draft["ticket"]["id"])
+    decisions = [
+        {
+            "evidence_id": ev["id"],
+            "candidate_id": candidate["candidate_id"],
+            "decision": "confirmed",
+        }
+        for ev in draft["evidences"]
+        for candidate in _fault_cands(ev)
+    ]
+    response = await api_client.post(
+        f"/api/v1/tickets/{ticket_id}/confirm",
+        json={
+            "fault_type": "OCCLUDED",
+            "candidate_decisions": decisions,
+            "priority_override": "P1",
+            "manual_note": "现场人工提高优先级",
+            "title": "已确认人工复核",
+            "description": "现场补充情况",
+        },
+        headers={**inspector, "Idempotency-Key": new_idem_key("cov-override")},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "PENDING_DISPATCH"
+    assert response.json()["priority"] == "P1"
+    assert response.json()["title"] == "已确认人工复核"
+    async with AsyncSession(async_engine) as session:
+        ticket = await session.get(FaultTicket, ticket_id)
+        assert ticket is not None and ticket.grading_snapshot_json is not None
+        assert ticket.grading_snapshot_json["manual_override"] is True
+        assert ticket.grading_snapshot_json["override_reason"] == "现场人工提高优先级"
+        assert ticket.description == "现场补充情况"
+
+
+async def test_manual_ticket_multipart_rejects_invalid_evidence_fields_atomically(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    point_id = await _point_id(api_client, inspector, "SL-ZZ-JS-0001")
+    img = make_static_image("JPEG")
+    base = {"lighting_point_id": str(point_id), "fault_type": "LAMP_OUT", "title": "拒绝非法证据"}
+    for field, value in (
+        ("evidence_ids", "[0]"),
+        ("evidence_ids", "[true]"),
+        ("evidence_ids", "[not-json]"),
+        ("candidate_decisions", "not-json"),
+    ):
+        key = new_idem_key("cov-invalid-upload")
+        response = await api_client.post(
+            "/api/v1/tickets",
+            data={**base, field: value},
+            files={"files": ("image.jpg", img, "image/jpeg")},
+            headers={**inspector, "Idempotency-Key": key},
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+        async with AsyncSession(async_engine) as session:
+            assert (
+                await session.scalar(select(FaultTicket).where(FaultTicket.title == base["title"]))
+                is None
+            )
+            assert (
+                await session.scalar(select(AuditLog).where(AuditLog.idempotency_key == key))
+                is None
+            )
+
+
+async def test_other_technician_cannot_operate_assigned_dispatch(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    owner = await auth_headers_for(api_client, "tech1")
+    other = await auth_headers_for(api_client, "tech2")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id)
+    dispatch_id = int(dispatch["id"])
+    async with AsyncSession(async_engine) as session:
+        before = await session.scalar(
+            select(func.count()).select_from(AuditLog).where(AuditLog.ticket_id == ticket_id)
+        )
+    for action, payload in (("accept", None), ("reject", {"reject_reason": "无法处理"})):
+        response = await api_client.post(
+            f"/api/v1/dispatches/{dispatch_id}/{action}",
+            json=payload,
+            headers={**other, "Idempotency-Key": new_idem_key("cov-wrong-tech")},
+        )
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["code"] == "FORBIDDEN_ROLE"
+    accepted = await api_client.post(
+        f"/api/v1/dispatches/{dispatch_id}/accept",
+        headers={**owner, "Idempotency-Key": new_idem_key("cov-owner-accept")},
+    )
+    assert accepted.status_code == 200, accepted.text
+    denied = await api_client.post(
+        f"/api/v1/dispatches/{dispatch_id}/escalate",
+        json={"escalate_reason": "超出职责"},
+        headers=other,
+    )
+    assert denied.status_code == 403 and denied.json()["error"]["code"] == "FORBIDDEN_ROLE"
+    async with AsyncSession(async_engine) as session:
+        saved_ticket = await session.get(FaultTicket, ticket_id)
+        saved_dispatch = await session.get(DispatchRecord, dispatch_id)
+        assert saved_ticket is not None and saved_ticket.status == "IN_REPAIR"
+        assert saved_dispatch is not None and saved_dispatch.status == "ACCEPTED"
+        after = await session.scalar(
+            select(func.count()).select_from(AuditLog).where(AuditLog.ticket_id == ticket_id)
+        )
+        assert before is not None and after == before + 1
+
+
+async def test_dispatch_accept_rechecks_revoked_scope_and_allows_retry(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    technician = await auth_headers_for(api_client, "tech1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id)
+    dispatch_id = int(dispatch["id"])
+    async with AsyncSession(async_engine) as session, session.begin():
+        scope = await session.get(ScopeAuthorization, int(dispatch["scope_authorization_id"]))
+        assert scope is not None
+        scope.is_active = False
+    key = new_idem_key("cov-revoked")
+    headers = {**technician, "Idempotency-Key": key}
+    denied = await api_client.post(f"/api/v1/dispatches/{dispatch_id}/accept", headers=headers)
+    assert denied.status_code == 403 and denied.json()["error"]["code"] == "FORBIDDEN_REGION_SCOPE"
+    async with AsyncSession(async_engine) as session, session.begin():
+        current_ticket = await session.get(FaultTicket, ticket_id)
+        current_dispatch = await session.get(DispatchRecord, dispatch_id)
+        assert current_ticket is not None and current_ticket.status == "DISPATCHED"
+        assert current_dispatch is not None and current_dispatch.status == "PENDING_ACCEPT"
+        assert await session.scalar(select(AuditLog).where(AuditLog.idempotency_key == key)) is None
+        scope = await session.get(ScopeAuthorization, int(dispatch["scope_authorization_id"]))
+        assert scope is not None
+        scope.is_active = True
+    accepted = await api_client.post(f"/api/v1/dispatches/{dispatch_id}/accept", headers=headers)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["status"] == "ACCEPTED"
+
+
+@pytest.mark.parametrize("resolution", ["SPECIAL_CLOSE", "TERMINATE_CANCEL"])
+async def test_manual_review_resolves_active_rework_and_checks_evidence_ownership(
+    api_client: AsyncClient, async_engine: AsyncEngine, resolution: str
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    technician = await auth_headers_for(api_client, "tech1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    rework_id = 0
+    for cycle in range(3):
+        dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id)
+        await _accept_and_complete(api_client, technician, int(dispatch["id"]))
+        rejected = await api_client.post(
+            f"/api/v1/tickets/{ticket_id}/acceptance",
+            json={"decision": "REJECTED", "comment": f"第{cycle + 1}次验收仍不合格"},
+            headers={**inspector, "Idempotency-Key": new_idem_key("cov-review-reject")},
+        )
+        assert rejected.status_code == 200, rejected.text
+        rework_id = int(rejected.json()["rework_order"]["id"])
+    assert rejected.json()["ticket"]["status"] == "MANUAL_REVIEW"
+    assert rejected.json()["rework_order"]["status"] == "IN_MANUAL_REVIEW"
+    payload: dict[str, Any] = {"resolution": resolution, "reason": "现场复核后执行人工裁决处理"}
+    key = new_idem_key("cov-review-resolve")
+    if resolution == "SPECIAL_CLOSE":
+        other_ticket = await _create_manual_ticket(api_client, inspector, fault_type="OCCLUDED")
+
+        async def upload(to_ticket_id: int) -> int:
+            response = await api_client.post(
+                f"/api/v1/tickets/{to_ticket_id}/evidences",
+                data={"evidence_type": "INSPECTION_PHOTO"},
+                files={"files": ("evidence.jpg", make_static_image("JPEG"), "image/jpeg")},
+                headers=inspector,
+            )
+            assert response.status_code == 201, response.text
+            return int(response.json()[0]["id"])
+
+        foreign_evidence = await upload(int(other_ticket["id"]))
+        payload.update(
+            {
+                "urged_at": datetime.now(UTC).isoformat(),
+                "urged_unit": "市政维修单位",
+                "urge_evidence_ids": [foreign_evidence],
+            }
+        )
+        denied = await api_client.post(
+            f"/api/v1/tickets/{ticket_id}/review-resolve",
+            json=payload,
+            headers={**admin, "Idempotency-Key": key},
+        )
+        assert denied.status_code == 422 and denied.json()["error"]["code"] == "VALIDATION_ERROR"
+        async with AsyncSession(async_engine) as session:
+            current = await session.get(ReworkOrder, rework_id)
+            assert current is not None and current.status == "IN_MANUAL_REVIEW"
+            assert (
+                await session.scalar(select(AuditLog).where(AuditLog.idempotency_key == key))
+                is None
+            )
+        payload["urge_evidence_ids"] = [await upload(ticket_id)]
+    resolved = await api_client.post(
+        f"/api/v1/tickets/{ticket_id}/review-resolve",
+        json=payload,
+        headers={**admin, "Idempotency-Key": key},
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["status"] == ("CLOSED" if resolution == "SPECIAL_CLOSE" else "CANCELLED")
+    async with AsyncSession(async_engine) as session:
+        current = await session.get(ReworkOrder, rework_id)
+        assert current is not None
+        assert current.status == (
+            "CLOSED_BY_REVIEW" if resolution == "SPECIAL_CLOSE" else "CANCELLED"
+        )
+
+
+async def test_ai_candidate_region_and_asset_authorization_boundaries(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    async with AsyncSession(async_engine) as session:
+        point = await session.scalar(
+            select(LightingPoint).where(LightingPoint.point_code == "SL-ZZ-JS-0001")
+        )
+        foreign_point = await session.scalar(
+            select(LightingPoint).where(LightingPoint.point_code == "SL-ZZ-ZD-0001")
+        )
+        actor = await session.scalar(select(Account).where(Account.username == "inspector1"))
+        assert point is not None and foreign_point is not None and actor is not None
+        foreign_asset = await session.scalar(
+            select(FacilityAsset).where(FacilityAsset.lighting_point_id == foreign_point.id)
+        )
+        assert foreign_asset is not None
+        point_id, region_id, foreign_region = point.id, point.region_id, foreign_point.region_id
+        asset_id, actor_id = foreign_asset.id, actor.id
+    image = make_night_normal_lit_png()
+    for form, expected_status, expected_code in (
+        ({"lighting_point_id": "999999999"}, 404, "RESOURCE_NOT_FOUND"),
+        ({"region_id": "999999999"}, 404, "RESOURCE_NOT_FOUND"),
+        (
+            {"lighting_point_id": str(point_id), "region_id": str(foreign_region)},
+            422,
+            "VALIDATION_ERROR",
+        ),
+        (
+            {"lighting_point_id": str(point_id), "facility_asset_id": str(asset_id)},
+            422,
+            "VALIDATION_ERROR",
+        ),
+        (
+            {"region_id": str(region_id), "facility_asset_id": str(asset_id)},
+            422,
+            "VALIDATION_ERROR",
+        ),
+    ):
+        key = new_idem_key("cov-ai-scope")
+        response = await api_client.post(
+            "/api/v1/tickets/ai-candidates",
+            data={**form, "scene_lighting_hint": "night"},
+            files={"files": ("normal.png", image, "image/png")},
+            headers={**inspector, "Idempotency-Key": key},
+        )
+        assert response.status_code == expected_status, response.text
+        assert response.json()["error"]["code"] == expected_code
+        async with AsyncSession(async_engine) as session:
+            assert await session.scalar(select(FaultEvidence.id)) is None
+            assert await session.scalar(select(FaultTicket.id)) is None
+            assert (
+                await session.scalar(select(AuditLog.id).where(AuditLog.idempotency_key == key))
+                is None
+            )
+    for form in ({"region_id": str(region_id)}, {}):
+        response = await api_client.post(
+            "/api/v1/tickets/ai-candidates",
+            data={**form, "scene_lighting_hint": "night"},
+            files={"files": ("normal.png", image, "image/png")},
+            headers={**inspector, "Idempotency-Key": new_idem_key("cov-ai-valid")},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["ticket"] is None
+        assert len(response.json()["evidences"]) == 1
+    async with AsyncSession(async_engine) as session, session.begin():
+        await session.execute(
+            update(ScopeAuthorization)
+            .where(ScopeAuthorization.account_id == actor_id)
+            .values(is_active=False)
+        )
+    denied = await api_client.post(
+        "/api/v1/tickets/ai-candidates",
+        data={"scene_lighting_hint": "night"},
+        files={"files": ("normal.png", image, "image/png")},
+        headers={**inspector, "Idempotency-Key": new_idem_key("cov-ai-no-scope")},
+    )
+    assert denied.status_code == 403 and denied.json()["error"]["code"] == "FORBIDDEN_REGION_SCOPE"
+    async with AsyncSession(async_engine) as session:
+        assert await session.scalar(select(func.count()).select_from(FaultEvidence)) == 2
+        assert await session.scalar(select(FaultTicket.id)) is None
+
+
+async def test_acceptance_failure_after_flush_rolls_back_all_effects(
+    api_client: AsyncClient, async_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    technician = await auth_headers_for(api_client, "tech1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id)
+    await _accept_and_complete(api_client, technician, int(dispatch["id"]))
+
+    async with AsyncSession(async_engine) as session:
+        audit_count = await session.scalar(
+            select(func.count()).select_from(AuditLog).where(AuditLog.ticket_id == ticket_id)
+        )
+        notification_count = await session.scalar(
+            select(func.count())
+            .select_from(NotificationTask)
+            .where(NotificationTask.related_ticket_id == ticket_id)
+        )
+
+    async def fail_transition(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("injected after acceptance flush")
+
+    monkeypatch.setattr(rework_service, "transition_ticket", fail_transition)
+    key = new_idem_key("cov-fail-accept")
+    with pytest.raises(RuntimeError, match="injected after acceptance flush"):
+        await api_client.post(
+            f"/api/v1/tickets/{ticket_id}/acceptance",
+            json={"decision": "REJECTED", "comment": "演示驳回"},
+            headers={**inspector, "Idempotency-Key": key},
+        )
+
+    async with AsyncSession(async_engine) as session:
+        assert await session.scalar(select(AuditLog).where(AuditLog.idempotency_key == key)) is None
+        stored = await session.get(FaultTicket, ticket_id)
+        assert (
+            stored is not None
+            and stored.status == "PENDING_ACCEPTANCE"
+            and stored.rework_count == 0
+        )
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(AcceptanceRecord)
+                .where(AcceptanceRecord.ticket_id == ticket_id)
+            )
+            == 0
+        )
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(ReworkOrder)
+                .where(ReworkOrder.ticket_id == ticket_id)
+            )
+            == 0
+        )
+        assert (
+            await session.scalar(
+                select(func.count()).select_from(AuditLog).where(AuditLog.ticket_id == ticket_id)
+            )
+            == audit_count
+        )
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(NotificationTask)
+                .where(NotificationTask.related_ticket_id == ticket_id)
+            )
+            == notification_count
+        )
+
+    monkeypatch.setattr(rework_service, "transition_ticket", transition_ticket)
+    retried = await api_client.post(
+        f"/api/v1/tickets/{ticket_id}/acceptance",
+        json={"decision": "REJECTED", "comment": "演示驳回"},
+        headers={**inspector, "Idempotency-Key": key},
+    )
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["ticket"]["status"] == "REWORK_PENDING_DISPATCH"
+
+
+async def test_competing_acceptance_decisions_have_one_winner(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    technician = await auth_headers_for(api_client, "tech1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id)
+    await _accept_and_complete(api_client, technician, int(dispatch["id"]))
+
+    async def submit(decision: str) -> int:
+        response = await api_client.post(
+            f"/api/v1/tickets/{ticket_id}/acceptance",
+            json={"decision": decision, "comment": "并发验收复核"},
+            headers={**inspector, "Idempotency-Key": new_idem_key("cov-accept")},
+        )
+        return response.status_code
+
+    async with AsyncSession(async_engine) as holder:
+        holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        await holder.scalar(
+            select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
+        )
+        tasks = [asyncio.create_task(submit(decision)) for decision in ("APPROVED", "REJECTED")]
+        try:
+            async with AsyncSession(async_engine) as observer:
+
+                async def both_waiting() -> None:
+                    while True:
+                        await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
+                        blocked = await observer.scalar(
+                            text(
+                                "SELECT count(*) >= 2 AND "
+                                "bool_or(:pid = ANY(pg_blocking_pids(pid))) "
+                                "FROM pg_stat_activity WHERE datname = current_database() "
+                                "AND wait_event_type = 'Lock'"
+                            ),
+                            {"pid": holder_pid},
+                        )
+                        if blocked:
+                            return
+                        await asyncio.sleep(0.02)
+
+                await asyncio.wait_for(both_waiting(), timeout=10)
+            assert all(not task.done() for task in tasks)
+            await holder.commit()
+            statuses = await asyncio.gather(*tasks)
+        finally:
+            await holder.rollback()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert sorted(statuses) == [200, 422]
+    async with AsyncSession(async_engine) as session:
+        acceptances = list(
+            (
+                await session.scalars(
+                    select(AcceptanceRecord).where(AcceptanceRecord.ticket_id == ticket_id)
+                )
+            ).all()
+        )
+        assert len(acceptances) == 1
+        stored = await session.get(FaultTicket, ticket_id)
+        assert stored is not None
+        assert stored.status == (
+            "CLOSED" if acceptances[0].decision == "APPROVED" else "REWORK_PENDING_DISPATCH"
+        )
+
+
+async def test_completion_failure_after_material_flush_rolls_back(
+    api_client: AsyncClient, async_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    technician = await auth_headers_for(api_client, "tech1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id)
+    dispatch_id = int(dispatch["id"])
+    accepted = await api_client.post(
+        f"/api/v1/dispatches/{dispatch_id}/accept",
+        headers={**technician, "Idempotency-Key": new_idem_key("cov-start")},
+    )
+    assert accepted.status_code == 200, accepted.text
+    async with AsyncSession(async_engine) as session:
+        audit_count = await session.scalar(
+            select(func.count()).select_from(AuditLog).where(AuditLog.ticket_id == ticket_id)
+        )
+        notification_count = await session.scalar(
+            select(func.count())
+            .select_from(NotificationTask)
+            .where(NotificationTask.related_ticket_id == ticket_id)
+        )
+    now = datetime.now(UTC)
+    payload = CompleteRepairIn.model_validate(
+        {
+            **SAFETY_OK,
+            "arrived_at": now,
+            "repair_summary": "完成更换",
+            "materials": [
+                {
+                    "material_code": "TEST-COV",
+                    "material_name": "驱动器",
+                    "quantity": 1,
+                    "unit": "PCS",
+                }
+            ],
+        }
+    )
+
+    async def fail_transition(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("injected after material flush")
+
+    monkeypatch.setattr(dispatch_service, "transition_ticket", fail_transition)
+    key = new_idem_key("cov-fail-complete")
+    with pytest.raises(RuntimeError, match="injected after material flush"):
+        await api_client.post(
+            f"/api/v1/dispatches/{dispatch_id}/complete",
+            json=payload.model_dump(mode="json"),
+            headers={**technician, "Idempotency-Key": key},
+        )
+    async with AsyncSession(async_engine) as session:
+        stored = await session.get(FaultTicket, ticket_id)
+        stored_dispatch = await session.get(DispatchRecord, dispatch_id)
+        assert await session.scalar(select(AuditLog).where(AuditLog.idempotency_key == key)) is None
+        assert stored is not None and stored.status == "IN_REPAIR"
+        assert stored_dispatch is not None and stored_dispatch.status == "ACCEPTED"
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(RepairProcess)
+                .where(RepairProcess.ticket_id == ticket_id)
+            )
+            == 0
+        )
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(MaterialUsage)
+                .where(MaterialUsage.ticket_id == ticket_id)
+            )
+            == 0
+        )
+        assert (
+            await session.scalar(
+                select(func.count()).select_from(AuditLog).where(AuditLog.ticket_id == ticket_id)
+            )
+            == audit_count
+        )
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(NotificationTask)
+                .where(NotificationTask.related_ticket_id == ticket_id)
+            )
+            == notification_count
+        )
+
+
+async def test_sla_rechecks_deadline_after_candidate_lookup(
+    api_client: AsyncClient, async_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id)
+    dispatch_id = int(dispatch["id"])
+    now = datetime.now(UTC)
+    async with AsyncSession(async_engine) as session, session.begin():
+        await session.execute(
+            update(DispatchRecord)
+            .where(DispatchRecord.id == dispatch_id)
+            .values(accept_deadline_at=now - timedelta(seconds=1))
+        )
+    async with AsyncSession(async_engine) as scan_session:
+        original = scan_session.scalars
+        intercepted = False
+
+        async def intercept(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal intercepted
+            result = await original(statement, *args, **kwargs)
+            sql = str(statement)
+            if (
+                not intercepted
+                and "SELECT dispatch_records.id" in sql
+                and "accept_deadline_at" in sql
+            ):
+                intercepted = True
+                async with AsyncSession(async_engine) as competing, competing.begin():
+                    await competing.execute(
+                        update(DispatchRecord)
+                        .where(DispatchRecord.id == dispatch_id)
+                        .values(accept_deadline_at=now + timedelta(hours=1))
+                    )
+            return result
+
+        monkeypatch.setattr(scan_session, "scalars", intercept)
+        async with scan_session.begin():
+            result = await run_sla_scan(scan_session, now=now)
+        assert intercepted
+        assert result["timeout_reassigned"] == 0
+    async with AsyncSession(async_engine) as session:
+        stored = await session.get(DispatchRecord, dispatch_id)
+        stored_ticket = await session.get(FaultTicket, ticket_id)
+        assert stored is not None and stored.status == "PENDING_ACCEPT"
+        assert stored_ticket is not None and stored_ticket.status == "DISPATCHED"
+
+
+async def test_sla_rechecks_after_http_accept_holds_row_lock(
+    api_client: AsyncClient, async_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tomori.services.state_machine import transition_dispatch
+
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    technician = await auth_headers_for(api_client, "tech1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id)
+    dispatch_id = int(dispatch["id"])
+    locked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pause_after_accept(*args: Any, **kwargs: Any) -> Any:
+        result = await transition_dispatch(*args, **kwargs)
+        if kwargs.get("action") == "DISPATCH_ACCEPTED":
+            locked.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(dispatch_service, "transition_dispatch", pause_after_accept)
+
+    async def scan() -> dict[str, int]:
+        async with AsyncSession(async_engine) as session, session.begin():
+            return await run_sla_scan(session, now=datetime.now(UTC) + timedelta(days=3))
+
+    accept_task = asyncio.create_task(
+        api_client.post(
+            f"/api/v1/dispatches/{dispatch_id}/accept",
+            headers={**technician, "Idempotency-Key": new_idem_key("cov-sla-accept")},
+        )
+    )
+    scan_task: asyncio.Task[dict[str, int]] | None = None
+    try:
+        await asyncio.wait_for(locked.wait(), timeout=10)
+        scan_task = asyncio.create_task(scan())
+        async with AsyncSession(async_engine) as observer:
+
+            async def wait_for_scan_lock() -> None:
+                while True:
+                    await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
+                    count = await observer.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                            "AND cardinality(pg_blocking_pids(pid)) > 0"
+                        )
+                    )
+                    if count:
+                        return
+                    await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(wait_for_scan_lock(), timeout=10)
+        assert not scan_task.done()
+        release.set()
+        response = await asyncio.wait_for(accept_task, timeout=10)
+        result = await asyncio.wait_for(scan_task, timeout=10)
+        assert response.status_code == 200, response.text
+        assert result["timeout_reassigned"] == 0
+    finally:
+        release.set()
+        for task in (accept_task, scan_task):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (accept_task, scan_task) if task is not None), return_exceptions=True
+        )
+
+    async with AsyncSession(async_engine) as session:
+        stored_dispatch = await session.get(DispatchRecord, dispatch_id)
+        stored_ticket = await session.get(FaultTicket, ticket_id)
+        assert stored_dispatch is not None and stored_dispatch.status == "ACCEPTED"
+        assert stored_ticket is not None and stored_ticket.status == "IN_REPAIR"
+
+
+async def test_repair_sla_skips_locked_manual_review_then_marks_on_rescan(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    technician = await auth_headers_for(api_client, "tech1")
+    manual_ticket = await _create_manual_ticket(api_client, inspector)
+    manual_id = int(manual_ticket["id"])
+    for _ in range(3):
+        dispatch = await _dispatch_to_tech1(api_client, admin, manual_id)
+        rejected = await api_client.post(
+            f"/api/v1/dispatches/{dispatch['id']}/reject",
+            json={"reject_reason": "无法继续维修"},
+            headers={**technician, "Idempotency-Key": new_idem_key("cov-sla-reject")},
+        )
+        assert rejected.status_code == 200, rejected.text
+    manual_detail = await api_client.get(f"/api/v1/tickets/{manual_id}", headers=admin)
+    assert manual_detail.status_code == 200
+    assert manual_detail.json()["status"] == "MANUAL_REVIEW"
+
+    other_ticket = await _create_manual_ticket(api_client, inspector, fault_type="OTHER")
+    other_id = int(other_ticket["id"])
+    past = datetime.now(UTC) - timedelta(hours=49)
+    async with AsyncSession(async_engine) as session, session.begin():
+        await session.execute(
+            update(FaultTicket)
+            .where(FaultTicket.id.in_([manual_id, other_id]))
+            .values(repair_deadline_at=past)
+        )
+
+    async def assert_effects(ticket_id: int, marked: bool) -> int:
+        async with AsyncSession(async_engine) as observer:
+            ticket = await observer.get(FaultTicket, ticket_id)
+            assert ticket is not None
+            assert ticket.status == (
+                "MANUAL_REVIEW" if ticket_id == manual_id else "PENDING_DISPATCH"
+            )
+            assert ticket.is_sla_overdue is marked
+            assert ticket.overdue_stage == ("REPAIR" if marked else None)
+            assert (ticket.overdue_marked_at is not None) is marked
+            audits = await observer.scalar(
+                select(func.count())
+                .select_from(AuditLog)
+                .where(AuditLog.ticket_id == ticket_id, AuditLog.action == "SLA_TIMEOUT_MARKED")
+            )
+            notifications = await observer.scalar(
+                select(func.count())
+                .select_from(NotificationTask)
+                .where(
+                    NotificationTask.related_ticket_id == ticket_id,
+                    NotificationTask.event_type == "REPAIR_SLA_TIMEOUT",
+                )
+            )
+            assert audits == int(marked)
+            assert notifications is not None
+            assert (notifications > 0) is marked
+            return notifications
+
+    async with AsyncSession(async_engine) as holder, holder.begin():
+        locked = await holder.scalar(
+            select(FaultTicket).where(FaultTicket.id == manual_id).with_for_update()
+        )
+        assert locked is not None and locked.status == "MANUAL_REVIEW"
+        async with AsyncSession(async_engine) as contender:
+            with pytest.raises(DBAPIError) as lock_error:
+                await contender.scalar(
+                    select(FaultTicket)
+                    .where(FaultTicket.id == manual_id)
+                    .with_for_update(nowait=True)
+                )
+            assert getattr(lock_error.value.orig, "sqlstate", None) == "55P03"
+        first = await asyncio.wait_for(
+            api_client.post("/api/v1/sla/scan", headers=admin), timeout=10
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["marked_overdue"] == 1
+        await assert_effects(manual_id, False)
+        await assert_effects(other_id, True)
+
+    second = await api_client.post("/api/v1/sla/scan", headers=admin)
+    assert second.status_code == 200, second.text
+    assert second.json()["marked_overdue"] == 1
+    manual_notifications = await assert_effects(manual_id, True)
+    other_notifications = await assert_effects(other_id, True)
+    third = await api_client.post("/api/v1/sla/scan", headers=admin)
+    assert third.status_code == 200, third.text
+    assert third.json()["marked_overdue"] == 0
+    assert await assert_effects(manual_id, True) == manual_notifications
+    assert await assert_effects(other_id, True) == other_notifications
+    print(
+        "repair_sla_lock_sqlstate=55P03 "
+        f"first={first.json()['marked_overdue']} "
+        f"second={second.json()['marked_overdue']} third={third.json()['marked_overdue']}"
+    )
+
+
+async def test_dispatch_during_claimed_notification_delivery(
+    api_client: AsyncClient, async_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    first_ticket = await _create_manual_ticket(api_client, inspector)
+    first_id = int(first_ticket["id"])
+    first_dispatch = await _dispatch_to_tech1(api_client, admin, first_id)
+    tech_id = int(first_dispatch["technician_account_id"])
+    second_ticket = await _create_manual_ticket(api_client, inspector, fault_type="OTHER")
+    second_id = int(second_ticket["id"])
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    dispatch_entered = asyncio.Event()
+    dispatch_release = asyncio.Event()
+    worker_pid: int | None = None
+    dispatch_pid: int | None = None
+    original_verify = dispatch_service.verify_technician_eligible
+
+    async def pause_dispatch(session: AsyncSession, **kwargs: Any) -> Any:
+        nonlocal dispatch_pid
+        dispatch_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        dispatch_entered.set()
+        await dispatch_release.wait()
+        return await original_verify(session, **kwargs)
+
+    monkeypatch.setattr(dispatch_service, "verify_technician_eligible", pause_dispatch)
+
+    async def dispatcher(task: NotificationTask) -> None:
+        if task.related_ticket_id == first_id and task.event_type == "TICKET_DISPATCHED":
+            entered.set()
+            await release.wait()
+
+    async def worker() -> dict[str, int]:
+        nonlocal worker_pid
+        async with AsyncSession(async_engine) as session, session.begin():
+            worker_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            return await process_due_notifications_once(session, dispatcher=dispatcher)
+
+    worker_task = asyncio.create_task(worker())
+    dispatch_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        assert worker_pid is not None
+        async with AsyncSession(async_engine) as observer:
+            with pytest.raises(DBAPIError) as notification_lock:
+                await observer.scalar(
+                    select(NotificationTask)
+                    .where(
+                        NotificationTask.related_ticket_id == first_id,
+                        NotificationTask.event_type == "TICKET_DISPATCHED",
+                    )
+                    .with_for_update(nowait=True)
+                )
+            assert getattr(notification_lock.value.orig, "sqlstate", None) == "55P03"
+        async with AsyncSession(async_engine) as observer, observer.begin():
+            account = await observer.scalar(
+                select(Account).where(Account.id == tech_id).with_for_update(nowait=True)
+            )
+            assert account is not None
+        dispatch_task = asyncio.create_task(_dispatch_to_tech1(api_client, admin, second_id))
+        await asyncio.wait_for(dispatch_entered.wait(), timeout=10)
+        assert dispatch_pid is not None and dispatch_pid != worker_pid
+        async with AsyncSession(async_engine) as observer:
+            with pytest.raises(DBAPIError) as same_ticket_notice_lock:
+                await observer.scalar(
+                    select(NotificationTask)
+                    .where(
+                        NotificationTask.related_ticket_id == second_id,
+                        NotificationTask.event_type == "TICKET_CONFIRMED",
+                    )
+                    .with_for_update(nowait=True)
+                )
+            assert getattr(same_ticket_notice_lock.value.orig, "sqlstate", None) == "55P03"
+        async with AsyncSession(async_engine) as observer:
+            with pytest.raises(DBAPIError) as ticket_lock:
+                await observer.scalar(
+                    select(FaultTicket)
+                    .where(FaultTicket.id == second_id)
+                    .with_for_update(nowait=True)
+                )
+            assert getattr(ticket_lock.value.orig, "sqlstate", None) == "55P03"
+        release.set()
+        async with AsyncSession(async_engine) as observer:
+
+            async def observe_worker_wait() -> tuple[str, list[int], str]:
+                while True:
+                    await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
+                    row = (
+                        await observer.execute(
+                            text(
+                                "SELECT wait_event_type, pg_blocking_pids(pid), query "
+                                "FROM pg_stat_activity WHERE pid = :pid"
+                            ),
+                            {"pid": worker_pid},
+                        )
+                    ).one()
+                    if row[0] == "Lock" and dispatch_pid in row[1]:
+                        return str(row[0]), list(row[1]), str(row[2])
+                    await asyncio.sleep(0.02)
+
+            wait_type, blockers, waiting_sql = await asyncio.wait_for(
+                observe_worker_wait(), timeout=5
+            )
+        probe_ready = asyncio.Event()
+        probe_pid: int | None = None
+
+        async def account_probe() -> None:
+            nonlocal probe_pid
+            async with AsyncSession(async_engine) as session, session.begin():
+                probe_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                probe_ready.set()
+                await session.scalar(select(Account).where(Account.id == tech_id).with_for_update())
+
+        probe_task = asyncio.create_task(account_probe())
+        try:
+            await asyncio.wait_for(probe_ready.wait(), timeout=5)
+            async with AsyncSession(async_engine) as observer:
+
+                async def observe_account_wait() -> list[int]:
+                    while True:
+                        await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
+                        pids = await observer.scalar(
+                            text("SELECT pg_blocking_pids(:pid)"), {"pid": probe_pid}
+                        )
+                        if pids and worker_pid in pids:
+                            return list(pids)
+                        await asyncio.sleep(0.02)
+
+                account_blockers = await asyncio.wait_for(observe_account_wait(), timeout=5)
+        finally:
+            probe_task.cancel()
+            await asyncio.gather(probe_task, return_exceptions=True)
+        async with AsyncSession(async_engine) as observer:
+            with pytest.raises(DBAPIError) as account_lock:
+                await observer.scalar(
+                    select(Account).where(Account.id == tech_id).with_for_update(nowait=True)
+                )
+            assert getattr(account_lock.value.orig, "sqlstate", None) == "55P03"
+        async with AsyncSession(async_engine) as observer, observer.begin():
+            account = await observer.scalar(
+                select(Account)
+                .where(Account.id == tech_id)
+                .with_for_update(nowait=True, key_share=True)
+            )
+            assert account is not None
+        print(
+            f"worker_pid={worker_pid} dispatch_pid={dispatch_pid} "
+            f"first_ticket={first_id} second_ticket={second_id} "
+            f"wait_type={wait_type} blockers={blockers} waiting_sql={waiting_sql} "
+            f"account_probe_pid={probe_pid} account_blockers={account_blockers} "
+            "account_for_update=55P03 account_no_key_update=acquired"
+        )
+        dispatch_release.set()
+        second_dispatch = await asyncio.wait_for(dispatch_task, timeout=10)
+        assert second_dispatch["technician_account_id"] == tech_id
+        summary = await asyncio.wait_for(asyncio.shield(worker_task), timeout=10)
+    finally:
+        release.set()
+        dispatch_release.set()
+        await asyncio.gather(
+            worker_task, *([dispatch_task] if dispatch_task else []), return_exceptions=True
+        )
+    assert summary["sent"] > 0
+    async with AsyncSession(async_engine) as session:
+        notice = await session.scalar(
+            select(NotificationTask).where(
+                NotificationTask.related_ticket_id == first_id,
+                NotificationTask.event_type == "TICKET_DISPATCHED",
+            )
+        )
+        assert notice is not None and notice.status == "SENT"
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(NotificationTask)
+                .where(
+                    NotificationTask.related_ticket_id == first_id,
+                    NotificationTask.event_type == "TICKET_DISPATCHED",
+                )
+            )
+            == 1
+        )
+        new_notice = await session.scalar(
+            select(NotificationTask).where(
+                NotificationTask.related_ticket_id == second_id,
+                NotificationTask.event_type == "TICKET_DISPATCHED",
+            )
+        )
+        assert new_notice is not None and new_notice.recipient_account_id == tech_id
+
+
+async def test_reassign_respects_technician_capacity_without_partial_changes(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    target = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(target["id"])
+    old_dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id, username="tech2")
+    old_id = int(old_dispatch["id"])
+    candidates = await api_client.get(
+        f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin
+    )
+    assert candidates.status_code == 200
+    tech1 = next(c for c in candidates.json()["candidates"] if c["username"] == "tech1")
+    tech1_id, scope_id = int(tech1["account_id"]), int(tech1["scope_authorization_id"])
+    async with AsyncSession(async_engine) as session, session.begin():
+        await session.execute(
+            update(Account).where(Account.id == tech1_id).values(max_active_dispatch=1)
+        )
+    other = await _create_manual_ticket(api_client, inspector, fault_type="OTHER")
+    await _dispatch_to_tech1(api_client, admin, int(other["id"]))
+    key = new_idem_key("cov-reassign-cap")
+    response = await api_client.post(
+        f"/api/v1/tickets/{ticket_id}/reassign",
+        json={
+            "technician_account_id": tech1_id,
+            "scope_authorization_id": scope_id,
+            "reason": "容量边界验证",
+        },
+        headers={**admin, "Idempotency-Key": key},
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "TECHNICIAN_OVERLOADED"
+    async with AsyncSession(async_engine) as session:
+        current = await session.get(DispatchRecord, old_id)
+        ticket = await session.get(FaultTicket, ticket_id)
+        assert current is not None and current.status == "PENDING_ACCEPT"
+        assert ticket is not None and ticket.status == "DISPATCHED"
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(DispatchRecord)
+                .where(DispatchRecord.ticket_id == ticket_id)
+            )
+            == 1
+        )
+        assert (
+            await session.scalar(select(AuditLog.id).where(AuditLog.idempotency_key == key)) is None
+        )
+
+
+async def test_response_sla_is_strictly_after_deadline(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    deadline = datetime.now(UTC)
+    async with AsyncSession(async_engine) as session, session.begin():
+        await session.execute(
+            update(FaultTicket)
+            .where(FaultTicket.id == ticket_id)
+            .values(response_deadline_at=deadline)
+        )
+
+    async with AsyncSession(async_engine) as session, session.begin():
+        result = await run_sla_scan(session, now=deadline)
+        assert result["marked_overdue"] == 0
+    async with AsyncSession(async_engine) as session, session.begin():
+        result = await run_sla_scan(session, now=deadline + timedelta(microseconds=1))
+        assert result["marked_overdue"] == 1
+    async with AsyncSession(async_engine) as session:
+        stored = await session.get(FaultTicket, ticket_id)
+        assert stored is not None and stored.is_sla_overdue and stored.overdue_stage == "RESPONSE"
+        audits = list(
+            (
+                await session.scalars(
+                    select(AuditLog).where(
+                        AuditLog.ticket_id == ticket_id, AuditLog.action == "SLA_TIMEOUT_MARKED"
+                    )
+                )
+            ).all()
+        )
+        assert len(audits) == 1

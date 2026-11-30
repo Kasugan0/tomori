@@ -1,6 +1,6 @@
 # 测试运行指南
 
-本目录包含 Tomori 的单元测试（`tests/unit/`）、集成测试（`tests/integration/`）和浏览器端到端测试（`tests/integration/e2e/`）。Pytest 配置位于`src/backend/pyproject.toml`（`[tool.pytest.ini_options]`：`testpaths = ["tests"]`、`pythonpath = ["src/backend"]`、`asyncio_mode = "auto"`）。
+本目录包含 Tomori 的单元测试（`tests/unit/`）、集成测试（`tests/integration/`）和浏览器端到端测试（`tests/integration/e2e/`）。Pytest 配置位于`src/backend/pyproject.toml`（`[tool.pytest.ini_options]`：`testpaths = ["tests"]`、`pythonpath = ["."]`、`asyncio_mode = "auto"`）。
 
 ## 1. 环境准备
 
@@ -77,8 +77,14 @@ uv run --project src/backend pytest -c src/backend/pyproject.toml --rootdir=. te
 uv run --project src/backend pytest -c src/backend/pyproject.toml --rootdir=. tests/integration -m real_commit -q
 
 # 单元 + 集成覆盖率
-uv run --project src/backend pytest -c src/backend/pyproject.toml --rootdir=. tests/unit tests/integration --cov=src/backend/tomori --cov-report=term-missing
+uv run --project src/backend --no-sync pytest -c src/backend/pyproject.toml --rootdir=. tests/unit tests/integration --ignore=tests/integration/e2e --cov --cov-config=src/backend/pyproject.toml --cov-report=term-missing
+
+# 前端 Vitest 和 V8 覆盖率（先安装前端依赖）
+pnpm --dir src/frontend test
+pnpm --dir src/frontend test:cov
 ```
+
+覆盖率配置必须显式传入 `--cov-config=src/backend/pyproject.toml`：后端设置 `branch = true`、`concurrency = ["greenlet"]`、全包综合门槛 90%；确保已安装项目依赖中的 `greenlet`，否则覆盖采集会失败。前端 V8 覆盖 `src/**/*.{ts,vue}`（排除声明及测试文件），行、语句、函数、分支门槛各 90%。阈值是配置要求，不代表当前工作树已达标；上述覆盖命令排除 E2E，下列迁移守卫未提供隔离容器配置时会跳过。
 
 可选迁移守卫回归测试：`tests/integration/test_migration_table_guard_regression.py` 不使用 `tomori_test`，仅在显式提供独立临时 PostgreSQL 容器的 `MIGRATION_GUARD_DSN`、`MIGRATION_GUARD_CONTAINER_ID`、`MIGRATION_GUARD_TOKEN`（且端口非 `25432`）时执行；未设置时自动 `skip`。
 

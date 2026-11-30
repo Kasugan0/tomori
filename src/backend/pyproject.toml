@@ -113,6 +113,16 @@ module = [
 ]
 ignore_missing_imports = true
 
+[tool.coverage.run]
+branch = true
+concurrency = ["greenlet"]
+source = ["src/backend/tomori"]
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+skip_covered = false
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

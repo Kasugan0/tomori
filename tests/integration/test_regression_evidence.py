@@ -262,6 +262,7 @@ async def test_cli_init_db_and_seed_demo_idempotency_production_guard_and_db_fai
         # 4) 非生产 + SEED_DEMO=true -> init-db 创建 4 账号 + 4 角色绑定 + 6 区域授权，重复调用幂等
         monkeypatch.setenv("APP_ENV", "development")
         monkeypatch.setenv("SEED_DEMO", "true")
+        monkeypatch.setenv("SEED_DEMO_PROFILE", "basic")
         _clear_caches()
         rc_dev_first = await asyncio.to_thread(tomori_cli.main, ["init-db"])
         assert rc_dev_first == 0
@@ -272,6 +273,14 @@ async def test_cli_init_db_and_seed_demo_idempotency_production_guard_and_db_fai
         assert rc_dev_second == 0
         assert rc_dev_third == 0
         assert await _count_identity_rows() == (4, 4, 6)
+
+        # 默认 rich 补齐额外身份与授权，重复执行不改变数量。
+        monkeypatch.delenv("SEED_DEMO_PROFILE")
+        _clear_caches()
+        assert await asyncio.to_thread(tomori_cli.main, ["seed-demo"]) == 0
+        assert await _count_identity_rows() == (7, 7, 16)
+        assert await asyncio.to_thread(tomori_cli.main, ["seed-demo"]) == 0
+        assert await _count_identity_rows() == (7, 7, 16)
 
         # 5) 数据库连接异常 -> init-db 与 seed-demo 均返回非 0，控制台入口抛 SystemExit(1)
         unreachable_dsn = (

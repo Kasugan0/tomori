@@ -57,7 +57,10 @@ class Collection:
                 self.errors.append(f"ambiguous async classification: {name}")
             if name in self.items:
                 self.errors.append(f"duplicate test: {name}")
-            self.items[name] = "async" if is_async else "sync"
+            if name.startswith("tests/integration/e2e/test_seed_data_integration.py::"):
+                self.items[name] = "seed"
+            else:
+                self.items[name] = "async" if is_async else "sync"
 
 
 def child(mode: str, log_dir: Path, expected: dict[str, str] | None) -> int:
@@ -169,16 +172,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return collected.returncode
     manifest: dict[str, Any] = json.loads((log_dir / "collection.json").read_text(encoding="utf-8"))
     items: dict[str, str] = manifest["items"]
-    groups = {
-        kind: [name for name, value in items.items() if value == kind] for kind in ("sync", "async")
-    }
-    sync, asynchronous = set(groups["sync"]), set(groups["async"])
+    kinds = ("sync", "async", "seed")
+    groups = {kind: [name for name, value in items.items() if value == kind] for kind in kinds}
+    partitions = [set(groups[kind]) for kind in kinds]
     if (
         manifest["errors"]
-        or not sync
-        or not asynchronous
-        or sync & asynchronous
-        or sync | asynchronous != set(items)
+        or any(not group for group in partitions)
+        or sum(map(len, partitions)) != len(set.union(*partitions))
+        or set.union(*partitions) != set(items)
     ):
         print("collection partition invalid")
         return 2
@@ -189,7 +190,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, terminate)
     owner = f"e2e-{os.getpid()}"
     exits: dict[str, dict[str, int | str | None]] = {}
-    for kind in ("sync", "async"):
+    for kind in kinds:
         group_dir = log_dir / kind
         group_dir.mkdir(parents=True, exist_ok=True)
         group_manifest = group_dir / "manifest.json"
@@ -228,7 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             str(group_manifest),
                         ],
                         cwd=ROOT,
-                        env=env,
+                        env={**env, "TOMORI_E2E_SEED_GROUP": "1" if kind == "seed" else "0"},
                         stdout=output,
                         stderr=subprocess.STDOUT,
                         check=False,
@@ -251,7 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             break
     return (
         0
-        if len(exits) == 2
+        if len(exits) == len(kinds)
         and all(all(code == 0 for code in state.values()) for state in exits.values())
         else 1
     )
