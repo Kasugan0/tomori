@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 import yaml  # type: ignore[import-untyped]
 
-from tests.unit.test_vision_etl_and_eda import _seed_minimal_source
 from tomori.vision.dataset_prep import DatasetPrepConfig, DatasetSourceSpec, prepare_dataset
+from unit.test_vision_etl_and_eda import _seed_minimal_source
 
 _SPECS = [
     ("train", "sample_0", "0 0.500000 0.500000 0.200000 0.300000\n"),

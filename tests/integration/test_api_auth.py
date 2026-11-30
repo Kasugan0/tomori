@@ -9,7 +9,7 @@ from httpx import AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import (
+from integration.conftest import (
     DEMO_CREDENTIALS,
     auth_headers_for,
     login_user,

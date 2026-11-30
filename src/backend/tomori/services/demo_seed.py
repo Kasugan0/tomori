@@ -342,7 +342,7 @@ _ALL_SAFETY_CHECKED = SafetyChecklistIn(
 
 
 def resolve_demo_assets_dir(explicit_dir: Path | None = None) -> Path:
-    """解析图片目录：显式参数、环境变量、当前目录、仓根、容器目录。"""
+    """解析图片目录：显式参数、环境变量、当前目录、后端目录、容器目录。"""
     if explicit_dir is not None:
         resolved = explicit_dir.resolve()
         if not resolved.is_dir():
@@ -358,8 +358,7 @@ def resolve_demo_assets_dir(explicit_dir: Path | None = None) -> Path:
 
     candidates: list[Path] = [Path.cwd() / "assets" / "demo"]
     file_parents = Path(__file__).resolve().parents
-    if len(file_parents) > 4:
-        candidates.append(file_parents[4] / "assets" / "demo")
+    candidates.append(file_parents[2] / "assets" / "demo")
     candidates.append(Path("/app/assets/demo"))
 
     checked: list[str] = []

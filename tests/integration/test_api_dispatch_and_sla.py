@@ -8,7 +8,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, new_idem_key
 from tomori.models.account import Account
 from tomori.models.account_role import AccountRole
 from tomori.models.audit_log import AuditLog

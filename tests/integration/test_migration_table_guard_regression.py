@@ -11,6 +11,8 @@ import psycopg
 import pytest
 from sqlalchemy.engine import make_url
 
+from integration.conftest import ALEMBIC_INI_PATH, BACKEND_ROOT, REPO_ROOT
+
 
 @pytest.fixture(scope="session", autouse=True)
 def serialize_integration_pg_session() -> None:
@@ -64,7 +66,19 @@ def migrate(revision: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["DATABASE_URL"] = dsn
     return subprocess.run(
-        ["uv", "run", "alembic", "-c", "alembic.ini", "upgrade", revision],
+        [
+            "uv",
+            "run",
+            "--no-sync",
+            "--project",
+            str(BACKEND_ROOT),
+            "alembic",
+            "-c",
+            str(ALEMBIC_INI_PATH),
+            "upgrade",
+            revision,
+        ],
+        cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
@@ -94,7 +108,19 @@ def test_0003_allows_extra_table_but_rejects_missing_expected_table() -> None:
     env = os.environ.copy()
     env["DATABASE_URL"] = isolated_target()
     downgrade = subprocess.run(
-        ["uv", "run", "alembic", "-c", "alembic.ini", "downgrade", "0002_partial_unique_indexes"],
+        [
+            "uv",
+            "run",
+            "--no-sync",
+            "--project",
+            str(BACKEND_ROOT),
+            "alembic",
+            "-c",
+            str(ALEMBIC_INI_PATH),
+            "downgrade",
+            "0002_partial_unique_indexes",
+        ],
+        cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,

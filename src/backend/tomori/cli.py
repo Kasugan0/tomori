@@ -29,12 +29,12 @@ def _resolve_alembic_ini(explicit_path: str | None = None) -> Path:
     if cwd_candidate.is_file():
         return cwd_candidate.resolve()
 
-    repo_candidate = Path(__file__).resolve().parents[3] / "alembic.ini"
+    repo_candidate = Path(__file__).resolve().parents[1] / "alembic.ini"
     if repo_candidate.is_file():
         return repo_candidate
 
     raise FileNotFoundError(
-        "Alembic config file 'alembic.ini' not found in current directory or repository root"
+        "Alembic config file 'alembic.ini' not found in current directory or backend directory"
     )
 
 

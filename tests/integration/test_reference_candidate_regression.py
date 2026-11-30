@@ -6,13 +6,13 @@ import pytest
 from httpx import AsyncClient, Response
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.integration.conftest import (
+from integration.conftest import (
     auth_headers_for,
     make_night_normal_lit_png,
     make_occluded_fault_png,
     new_idem_key,
 )
-from tests.integration.test_candidate_persistence_regression import (
+from integration.test_candidate_persistence_regression import (
     _audit_rows,
     _confirm,
     _decision,

@@ -14,7 +14,7 @@ from typing import Any
 
 from httpx import AsyncClient
 
-from tests.integration.conftest import (
+from integration.conftest import (
     auth_headers_for,
     build_confirm_payload,
     make_occluded_fault_png,

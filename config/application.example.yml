@@ -1,9 +1,9 @@
 # 项目目录结构规范要求的结构化配置参考模板；所有值均为占位符。
-# 键名直接对应 .env.example 和 Settings 的环境变量；JWT_ALGORITHM 为 Settings 可选项。
+# 键名直接对应 src/backend/.env.example 和 Settings 的环境变量；JWT_ALGORITHM 为 Settings 可选项。
 # E2E_BACKEND_PORT、E2E_FRONTEND_PORT 为测试配置；TOMORI_WEIGHTS_DIR、
 # YOLO_WEIGHTS_FILE 为 Compose 配置，并非 Settings 字段。
-# Pydantic Settings 从环境变量及当前工作目录的 .env 读取配置，不加载本 YAML。
-# Compose 使用环境变量插值与默认值，支持无需 .env 启动；本文件不是运行时配置。
+# Pydantic Settings 优先从环境变量读取配置，其次读取 src/backend/.env，不加载本 YAML。
+# Compose（src/backend/compose.yaml）使用环境变量插值与默认值，支持无需 .env 启动；本文件不是运行时配置。
 
 # 运行环境
 APP_ENV: "<APP_ENV>"

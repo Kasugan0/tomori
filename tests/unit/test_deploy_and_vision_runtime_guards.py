@@ -221,3 +221,74 @@ def test_vision_client_prefers_sibling_onnx_without_ultralytics_and_uses_pt_when
     sibling_onnx = tmp_path / "best_e2e.onnx"
     sibling_onnx.write_bytes(b"fake-onnx")
     assert VisionClient(cfg)._resolve_backend() == ("yolo26_onnx_e2e", sibling_onnx)
+
+
+def _load_isolated_settings_module(module_file: Path, module_name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(module_name, module_file)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.Settings.model_rebuild(_types_namespace=vars(mod))
+    return mod
+
+
+def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`Settings` reads `<backend>/.env` regardless of cwd, and process env wins (task-72)."""
+    import tomori.settings as real_settings_mod
+
+    source_file = Path(real_settings_mod.__file__).resolve()
+    assert real_settings_mod.Settings.model_config.get("env_file") == (
+        source_file.parents[1] / ".env"
+    )
+
+    # 1) Editable/source layout copy in temp dir (never touches real workspace `.env`)
+    fake_backend = tmp_path / "src" / "backend"
+    fake_pkg = fake_backend / "tomori"
+    fake_pkg.mkdir(parents=True)
+    copied_settings = fake_pkg / "settings.py"
+    copied_settings.write_text(source_file.read_text(encoding="utf-8"), encoding="utf-8")
+    (fake_backend / ".env").write_text(
+        "APP_ENV=development\nJWT_SECRET_KEY={{SECRET_89340929}}\nBACKEND_PORT=19141\n",
+        encoding="utf-8",
+    )
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    (other_cwd / ".env").write_text(
+        "JWT_SECRET_KEY={{SECRET_92643011}}\nBACKEND_PORT=19999\n",
+        encoding="utf-8",
+    )
+
+    isolated_mod = _load_isolated_settings_module(copied_settings, "_test_settings_source_copy")
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    monkeypatch.delenv("BACKEND_PORT", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+
+    for cwd in (tmp_path, fake_backend, other_cwd):
+        monkeypatch.chdir(cwd)
+        cfg = isolated_mod.Settings()
+        assert cfg.jwt_secret_key == "{{SECRET_89340929}}"
+        assert cfg.backend_port == 19141
+
+    # 2) Process environment variables always override `.env`
+    monkeypatch.chdir(other_cwd)
+    monkeypatch.setenv("JWT_SECRET_KEY", "{{SECRET_04523836}}")
+    monkeypatch.setenv("BACKEND_PORT", "19222")
+    cfg_override = isolated_mod.Settings()
+    assert cfg_override.jwt_secret_key == "{{SECRET_04523836}}"
+    assert cfg_override.backend_port == 19222
+
+    # 3) Non-editable site-packages-style layout (no adjacent `.env`): process env still works
+    site_pkg = tmp_path / "site-packages" / "tomori"
+    site_pkg.mkdir(parents=True)
+    wheel_settings = site_pkg / "settings.py"
+    wheel_settings.write_text(source_file.read_text(encoding="utf-8"), encoding="utf-8")
+    wheel_mod = _load_isolated_settings_module(wheel_settings, "_test_settings_wheel_copy")
+    monkeypatch.chdir(other_cwd)
+    monkeypatch.setenv("JWT_SECRET_KEY", "{{SECRET_19118011}}")
+    monkeypatch.setenv("BACKEND_PORT", "18141")
+    cfg_wheel = wheel_mod.Settings()
+    assert cfg_wheel.jwt_secret_key == "{{SECRET_19118011}}"
+    assert cfg_wheel.backend_port == 18141

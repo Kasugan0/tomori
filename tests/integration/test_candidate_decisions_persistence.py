@@ -13,7 +13,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import (
+from integration.conftest import (
     auth_headers_for,
     make_occluded_fault_png,
     new_idem_key,

@@ -9,7 +9,7 @@ from httpx import AsyncClient
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.integration.conftest import auth_headers_for
+from integration.conftest import auth_headers_for
 from tomori.models.audit_log import AuditLog
 from tomori.models.business_rule import BusinessRule
 from tomori.services.grading import DEFAULT_BUSINESS_RULES

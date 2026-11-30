@@ -14,7 +14,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import auth_headers_for
+from integration.conftest import auth_headers_for
 from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
 from tomori.models.notification_task import NotificationTask

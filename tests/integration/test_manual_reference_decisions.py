@@ -7,8 +7,8 @@ from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import auth_headers_for, make_night_normal_lit_png, new_idem_key
-from tests.integration.test_candidate_persistence_regression import _audit_rows, _point_id
+from integration.conftest import auth_headers_for, make_night_normal_lit_png, new_idem_key
+from integration.test_candidate_persistence_regression import _audit_rows, _point_id
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
 

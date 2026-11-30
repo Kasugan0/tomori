@@ -7,13 +7,21 @@
 ```text
 src/
 ├── backend/
-│   └── tomori/               # 唯一 Python 包根（tomori.*，由仓库根 pyproject.toml 声明）
+│   ├── pyproject.toml        # Python 包构建、依赖分层、CLI 与检查工具配置（module-root = "."）
+│   ├── uv.lock               # uv 依赖锁文件（配合 .python-version 锁定 3.12）
+│   ├── alembic.ini           # Alembic 配置（script_location = %(here)s/migrations）
+│   ├── migrations/           # Alembic 版本化数据库迁移脚本
+│   ├── assets/demo/          # 课程作业演示用测试集实景样例图及数据集标注
+│   ├── compose.yaml          # 本地容器编排入口（保持项目名 tomori 与卷身份不变）
+│   ├── deploy/               # 多阶段非 root Dockerfile、Nginx 网关、建库脚本与权重挂载点
+│   ├── .env.example          # 本地开发环境变量示例
+│   └── tomori/               # 唯一 Python 包根（tomori.*）
 │       ├── main.py           # FastAPI 应用装配入口（create_app、app、lifespan 后台循环启停）
 │       ├── cli.py            # 数据库迁移与可选演示数据初始化 CLI（tomori init-db / seed-demo）
 │       ├── settings.py       # 运行时配置模型（Settings、get_settings，加载环境变量与 .env）
 │       ├── api/              # HTTP 路由薄壳、鉴权依赖、统一错误响应与幂等控制
 │       │   └── v1/           # auth / dispatches / health / master_data / operations / tickets
-│       ├── services/         # 核心业务领域服务、集中状态机引擎、分级、SLA、媒体校验与异常定义
+│       ├── services/         # 核心业务领域服务、集中状态机引擎、分级、SLA、媒体校验、演示播种与异常定义
 │       ├── models/           # SQLAlchemy 2.0 ORM 数据模型定义
 │       ├── schemas/          # Pydantic 请求与响应契约（auth / common / dispatch / master_data / operations / ticket）
 │       ├── workers/          # 异步后台循环（notifier 通知投递、sla_scanner SLA 扫描与 AI 候选超期回收）
@@ -29,52 +37,49 @@ src/
 │   ├── eslint.config.mjs     # ESLint 规则配置
 │   ├── .env.development      # 开发模式前端 Vite 变量默认值
 │   └── .env.e2e              # 端到端测试模式前端 Vite 变量默认值
-└── database/                 # 独立 PostgreSQL 直建与演示种子脚本（独立于仓库根 migrations/）
+└── database/                 # 独立 PostgreSQL 直建与演示种子脚本（独立于 backend/migrations/）
     ├── schema.sql            # 业务表、约束与索引直建 DDL
     └── seed.sql              # 本地演示种子 SQL
 ```
 
-仓内与源码配合的根级已跟踪目录及清单：
+仓内与源码配合的其他顶层目录：
 
-- [`../pyproject.toml`](../pyproject.toml)：Python 包构建配置（`module-name = "tomori"`、`module-root = "src/backend"`）、`tomori` CLI 脚本入口、核心依赖、`vision-runtime`（轻量 CPU 视觉推理）与 `vision`（完整训练/导出）可选依赖组及检查工具配置。
-- [`../alembic.ini`](../alembic.ini) 与 `../migrations/`：Alembic 数据库迁移配置与版本化迁移脚本。
-- [`../.env.example`](../.env.example)：本地开发环境变量示例。
-- [`../compose.yaml`](../compose.yaml) 与 `../deploy/`：本地容器栈与运维辅助脚本。
-- `../tests/`：单元测试、集成测试、端到端测试及测试夹具。
+- [`../config/application.example.yml`](../config/application.example.yml)：对应环境变量的纯占位结构化配置参考，运行时不自动加载。
+- `../tests/`：单元测试（`unit/`）、集成与浏览器端到端测试（`integration/`）及测试样本（`fixtures/`）。
 
 ## 全栈体验与构建
 
-在仓库根目录运行 `docker compose up -d` 启动全栈；源码更新后可用 `docker compose up -d --build` 重建镜像。环境、初始化和访问步骤见[部署与使用说明](../docs/08-部署与使用说明.md)。演示种子使用真实测试集图片生成模拟工单，素材许可尚待核实，详见[数据设计](../docs/05-数据设计.md#演示图片与模拟工单)。
+在仓库根目录运行 `docker compose -f src/backend/compose.yaml up -d` 启动全栈；源码更新后可用 `docker compose -f src/backend/compose.yaml up -d --build` 重建镜像。环境、初始化和访问步骤见[部署与使用说明](../docs/08-部署与使用说明.md)。演示种子使用 `src/backend/assets/demo/` 中的测试集实景样例图生成模拟工单，素材来源与边界见[数据设计](../docs/05-数据设计.md#演示图片与模拟工单)。
 
-仓库根目录的 [pyproject.toml](../pyproject.toml) 声明 `src/backend` 为 Python 包根，`uv sync` 在仓库根目录安装项目及所选依赖；它服务于宿主机开发与容器构建，不需要在 `src/backend/` 再建构建清单。前端构建使用 `pnpm --dir src/frontend build`。
+后端 [pyproject.toml](backend/pyproject.toml) 声明 `module-root = "."`、`module-name = "tomori"`，在仓库根目录通过 `uv sync --project src/backend` 安装项目及所选依赖，服务于宿主机开发与容器构建。前端构建使用 `pnpm --dir src/frontend build`。
 
 ## 基础开发命令
 
-完整环境准备、数据库初始化、迁移与运行验收步骤请以[部署与使用说明](../docs/08-部署与使用说明.md)为准；以下仅列出针对本目录源码的常用安装与本地命令：
+完整环境准备、数据库初始化、迁移与运行验收步骤请以[部署与使用说明](../docs/08-部署与使用说明.md)为准；以下均在**仓库根目录**执行：
 
 ```bash
 # 后端 Python 依赖安装（核心依赖 / 轻量 CPU 视觉推理 / 完整视觉训练与导出）
-uv sync
-uv sync --extra vision-runtime
-uv sync --extra vision
+uv sync --project src/backend
+uv sync --project src/backend --extra vision-runtime
+uv sync --project src/backend --extra vision
 
 # 数据库迁移与可选演示数据初始化（受 SEED_DEMO 与 APP_ENV 控制）
-uv run tomori init-db
+uv run --project src/backend tomori init-db
 
 # 前端依赖安装（pnpm）
 pnpm --dir src/frontend install
 
 # 本地启动后端与前端开发服务器（端口默认值见部署与使用说明）
-uv run uvicorn tomori.main:app --host 127.0.0.1 --port 18141
+uv run --project src/backend uvicorn tomori.main:app --host 127.0.0.1 --port 18141
 pnpm --dir src/frontend dev
 
 # 前端生产构建
 pnpm --dir src/frontend build
 
-# 静态检查（Python 与前端）
-uv run ruff check src tests
-uv run ruff format --check src tests
-uv run mypy src/backend/tomori
+# 静态检查（Python 完整检查需已安装 vision-runtime 或 vision）
+uv run --project src/backend --no-sync ruff check --config src/backend/pyproject.toml src tests
+uv run --project src/backend --no-sync ruff format --check --config src/backend/pyproject.toml src tests
+uv run --project src/backend mypy --config-file src/backend/pyproject.toml src tests
 pnpm --dir src/frontend typecheck
 pnpm --dir src/frontend lint
 ```
@@ -83,7 +88,7 @@ pnpm --dir src/frontend lint
 
 - **单一 Python 导入路径**：后端源码统一从 `tomori.*` 导入，包根位于 `src/backend/tomori/`。
 - **启动无隐式写入**：Web 应用 `lifespan` 仅管理后台异步扫描与通知循环，不在服务进程启动时隐式执行迁移或演示种子；数据库迁移与演示初始化统一由 `tomori init-db` / `tomori seed-demo` 显式执行。
-- **视觉依赖按需隔离**：`tomori.vision` 通过包级 `__getattr__` 与函数内按需导入隔离视觉可选依赖，未安装视觉依赖组时仍可导入核心后端模块；模型权重、训练报告与上传文件等运行时产物不存放在 `src/` 下（路径与配置见[部署与使用说明](../docs/08-部署与使用说明.md)）。
+- **视觉依赖按需隔离**：`tomori.vision` 通过包级 `__getattr__` 与函数内按需导入隔离视觉可选依赖，未安装视觉依赖组时仍可导入核心后端模块；模型权重可放在 `src/backend/deploy/weights/`，训练报告与宿主机上传文件路径由配置决定（路径与配置见[部署与使用说明](../docs/08-部署与使用说明.md)）。
 - **唯一事实来源**：端点数量、表与约束计数、状态机转移表、测试规模等可变或细粒度统计不在此目录说明中重复维护，均以对应文档为准。
 
 ## 相关文档

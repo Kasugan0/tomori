@@ -14,9 +14,8 @@ from typing import Any, TextIO, cast
 
 import psycopg
 import pytest
-
-from tests.e2e import guard as e2e_guard
-from tests.e2e import run_split
+from integration.e2e import guard as e2e_guard
+from integration.e2e import run_split
 
 
 def test_preserves_pytest_and_release_failures(
@@ -296,9 +295,9 @@ def test_run_split_and_guard_cli_dispatch(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_direct_script_invocation_without_pythonpath_succeeds() -> None:
-    """Direct script runs (`python tests/e2e/run_split.py`) must succeed without PYTHONPATH."""
+    """Direct script runs (`python tests/integration/e2e/run_split.py`) work without PYTHONPATH."""
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    for script in ("tests/e2e/run_split.py", "tests/e2e/guard.py"):
+    for script in ("tests/integration/e2e/run_split.py", "tests/integration/e2e/guard.py"):
         res = subprocess.run(
             [sys.executable, script, "--help"],
             cwd=run_split.ROOT,
@@ -308,3 +307,44 @@ def test_direct_script_invocation_without_pythonpath_succeeds() -> None:
             check=False,
         )
         assert res.returncode == 0, f"{script} failed: {res.stderr}"
+
+
+def test_run_split_child_passes_backend_pyproject_and_rootdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Embedded `pytest.main` must explicitly pass `-c src/backend/pyproject.toml --rootdir`."""
+    captured: list[list[str]] = []
+
+    def fake_main(args: list[str], plugins: list[Any]) -> int:
+        captured.append(list(args))
+        _ = plugins
+        return 0
+
+    monkeypatch.setattr(pytest, "main", fake_main)
+    assert run_split.child("collect", tmp_path, None) == 0
+    assert captured == [
+        [
+            "-c",
+            str(run_split.PYTEST_CONFIG_PATH),
+            "--rootdir",
+            str(run_split.ROOT),
+            "tests/integration/e2e",
+            "--collect-only",
+            "-q",
+        ]
+    ]
+
+
+def test_e2e_pg_session_lock_reuses_parent_lock_without_reentry() -> None:
+    """E2E session lock must delegate to parent `serialize_integration_pg_session`."""
+    import inspect
+
+    from integration import conftest as integration_conftest
+    from integration.e2e import conftest as e2e_conftest
+
+    sig = inspect.signature(e2e_conftest.e2e_pg_session_lock)
+    assert "serialize_integration_pg_session" in sig.parameters
+    src = inspect.getsource(e2e_conftest.e2e_pg_session_lock)
+    assert "interprocess_file_lock" not in src
+    assert e2e_conftest.REPO_ROOT == integration_conftest.REPO_ROOT
+    assert e2e_conftest.BACKEND_ROOT == integration_conftest.BACKEND_ROOT

@@ -45,6 +45,8 @@ vision/datasets/
 vision/runs/
 deploy/weights/*
 !deploy/weights/.gitkeep
+src/backend/deploy/weights/*
+!src/backend/deploy/weights/.gitkeep
 /runs/
 uploads/
 

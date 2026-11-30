@@ -9,12 +9,12 @@ Tomori 为公共照明巡查、维修与验收提供一套工单流程。巡查�
 本机仅需安装 Docker 和 Compose 插件（无需预先创建 `.env` 或运行额外初始化脚本）。在仓库根目录执行：
 
 ```bash
-docker compose up -d
+docker compose -f src/backend/compose.yaml up -d
 ```
 
-服务就绪后访问 `http://127.0.0.1:15173/login`，在线接口文档可直接经统一入口访问 `http://127.0.0.1:15173/api/docs`（如需等待全部健康检查完成再返回，可执行 `docker compose up -d --wait`；首次构建需下载基础镜像与依赖，耗时取决于网络）。默认演示初始化会使用真实测试集图片创建模拟工单，不运行模型推理；图片许可及分发权利尚待核实。素材、数据和恢复边界见[数据设计](docs/05-数据设计.md#演示图片与模拟工单)。完整的演示账号、宿主机开发方式、自定义 ONNX 权重热挂载、端口自定义、停止及数据保留方法见 [部署与使用说明](docs/08-部署与使用说明.md)。这套配置面向本机演示与开发，不是生产部署方案。
+服务就绪后访问 `http://127.0.0.1:15173/login`，在线接口文档可直接经统一入口访问 `http://127.0.0.1:15173/api/docs`（如需等待全部健康检查完成再返回，可执行 `docker compose -f src/backend/compose.yaml up -d --wait`；首次构建需下载基础镜像与依赖，耗时取决于网络）。默认演示初始化使用 `src/backend/assets/demo/` 中的测试集实景样例图创建模拟工单，不运行模型推理；素材来源、演示数据与恢复边界见[数据设计](docs/05-数据设计.md#演示图片与模拟工单)。完整的演示账号、宿主机开发方式、自定义 ONNX 权重热挂载、端口自定义、停止及数据保留方法见 [部署与使用说明](docs/08-部署与使用说明.md)。这套配置面向本机演示与开发，不是生产部署方案。
 
-配置可参考根目录的 [.env.example](.env.example)；[config/application.example.yml](config/application.example.yml) 是对应环境变量的纯占位结构化参考，应用与 Compose 均不会自动加载该 YAML。
+配置可参考后端工程目录下的 [src/backend/.env.example](src/backend/.env.example)（宿主机与 Compose 统一使用 `src/backend/.env`）；[config/application.example.yml](config/application.example.yml) 是对应环境变量的纯占位结构化参考，应用与 Compose 均不会自动加载该 YAML。
 
 ## 成员分工
 

@@ -10,7 +10,12 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests.conftest import ALEMBIC_INI_PATH, REPO_ROOT, validate_test_database_url
+from integration.conftest import (
+    ALEMBIC_INI_PATH,
+    BACKEND_ROOT,
+    REPO_ROOT,
+    validate_test_database_url,
+)
 
 EXPECTED_17_BUSINESS_TABLES: frozenset[str] = frozenset(
     {
@@ -292,7 +297,7 @@ async def test_seeded_roles_and_business_rules_v1(db_session: AsyncSession) -> N
 
 
 def test_alembic_check_zero_model_drift(migrated_test_db: str) -> None:
-    """Execute `uv run alembic -c alembic.ini check` on `tomori_test` and assert zero drift."""
+    """Execute `uv run --project src/backend alembic -c src/backend/alembic.ini check`."""
     env = os.environ.copy()
     env["DATABASE_URL"] = migrated_test_db
     env.setdefault(
@@ -300,7 +305,17 @@ def test_alembic_check_zero_model_drift(migrated_test_db: str) -> None:
         "tomori-stage2-isolated-test-jwt-secret-key-not-for-prod",
     )
     proc = subprocess.run(
-        ["uv", "run", "alembic", "-c", str(ALEMBIC_INI_PATH), "check"],
+        [
+            "uv",
+            "run",
+            "--no-sync",
+            "--project",
+            str(BACKEND_ROOT),
+            "alembic",
+            "-c",
+            str(ALEMBIC_INI_PATH),
+            "check",
+        ],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,

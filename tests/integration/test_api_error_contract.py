@@ -10,7 +10,7 @@ import pytest
 from fastapi import APIRouter
 from httpx import ASGITransport, AsyncClient
 
-from tests.integration.conftest import (
+from integration.conftest import (
     auth_headers_for,
     clear_settings_cache,
     make_animated_bytes,

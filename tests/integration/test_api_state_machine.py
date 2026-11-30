@@ -10,7 +10,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import auth_headers_for, make_static_image, new_idem_key
+from integration.conftest import auth_headers_for, make_static_image, new_idem_key
 from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.notification_task import NotificationTask
 from tomori.models.rework_order import ReworkOrder

@@ -18,7 +18,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import (
+from integration.conftest import (
     auth_headers_for,
     build_confirm_payload,
     new_idem_key,

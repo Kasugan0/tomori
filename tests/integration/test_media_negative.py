@@ -23,7 +23,7 @@ from typing import Any
 
 from httpx import AsyncClient
 
-from tests.integration.conftest import auth_headers_for, make_static_image, new_idem_key
+from integration.conftest import auth_headers_for, make_static_image, new_idem_key
 
 
 def _err(resp: Any) -> dict[str, Any]:

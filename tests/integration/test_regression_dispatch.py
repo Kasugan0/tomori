@@ -28,13 +28,13 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 import tomori.services.dispatch as dispatch_service
-from tests.integration.conftest import auth_headers_for, new_idem_key
-from tests.integration.test_api_state_machine import (
+from integration.conftest import auth_headers_for, new_idem_key
+from integration.test_api_state_machine import (
     _accept_and_complete,
     _create_manual_ticket,
     _dispatch_to_tech1,
 )
-from tests.integration.test_dispatch_boundaries import _create_ticket_and_dispatch
+from integration.test_dispatch_boundaries import _create_ticket_and_dispatch
 from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.fault_ticket import FaultTicket
 from tomori.models.rework_order import ReworkOrder

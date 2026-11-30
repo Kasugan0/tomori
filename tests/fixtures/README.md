@@ -2,7 +2,7 @@
 
 本目录存放只读静态媒体样本（有效位图、边界/负向媒体文件与夜间亮灯样图），用于手工接口调试、离线视觉核验或独立复现，无需在运行前依赖 Pillow 动态生成。
 
-> **与自动化测试的关系**：当前 `tests/unit/`、`tests/integration/`、`tests/e2e/` 中的自动化测试**不直接读取本目录文件**，而是在运行时通过代码生成字节载荷——共用生成器位于 `tests/integration/conftest.py`（`make_static_image`、`make_night_normal_lit_png`、`make_occluded_fault_png`、`make_animated_bytes`、`make_minimal_png_with_dimensions`），`tests/e2e/conftest.py` 复用这些函数并在会话临时目录中落盘 `e2e_upload_files`（`night_normal_lit.png`、`occluded_fault.png`、`repair_photo.jpg`、`acceptance_photo.jpg`）。本目录中的 4 个合成 PNG 文件与对应生成器保持字节级一致。
+> **与自动化测试的关系**：当前 `tests/unit/`、`tests/integration/`、`tests/integration/e2e/` 中的自动化测试**不直接读取本目录文件**，而是在运行时通过代码生成字节载荷——共用生成器位于 `tests/integration/conftest.py`（`make_static_image`、`make_night_normal_lit_png`、`make_occluded_fault_png`、`make_animated_bytes`、`make_minimal_png_with_dimensions`），`tests/integration/e2e/conftest.py` 复用这些函数并在会话临时目录中落盘 `e2e_upload_files`（`night_normal_lit.png`、`occluded_fault.png`、`repair_photo.jpg`、`acceptance_photo.jpg`）。本目录中的 4 个合成 PNG 文件与对应生成器保持字节级一致。
 
 ## 文件清单
 

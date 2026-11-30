@@ -19,7 +19,7 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, new_idem_key
 from tomori.services.exceptions import VALIDATION_ERROR, AppError
 from tomori.services.grading import evaluate_ticket_grading
 

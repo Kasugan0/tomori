@@ -32,7 +32,7 @@ from PIL import Image, ImageDraw
 from sqlalchemy import func, null, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import (
+from integration.conftest import (
     auth_headers_for,
     build_confirm_payload,
     make_occluded_fault_png,

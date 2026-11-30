@@ -30,7 +30,7 @@ from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from tests.integration.conftest import (
+from integration.conftest import (
     auth_headers_for,
     make_night_normal_lit_png,
     new_idem_key,
@@ -203,10 +203,12 @@ async def test_lifespan_never_seeds_accounts_across_envs_and_flags(
 async def test_cli_init_db_and_seed_demo_idempotency_production_guard_and_db_failure(
     migrated_test_db: str,
     async_engine: AsyncEngine,
+    isolated_upload_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """`tomori.cli`（`init-db` / `seed-demo`）幂等灌库、生产防呆与 DB 异常非零退出验证。"""
+    _ = isolated_upload_dir
 
     def _clear_caches() -> None:
         get_settings.cache_clear()
