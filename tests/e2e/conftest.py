@@ -1,31 +1,32 @@
 """Real-browser E2E fixtures: real PG17 + real `uvicorn` + real `pnpm vite dev` + real Chromium.
 
-Port discipline (`docs/RUNBOOK.md` §4.4): E2E uses `18142` / `15174` (plus `18143` for the
-`strict_custom` vision-fallback backend) and never occupies the dev ports `18141` / `15173`.
-The whole session runs under the `./deploy/stack-guard.sh claim-e2e` window and additionally
-takes the same `/tmp/tomori-integration-pg.lock` `fcntl.flock` that `tests/integration/`
-uses, so an E2E run and an integration run can never truncate `tomori_test` concurrently.
+Port discipline: E2E uses `18142` / `15174` for the main `auto`-mode backend/frontend plus
+`18143` / `15175` for the `strict_custom` vision-fallback backend/frontend, never occupying
+the dev/Compose ports `18141` / `15173`.
+Full runs execute under the built-in pure-Python guard (`tests/e2e/guard.py`, orchestrated by
+`tests/e2e/run_split.py`) covering all 4 E2E ports, `tomori_test` connectivity, and
+`.team/runtime/e2e.lock`, and additionally take the `/tmp/tomori-integration-pg.lock` file lock
+shared with `tests/integration/` so E2E and integration never truncate `tomori_test` concurrently.
 
 IMPORTANT — event-loop constraint (`asyncio_mode=auto` + `pytest-playwright`):
 `pytest-asyncio` wraps every fixture it can reach inside the `pytest-playwright` runner loop,
-so **no session fixture here may call `asyncio.run()`**. The 17-table reset therefore uses
-a plain synchronous engine (`psycopg` sync driver) instead of the async one.
+so **no session fixture here may call `asyncio.run()`**. The 17-table reset uses a synchronous
+engine (`psycopg` sync driver), and schema migration / demo seeding invoke `tomori` CLI in a
+clean subprocess.
 
-Baseline state is produced by the application's own startup path: the 17 business tables are
-truncated, the 3 roles + 5 v1 business rules restored, and the real `uvicorn` lifespan then
-runs `seed_demo_data()` to create accounts, regions, scope authorizations, lighting points and
-facility assets. No business state is hand-forged.
+Baseline state is produced by the application's own initialization CLI: the 17 business tables
+are truncated, the 3 roles + 5 v1 business rules restored, and `tomori seed-demo` runs once in
+`e2e_baseline` to create accounts, regions, scope authorizations, lighting points, and facility
+assets before `uvicorn` starts (`uvicorn` `lifespan` itself performs zero demo seeding).
 """
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import time
 import urllib.error
@@ -43,6 +44,14 @@ from tests.conftest import (
     _default_business_rule_seeds,
     _ordered_business_table_names,
 )
+from tests.e2e.guard import (
+    E2E_BACKEND_PORT,
+    E2E_FRONTEND_PORT,
+    STRICT_VISION_BACKEND_PORT,
+    STRICT_VISION_FRONTEND_PORT,
+    interprocess_file_lock,
+    is_port_listening,
+)
 from tests.integration.conftest import (
     DEMO_CREDENTIALS,
     make_night_normal_lit_png,
@@ -51,13 +60,9 @@ from tests.integration.conftest import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-E2E_BACKEND_PORT = 18142
-E2E_FRONTEND_PORT = 15174
 E2E_BACKEND_URL = f"http://127.0.0.1:{E2E_BACKEND_PORT}"
 E2E_FRONTEND_URL = f"http://127.0.0.1:{E2E_FRONTEND_PORT}"
-STRICT_VISION_BACKEND_PORT = 18143
 STRICT_VISION_BACKEND_URL = f"http://127.0.0.1:{STRICT_VISION_BACKEND_PORT}"
-STRICT_VISION_FRONTEND_PORT = 15175
 STRICT_VISION_FRONTEND_URL = f"http://127.0.0.1:{STRICT_VISION_FRONTEND_PORT}"
 E2E_DATABASE_URL = "postgresql+psycopg://tomori:tomori_dev_password@127.0.0.1:25432/tomori_test"
 SYNC_DATABASE_URL = "postgresql+psycopg://tomori:tomori_dev_password@127.0.0.1:25432/tomori_test"
@@ -73,7 +78,7 @@ def _e2e_env() -> dict[str, str]:
     env.update(
         {
             "APP_ENV": "e2e",
-            "SEED_DEMO": "true",
+            "SEED_DEMO": "false",
             "DATABASE_URL": E2E_DATABASE_URL,
             "E2E_DATABASE_URL": E2E_DATABASE_URL,
             "TEST_DATABASE_URL": E2E_DATABASE_URL,
@@ -111,9 +116,7 @@ def _wait_http_ok(url: str, *, timeout: float, proc: subprocess.Popen[bytes] | N
 
 
 def _port_is_listening(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.5)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+    return is_port_listening(port)
 
 
 def _spawn(cmd: list[str], *, log_name: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
@@ -198,42 +201,54 @@ def base_url(pytestconfig: pytest.Config) -> str | None:
 @pytest.fixture(scope="session", autouse=True)
 def e2e_pg_session_lock() -> Iterator[None]:
     """Serialize E2E vs. integration runs against `tomori_test` (same lock file)."""
-    PG_SESSION_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with PG_SESSION_LOCK_PATH.open("w", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    with interprocess_file_lock(PG_SESSION_LOCK_PATH):
+        yield
 
 
-def _run_alembic_upgrade_head() -> None:
-    """Run `alembic upgrade head` as a subprocess.
-
-    `migrations/env.py` calls `asyncio.run(...)`, which raises inside the
-    `pytest-playwright` event loop that pytest-asyncio keeps running for session
-    fixtures; a subprocess keeps the migration on a clean interpreter.
-    """
+def _cli_env(*, seed_demo: bool) -> dict[str, str]:
     env = dict(os.environ)
     env.update(
         {
             "APP_ENV": "test",
+            "SEED_DEMO": "true" if seed_demo else "false",
             "DATABASE_URL": E2E_DATABASE_URL,
             "TEST_DATABASE_URL": E2E_DATABASE_URL,
             "JWT_SECRET_KEY": "tomori-stage2-isolated-test-jwt-secret-key-not-for-prod",
         }
     )
+    return env
+
+
+def _run_alembic_upgrade_head() -> None:
+    """Run `tomori init-db` (`SEED_DEMO=false`) as a loop-safe subprocess."""
     result = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        ["uv", "run", "alembic", "-c", "alembic.ini", "upgrade", "head"],
+        ["uv", "run", "--no-sync", "tomori", "init-db"],
         cwd=str(REPO_ROOT),
-        env=env,
+        env=_cli_env(seed_demo=False),
         capture_output=True,
         text=True,
         check=False,
     )
     if result.returncode != 0:
         raise RuntimeError(
-            f"alembic upgrade head 失败（exit={result.returncode}）:\n"
+            f"tomori init-db 失败（exit={result.returncode}）:\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+
+
+def _run_seed_demo() -> None:
+    """Run `tomori seed-demo` as a loop-safe subprocess against `tomori_test`."""
+    result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["uv", "run", "--no-sync", "tomori", "seed-demo"],
+        cwd=str(REPO_ROOT),
+        env=_cli_env(seed_demo=True),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"tomori seed-demo 失败（exit={result.returncode}）:\n"
             f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
 
@@ -248,17 +263,18 @@ def e2e_migrated_db(e2e_pg_session_lock: None) -> Iterator[str]:
 
 @pytest.fixture(scope="session")
 def e2e_baseline(e2e_migrated_db: str, e2e_pg_session_lock: None) -> Iterator[str]:
-    """Reset `tomori_test` to the post-migration baseline before the backend boots."""
+    """Reset `tomori_test` and explicitly run `tomori seed-demo` before backends boot."""
     _ = (e2e_migrated_db, e2e_pg_session_lock)
     (LOG_DIR / "uploads").mkdir(parents=True, exist_ok=True)
     _reset_and_reseed_rules()
+    _run_seed_demo()
     yield E2E_DATABASE_URL
     _reset_and_reseed_rules()
 
 
 @pytest.fixture(scope="session")
 def backend_server(e2e_baseline: str) -> Iterator[str]:
-    """Start the real `uvicorn` on 18142; its lifespan seeds demo data itself."""
+    """Start the real `uvicorn` on 18142 against `tomori_test` seeded by `e2e_baseline`."""
     _ = e2e_baseline
     for port in (E2E_BACKEND_PORT, E2E_FRONTEND_PORT):
         if _port_is_listening(port):
@@ -595,20 +611,19 @@ _E2E_DIR = str(Path(__file__).resolve().parent)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Run E2E only when explicitly targeted (`pytest tests/e2e`) or `TOMORI_E2E=1`.
 
-    `docs/DESIGN.md:1269` defines `uv run pytest tests/e2e` as a **separate serial gate**
-    under the `claim-e2e` lock, because it needs two real servers plus Chromium. `testpaths`
-    in `pyproject.toml` is `["tests"]`, so a plain `uv run pytest tests` would otherwise
-    silently pull these 22 items into the unit/integration gate and try to boot uvicorn and
-    vite. Skipping (rather than erroring) keeps that gate fast and hermetic while leaving
-    the documented E2E command fully functional. Only items living under this directory are
-    ever touched — `tests/unit` and `tests/integration` are never affected.
+    Browser E2E runs as a separate serial gate (via `tests/e2e/run_split.py` and the built-in
+    4-port lease guard in `tests/e2e/guard.py`) because it boots real `uvicorn` + `vite` servers
+    plus Chromium. `testpaths` in `pyproject.toml` is `["tests"]`, so a plain `uv run pytest tests`
+    would otherwise pull E2E items into the unit/integration gate. Skipping keeps that gate fast
+    and hermetic while leaving explicit E2E execution intact. Only items under `tests/e2e/` are
+    touched — `tests/unit` and `tests/integration` are never affected.
     """
     if os.environ.get("TOMORI_E2E") == "1":
         return
     if any("tests/e2e" in str(arg) for arg in config.args):
         return
     skip_marker = pytest.mark.skip(
-        reason="E2E 需显式指定 `pytest tests/e2e` 或 TOMORI_E2E=1（claim-e2e 独占窗口）"
+        reason="E2E 需显式指定 `pytest tests/e2e` 或 TOMORI_E2E=1（请使用 run_split.py）"
     )
     for item in items:
         if str(item.path).startswith(_E2E_DIR):

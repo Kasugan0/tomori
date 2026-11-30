@@ -21,10 +21,10 @@ coverage.xml
 
 # Frontend (Vue 3 / Vite / pnpm)
 node_modules/
-web/node_modules/
-web/dist/
-web/.vite/
-web/coverage/
+src/frontend/node_modules/
+src/frontend/dist/
+src/frontend/.vite/
+src/frontend/coverage/
 *.tsbuildinfo
 
 # Playwright / E2E artifacts
@@ -43,6 +43,8 @@ vision/weights/
 vision/reports/
 vision/datasets/
 vision/runs/
+deploy/weights/*
+!deploy/weights/.gitkeep
 /runs/
 uploads/
 
@@ -60,10 +62,6 @@ audits/
 .env.*.local
 !.env.example
 
-# Local real YAML config (never commit; template is config/application.example.yml)
-application.yml
-config/application.yml
-
 # Logs & OS / editor temporary files
 *.log
 .DS_Store
@@ -72,5 +70,5 @@ Thumbs.db
 *.swo
 *~
 
-# Local doc snapshots (task-194 restructure)
+# Local doc snapshots
 docs/local/

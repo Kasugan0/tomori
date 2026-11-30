@@ -22,4 +22,4 @@
 !src/frontend/public/**/*.png
 !src/frontend/public/**/*.ico
 !deploy/
-!deploy/nginx.local.conf
+!deploy/nginx.conf

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import io
 import json
 import os
@@ -20,13 +19,14 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from PIL import Image, ImageDraw
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from tests.conftest import (
     _DEFAULT_ROLES,
     _default_business_rule_seeds,
     _ordered_business_table_names,
 )
+from tests.e2e.guard import interprocess_file_lock
 
 DEMO_CREDENTIALS: dict[str, tuple[str, str]] = {
     "admin": ("admin", "Tomori#Admin2026"),
@@ -39,13 +39,8 @@ DEMO_CREDENTIALS: dict[str, tuple[str, str]] = {
 @pytest.fixture(scope="session", autouse=True)
 def serialize_integration_pg_session() -> Iterator[None]:
     """Serialize multi-process integration runs on `tomori_test` to avoid TRUNCATE deadlocks."""
-    lock_path = Path("/tmp/tomori-integration-pg.lock")
-    with lock_path.open("w", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    with interprocess_file_lock(Path("/tmp/tomori-integration-pg.lock")):
+        yield
 
 
 async def reset_to_post_migration_baseline(engine: AsyncEngine) -> None:
@@ -99,16 +94,22 @@ async def asgi_app(
     async_engine: AsyncEngine,
     isolated_upload_dir: Path,
 ) -> AsyncIterator[FastAPI]:
-    """Create a real FastAPI app bound to `tomori_test` with full lifespan seeding."""
+    """Create a real FastAPI app bound to `tomori_test` with explicit test-env demo seeding."""
     _ = (migrated_test_db, isolated_upload_dir)
     from tomori.db import session as db_session_mod
     from tomori.main import create_app
+    from tomori.services.auth import seed_demo_data
     from tomori.settings import get_settings
 
     await reset_to_post_migration_baseline(async_engine)
     get_settings.cache_clear()
     db_session_mod.get_engine.cache_clear()
     db_session_mod.get_async_sessionmaker.cache_clear()
+
+    settings = get_settings()
+    if settings.seed_demo and settings.app_env.strip().lower() != "production":
+        async with AsyncSession(async_engine) as seed_session, seed_session.begin():
+            await seed_demo_data(seed_session)
 
     app = create_app()
     try:

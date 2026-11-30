@@ -10,3 +10,4 @@
 !migrations/
 !migrations/**/
 !migrations/**/*.py
+!migrations/**/*.mako

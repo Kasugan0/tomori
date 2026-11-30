@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # ── 代码常量（不入 .env，全仓单一事实源，见 docs/DESIGN.md §1.1） ──
@@ -11,6 +12,16 @@ VISION_TIMEOUT_SECONDS: int = 60
 MAX_IMAGE_PIXELS: int = 40_000_000
 MAX_FILES_PER_REQUEST: int = 10
 SLA_SCAN_INTERVAL_SECONDS: int = 60
+
+_FORBIDDEN_PRODUCTION_JWT_SECRETS: frozenset[str] = frozenset(
+    {
+        "replace-with-local-dev-secret-at-least-32-bytes",
+        "changeme",
+        "secret",
+        "password",
+        "dev",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -59,6 +70,17 @@ class Settings(BaseSettings):
     jwt_secret_key: str = Field(min_length=1)
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = Field(default=60, ge=1)
+
+    @model_validator(mode="after")
+    def _reject_insecure_production_jwt_secret(self) -> Self:
+        if (
+            self.app_env.strip().lower() == "production"
+            and self.jwt_secret_key.strip() in _FORBIDDEN_PRODUCTION_JWT_SECRETS
+        ):
+            raise ValueError(
+                "jwt_secret_key must not use development placeholder or weak default in production"
+            )
+        return self
 
     # ── Static Inspection & Repair Photo Storage ──
     upload_dir: Path = Path("./uploads")

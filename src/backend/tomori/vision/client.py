@@ -11,9 +11,10 @@
    (`== [1, 3, 1280, 1280]`)、`sess.get_outputs()[0].shape` (`== [1, 300, 6]`) 及 `metrics.json`
    中 `imgsz`；不符时抛出含 `INVALID_ARGUMENT` 诊断并在客户端层转为 `503 VISION_DISABLED`。
 4. **互斥 `503` 降级与安全红线**：`YOLO_INFERENCE_ENABLED=false` 或 `strict_custom`/`require_custom`
-   无自定义权重均返回 `503 VISION_DISABLED`（该码是唯一权威，视觉侧不保留私有未就绪码）；
-   推理超时（`VISION_TIMEOUT_SECONDS=60.0`）返回 `503 VISION_TIMEOUT`；其余意外失败返回
-   `503 VISION_INFERENCE_FAILED`。
+   无可用自定义权重（含轻量 `vision-runtime` 环境仅挂载 `.pt` 且缺失 `best_e2e.onnx`）均返回
+   `503 VISION_DISABLED`（该码是唯一权威，视觉侧不保留私有未就绪码）；`auto` 模式在上述轻量环境
+   下记录 warning 并平滑回退 `baseline_pretrained_opencv`；推理超时（`VISION_TIMEOUT_SECONDS=60.0`）
+   返回 `503 VISION_TIMEOUT`；其余意外失败返回 `503 VISION_INFERENCE_FAILED`。
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from __future__ import annotations
 import concurrent.futures
 import importlib.util
 import json
+import logging
 import math
 import os
 import sys
@@ -50,6 +52,8 @@ __all__ = [
     "analyze_image",
     "validate_onnx_session",
 ]
+
+logger = logging.getLogger(__name__)
 
 _VALID_INFERENCE_MODES = frozenset({"auto", "strict_custom"})
 
@@ -402,7 +406,14 @@ def _as_list(value: Any) -> list[Any]:
 
 
 def _is_module_available(module_name: str) -> bool:
-    return module_name in sys.modules or importlib.util.find_spec(module_name) is not None
+    if sys.modules.get(module_name) is not None:
+        return True
+    if module_name in sys.modules:
+        return False
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
 
 
 def _render_annotated_image(
@@ -510,7 +521,32 @@ class VisionClient:
             return "yolo26_onnx_e2e", sibling_onnx
 
         if weights_path.suffix.lower() == ".pt" and weights_path.is_file():
-            return "yolo26_pt", weights_path
+            if _is_module_available("ultralytics"):
+                return "yolo26_pt", weights_path
+            if require_custom or mode == "strict_custom":
+                raise make_degraded_error(
+                    VISION_DISABLED,
+                    (
+                        f"检测到 PyTorch 权重 ({weights_path})，但当前轻量运行环境未安装 "
+                        "PyTorch/Ultralytics（ultralytics 不可用），已拒绝静默降级至基线模式；"
+                        "请提供导出的 best_e2e.onnx 或切换完整 vision 环境"
+                    ),
+                    analysis_stage="CONFIG_CHECK",
+                    details={
+                        "inference_mode": mode,
+                        "require_custom": require_custom,
+                        "weights_path": str(weights_path),
+                        "expected_onnx_path": str(sibling_onnx),
+                        "missing_dependency": "ultralytics",
+                    },
+                )
+            logger.warning(
+                "检测到 PyTorch 权重 %s，但当前轻量运行环境未安装 PyTorch/Ultralytics"
+                "（且未找到同目录 %s），auto 模式平滑回退至 baseline_pretrained_opencv",
+                weights_path,
+                sibling_onnx.name,
+            )
+            return "baseline_pretrained_opencv", None
 
         if require_custom or mode == "strict_custom":
             raise make_degraded_error(
@@ -610,7 +646,11 @@ class VisionClient:
             ):
                 raise make_degraded_error(
                     VISION_DISABLED,
-                    "PyTorch 权重存在但运行环境未安装 ultralytics（vision extra）",
+                    (
+                        f"检测到 PyTorch 权重 ({weight_file})，但当前轻量运行环境未安装 "
+                        "PyTorch/Ultralytics（ultralytics 不可用）；"
+                        "请提供导出的 best_e2e.onnx 或切换完整 vision 环境"
+                    ),
                     analysis_stage="CONFIG_CHECK",
                 )
             return ReadinessStatus(

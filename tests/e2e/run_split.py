@@ -1,7 +1,12 @@
 """Run the complete browser suite in isolated synchronous and asynchronous processes.
 
-Usage: uv run --no-sync python tests/e2e/run_split.py --log-dir /absolute/path
-Each test process has a separate baseline, logs, screenshots, and stack-guard lease.
+Usage:
+  uv run --no-sync python tests/e2e/run_split.py --log-dir /path/to/new-dir
+  uv run --no-sync python tests/e2e/run_split.py --guard-status
+  uv run --no-sync python tests/e2e/run_split.py --claim-lock [--owner <name>]
+  uv run --no-sync python tests/e2e/run_split.py --release-lock [--owner <name>] [--force]
+
+Each test process has a separate baseline, logs, screenshots, and pure-Python 4-port E2E lease.
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Sequence
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -21,6 +27,12 @@ import pytest
 from pytest_asyncio.plugin import PytestAsyncioFunction
 
 ROOT = Path(__file__).resolve().parents[2]
+for _entry in (str(ROOT / "src" / "backend"), str(ROOT)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+from tests.e2e import guard as e2e_guard  # noqa: E402
+
 SUPPORTED_PYTEST_ASYNCIO = "1.5.0"
 
 
@@ -73,12 +85,55 @@ def child(mode: str, log_dir: Path, expected: dict[str, str] | None) -> int:
     return status if not collection.errors else 2
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--log-dir", type=Path, required=True)
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Split E2E runner (sync + async) with built-in 4-port and tomori_test guard",
+    )
+    parser.add_argument("--log-dir", type=Path, help="New directory for split E2E logs/artifacts")
     parser.add_argument("--child", choices=("collect", "run"))
     parser.add_argument("--manifest", type=Path)
-    args = parser.parse_args()
+
+    guard_group = parser.add_mutually_exclusive_group()
+    guard_group.add_argument(
+        "--guard-status",
+        action="store_true",
+        help="Inspect E2E lock metadata, 4 E2E ports (18142/15174/18143/15175), and tomori_test DB",
+    )
+    guard_group.add_argument(
+        "--claim-lock",
+        action="store_true",
+        help="Verify 4 E2E ports + tomori_test DB and acquire .team/runtime/e2e.lock",
+    )
+    guard_group.add_argument(
+        "--release-lock",
+        action="store_true",
+        help="Verify 4 E2E ports stopped and release residual .team/runtime/e2e.lock",
+    )
+    parser.add_argument("--owner", default=None, help="Lease owner name for --claim/--release-lock")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Skip owner and port checks when used with --release-lock",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.guard_status:
+        return e2e_guard.status_e2e()
+    if args.claim_lock:
+        return e2e_guard.claim_e2e(owner=args.owner)
+    if args.release_lock:
+        return e2e_guard.release_e2e(owner=args.owner, force=bool(args.force))
+
+    if args.log_dir is None:
+        parser.error(
+            "--log-dir is required unless --guard-status/--claim-lock/--release-lock is set"
+        )
+
     if version("pytest-asyncio") != SUPPORTED_PYTEST_ASYNCIO:
         raise RuntimeError("Unsupported pytest-asyncio version; review collection classification")
     log_dir = args.log_dir.resolve()
@@ -142,19 +197,13 @@ def main() -> int:
 
         with (group_dir / "guard.log").open("w", encoding="utf-8") as guard:
             try:
-                claim = subprocess.run(
-                    ["./deploy/stack-guard.sh", "claim-e2e", "--owner", owner],
-                    cwd=ROOT,
-                    stdout=guard,
-                    stderr=subprocess.STDOUT,
-                    check=False,
-                )
+                claim_rc = e2e_guard.claim_e2e(owner=owner, stream=guard)
             except BaseException as exc:
                 state["claim"] = f"exception: {type(exc).__name__}: {exc}"
                 save_state()
                 raise
-            state["claim"] = claim.returncode
-            if claim.returncode != 0:
+            state["claim"] = claim_rc
+            if claim_rc != 0:
                 save_state()
                 break
             try:
@@ -183,14 +232,8 @@ def main() -> int:
                 raise
             finally:
                 try:
-                    release = subprocess.run(
-                        ["./deploy/stack-guard.sh", "release-e2e", "--owner", owner],
-                        cwd=ROOT,
-                        stdout=guard,
-                        stderr=subprocess.STDOUT,
-                        check=False,
-                    )
-                    state["release"] = release.returncode
+                    release_rc = e2e_guard.release_e2e(owner=owner, stream=guard)
+                    state["release"] = release_rc
                 except BaseException as exc:
                     state["release"] = f"exception: {type(exc).__name__}: {exc}"
                     raise

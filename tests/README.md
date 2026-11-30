@@ -10,8 +10,9 @@
 # 安装 Python 运行、测试与视觉依赖（tests/unit 会导入 cv2 / numpy）
 uv sync --extra vision
 
-# 仅运行 tests/integration 与 tests/e2e 时需要：启动本地 PostgreSQL 17（含 tomori_test）
-./deploy/stack-guard.sh up
+# 仅运行 tests/integration 与 tests/e2e 时需要：启动本地 PostgreSQL 17（含 tomori_dev 与 tomori_test）
+# 也可直接与整栈 `docker compose up -d` 共享 127.0.0.1:25432 上的独立 tomori_test 库
+docker compose up -d --wait db
 
 # 仅运行 tests/e2e 时额外需要：安装前端依赖与 Chromium 浏览器
 pnpm --dir src/frontend install
@@ -21,16 +22,16 @@ uv run playwright install chromium
 | 测试层 | 必需依赖 | 是否连接数据库 |
 |---|---|---|
 | `tests/unit/` | `.venv`（`uv sync --extra vision`） | 否（但导入 `tests/conftest.py` 时仍会校验 `TEST_DATABASE_URL` 格式） |
-| `tests/integration/` | `.venv` + `tomori-postgres`（`127.0.0.1:25432/tomori_test`） | 是（真实 PostgreSQL 17） |
-| `tests/e2e/` | `.venv` + `tomori-postgres` + `pnpm`（`src/frontend/node_modules`）+ Playwright Chromium | 是（真实 PostgreSQL 17 + 真实后端/前端服务） |
+| `tests/integration/` | `.venv` + Compose `db`（`127.0.0.1:25432/tomori_test`） | 是（真实 PostgreSQL 17） |
+| `tests/e2e/` | `.venv` + Compose `db` + `pnpm`（`src/frontend/node_modules`）+ Playwright Chromium | 是（真实 PostgreSQL 17 + 真实后端/前端服务） |
 
 ## 2. 固定端口与数据库
 
-以下端口由 `compose.yaml`、`deploy/stack-guard.sh`、`tests/conftest.py` 与 `tests/e2e/conftest.py` 固定配置（均仅绑定 `127.0.0.1`）：
+以下端口由 `compose.yaml`、`tests/conftest.py`、`tests/e2e/guard.py` 与 `tests/e2e/conftest.py` 固定配置（均仅绑定 `127.0.0.1`）：
 
 | 地址与端口 | 用途 | 启动/管理方式 |
 |---|---|---|
-| `127.0.0.1:25432` | PostgreSQL 17 容器（`tomori-postgres`，含 `tomori_dev` / `tomori_test`） | `./deploy/stack-guard.sh up` |
+| `127.0.0.1:25432` | PostgreSQL 17 容器（Compose `db`，初始化脚本自动建好 `tomori_dev` / `tomori_test`） | `docker compose up -d --wait db`（或 `docker compose up -d`） |
 | `127.0.0.1:18142` | E2E 主后端 `uvicorn`（`YOLO_INFERENCE_MODE=auto`） | `tests/e2e/conftest.py` 自动启停 |
 | `127.0.0.1:15174` | E2E 主前端 `vite dev --mode e2e`（代理 `/api/v1` 至 `18142`） | `tests/e2e/conftest.py` 自动启停 |
 | `127.0.0.1:18143` | E2E 严格视觉降级后端 `uvicorn`（`YOLO_INFERENCE_MODE=strict_custom`，测 `503 VISION_DISABLED`） | `strict_vision_backend` fixture 按需启停 |
@@ -38,23 +39,24 @@ uv run playwright install chromium
 
 端口注意事项：
 
-- 宿主机开发默认使用 `18141`（后端）/ `15173`（前端），本地 Compose 演示栈（`deploy/compose.local.yaml`）默认使用 `25433` / `28141` / `25173`，均与测试端口隔离；测试套件不连接 `25433`。
-- `deploy/stack-guard.sh` 的 `claim-e2e` / `release-e2e` 仅校验 `18142` 与 `15174` 空闲；`18143` 与 `15175` 由 `tests/e2e/conftest.py` 在启动前自行检查占用。运行完整 E2E 前，请确认 `18142`、`15174`、`18143`、`15175` 均未监听。
+- 宿主机开发与一键 Compose 栈默认使用 `18141`（后端）/ `15173`（前端），与 E2E 专用四端口（`18142` / `15174` / `18143` / `15175`）完全隔离，互不抢占。
+- E2E 内置纯 Python 跨平台守卫（`tests/e2e/guard.py`）在获取租约前一次性检查全部 4 个 E2E 端口（`18142`、`15174`、`18143`、`15175`）未监听，并实连校验 `tomori_test` 可查询。
 
-## 3. 隔离测试库与 TRUNCATE 警示
+## 3. 隔离测试库、显式初始化与 TRUNCATE 警示
 
 > **警告：测试会破坏性清空 `tomori_test` 中的全部业务表数据。**
 >
 > - `tests/conftest.py` 在导入阶段即读取 `TEST_DATABASE_URL`（未设置时默认为 `127.0.0.1:25432/tomori_test`），强制要求协议为 `postgresql*` 且库名严格为 `tomori_test`（拒绝 SQLite 与 `tomori_dev`），并同步写入进程内 `DATABASE_URL` 与 `APP_ENV=test`。
 > - 校验**不限制数据库主机地址**。切勿将 `TEST_DATABASE_URL` 指向任何存有业务数据或共享环境数据的 PostgreSQL 实例上的 `tomori_test` 库。
-> - 运行集成测试或 E2E 测试时，夹具会自动执行 `alembic upgrade head`，并对全部 **17 张业务表** 执行 `TRUNCATE TABLE ... RESTART IDENTITY CASCADE`（仅保留 `alembic_version`，随后重建 3 条基础角色与 5 条 v1 `business_rules`，再由应用启动路径的 `seed_demo_data()` 写入演示基线）：
->   - `tests/integration/conftest.py`（`asgi_app`）：使用该夹具的用例执行前后都会 TRUNCATE 并重建基线；
+> - 应用 Web `lifespan`（`src/backend/tomori/main.py`）保持纯净，不承担任何演示账号灌库；迁移与演示数据由一次性 CLI（`tomori init-db` / `tomori seed-demo`，`src/backend/tomori/cli.py`）及测试夹具显式管理。
+> - 运行集成测试或 E2E 测试时，夹具会自动确保迁移至 `head`，并对全部 **17 张业务表** 执行 `TRUNCATE TABLE ... RESTART IDENTITY CASCADE`（仅保留 `alembic_version`，随后重建 3 条基础角色与 5 条 v1 `business_rules`，再按需写入演示基线）：
+>   - `tests/integration/conftest.py`（`asgi_app`）：用例前后均 TRUNCATE 并重建基线；当非生产环境且 `SEED_DEMO=true` 时，在独立事务中显式调用 `seed_demo_data()` 提交演示基线；
 >   - `tests/conftest.py`（`real_commit_session`）：用例结束后 TRUNCATE 并重建基线；
->   - `tests/e2e/conftest.py`（`e2e_baseline`）：**每次 E2E 会话启动前与结束后**都会 TRUNCATE 并重建基线。
+>   - `tests/e2e/conftest.py`（`e2e_baseline`）：会话启动前通过子进程执行 `tomori init-db`（`SEED_DEMO=false`）、TRUNCATE 重建规则并显式执行 `tomori seed-demo`；会话结束后再次 TRUNCATE 重建规则。
 > - `tests/e2e/conftest.py` 中的 `E2E_DATABASE_URL` 与 `SYNC_DATABASE_URL` 固定指向 `127.0.0.1:25432/tomori_test`，不随 `TEST_DATABASE_URL` 环境变量切换。
-> - `tests/integration/conftest.py` 与 `tests/e2e/conftest.py` 共用文件锁 `/tmp/tomori-integration-pg.lock`（`fcntl.flock`），用于串行化对 `tomori_test` 的迁移与 TRUNCATE，避免并发死锁。
+> - `tests/integration/conftest.py` 与 `tests/e2e/conftest.py` 共用跨平台文件锁 `/tmp/tomori-integration-pg.lock`（`tests.e2e.guard.interprocess_file_lock`），用于串行化对 `tomori_test` 的迁移与 TRUNCATE，避免并发死锁。
 
-集成与 E2E 演示账号由应用启动时在 `SEED_DEMO=true` 下调用 `src/backend/tomori/services/auth.py:seed_demo_data()` 生成，测试登录凭据定义在 `tests/integration/conftest.py:DEMO_CREDENTIALS`（与 `src/database/seed.sql` 中的纯 SQL 演示口令不同）。
+测试登录凭据定义在 `tests/integration/conftest.py:DEMO_CREDENTIALS`（与 `src/backend/tomori/services/auth.py:seed_demo_data()` 一致，不同于 `src/database/seed.sql` 中的纯 SQL 演示口令）。
 
 ## 4. 运行测试命令
 
@@ -64,7 +66,7 @@ uv run playwright install chromium
 # 单元测试（无需启动 PostgreSQL）
 uv run pytest tests/unit -q
 
-# 集成测试（需先运行 ./deploy/stack-guard.sh up）
+# 集成测试（需先运行 docker compose up -d --wait db）
 uv run pytest tests/integration -q
 
 # 指定单文件或关键字
@@ -96,7 +98,7 @@ uv run --no-sync python tests/e2e/run_split.py --log-dir test-results/e2e-run
 
 1. **版本门禁**：要求 `pytest-asyncio == 1.5.0`（保证 `PytestAsyncioFunction` 分类判定一致）。
 2. **收集与分类校验**：先在独立 `collect` 子进程中收集 `tests/e2e`，同时检查 `isinstance(item, PytestAsyncioFunction)` 与 `inspect.iscoroutinefunction(inspect.unwrap(item.obj))` 是否一致，将所有用例不重不漏地分为 `sync` 和 `async` 两组并写入 `<log-dir>/collection.json`（存在歧义、重复项或任一组为空时直接以退出码 `2` 终止）。
-3. **分进程隔离执行**：按顺序启动 `sync`、`async` 两个独立子进程。每组执行前自动调用 `./deploy/stack-guard.sh claim-e2e --owner e2e-<pid>`，子进程内将日志与截图目录重定向到 `<log-dir>/<group>/run` 与 `<log-dir>/<group>/artifacts`，并在收集完成后二次核对实际收集项与 `<log-dir>/<group>/manifest.json` 完全一致；每组结束后在 `finally` 中自动调用 `./deploy/stack-guard.sh release-e2e --owner e2e-<pid>`。
+3. **分进程隔离执行与内聚守卫**：按顺序启动 `sync`、`async` 两个独立子进程。每组执行前自动调用 `tests.e2e.guard.claim_e2e(owner="e2e-<pid>")`（校验 `18142/15174/18143/15175` 全部空闲、`tomori_test` 可连通查询，并原子创建 `.team/runtime/e2e.lock`）；子进程内将日志与截图目录重定向到 `<log-dir>/<group>/run` 与 `<log-dir>/<group>/artifacts`，并在收集完成后二次核对实际收集项与 `<log-dir>/<group>/manifest.json` 完全一致；每组结束后在 `finally` 中自动调用 `tests.e2e.guard.release_e2e(owner="e2e-<pid>")`。
 4. **产物与退出码**：输出 `<log-dir>/collect.log`、`collection.json`、`exit-codes.json`，以及 `<log-dir>/{sync,async}/` 下的 `manifest.json`、`guard.log`、`pytest.log`、`run/`（前后端日志）与 `artifacts/`（截图）。仅当 `sync` 与 `async` 两组的 `claim`、`pytest`、`release` 退出码全部为 `0` 时，脚本才返回 `0`。
 
 当前 `tests/e2e/` 模块的 `sync` / `async` 分类：
@@ -106,12 +108,12 @@ uv run --no-sync python tests/e2e/run_split.py --log-dir test-results/e2e-run
 | `sync`（14 个模块） | 使用 `playwright.sync_api` 与 `pytest-playwright` 的 `page` fixture，自动截屏写入 `artifacts/` | `test_account_pagination_regression.py`、`test_ai_candidate_flow.py`、`test_asset_pagination_regression.py`、`test_auth_session_regression.py`、`test_candidate_decisions_regression.py`、`test_deep_business_flows.py`、`test_dispatch_pagination_regression.py`、`test_full_workflow.py`、`test_pagination_regression.py`、`test_reference_manual_regression.py`、`test_repair_pagination_regression.py`、`test_responsive.py`、`test_role_isolation.py`、`test_ticket_refresh_failure_regression.py` |
 | `async`（12 个模块） | `async def` 由 `pytest-asyncio` 驱动，直接使用 `playwright.async_api.async_playwright()`，模块内覆写 `_artifact_capture` 为空操作避免引入同步 `page` | `test_async_cross_account_upload.py`、`test_async_session_races.py`、`test_async_ticket_races.py`、`test_cross_session_write_lock.py`、`test_dispatch_candidate_errors.py`、`test_dispatch_candidates_race.py`、`test_dispatch_selection_races.py`、`test_same_tick_auth_regression.py`、`test_ticket_candidate_errors.py`、`test_ticket_candidates_aba.py`、`test_upload_purpose_coexistence.py`、`test_upload_reload_regression.py` |
 
-单文件调试 E2E 时，一次只能运行**同一分类**（纯 `sync` 或纯 `async`）的模块，且需手工申请并释放 E2E 租约：
+单文件调试 E2E 时，一次只能运行**同一分类**（纯 `sync` 或纯 `async`）的模块，且可手工申请并释放 E2E 租约：
 
 ```bash
-./deploy/stack-guard.sh claim-e2e --owner local
+uv run --no-sync python -m tests.e2e.guard claim --owner local
 uv run pytest tests/e2e/test_role_isolation.py -q
-./deploy/stack-guard.sh release-e2e --owner local
+uv run --no-sync python -m tests.e2e.guard release --owner local
 ```
 
 ## 5. 收集不等于通过
@@ -120,25 +122,23 @@ uv run pytest tests/e2e/test_role_isolation.py -q
 
 - **`--collect-only` 只验证用例发现，不代表通过**：`pytest --collect-only` 仅检查模块导入和参数化展开，不会运行断言、数据库迁移或浏览器交互。
 - **被跳过的用例不计作通过**：
-  - 直接执行 `uv run pytest tests -q`（未显式传入 `tests/e2e` 路径且未设置 `TOMORI_E2E=1`）时，`tests/e2e/conftest.py` 的 `pytest_collection_modifyitems` 会将全部 E2E 用例标记为 `skip`（该钩子依据命令行参数和 `TOMORI_E2E=1` 判断，并不检查是否持有 `claim-e2e` 锁）。
+  - 直接执行 `uv run pytest tests -q`（未显式传入 `tests/e2e` 路径且未设置 `TOMORI_E2E=1`）时，`tests/e2e/conftest.py` 的 `pytest_collection_modifyitems` 会将全部 E2E 用例标记为 `skip`（该钩子依据命令行参数和 `TOMORI_E2E=1` 判断，并不直接检查 `.team/runtime/e2e.lock`）。
   - 执行 `uv run pytest tests/integration -q` 时，未配置独立临时容器环境变量的 `test_migration_table_guard_regression.py` 会被标记为 `skip`。
 - **Marker 现状**：`pyproject.toml` 注册了 `real_commit`、`vision_weights`、`e2e` 三个 marker，但当前测试代码中仅 `real_commit` 有 1 处标注；`vision_weights` 与 `e2e` 均无用例标注。不要用 `-m e2e` 或 `-m vision_weights` 替代目录路径（只会收集 0 项并以退出码 `5` 退出）。
 - **有效通过标准**：同时核对进程退出码为 `0` 以及实际 `passed` / `skipped` / `failed` 计数；对于 `tests/e2e/run_split.py`，还应确认 `<log-dir>/exit-codes.json` 中 `sync` 与 `async` 两组的 `claim`、`pytest`、`release` 均为 `0`。
 
-## 6. `deploy/stack-guard.sh` 常用命令
+## 6. E2E 内聚租约守卫 CLI（`tests/e2e/guard.py`）
 
-脚本若检测到仓库根目录存在 `.env` 会将其作为 shell 文件加载（值需兼容 shell 语法）。
+`tests/e2e/guard.py` 提供纯 Python 标准库 + `psycopg` 的跨平台状态查询与锁管理子命令（`tests/e2e/run_split.py` 亦提供等价参数 `--guard-status` / `--claim-lock` / `--release-lock`）：
 
 ```bash
-./deploy/stack-guard.sh up                            # 启动 tomori-postgres 并验证 tomori_dev 与 tomori_test 就绪
-./deploy/stack-guard.sh status                        # 查看容器、数据库连通性、固定端口监听与 E2E 租约状态
-./deploy/stack-guard.sh stop [--force]                # 停止 tomori-postgres 容器并保留 tomori_pgdata 卷（--force 仅跳过租约检查）
-./deploy/stack-guard.sh claim-e2e [--owner <name>]    # 校验数据库健康且 18142/15174 空闲后申请独占 E2E 租约
-./deploy/stack-guard.sh release-e2e [--owner <name>] [--force]
-                                                      # 释放 E2E 租约；具体检查条件见下文
+uv run --no-sync python -m tests.e2e.guard status                         # 查看租约元数据、4 个 E2E 端口状态与 tomori_test 连通性
+uv run --no-sync python -m tests.e2e.guard claim [--owner <name>]         # 校验 18142/15174/18143/15175 空闲且 tomori_test 就绪后获取租约
+uv run --no-sync python -m tests.e2e.guard release [--owner <name>] [--force]
+                                                                          # 校验 4 个端口已停止后释放租约；异常中断残留锁可加 --force 清理
 ```
 
-释放已有租约时，默认检查 `18142` / `15174` 空闲；只有显式提供 `--owner`、未使用 `--force` 且租约元数据存在时才比较属主（记录的属主非空且不匹配时拒绝释放）。省略 `--owner` 不检查属主。`--force` 跳过已有租约的属主与端口检查；若当前没有租约目录，命令仍检查两个端口，即使提供了 `--force`。
+释放已有租约（`.team/runtime/e2e.lock`）时，默认检查全部 4 个 E2E 端口空闲；若显式传入 `--owner` 且未使用 `--force`，还会校验 `owner.json` 中记录的属主一致。`--force` 跳过属主与端口检查，用于清理异常中断遗留的陈旧锁。
 
 ## 7. 测试静态样本与生成器
 

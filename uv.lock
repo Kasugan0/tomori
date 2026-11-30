@@ -3243,6 +3243,11 @@ vision = [
     { name = "opencv-python-headless" },
     { name = "ultralytics" },
 ]
+vision-runtime = [
+    { name = "numpy" },
+    { name = "onnxruntime" },
+    { name = "opencv-python-headless" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -3263,10 +3268,13 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.165.0" },
     { name = "httpx", specifier = ">=0.28.1,<1.0.0" },
     { name = "numpy", marker = "extra == 'vision'", specifier = ">=2.0.0,<3.0.0" },
+    { name = "numpy", marker = "extra == 'vision-runtime'", specifier = ">=2.0.0,<3.0.0" },
     { name = "onnx", marker = "extra == 'vision'", specifier = ">=1.16.0,<2.0.0" },
     { name = "onnxruntime", marker = "extra == 'vision'", specifier = ">=1.20.0,<2.0.0" },
+    { name = "onnxruntime", marker = "extra == 'vision-runtime'", specifier = ">=1.20.0,<2.0.0" },
     { name = "onnxslim", marker = "extra == 'vision'", specifier = ">=0.1.82" },
     { name = "opencv-python-headless", marker = "extra == 'vision'", specifier = ">=5.1.0,<6" },
+    { name = "opencv-python-headless", marker = "extra == 'vision-runtime'", specifier = ">=5.1.0,<6" },
     { name = "pillow", specifier = ">=11.0.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.9" },
     { name = "pwdlib", extras = ["argon2"], specifier = ">=0.4.2" },
@@ -3279,7 +3287,7 @@ requires-dist = [
     { name = "ultralytics", marker = "extra == 'vision'", specifier = "==8.4.216" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.54.0" },
 ]
-provides-extras = ["vision"]
+provides-extras = ["vision", "vision-runtime"]
 
 [package.metadata.requires-dev]
 dev = [

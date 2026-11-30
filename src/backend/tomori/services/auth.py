@@ -16,7 +16,7 @@ from typing import Any
 
 import jwt
 from pwdlib import PasswordHash
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.db.session import get_async_sessionmaker
@@ -254,12 +254,20 @@ async def authenticate_account(
     return account, role_code
 
 
+_DEMO_SEED_ADVISORY_LOCK_KEY: int = 0x544F4D4F_52495344
+
+
 async def seed_demo_data(session: AsyncSession) -> dict[str, int]:
     """幂等写入本地演示/E2E 初始化账号、角色、区域、授权、照明点位与设施资产。
 
-    - 若对应编码/用户名已存在则跳过，可安全重复调用。
+    - 在当前 PostgreSQL 事务内获取固定 key 的事务级咨询锁 `pg_advisory_xact_lock`，消除并发竞态。
+    - 若对应编码/用户名已存在则跳过（缺失 `AccountRole` 时幂等补齐），可安全重复调用。
     - 账号密码均由 pwdlib[argon2] 加密存储。
     """
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": _DEMO_SEED_ADVISORY_LOCK_KEY},
+    )
     roles = {r.code: r for r in (await session.scalars(select(Role))).all()}
     created_counts = {"regions": 0, "accounts": 0, "scopes": 0, "points": 0, "assets": 0}
 
@@ -346,7 +354,12 @@ async def seed_demo_data(session: AsyncSession) -> dict[str, int]:
             acc.password_hash = hash_password(raw_secret)
             session.add(acc)
             await session.flush()
-            if role_code in roles:
+            created_counts["accounts"] += 1
+        if role_code in roles:
+            existing_account_role = await session.scalar(
+                select(AccountRole).where(AccountRole.account_id == acc.id)
+            )
+            if existing_account_role is None:
                 session.add(
                     AccountRole(
                         account_id=acc.id,
@@ -354,7 +367,6 @@ async def seed_demo_data(session: AsyncSession) -> dict[str, int]:
                         granted_by_account_id=None,
                     )
                 )
-            created_counts["accounts"] += 1
         accounts_by_name[uname] = acc
 
     await session.flush()

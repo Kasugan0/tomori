@@ -1,12 +1,16 @@
-"""Regression evidence tests (task-23): audit-confirmed fixes must stay green.
+"""Regression evidence tests (task-23 / task-27): audit & deployment fixes must stay green.
 
-Exact-code assertions (never just `status_code`), real `tomori_test` + ASGI only:
+Exact-code assertions (never just `status_code`), real `tomori_test` + ASGI / CLI only:
 
 - Orphan AI evidence cross-uploader binding (audits/v0.1.0-independent-audit.md P1):
   `inspector1` binding an orphan evidence uploaded by `admin` -> `422 VALIDATION_ERROR`,
   the evidence stays `ticket_id IS NULL`; binding one's own orphan still works `201`.
-- `SEED_DEMO=true` + `APP_ENV=production`: lifespan refuses `seed_demo_data` ->
-  zero rows in `accounts`/`account_roles`; non-production env seeds the 4 demo accounts.
+- Pure Web `lifespan` (`main.py`): `create_app()` lifespan performs zero account writes
+  under any `APP_ENV` / `SEED_DEMO` combination.
+- One-off initialization CLI (`tomori.cli`: `init-db` / `seed-demo`):
+  non-production + `SEED_DEMO=true` idempotently creates 4 demo accounts + 4 role bindings
+  + 6 scope authorizations; `APP_ENV=production` with `SEED_DEMO=true` (or `seed-demo`)
+  returns non-zero exit code with 0 rows in `accounts`; DB failure returns non-zero exit code.
 - Upload `Content-Length` precheck (`tickets.py:_reject_oversized_body`): declared body
   > `15 MiB * 10 + 1 MiB` overhead -> `413 IMAGE_SIZE_EXCEEDED` before form parsing;
   lying `Content-Length` (under-declared) does not bypass the per-file cap -> `413`.
@@ -14,6 +18,9 @@ Exact-code assertions (never just `status_code`), real `tomori_test` + ASGI only
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -29,10 +36,12 @@ from tests.integration.conftest import (
     new_idem_key,
     reset_to_post_migration_baseline,
 )
+from tomori import cli as tomori_cli
 from tomori.db import session as db_session_mod
 from tomori.models.account import Account
 from tomori.models.account_role import AccountRole
 from tomori.models.fault_evidence import FaultEvidence
+from tomori.models.scope_authorization import ScopeAuthorization
 from tomori.settings import MAX_FILES_PER_REQUEST, get_settings
 
 
@@ -43,12 +52,11 @@ def _err(resp: Any) -> dict[str, Any]:
 
 @pytest.fixture
 def demo_seed_lifespan(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Enable `SEED_DEMO` before `asgi_app` builds the app and enters its lifespan.
+    """Enable `SEED_DEMO` before `asgi_app` seeds demo baseline for integration tests.
 
     Must be listed before `api_client` in test signatures: pytest resolves
-    same-scope fixtures left-to-right, so the env var is set before the app
-    lifespan reads `settings.seed_demo`. The repo pins `APP_ENV=test` only;
-    `SEED_DEMO` defaults to `False` in code and must be opted in here.
+    same-scope fixtures left-to-right, so the env var is set before `asgi_app`
+    reads `settings.seed_demo`.
     """
     monkeypatch.setenv("SEED_DEMO", "true")
     get_settings.cache_clear()
@@ -146,23 +154,19 @@ async def test_orphan_evidence_cross_uploader_bind_rejected_and_own_bind_ok(
     assert admin_bound is not None and admin_bound.ticket_id == admin_ticket_id
 
 
-async def test_production_seed_demo_does_not_create_accounts(
+async def test_lifespan_never_seeds_accounts_across_envs_and_flags(
     async_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """生产 + SEED_DEMO=true：lifespan 拒绝 seed_demo_data，accounts 保持 0 行。
-
-    `main.py:lifespan` 对 `seed_demo and app_env == "production"` 只记 error 不调用
-    `seed_demo_data`；本测试以真 lifespan + 真 `tomori_test` 验证 accounts/account_roles
-    均为空，再在非生产环境验证同一 lifespan 路径确实会创建 4 个演示账号（对照组）。
-    """
+    """`main.create_app()` `lifespan` 解耦灌库，任意 `APP_ENV`/`SEED_DEMO` 下零账号写入。"""
     from tomori.main import create_app
 
     async def _run_lifespan(*, app_env: str, seed_demo: bool) -> tuple[int, int]:
         monkeypatch.setenv("APP_ENV", app_env)
         monkeypatch.setenv("SEED_DEMO", "true" if seed_demo else "false")
-        monkeypatch.setenv("UPLOAD_DIR", str(tmp_path / f"uploads-{app_env}"))
+        monkeypatch.setenv("JWT_SECRET_KEY", "prod-random-key-7d8f9a0b1c2e3f4a5b6c7d8e9f0a1b2c")
+        monkeypatch.setenv("UPLOAD_DIR", str(tmp_path / f"uploads-{app_env}-{seed_demo}"))
         get_settings.cache_clear()
         db_session_mod.get_engine.cache_clear()
         db_session_mod.get_async_sessionmaker.cache_clear()
@@ -184,22 +188,115 @@ async def test_production_seed_demo_does_not_create_accounts(
         return accounts, account_roles
 
     try:
-        # 1) 生产 + SEED_DEMO=true -> 不创建任何演示账号/角色绑定
-        accounts, account_roles = await _run_lifespan(app_env="production", seed_demo=True)
-        assert accounts == 0
-        assert account_roles == 0
-
-        # 2) 对照：SEED_DEMO=false 同样不创建（生产与开发都不应隐式建号）
-        accounts_off, account_roles_off = await _run_lifespan(app_env="production", seed_demo=False)
-        assert accounts_off == 0
-        assert account_roles_off == 0
-
-        # 3) 对照组：非生产 + SEED_DEMO=true -> lifespan 确实创建 4 个演示账号
-        #    （证明上两条断言不是「seeding 从来没跑」的假绿）
-        accounts_dev, account_roles_dev = await _run_lifespan(app_env="test", seed_demo=True)
-        assert accounts_dev == 4
-        assert account_roles_dev == 4
+        for env_name, seed_flag in (
+            ("production", True),
+            ("production", False),
+            ("development", True),
+            ("test", True),
+        ):
+            accounts, account_roles = await _run_lifespan(app_env=env_name, seed_demo=seed_flag)
+            assert (accounts, account_roles) == (0, 0), f"env={env_name}, seed_demo={seed_flag}"
     finally:
+        await reset_to_post_migration_baseline(async_engine)
+
+
+async def test_cli_init_db_and_seed_demo_idempotency_production_guard_and_db_failure(
+    migrated_test_db: str,
+    async_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`tomori.cli`（`init-db` / `seed-demo`）幂等灌库、生产防呆与 DB 异常非零退出验证。"""
+
+    def _clear_caches() -> None:
+        get_settings.cache_clear()
+        db_session_mod.get_engine.cache_clear()
+        db_session_mod.get_async_sessionmaker.cache_clear()
+
+    async def _count_identity_rows() -> tuple[int, int, int]:
+        async with AsyncSession(async_engine) as session:
+            accounts = int(await session.scalar(select(func.count()).select_from(Account)) or 0)
+            roles = int(await session.scalar(select(func.count()).select_from(AccountRole)) or 0)
+            scopes = int(
+                await session.scalar(select(func.count()).select_from(ScopeAuthorization)) or 0
+            )
+        return accounts, roles, scopes
+
+    try:
+        await reset_to_post_migration_baseline(async_engine)
+        monkeypatch.setenv("DATABASE_URL", migrated_test_db)
+        monkeypatch.setenv("TEST_DATABASE_URL", migrated_test_db)
+        monkeypatch.setenv("JWT_SECRET_KEY", "prod-random-key-7d8f9a0b1c2e3f4a5b6c7d8e9f0a1b2c")
+        # Alembic `fileConfig` sets `disabled=True` on loggers imported before migration
+        monkeypatch.setattr(tomori_cli.logger, "disabled", False)
+
+        # 1) 生产 + SEED_DEMO=true -> init-db 返回非 0，且 accounts 为 0 行
+        monkeypatch.setenv("APP_ENV", "production")
+        monkeypatch.setenv("SEED_DEMO", "true")
+        _clear_caches()
+        with caplog.at_level(logging.ERROR, logger="tomori.cli"):
+            rc_prod_init = await asyncio.to_thread(tomori_cli.main, ["init-db"])
+        assert rc_prod_init == 1
+        assert any(
+            "Refusing to seed demo accounts in production" in r.message for r in caplog.records
+        )
+        assert await _count_identity_rows() == (0, 0, 0)
+
+        # 2) 生产 + seed-demo（即便 SEED_DEMO=false）-> 返回非 0，且 accounts 为 0 行
+        caplog.clear()
+        monkeypatch.setenv("SEED_DEMO", "false")
+        _clear_caches()
+        with caplog.at_level(logging.ERROR, logger="tomori.cli"):
+            rc_prod_seed = await asyncio.to_thread(tomori_cli.main, ["seed-demo"])
+        assert rc_prod_seed == 1
+        assert any("Refusing to run seed-demo in production" in r.message for r in caplog.records)
+        assert await _count_identity_rows() == (0, 0, 0)
+
+        # 3) 生产 + SEED_DEMO=false + init-db -> 仅迁移成功（返回 0），零演示账号写入
+        rc_prod_migrate_only = await asyncio.to_thread(tomori_cli.main, ["init-db"])
+        assert rc_prod_migrate_only == 0
+        assert await _count_identity_rows() == (0, 0, 0)
+
+        # 4) 非生产 + SEED_DEMO=true -> init-db 创建 4 账号 + 4 角色绑定 + 6 区域授权，重复调用幂等
+        monkeypatch.setenv("APP_ENV", "development")
+        monkeypatch.setenv("SEED_DEMO", "true")
+        _clear_caches()
+        rc_dev_first = await asyncio.to_thread(tomori_cli.main, ["init-db"])
+        assert rc_dev_first == 0
+        assert await _count_identity_rows() == (4, 4, 6)
+
+        rc_dev_second = await asyncio.to_thread(tomori_cli.main, ["seed-demo"])
+        rc_dev_third = await asyncio.to_thread(tomori_cli.main, ["init-db"])
+        assert rc_dev_second == 0
+        assert rc_dev_third == 0
+        assert await _count_identity_rows() == (4, 4, 6)
+
+        # 5) 数据库连接异常 -> init-db 与 seed-demo 均返回非 0，控制台入口抛 SystemExit(1)
+        unreachable_dsn = (
+            "postgresql+psycopg://tomori:invalid@127.0.0.1:1/tomori_test?connect_timeout=1"
+        )
+        monkeypatch.setenv("APP_ENV", "development")
+        monkeypatch.setenv("SEED_DEMO", "true")
+        monkeypatch.setenv("DATABASE_URL", unreachable_dsn)
+        monkeypatch.setenv("TEST_DATABASE_URL", unreachable_dsn)
+        _clear_caches()
+
+        rc_db_err_init = await asyncio.to_thread(tomori_cli.main, ["init-db"])
+        _clear_caches()
+        rc_db_err_seed = await asyncio.to_thread(tomori_cli.main, ["seed-demo"])
+        assert rc_db_err_init != 0
+        assert rc_db_err_seed != 0
+
+        _clear_caches()
+        monkeypatch.setattr(sys, "argv", ["tomori", "seed-demo"])
+        with pytest.raises(SystemExit) as exc_exit:
+            await asyncio.to_thread(tomori_cli.main, None)
+        assert exc_exit.value.code == 1
+    finally:
+        monkeypatch.setenv("APP_ENV", "test")
+        monkeypatch.setenv("DATABASE_URL", migrated_test_db)
+        monkeypatch.setenv("TEST_DATABASE_URL", migrated_test_db)
+        _clear_caches()
         await reset_to_post_migration_baseline(async_engine)
 
 

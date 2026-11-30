@@ -24,6 +24,9 @@ dependencies = [
   "httpx>=0.28.1,<1.0.0",
 ]
 
+[project.scripts]
+tomori = "tomori.cli:main"
+
 [project.optional-dependencies]
 vision = [
   "ultralytics==8.4.216",
@@ -31,6 +34,11 @@ vision = [
   "onnxruntime>=1.20.0,<2.0.0",
   "onnx>=1.16.0,<2.0.0",
   "onnxslim>=0.1.82",
+  "numpy>=2.0.0,<3.0.0",
+]
+vision-runtime = [
+  "opencv-python-headless>=5.1.0,<6",
+  "onnxruntime>=1.20.0,<2.0.0",
   "numpy>=2.0.0,<3.0.0",
 ]
 
