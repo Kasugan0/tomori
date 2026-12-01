@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { ElConfigProvider } from 'element-plus'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
+import arcoZhCn from '@arco-design/web-vue/es/locale/lang/zh-cn'
 </script>
 
 <template>
-  <el-config-provider :locale="zhCn">
+  <a-config-provider :locale="arcoZhCn" size="medium" global>
     <router-view />
-  </el-config-provider>
+  </a-config-provider>
 </template>

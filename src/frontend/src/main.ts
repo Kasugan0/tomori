@@ -1,17 +1,19 @@
 import { createApp } from 'vue'
-import ElementPlus from 'element-plus'
-import 'element-plus/dist/index.css'
+import ArcoVue from '@arco-design/web-vue'
+import '@arco-design/web-vue/dist/arco.css'
 import './style.css'
 import App from './App.vue'
 import { router } from './router'
 import { pinia } from './stores/pinia'
 import { registerUnauthorizedHandler } from './shared/api'
+import { setConfirmContext } from './shared/confirm'
 
 const app = createApp(App)
 
 app.use(pinia)
 app.use(router)
-app.use(ElementPlus)
+app.use(ArcoVue)
+setConfirmContext(app._context)
 
 registerUnauthorizedHandler(() => {
   const current = router.currentRoute.value.fullPath

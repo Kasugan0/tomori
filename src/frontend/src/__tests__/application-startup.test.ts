@@ -11,11 +11,13 @@ afterEach(() => {
   apiClient.defaults.adapter = originalAdapter
   registerUnauthorizedHandler(() => {})
   useAuthStore(pinia).clearSession()
+  vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
 
 describe('application startup', () => {
   it('mounts the app and redirects to login on an expired session', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
     document.body.innerHTML = '<div id="app"></div>'
     const auth = useAuthStore(pinia)
     auth.clearSession()

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Message } from '@arco-design/web-vue'
 import { AxiosError, AxiosHeaders, type AxiosAdapter, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { apiClient, fetchAuthenticatedUrlBlobUrl, registerUnauthorizedHandler } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
@@ -71,6 +72,20 @@ afterEach(() => {
 })
 
 describe('auth session races', () => {
+  it('clears top and bottom Arco messages from the DOM when the session is cleared', async () => {
+    Message.info({ content: '顶部旧会话消息', duration: 0, position: 'top' })
+    Message.warning({ content: '底部旧会话消息', duration: 0, position: 'bottom' })
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain('顶部旧会话消息')
+      expect(document.body.textContent).toContain('底部旧会话消息')
+    })
+    useAuthStore(pinia).clearSession()
+    await vi.waitFor(() => {
+      expect(document.body.textContent).not.toContain('顶部旧会话消息')
+      expect(document.body.textContent).not.toContain('底部旧会话消息')
+    })
+  })
+
   it('clears local credentials even if the logout request fails', async () => {
     await login('ADMIN')
     const auth = useAuthStore(pinia)

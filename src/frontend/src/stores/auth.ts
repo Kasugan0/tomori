@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { ElMessage } from 'element-plus'
+import { Message } from '@arco-design/web-vue'
 import type { AccountOut, RoleCode, ScopeAuthorizationOut } from '@/shared/types'
 import { loginApi, logoutApi, fetchMeApi } from '@/api/auth'
 
@@ -80,7 +80,7 @@ export const useAuthStore = defineStore('auth', () => {
     account.value = null
     scopeAuthorizations.value = []
     meLoaded.value = false
-    ElMessage.closeAll()
+    Message.clear()
   }
 
   async function logout(): Promise<void> {
