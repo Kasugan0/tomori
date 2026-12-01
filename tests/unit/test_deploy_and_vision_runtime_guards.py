@@ -22,6 +22,7 @@ import dataclasses
 import importlib.util
 import io
 import logging
+import secrets
 import sys
 import types
 from pathlib import Path
@@ -90,11 +91,16 @@ def test_settings_rejects_placeholder_and_weak_jwt_secrets_in_production(
         )
 
 
-def test_settings_accepts_strong_secret_in_production_and_placeholder_outside_production() -> None:
+def test_settings_accepts_strong_secret_in_production_and_placeholder_outside_production(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("DATABASE_URL", "TEST_DATABASE_URL", "E2E_DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
     prod_cfg = Settings(
         _env_file=None,
         app_env="production",
-        jwt_secret_key="prod-random-key-7d8f9a0b1c2e3f4a5b6c7d8e9f0a1b2c",
+        jwt_secret_key=secrets.token_urlsafe(48),
+        tomori_pg_password=secrets.token_urlsafe(32),
     )
     assert prod_cfg.app_env == "production"
 
@@ -171,7 +177,9 @@ def test_vision_client_pt_only_without_ultralytics_strict_and_require_custom_rai
     pt_weights.write_bytes(b"fake-pt-weights")
 
     # 1) strict_custom mode -> 503 VISION_DISABLED with missing_dependency="ultralytics"
-    strict_cfg = _make_vision_settings(tmp_path, weights_path=pt_weights, mode="strict_custom")
+    strict_cfg = _make_vision_settings(
+        tmp_path, weights_path=pt_weights, mode="strict_custom"
+    )
     strict_client = VisionClient(strict_cfg)
     with pytest.raises(VisionError) as exc_strict:
         strict_client._resolve_backend()
@@ -249,7 +257,9 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
     fake_pkg = fake_backend / "tomori"
     fake_pkg.mkdir(parents=True)
     copied_settings = fake_pkg / "settings.py"
-    copied_settings.write_text(source_file.read_text(encoding="utf-8"), encoding="utf-8")
+    copied_settings.write_text(
+        source_file.read_text(encoding="utf-8"), encoding="utf-8"
+    )
     (fake_backend / ".env").write_text(
         "APP_ENV=development\nJWT_SECRET_KEY={{SECRET_89340929}}\nBACKEND_PORT=19141\n",
         encoding="utf-8",
@@ -261,7 +271,9 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
         encoding="utf-8",
     )
 
-    isolated_mod = _load_isolated_settings_module(copied_settings, "_test_settings_source_copy")
+    isolated_mod = _load_isolated_settings_module(
+        copied_settings, "_test_settings_source_copy"
+    )
     monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
     monkeypatch.delenv("BACKEND_PORT", raising=False)
     monkeypatch.delenv("APP_ENV", raising=False)
@@ -285,7 +297,9 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
     site_pkg.mkdir(parents=True)
     wheel_settings = site_pkg / "settings.py"
     wheel_settings.write_text(source_file.read_text(encoding="utf-8"), encoding="utf-8")
-    wheel_mod = _load_isolated_settings_module(wheel_settings, "_test_settings_wheel_copy")
+    wheel_mod = _load_isolated_settings_module(
+        wheel_settings, "_test_settings_wheel_copy"
+    )
     monkeypatch.chdir(other_cwd)
     monkeypatch.setenv("JWT_SECRET_KEY", "{{SECRET_19118011}}")
     monkeypatch.setenv("BACKEND_PORT", "18141")

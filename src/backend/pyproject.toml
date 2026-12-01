@@ -15,6 +15,7 @@ dependencies = [
   "alembic>=1.20.1",
   "pydantic>=2.14.4",
   "pydantic-settings>=2.16.3",
+  "pyyaml>=6.0.2",
   "pwdlib[argon2]>=0.4.2",
   "pyjwt>=2.15.1",
   "pillow>=11.0.0",
@@ -110,6 +111,8 @@ module = [
   "onnx.*",
   "onnxslim",
   "onnxslim.*",
+  "yaml",
+  "yaml.*",
 ]
 ignore_missing_imports = true
 

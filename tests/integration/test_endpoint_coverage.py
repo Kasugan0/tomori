@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import (
+    DEMO_CREDENTIALS,
     auth_headers_for,
     build_confirm_payload,
     new_idem_key,
@@ -40,7 +41,9 @@ async def test_patch_lighting_point_region_switch_with_active_ticket_returns_422
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     js_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     zd_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-ZD-0001")
 
@@ -102,7 +105,9 @@ async def test_patch_facility_asset_403_404_and_field_update(
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    assets = (await api_client.get("/api/v1/facility-assets", headers=admin_hdr)).json()["items"]
+    assets = (
+        await api_client.get("/api/v1/facility-assets", headers=admin_hdr)
+    ).json()["items"]
     asset = assets[0]
 
     r_forbidden = await api_client.patch(
@@ -123,7 +128,11 @@ async def test_patch_facility_asset_403_404_and_field_update(
 
     r_ok = await api_client.patch(
         f"/api/v1/facility-assets/{asset['id']}",
-        json={"name": "主路灯具-已检修", "importance": "HIGH", "description": "E2E 修补"},
+        json={
+            "name": "主路灯具-已检修",
+            "importance": "HIGH",
+            "description": "E2E 修补",
+        },
         headers=admin_hdr,
     )
     assert r_ok.status_code == 200, r_ok.text
@@ -139,7 +148,9 @@ async def test_patch_region_403_404_and_field_update(api_client: AsyncClient) ->
     region = next(r for r in regions if r["region_code"] == "ZZ-JS-01")
 
     r_forbidden = await api_client.patch(
-        f"/api/v1/regions/{region['id']}", json={"name": "越权区域改名"}, headers=insp_hdr
+        f"/api/v1/regions/{region['id']}",
+        json={"name": "越权区域改名"},
+        headers=insp_hdr,
     )
     assert r_forbidden.status_code == 403
     assert _err(r_forbidden)["code"] == "FORBIDDEN_ROLE"
@@ -172,7 +183,9 @@ async def test_patch_repair_process_overwrites_materials_and_requires_in_repair(
     tech1_hdr = await auth_headers_for(api_client, "tech1")
     tech2_hdr = await auth_headers_for(api_client, "tech2")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     r_t = await api_client.post(
         "/api/v1/tickets",
@@ -186,7 +199,9 @@ async def test_patch_repair_process_overwrites_materials_and_requires_in_repair(
     )
     tid = r_t.json()["id"]
     cands = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     cand = next(c for c in cands if c["username"] == "tech1")
     r_d = await api_client.post(
@@ -215,7 +230,9 @@ async def test_patch_repair_process_overwrites_materials_and_requires_in_repair(
                 "ppe_worn": True,
             },
             "safety_note": "六件套齐全",
-            "arrived_at": (now - __import__("datetime").timedelta(minutes=30)).isoformat(),
+            "arrived_at": (
+                now - __import__("datetime").timedelta(minutes=30)
+            ).isoformat(),
             "repair_summary": "初修完成待验收",
             "materials": [
                 {
@@ -231,7 +248,9 @@ async def test_patch_repair_process_overwrites_materials_and_requires_in_repair(
     )
 
     rps = (
-        await api_client.get(f"/api/v1/repair-processes?ticket_id={tid}", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/repair-processes?ticket_id={tid}", headers=admin_hdr
+        )
     ).json()["items"]
     assert len(rps) == 1
     rp_id = rps[0]["id"]
@@ -271,7 +290,9 @@ async def test_patch_repair_process_overwrites_materials_and_requires_in_repair(
     )
     assert r_rej.status_code == 200
     cands2 = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     cand2 = next(c for c in cands2 if c["username"] == "tech1")
     r_d2 = await api_client.post(
@@ -315,7 +336,10 @@ async def test_patch_repair_process_overwrites_materials_and_requires_in_repair(
     assert r_ok.status_code == 200, r_ok.text
     body = r_ok.json()
     assert len(body["materials"]) == 2
-    assert {m["material_code"] for m in body["materials"]} == {"MAT-DRV-150", "MAT-GLUE-01"}
+    assert {m["material_code"] for m in body["materials"]} == {
+        "MAT-DRV-150",
+        "MAT-GLUE-01",
+    }
     assert body["repair_summary"] == "更换驱动电源并复核照度"
 
 
@@ -334,7 +358,9 @@ async def test_patch_ticket_draft_fields_404_422_and_facility_asset_validation(
     assert _err(r_404)["code"] == "RESOURCE_NOT_FOUND"
 
     # Build an AI_CANDIDATE_PENDING draft via the real ai-candidates path (baseline occluded)
-    lp_items = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    lp_items = (
+        await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+    ).json()["items"]
     js_pt = next(p for p in lp_items if p["point_code"] == "SL-ZZ-JS-0001")
     occ = __import__("io").BytesIO()
     from PIL import Image, ImageDraw
@@ -374,7 +400,9 @@ async def test_patch_ticket_draft_fields_404_422_and_facility_asset_validation(
     assert _err(r_cross)["code"] == "FORBIDDEN_REGION_SCOPE"
 
     # 422 VALIDATION_ERROR: facility_asset_id points to an asset on a DIFFERENT point
-    fa_items = (await api_client.get("/api/v1/facility-assets", headers=admin_hdr)).json()["items"]
+    fa_items = (
+        await api_client.get("/api/v1/facility-assets", headers=admin_hdr)
+    ).json()["items"]
     other_pt_asset = next(a for a in fa_items if a["lighting_point_id"] != js_pt["id"])
     r_bad_asset = await api_client.patch(
         f"/api/v1/tickets/{draft['id']}",
@@ -428,7 +456,9 @@ async def test_delete_scope_authorization_soft_404_403_and_deactivate(
     regions = (await api_client.get("/api/v1/regions", headers=admin_hdr)).json()
     zd_region = next(r for r in regions if r["region_code"] == "ZZ-ZD-01")
     scopes = (
-        await api_client.get("/api/v1/scope-authorizations?page_size=100", headers=admin_hdr)
+        await api_client.get(
+            "/api/v1/scope-authorizations?page_size=100", headers=admin_hdr
+        )
     ).json()["items"]
     target = next(
         s
@@ -457,7 +487,9 @@ async def test_delete_scope_authorization_soft_404_403_and_deactivate(
     assert r_repeat.status_code == 200
     assert r_repeat.json()["is_active"] is False
 
-    r_404 = await api_client.delete("/api/v1/scope-authorizations/999999", headers=admin_hdr)
+    r_404 = await api_client.delete(
+        "/api/v1/scope-authorizations/999999", headers=admin_hdr
+    )
     assert r_404.status_code == 404
     assert _err(r_404)["code"] == "RESOURCE_NOT_FOUND"
 
@@ -470,7 +502,9 @@ async def test_create_business_rule_version_bump_deactivates_old_and_invalid_pay
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    rules = (await api_client.get("/api/v1/business-rules", headers=admin_hdr)).json()["items"]
+    rules = (await api_client.get("/api/v1/business-rules", headers=admin_hdr)).json()[
+        "items"
+    ]
     rule_code = rules[0]["rule_code"]
 
     r_forbidden = await api_client.post(
@@ -494,7 +528,11 @@ async def test_create_business_rule_version_bump_deactivates_old_and_invalid_pay
     valid_value = dict(rules[0]["rule_value"])
     r_v2 = await api_client.post(
         "/api/v1/business-rules",
-        json={"rule_code": rule_code, "rule_value": valid_value, "description": "E2E v2"},
+        json={
+            "rule_code": rule_code,
+            "rule_value": valid_value,
+            "description": "E2E v2",
+        },
         headers=admin_hdr,
     )
     assert r_v2.status_code in {200, 201}, r_v2.text
@@ -507,12 +545,16 @@ async def test_create_business_rule_version_bump_deactivates_old_and_invalid_pay
         from tomori.models.business_rule import BusinessRule
 
         rows = (
-            await s.scalars(select(BusinessRule).where(BusinessRule.rule_code == rule_code))
+            await s.scalars(
+                select(BusinessRule).where(BusinessRule.rule_code == rule_code)
+            )
         ).all()
         active = [r for r in rows if r.is_active]
         assert len(active) == 1
         assert active[0].id == v2["id"]
-        assert all(r.id != v2["id"] or not r.is_active for r in rows if r.id != v2["id"])
+        assert all(
+            r.id != v2["id"] or not r.is_active for r in rows if r.id != v2["id"]
+        )
 
 
 async def test_create_scope_authorization_replaces_existing_active_and_404s(
@@ -617,7 +659,9 @@ async def test_create_region_facility_asset_accounts_and_409_404_403(
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     regions = (await api_client.get("/api/v1/regions", headers=admin_hdr)).json()
     js_region = next(r for r in regions if r["region_code"] == "ZZ-JS-01")
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     js_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     uid = uuid.uuid4().hex[:10]
 
@@ -773,7 +817,10 @@ async def test_reset_password_and_change_password_revoke_tokens(
     insp_token_pre = (
         await api_client.post(
             "/api/v1/auth/login",
-            json={"username": "inspector1", "password": "Tomori#Inspect2026"},
+            json={
+                "username": "inspector1",
+                "password": DEMO_CREDENTIALS["inspector1"][1],
+            },
         )
     ).json()["access_token"]
 
@@ -812,7 +859,10 @@ async def test_reset_password_and_change_password_revoke_tokens(
     # 3) Correct old -> 200 + old token invalid afterwards
     r_change = await api_client.post(
         "/api/v1/auth/change-password",
-        json={"old_password": "NewE2e#Reset123!", "new_password": "{{SECRET_nmb3xqzn}}"},
+        json={
+            "old_password": "NewE2e#Reset123!",
+            "new_password": "{{SECRET_nmb3xqzn}}",
+        },
         headers=insp_hdr_new,
     )
     assert r_change.status_code == 200, r_change.text
@@ -821,10 +871,10 @@ async def test_reset_password_and_change_password_revoke_tokens(
     assert r_old2.status_code == 401
     assert _err(r_old2)["code"] == "TOKEN_INVALID"
 
-    # Reset back to the demo Tomori#Inspect2026 so later tests stay green (defensive cleanup)
+    # Restore the configured demo credential for subsequent tests.
     r_restore = await api_client.post(
         f"/api/v1/accounts/{inspector['id']}/reset-password",
-        json={"new_password": "Tomori#Inspect2026"},
+        json={"new_password": DEMO_CREDENTIALS["inspector1"][1]},
         headers=admin_hdr,
     )
     assert r_restore.status_code == 200
@@ -844,7 +894,9 @@ async def test_mark_notification_read_owner_only_403_and_404(
         from tomori.models.account import Account
         from tomori.services.state_machine import create_notification_task
 
-        inspector = await s.scalar(select(Account).where(Account.username == "inspector1"))
+        inspector = await s.scalar(
+            select(Account).where(Account.username == "inspector1")
+        )
         assert inspector is not None
         notif = create_notification_task(
             s,
@@ -859,7 +911,9 @@ async def test_mark_notification_read_owner_only_403_and_404(
         nid = notif.id
 
     # 403: tech1 (non-owner, non-admin) cannot mark inspector's notification
-    r_403 = await api_client.post(f"/api/v1/notifications/{nid}/read", headers=tech1_hdr)
+    r_403 = await api_client.post(
+        f"/api/v1/notifications/{nid}/read", headers=tech1_hdr
+    )
     assert r_403.status_code == 403
     assert _err(r_403)["code"] == "FORBIDDEN_ROLE"
 
@@ -869,17 +923,23 @@ async def test_mark_notification_read_owner_only_403_and_404(
     assert _err(r_404)["code"] == "RESOURCE_NOT_FOUND"
 
     # 200: owner inspector1 marks read -> is_read + read_at set
-    r_read = await api_client.post(f"/api/v1/notifications/{nid}/read", headers=insp_hdr)
+    r_read = await api_client.post(
+        f"/api/v1/notifications/{nid}/read", headers=insp_hdr
+    )
     assert r_read.status_code == 200, r_read.text
     body = r_read.json()
     assert body["is_read"] is True
     assert body["read_at"] is not None
 
     # Repeat read: stays read (idempotent soft-touch), still 200
-    r_read2 = await api_client.post(f"/api/v1/notifications/{nid}/read", headers=insp_hdr)
+    r_read2 = await api_client.post(
+        f"/api/v1/notifications/{nid}/read", headers=insp_hdr
+    )
     assert r_read2.status_code == 200
     assert r_read2.json()["is_read"] is True
 
     # Admin CAN read someone else's notification (privilege override per code line 372)
-    r_admin = await api_client.post(f"/api/v1/notifications/{nid}/read", headers=admin_hdr)
+    r_admin = await api_client.post(
+        f"/api/v1/notifications/{nid}/read", headers=admin_hdr
+    )
     assert r_admin.status_code == 200

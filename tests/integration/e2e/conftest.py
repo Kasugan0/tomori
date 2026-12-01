@@ -51,6 +51,7 @@ from integration.conftest import (
     make_static_image,
 )
 from integration.e2e.guard import (
+    DEFAULT_E2E_DATABASE_URL,
     E2E_BACKEND_PORT,
     E2E_FRONTEND_PORT,
     STRICT_VISION_BACKEND_PORT,
@@ -64,8 +65,8 @@ E2E_BACKEND_URL = f"http://127.0.0.1:{E2E_BACKEND_PORT}"
 E2E_FRONTEND_URL = f"http://127.0.0.1:{E2E_FRONTEND_PORT}"
 STRICT_VISION_BACKEND_URL = f"http://127.0.0.1:{STRICT_VISION_BACKEND_PORT}"
 STRICT_VISION_FRONTEND_URL = f"http://127.0.0.1:{STRICT_VISION_FRONTEND_PORT}"
-E2E_DATABASE_URL = "postgresql+psycopg://tomori:tomori_dev_password@127.0.0.1:25432/tomori_test"
-SYNC_DATABASE_URL = "postgresql+psycopg://tomori:tomori_dev_password@127.0.0.1:25432/tomori_test"
+E2E_DATABASE_URL = DEFAULT_E2E_DATABASE_URL
+SYNC_DATABASE_URL = DEFAULT_E2E_DATABASE_URL
 LOG_DIR = REPO_ROOT / ".team" / "notes" / "tester" / "logs" / "e2e-run"
 ARTIFACT_DIR = REPO_ROOT / ".team" / "notes" / "tester" / "logs" / "e2e-artifacts"
 
@@ -97,12 +98,16 @@ def _e2e_env() -> dict[str, str]:
     return env
 
 
-def _wait_http_ok(url: str, *, timeout: float, proc: subprocess.Popen[bytes] | None = None) -> None:
+def _wait_http_ok(
+    url: str, *, timeout: float, proc: subprocess.Popen[bytes] | None = None
+) -> None:
     deadline = time.monotonic() + timeout
     last = "no attempt"
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
-            raise RuntimeError(f"子进程提前退出（exit={proc.returncode}），无法等待 {url}")
+            raise RuntimeError(
+                f"子进程提前退出（exit={proc.returncode}），无法等待 {url}"
+            )
         try:
             with urllib.request.urlopen(url, timeout=2) as resp:  # noqa: S310 - fixed localhost URL
                 if resp.status < 500:
@@ -118,7 +123,9 @@ def _port_is_listening(port: int) -> bool:
     return is_port_listening(port)
 
 
-def _spawn(cmd: list[str], *, log_name: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+def _spawn(
+    cmd: list[str], *, log_name: str, env: dict[str, str]
+) -> subprocess.Popen[bytes]:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     handle = (LOG_DIR / log_name).open("wb")
     return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
@@ -131,7 +138,9 @@ def _spawn(cmd: list[str], *, log_name: str, env: dict[str, str]) -> subprocess.
     )
 
 
-def _terminate(proc: subprocess.Popen[bytes], *, label: str, timeout: float = 20.0) -> None:
+def _terminate(
+    proc: subprocess.Popen[bytes], *, label: str, timeout: float = 20.0
+) -> None:
     if proc.poll() is not None:
         return
     try:
@@ -193,7 +202,9 @@ def base_url(pytestconfig: pytest.Config) -> str | None:
     `PytestRemovedIn10Warning` on pytest 9.2+. Defining the same fixture at module scope
     keeps `--base-url` / `base_url` ini semantics intact with zero warning.
     """
-    raw = pytestconfig.getoption("--base-url") or pytestconfig.getini("base_url") or None
+    raw = (
+        pytestconfig.getoption("--base-url") or pytestconfig.getini("base_url") or None
+    )
     return str(raw) if raw else None
 
 
@@ -238,7 +249,15 @@ def _run_alembic_upgrade_head() -> None:
 def _run_seed_demo() -> None:
     """Run `tomori seed-demo` as a loop-safe subprocess against `tomori_test`."""
     result = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        ["uv", "run", "--no-sync", "--project", str(BACKEND_ROOT), "tomori", "seed-demo"],
+        [
+            "uv",
+            "run",
+            "--no-sync",
+            "--project",
+            str(BACKEND_ROOT),
+            "tomori",
+            "seed-demo",
+        ],
         cwd=str(REPO_ROOT),
         env=_cli_env(seed_demo=True),
         capture_output=True,
@@ -302,7 +321,9 @@ def backend_server(e2e_baseline: str) -> Iterator[str]:
     finally:
         _terminate(proc, label="backend:18142")
         if _port_is_listening(E2E_BACKEND_PORT):
-            raise RuntimeError(f"后端进程已回收但端口 {E2E_BACKEND_PORT} 仍在监听（僵尸进程）")
+            raise RuntimeError(
+                f"后端进程已回收但端口 {E2E_BACKEND_PORT} 仍在监听（僵尸进程）"
+            )
 
 
 def _start_frontend(
@@ -346,7 +367,9 @@ def _start_frontend(
 
 
 @pytest.fixture(scope="session")
-def frontend_server(backend_server: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+def frontend_server(
+    backend_server: str, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[str]:
     """Start the real Vite dev server on 15174 proxying to the auto-mode backend."""
     _ = backend_server
     proc = _start_frontend(
@@ -360,7 +383,9 @@ def frontend_server(backend_server: str, tmp_path_factory: pytest.TempPathFactor
     finally:
         _terminate(proc, label="frontend:15174")
         if _port_is_listening(E2E_FRONTEND_PORT):
-            raise RuntimeError(f"前端进程已回收但端口 {E2E_FRONTEND_PORT} 仍在监听（僵尸进程）")
+            raise RuntimeError(
+                f"前端进程已回收但端口 {E2E_FRONTEND_PORT} 仍在监听（僵尸进程）"
+            )
 
 
 @pytest.fixture(scope="session")
@@ -382,7 +407,9 @@ def strict_vision_frontend(
     finally:
         _terminate(proc, label="frontend:15175")
         if _port_is_listening(STRICT_VISION_FRONTEND_PORT):
-            raise RuntimeError(f"前端进程已回收但端口 {STRICT_VISION_FRONTEND_PORT} 仍在监听")
+            raise RuntimeError(
+                f"前端进程已回收但端口 {STRICT_VISION_FRONTEND_PORT} 仍在监听"
+            )
 
 
 @pytest.fixture(scope="session")
@@ -413,12 +440,16 @@ def strict_vision_backend(e2e_baseline: str) -> Iterator[str]:
         env=env,
     )
     try:
-        _wait_http_ok(f"{STRICT_VISION_BACKEND_URL}/api/v1/health", timeout=150, proc=proc)
+        _wait_http_ok(
+            f"{STRICT_VISION_BACKEND_URL}/api/v1/health", timeout=150, proc=proc
+        )
         yield STRICT_VISION_BACKEND_URL
     finally:
         _terminate(proc, label="backend:18143")
         if _port_is_listening(STRICT_VISION_BACKEND_PORT):
-            raise RuntimeError(f"后端进程已回收但端口 {STRICT_VISION_BACKEND_PORT} 仍在监听")
+            raise RuntimeError(
+                f"后端进程已回收但端口 {STRICT_VISION_BACKEND_PORT} 仍在监听"
+            )
 
 
 @pytest.fixture(scope="session")
@@ -443,7 +474,9 @@ def e2e_upload_files(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path
     files["night_normal_lit"].write_bytes(make_night_normal_lit_png())
     files["occluded_fault"].write_bytes(make_occluded_fault_png())
     files["repair_photo"].write_bytes(make_static_image("JPEG", bg_color=(12, 88, 144)))
-    files["acceptance_photo"].write_bytes(make_static_image("JPEG", bg_color=(30, 160, 90)))
+    files["acceptance_photo"].write_bytes(
+        make_static_image("JPEG", bg_color=(30, 160, 90))
+    )
     return files
 
 
@@ -476,7 +509,9 @@ def _artifact_capture(
     page.on(
         "console",
         lambda message: (
-            events.append({"event": "console_error"}) if message.type == "error" else None
+            events.append({"event": "console_error"})
+            if message.type == "error"
+            else None
         ),
     )
     page.on("pageerror", lambda _error: events.append({"event": "pageerror"}))
@@ -495,7 +530,9 @@ def _artifact_capture(
     try:
         page.screenshot(path=str(e2e_artifacts / f"{safe}.png"), full_page=True)
     except Exception as exc:
-        print(f"[e2e] artifact screenshot skipped for {request.node.nodeid}: {type(exc).__name__}")
+        print(
+            f"[e2e] artifact screenshot skipped for {request.node.nodeid}: {type(exc).__name__}"
+        )
     if not request.node.stash.get(_E2E_CALL_FAILED, False):
         return
     try:
@@ -515,7 +552,11 @@ def _artifact_capture(
             for part in parts.path.split("/")
             if part
         )
-        host = parts.hostname if parts.hostname in {"127.0.0.1", "localhost"} else "<external>"
+        host = (
+            parts.hostname
+            if parts.hostname in {"127.0.0.1", "localhost"}
+            else "<external>"
+        )
         port = f":{parts.port}" if parts.port else ""
         diagnostic = {"url": f"{parts.scheme}://{host}{port}/{path}", "events": events}
         (e2e_artifacts / f"{safe}.diagnostic.json").write_text(
@@ -532,7 +573,9 @@ def _artifact_capture(
           }
           return root.outerHTML;
         }""")
-        (e2e_artifacts / f"{safe}.structure.html").write_text(structure, encoding="utf-8")
+        (e2e_artifacts / f"{safe}.structure.html").write_text(
+            structure, encoding="utf-8"
+        )
     except Exception as exc:
         print(f"[e2e] diagnostic capture skipped: {type(exc).__name__}")
 
@@ -583,7 +626,9 @@ def login(page: Page, frontend_url: str, account_key: str) -> None:
             page.wait_for_timeout(int(delay * 1000))
         try:
             open_app(page, frontend_url, "/login")
-            expect(page.get_by_test_id("auth-username-input")).to_be_visible(timeout=30_000)
+            expect(page.get_by_test_id("auth-username-input")).to_be_visible(
+                timeout=30_000
+            )
             break
         except Exception as exc:  # noqa: BLE001 — 重试循环需捕获一切动作性失败
             last_exc = exc
@@ -596,7 +641,9 @@ def login(page: Page, frontend_url: str, account_key: str) -> None:
     page.get_by_test_id("auth-username-input").fill(username)
     page.get_by_test_id("auth-password-input").fill(secret)
     page.get_by_test_id("auth-login-submit").click()
-    page.wait_for_function("() => !window.location.pathname.startsWith('/login')", timeout=20_000)
+    page.wait_for_function(
+        "() => !window.location.pathname.startsWith('/login')", timeout=20_000
+    )
 
 
 def logout(page: Page) -> None:
@@ -604,7 +651,9 @@ def logout(page: Page) -> None:
     btn = page.get_by_test_id("auth-logout-btn").first
     expect(btn).to_be_visible(timeout=30_000)
     btn.click()
-    page.wait_for_function("() => window.location.pathname.startsWith('/login')", timeout=20_000)
+    page.wait_for_function(
+        "() => window.location.pathname.startsWith('/login')", timeout=20_000
+    )
 
 
 def confirm_message_box(page: Page, confirm_label: str) -> None:
@@ -643,7 +692,9 @@ def api_login(backend_url: str, account_key: str) -> str:
     return str(payload["access_token"])
 
 
-def create_lighting_point(backend_url: str, admin_token: str, *, point_code: str) -> int:
+def create_lighting_point(
+    backend_url: str, admin_token: str, *, point_code: str
+) -> int:
     """Create a real lighting point through `POST /lighting-points` (production path).
 
     AI-candidate tests need a point that has never produced an active ticket, otherwise the
@@ -667,7 +718,9 @@ def create_lighting_point(backend_url: str, admin_token: str, *, point_code: str
             json=payload,
         )
     if created.status_code != 201:
-        raise RuntimeError(f"创建 E2E 照明点位失败（{created.status_code}）：{created.text}")
+        raise RuntimeError(
+            f"创建 E2E 照明点位失败（{created.status_code}）：{created.text}"
+        )
     body: dict[str, Any] = created.json()
     return int(body["id"])
 
@@ -675,10 +728,14 @@ def create_lighting_point(backend_url: str, admin_token: str, *, point_code: str
 def api_get(backend_url: str, token: str, path: str) -> httpx.Response:
     """Authenticated GET against the real backend (independent of the browser context)."""
     with _localhost_client() as client:
-        return client.get(f"{backend_url}{path}", headers={"Authorization": f"Bearer {token}"})
+        return client.get(
+            f"{backend_url}{path}", headers={"Authorization": f"Bearer {token}"}
+        )
 
 
-def api_post(backend_url: str, token: str, path: str, *, json_body: Any = None) -> httpx.Response:
+def api_post(
+    backend_url: str, token: str, path: str, *, json_body: Any = None
+) -> httpx.Response:
     """Authenticated POST against the real backend."""
     with _localhost_client() as client:
         return client.post(
@@ -692,7 +749,9 @@ def api_post(backend_url: str, token: str, path: str, *, json_body: Any = None) 
 _E2E_DIR = str(Path(__file__).resolve().parent)
 
 
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
     """Run E2E only when explicitly targeted (`tests/integration/e2e`) or `TOMORI_E2E=1`.
 
     Browser E2E runs as a separate serial gate (via `tests/integration/e2e/run_split.py` and the
@@ -704,7 +763,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     """
     if os.environ.get("TOMORI_E2E") == "1":
         return
-    if any("tests/integration/e2e" in str(arg).replace("\\", "/") for arg in config.args):
+    if any(
+        "tests/integration/e2e" in str(arg).replace("\\", "/") for arg in config.args
+    ):
         return
     skip_marker = pytest.mark.skip(
         reason="E2E 需显式指定 `pytest tests/integration/e2e` 或 TOMORI_E2E=1"

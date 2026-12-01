@@ -6,25 +6,34 @@ x-backend-build: &backend_build
 
 services:
   db:
-    image: postgres:17.12-alpine@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32
+    image: tomori-postgres:local
+    build:
+      context: .
+      dockerfile: deploy/postgres/Dockerfile
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${TOMORI_PG_USER:-tomori}
-      POSTGRES_PASSWORD: ${TOMORI_PG_PASSWORD:-tomori_dev_password}
-      POSTGRES_DB: ${TOMORI_PG_DB:-tomori_dev}
-      TOMORI_PG_DB: ${TOMORI_PG_DB:-tomori_dev}
-      TOMORI_PG_TEST_DB: ${TOMORI_PG_TEST_DB:-tomori_test}
+      TOMORI_CONFIG_DIR: /app/config
+      TOMORI_COMPOSE_BUILTIN_DB: "1"
+      TOMORI_PG_HOST: ${TOMORI_PG_HOST:-db}
+      TOMORI_PG_PORT: ${TOMORI_PG_INTERNAL_PORT:-5432}
+      DATABASE_URL:
+      TEST_DATABASE_URL:
+      E2E_DATABASE_URL:
+      APP_ENV:
+      TOMORI_PG_USER:
+      TOMORI_PG_PASSWORD:
+      TOMORI_PG_DB:
+      TOMORI_PG_TEST_DB:
       TZ: ${TZ:-Asia/Shanghai}
       PGTZ: ${TZ:-Asia/Shanghai}
     ports:
       - "127.0.0.1:${TOMORI_PG_PORT:-25432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ../../config:/app/config:ro
       - ./deploy/postgres/init-dbs.sh:/docker-entrypoint-initdb.d/01-init-dbs.sh:ro
     healthcheck:
-      test:
-        - CMD-SHELL
-        - pg_isready -U "$${POSTGRES_USER:-tomori}" -d "$${POSTGRES_DB:-tomori_dev}"
+      test: ["CMD", "python3", "/opt/tomori/entrypoint-with-config.py", "--healthcheck"]
       interval: 3s
       timeout: 5s
       retries: 15
@@ -35,15 +44,30 @@ services:
     build: *backend_build
     restart: "no"
     environment:
-      APP_ENV: ${APP_ENV:-development}
-      TZ: ${TZ:-Asia/Shanghai}
+      TOMORI_CONFIG_DIR: /app/config
+      TOMORI_COMPOSE_BUILTIN_DB: "1"
+      DATABASE_URL:
+      TEST_DATABASE_URL:
+      E2E_DATABASE_URL:
+      TOMORI_PG_HOST: ${TOMORI_PG_HOST:-db}
+      TOMORI_PG_PORT: ${TOMORI_PG_INTERNAL_PORT:-5432}
+      APP_ENV:
+      TZ:
       SEED_DEMO: ${SEED_DEMO:-true}
-      DATABASE_URL: postgresql+psycopg://${TOMORI_PG_USER:-tomori}:${TOMORI_PG_PASSWORD:-tomori_dev_password}@db:5432/${TOMORI_PG_DB:-tomori_dev}
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-replace-with-local-dev-secret-at-least-32-bytes}
+      SEED_DEMO_PROFILE:
+      TOMORI_PG_USER:
+      TOMORI_PG_PASSWORD:
+      TOMORI_PG_DB:
+      TOMORI_PG_TEST_DB:
+      JWT_SECRET_KEY:
+      DEMO_ADMIN_PASSWORD:
+      DEMO_INSPECTOR_PASSWORD:
+      DEMO_TECHNICIAN_PASSWORD:
       UPLOAD_DIR: /app/uploads
-      MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-15}
-      ALLOWED_IMAGE_EXTENSIONS: ${ALLOWED_IMAGE_EXTENSIONS:-jpg,jpeg,png,webp}
+      MAX_UPLOAD_SIZE_MB:
+      ALLOWED_IMAGE_EXTENSIONS:
     volumes:
+      - ../../config:/app/config:ro
       - uploads:/app/uploads
     command: ["tomori", "init-db"]
     depends_on:
@@ -55,25 +79,37 @@ services:
     build: *backend_build
     restart: unless-stopped
     environment:
-      APP_ENV: ${APP_ENV:-development}
-      TZ: ${TZ:-Asia/Shanghai}
+      TOMORI_CONFIG_DIR: /app/config
+      TOMORI_COMPOSE_BUILTIN_DB: "1"
+      DATABASE_URL:
+      TEST_DATABASE_URL:
+      E2E_DATABASE_URL:
+      TOMORI_PG_HOST: ${TOMORI_PG_HOST:-db}
+      TOMORI_PG_PORT: ${TOMORI_PG_INTERNAL_PORT:-5432}
+      APP_ENV:
+      TZ:
       SEED_DEMO: "false"
-      DATABASE_URL: postgresql+psycopg://${TOMORI_PG_USER:-tomori}:${TOMORI_PG_PASSWORD:-tomori_dev_password}@db:5432/${TOMORI_PG_DB:-tomori_dev}
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-replace-with-local-dev-secret-at-least-32-bytes}
-      JWT_ACCESS_TOKEN_EXPIRE_MINUTES: ${JWT_ACCESS_TOKEN_EXPIRE_MINUTES:-60}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:15173,http://localhost:15173}
+      TOMORI_PG_USER:
+      TOMORI_PG_PASSWORD:
+      TOMORI_PG_DB:
+      TOMORI_PG_TEST_DB:
+      JWT_SECRET_KEY:
+      JWT_ALGORITHM:
+      JWT_ACCESS_TOKEN_EXPIRE_MINUTES:
+      CORS_ORIGINS:
       UPLOAD_DIR: /app/uploads
-      MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-15}
-      ALLOWED_IMAGE_EXTENSIONS: ${ALLOWED_IMAGE_EXTENSIONS:-jpg,jpeg,png,webp}
+      MAX_UPLOAD_SIZE_MB:
+      ALLOWED_IMAGE_EXTENSIONS:
       YOLO_WEIGHTS_PATH: /app/vision/weights/${YOLO_WEIGHTS_FILE:-best_e2e.onnx}
-      YOLO_DEVICE: ${YOLO_DEVICE:-cpu}
-      YOLO_CONF_THRESHOLD: ${YOLO_CONF_THRESHOLD:-0.25}
-      YOLO_IOU_THRESHOLD: ${YOLO_IOU_THRESHOLD:-0.45}
-      YOLO_IMG_SIZE: ${YOLO_IMG_SIZE:-1280}
-      YOLO_INFERENCE_ENABLED: ${YOLO_INFERENCE_ENABLED:-true}
-      YOLO_INFERENCE_MODE: ${YOLO_INFERENCE_MODE:-auto}
+      YOLO_DEVICE:
+      YOLO_CONF_THRESHOLD:
+      YOLO_IOU_THRESHOLD:
+      YOLO_IMG_SIZE:
+      YOLO_INFERENCE_ENABLED:
+      YOLO_INFERENCE_MODE:
       YOLO_AUTOINSTALL: "False"
     volumes:
+      - ../../config:/app/config:ro
       - uploads:/app/uploads
       - ${TOMORI_WEIGHTS_DIR:-./deploy/weights}:/app/vision/weights:ro
     ports:

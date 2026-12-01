@@ -16,7 +16,7 @@ docker compose -f src/backend/compose.yaml up -d
 
 演示种子默认使用 `rich` 档，亦可选择 `basic`；若已有同名记录缺少来源标记，播种会拒绝复用，处理前应核对目标库与备份。档位和历史数据边界见[数据设计](docs/05-数据设计.md#演示图片与模拟工单)，覆盖率与独立测试入口见[测试说明](docs/07-测试说明.md)。
 
-配置可参考后端工程目录下的 [src/backend/.env.example](src/backend/.env.example)（宿主机与 Compose 统一使用 `src/backend/.env`）；[config/application.example.yml](config/application.example.yml) 是对应环境变量的纯占位结构化参考，应用与 Compose 均不会自动加载该 YAML。
+默认配置由顶层 [config/application.example.yml](config/application.example.yml) 提供，运行时按 `Settings 显式参数 > 进程环境变量 > src/backend/.env > config/application.local.yml > config/application.yml > file secrets（显式启用时）> config/application.example.yml` 依次覆盖（配置目录可通过 `TOMORI_CONFIG_DIR` 指定，宿主机环境变量覆盖参考 [src/backend/.env.example](src/backend/.env.example)）。Compose 的 `init` 默认注入 `SEED_DEMO=true`；生产环境须通过 Compose 环境显式设置 `SEED_DEMO=false`，仅在 YAML 中设置不足以覆盖该值。内置数据库模式只接受与 `db:5432` 及 `TOMORI_PG_*` 一致的连接串，不支持直接切换外部 DSN。初始演示口令（`DEMO_ADMIN_PASSWORD`、`DEMO_INSPECTOR_PASSWORD`、`DEMO_TECHNICIAN_PASSWORD`）、本地开发数据库密码与开发占位 `JWT_SECRET_KEY` 统一在 `config/application.example.yml` 声明，应用运行时、`compose.yaml` 与集成测试默认凭据均从配置模板读取，不嵌入上述模板默认凭据；单元测试可保留公开占位串与弱口令等负向拒绝样例，独立测试样例亦可使用测试专用构造口令；`APP_ENV=production` 下拒绝回退读取 `application.example.yml` 中的敏感密钥与密码，并强制拦截弱密钥。
 
 ## 成员分工
 

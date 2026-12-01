@@ -106,7 +106,6 @@ class _DemoRegionSpec:
 @dataclass(frozen=True, slots=True)
 class _DemoAccountSpec:
     username: str
-    raw_secret: str
     full_name: str
     role_code: Literal["ADMIN", "INSPECTOR", "TECHNICIAN"]
     skills: tuple[str, ...] = ()
@@ -231,19 +230,16 @@ _RICH_EXTRA_REGIONS: tuple[_DemoRegionSpec, ...] = (
 _RICH_EXTRA_ACCOUNTS: tuple[_DemoAccountSpec, ...] = (
     _DemoAccountSpec(
         username="inspector2",
-        raw_secret="Tomori#Inspect2026",
         full_name="巡查员赵敏",
         role_code="INSPECTOR",
     ),
     _DemoAccountSpec(
         username="inspector3",
-        raw_secret="Tomori#Inspect2026",
         full_name="巡查员孙涛",
         role_code="INSPECTOR",
     ),
     _DemoAccountSpec(
         username="tech3",
-        raw_secret="Tomori#Tech2026",
         full_name="维修员刘洋",
         role_code="TECHNICIAN",
         skills=("LAMP_OUT", "FIXTURE_DAMAGED", "ELECTRIC_HAZARD", "OCCLUDED"),
@@ -1092,7 +1088,11 @@ async def _ensure_rich_identity_and_regions(
         _record_demo_entity,
         _require_demo_entity,
         hash_password,
+        resolve_demo_role_passwords,
     )
+
+    required_roles = tuple(dict.fromkeys(aspec.role_code for aspec in _RICH_EXTRA_ACCOUNTS))
+    demo_passwords = resolve_demo_role_passwords(required_roles=required_roles)
 
     for rspec in _RICH_EXTRA_REGIONS:
         region = regions.get(rspec.region_code)
@@ -1132,7 +1132,7 @@ async def _ensure_rich_identity_and_regions(
                 max_active_dispatch=aspec.max_active_dispatch,
                 token_version=1,
             )
-            acc.password_hash = hash_password(aspec.raw_secret)
+            acc.password_hash = hash_password(demo_passwords[aspec.role_code])
             session.add(acc)
             await session.flush()
             new_account_ids.add(acc.id)

@@ -1,0 +1,8 @@
+**
+!uv.lock
+!tomori/
+!tomori/settings.py
+!deploy/
+!deploy/postgres/
+!deploy/postgres/Dockerfile
+!deploy/postgres/entrypoint-with-config.py

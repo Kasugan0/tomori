@@ -36,7 +36,7 @@ from tomori.services.exceptions import (
     TOKEN_INVALID,
     AppError,
 )
-from tomori.settings import get_settings
+from tomori.settings import Settings, get_settings
 
 _PASSWORD_HASHER = PasswordHash.recommended()
 
@@ -362,6 +362,38 @@ async def _ensure_demo_scope(
     return scope, True
 
 
+_DemoRoleCode = Literal["ADMIN", "INSPECTOR", "TECHNICIAN"]
+
+
+def resolve_demo_role_passwords(
+    *,
+    settings: Settings | None = None,
+    required_roles: Sequence[_DemoRoleCode] = ("ADMIN", "INSPECTOR", "TECHNICIAN"),
+) -> dict[_DemoRoleCode, str]:
+    """读取演示账号角色口令；任一所需口令缺失或空白时立即抛 RuntimeError（Fail-fast）。"""
+    cfg = settings if settings is not None else get_settings()
+    role_sources: dict[_DemoRoleCode, tuple[str, str]] = {
+        "ADMIN": ("DEMO_ADMIN_PASSWORD", cfg.demo_admin_password),
+        "INSPECTOR": ("DEMO_INSPECTOR_PASSWORD", cfg.demo_inspector_password),
+        "TECHNICIAN": ("DEMO_TECHNICIAN_PASSWORD", cfg.demo_technician_password),
+    }
+    missing_keys: list[str] = []
+    resolved: dict[_DemoRoleCode, str] = {}
+    for role_code in required_roles:
+        cfg_key, raw_secret = role_sources[role_code]
+        if not raw_secret or not raw_secret.strip():
+            missing_keys.append(cfg_key)
+        else:
+            resolved[role_code] = raw_secret
+    if missing_keys:
+        joined = ", ".join(missing_keys)
+        raise RuntimeError(
+            f"演示种子缺少非空初始口令配置: {joined}（请在 config/application.example.yml、"
+            "config/application.yml、src/backend/.env 或环境变量中提供）"
+        )
+    return resolved
+
+
 async def seed_demo_data(
     session: AsyncSession,
     *,
@@ -381,6 +413,9 @@ async def seed_demo_data(
       默认遵循 `settings.seed_demo_profile` 即 `rich`）；`APP_ENV=test` 默认保持空工单基线，
       也可由 `include_scenarios=True` 或显式 `profile="basic"|"rich"` 开启。
     """
+    settings = get_settings()
+    demo_passwords = resolve_demo_role_passwords(settings=settings)
+
     await session.execute(
         text("SELECT pg_advisory_xact_lock(:lock_key)"),
         {"lock_key": _DEMO_SEED_ADVISORY_LOCK_KEY},
@@ -473,20 +508,20 @@ async def seed_demo_data(
         active=zhengdong.is_active,
     )
 
-    # 2. 初始三角色演示账号
-    demo_accounts: Sequence[tuple[str, str, str, str, list[str]]] = (
-        ("admin", "Tomori#Admin2026", "系统运维管理员", "ADMIN", []),
-        ("inspector1", "Tomori#Inspect2026", "巡查员李明", "INSPECTOR", []),
+    # 2. 初始三角色演示账号（口令从运行时配置读取，源码零明文硬编码）
+    demo_accounts: Sequence[tuple[str, str, str, _DemoRoleCode, list[str]]] = (
+        ("admin", demo_passwords["ADMIN"], "系统运维管理员", "ADMIN", []),
+        ("inspector1", demo_passwords["INSPECTOR"], "巡查员李明", "INSPECTOR", []),
         (
             "tech1",
-            "Tomori#Tech2026",
+            demo_passwords["TECHNICIAN"],
             "维修员张伟",
             "TECHNICIAN",
             ["LAMP_OUT", "FIXTURE_DAMAGED", "ELECTRIC_HAZARD"],
         ),
         (
             "tech2",
-            "Tomori#Tech2026",
+            demo_passwords["TECHNICIAN"],
             "维修员王强",
             "TECHNICIAN",
             ["OCCLUDED", "FLICKERING", "LAMP_OUT"],
@@ -652,7 +687,6 @@ async def seed_demo_data(
 
     await session.flush()
 
-    settings = get_settings()
     if include_scenarios is False:
         should_seed_scenarios = False
     elif include_scenarios is True or profile is not None:

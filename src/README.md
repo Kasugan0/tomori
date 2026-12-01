@@ -14,11 +14,11 @@ src/
 │   ├── assets/demo/          # 课程作业演示用测试集实景样例图及数据集标注
 │   ├── compose.yaml          # 本地容器编排入口（保持项目名 tomori 与卷身份不变）
 │   ├── deploy/               # 多阶段非 root Dockerfile、Nginx 网关、建库脚本与权重挂载点
-│   ├── .env.example          # 本地开发环境变量示例
+│   ├── .env.example          # 本地开发环境变量覆盖示例（注释模板，默认项由 config/application.example.yml 提供）
 │   └── tomori/               # 唯一 Python 包根（tomori.*）
 │       ├── main.py           # FastAPI 应用装配入口（create_app、app、lifespan 后台循环启停）
 │       ├── cli.py            # 数据库迁移与可选演示数据初始化 CLI（tomori init-db / seed-demo）
-│       ├── settings.py       # 运行时配置模型（Settings、get_settings，加载环境变量与 .env）
+│       ├── settings.py       # 运行时配置模型（Settings、get_settings，按 env > .env > config/*.yml 加载）
 │       ├── api/              # HTTP 路由薄壳、鉴权依赖、统一错误响应与幂等控制
 │       │   └── v1/           # auth / dispatches / health / master_data / operations / tickets
 │       ├── services/         # 核心业务领域服务、集中状态机引擎、分级、SLA、媒体校验、演示播种与异常定义
@@ -27,7 +27,7 @@ src/
 │       ├── workers/          # 异步后台循环（notifier 通知投递、sla_scanner SLA 扫描与 AI 候选超期回收）
 │       ├── db/               # ORM Base、异步会话工厂与自定义数据库类型辅助
 │       └── vision/           # 进程内视觉模块（__getattr__ 延迟导出；含 dataset_prep 子包）
-├── frontend/                 # Vue 3 + TypeScript + Vite + Element Plus 单页应用（tomori-web）
+├── frontend/                 # Vue 3 + TypeScript + Vite + Arco Design Vue 单页应用（tomori-web）
 │   ├── src/                  # api / components / features / layouts / router / shared / stores / styles / views
 │   ├── index.html            # SPA 入口页
 │   ├── vite.config.ts        # Vite 开发服务（/api/v1 代理）与构建配置
@@ -44,7 +44,7 @@ src/
 
 仓内与源码配合的其他顶层目录：
 
-- [`../config/application.example.yml`](../config/application.example.yml)：对应环境变量的纯占位结构化配置参考，运行时不自动加载。
+- [`../config/application.example.yml`](../config/application.example.yml)：结构化默认配置文件（承载本地开发数据库密码、开发占位 `JWT_SECRET_KEY` 与 `DEMO_ADMIN_PASSWORD`、`DEMO_INSPECTOR_PASSWORD`、`DEMO_TECHNICIAN_PASSWORD` 等默认项）；运行时加载优先级为 `Settings 显式参数 > 进程环境变量 > src/backend/.env > config/application.local.yml > config/application.yml > file secrets（显式启用时）> config/application.example.yml`（可通过 `TOMORI_CONFIG_DIR` 覆盖配置目录；`APP_ENV=production` 下拒绝回退读取 `application.example.yml` 中的敏感密钥与密码并拦截弱密钥）；应用运行时、`compose.yaml` 与集成测试默认凭据均从配置模板读取、不嵌入上述模板默认凭据；单元测试可保留公开占位串或弱口令负向测试样例，部分测试夹具与用例亦可使用测试专用构造密钥或口令。
 - `../tests/`：单元测试（`unit/`）、集成与浏览器端到端测试（`integration/`）及测试样本（`fixtures/`）。
 
 ## 全栈体验与构建

@@ -15,9 +15,9 @@ import struct
 import sys
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 import pytest
@@ -37,11 +37,9 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
-from integration.e2e.guard import interprocess_file_lock
+from integration.e2e.guard import DEFAULT_E2E_DATABASE_URL, interprocess_file_lock
 
-DEFAULT_TEST_DATABASE_URL = (
-    "postgresql+psycopg://tomori:tomori_dev_password@127.0.0.1:25432/tomori_test"
-)
+DEFAULT_TEST_DATABASE_URL = DEFAULT_E2E_DATABASE_URL
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_ROOT = REPO_ROOT / "src" / "backend"
 ALEMBIC_INI_PATH = BACKEND_ROOT / "alembic.ini"
@@ -65,24 +63,44 @@ _DEFAULT_ROLES: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
-DEMO_CREDENTIALS: dict[str, tuple[str, str]] = {
-    "admin": ("admin", "Tomori#Admin2026"),
-    "inspector1": ("inspector1", "Tomori#Inspect2026"),
-    "tech1": ("tech1", "Tomori#Tech2026"),
-    "tech2": ("tech2", "Tomori#Tech2026"),
-}
+
+class DemoCredentials(Mapping[str, tuple[str, str]]):
+    _roles: ClassVar[dict[str, str]] = {
+        "admin": "demo_admin_password",
+        "inspector1": "demo_inspector_password",
+        "tech1": "demo_technician_password",
+        "tech2": "demo_technician_password",
+    }
+
+    def __getitem__(self, key: str) -> tuple[str, str]:
+        from tomori.settings import get_settings
+
+        return key, str(getattr(get_settings(), self._roles[key]))
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._roles)
+
+    def __len__(self) -> int:
+        return len(self._roles)
+
+
+DEMO_CREDENTIALS: Mapping[str, tuple[str, str]] = DemoCredentials()
 
 
 def validate_test_database_url(raw_url: str) -> str:
     """Ensure the test database URL targets `tomori_test` and never `tomori_dev`."""
     parsed = urlsplit(raw_url)
     if not parsed.scheme.startswith("postgresql"):
-        raise RuntimeError(f"禁止使用非 PostgreSQL 测试库（严禁 SQLite 替代）: {parsed.scheme!r}")
+        raise RuntimeError(
+            f"禁止使用非 PostgreSQL 测试库（严禁 SQLite 替代）: {parsed.scheme!r}"
+        )
 
     sa_url = make_url(raw_url)
     db_name = sa_url.database or parsed.path.lstrip("/")
     if db_name != "tomori_test" or db_name == "tomori_dev":
-        raise RuntimeError(f"测试库防误连拦截：期望数据库名为 'tomori_test'，实际为 {db_name!r}")
+        raise RuntimeError(
+            f"测试库防误连拦截：期望数据库名为 'tomori_test'，实际为 {db_name!r}"
+        )
     return raw_url
 
 
@@ -177,7 +195,9 @@ def _ordered_business_table_names() -> list[str]:
 
     names = sorted(name for name in Base.metadata.tables if name != "alembic_version")
     if len(names) != 17:
-        raise RuntimeError(f"期望 17 张业务表，实际元数据扫描到 {len(names)} 张: {names}")
+        raise RuntimeError(
+            f"期望 17 张业务表，实际元数据扫描到 {len(names)} 张: {names}"
+        )
     return names
 
 
@@ -204,7 +224,9 @@ async def real_commit_session(async_engine: AsyncEngine) -> AsyncIterator[AsyncS
         table_names = _ordered_business_table_names()
         quoted = ", ".join(f'"{name}"' for name in table_names)
         async with async_engine.begin() as cleanup_conn:
-            await cleanup_conn.execute(text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE"))
+            await cleanup_conn.execute(
+                text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE")
+            )
             for code, name, desc in _DEFAULT_ROLES:
                 await cleanup_conn.execute(
                     text(
@@ -402,7 +424,10 @@ def make_minimal_png_with_dimensions(width: int, height: int) -> bytes:
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     idat = zlib.compress(b"\x00\x00")
     return (
-        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
     )
 
 
@@ -420,7 +445,11 @@ def build_confirm_payload(
     `confirmed` and resolve `fault_type` from the first fault candidate.
     """
     decisions = [
-        {"evidence_id": ev["id"], "candidate_id": c["candidate_id"], "decision": "confirmed"}
+        {
+            "evidence_id": ev["id"],
+            "candidate_id": c["candidate_id"],
+            "decision": "confirmed",
+        }
         for ev in evidences
         for c in ev["ai_result_json"]["candidates"]
         if c["is_fault_candidate"]

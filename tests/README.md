@@ -46,17 +46,17 @@ uv run --project src/backend playwright install chromium
 
 > **警告：测试会破坏性清空 `tomori_test` 中的全部业务表数据。**
 >
-> - `tests/integration/conftest.py` 在导入阶段即读取 `TEST_DATABASE_URL`（未设置时默认为 `127.0.0.1:25432/tomori_test`），强制要求协议为 `postgresql*` 且库名严格为 `tomori_test`（拒绝 SQLite 与 `tomori_dev`），并同步写入进程内 `DATABASE_URL` 与 `APP_ENV=test`。
+> - `tests/integration/conftest.py` 导入时优先读取进程环境变量 `TEST_DATABASE_URL`；未设置时使用 E2E 守卫从 `config/application.example.yml` 直接读取数据库用户名和口令、拼装的本地默认连接（`127.0.0.1:25432/tomori_test`），该默认连接不遵循 `Settings` 的配置覆盖链。夹具强制要求协议为 `postgresql*` 且库名严格为 `tomori_test`（拒绝 SQLite 与 `tomori_dev`），并将结果写入进程内 `DATABASE_URL`、`TEST_DATABASE_URL` 与 `APP_ENV=test`。
 > - 校验**不限制数据库主机地址**。切勿将 `TEST_DATABASE_URL` 指向任何存有业务数据或共享环境数据的 PostgreSQL 实例上的 `tomori_test` 库。
 > - 应用 Web `lifespan`（`src/backend/tomori/main.py`）保持纯净，不承担任何演示账号灌库；迁移与演示数据由一次性 CLI（`tomori init-db` / `tomori seed-demo`，`src/backend/tomori/cli.py`）及测试夹具显式管理。
 > - 运行集成测试或 E2E 测试时，夹具会自动确保迁移至 `head`，并对全部 **17 张业务表** 执行 `TRUNCATE TABLE ... RESTART IDENTITY CASCADE`（仅保留 `alembic_version`，随后重建 3 条基础角色与 5 条 v1 `business_rules`，再按需写入演示基线）：
 >   - `tests/integration/conftest.py`（`asgi_app`）：用例前后均 TRUNCATE 并重建基线；当非生产环境且 `SEED_DEMO=true` 时，在独立事务中显式调用 `seed_demo_data()` 提交演示基线；
 >   - `tests/integration/conftest.py`（`real_commit_session`）：用例结束后 TRUNCATE 并重建基线；
 >   - `tests/integration/e2e/conftest.py`（`e2e_baseline`）：会话启动前通过子进程执行 `tomori init-db`（`SEED_DEMO=false`）、TRUNCATE 重建规则并显式执行 `tomori seed-demo`；会话结束后再次 TRUNCATE 重建规则。
-> - `tests/integration/e2e/conftest.py` 中的 `E2E_DATABASE_URL` 与 `SYNC_DATABASE_URL` 固定指向 `127.0.0.1:25432/tomori_test`，不随 `TEST_DATABASE_URL` 环境变量切换。
+> - `tests/integration/e2e/conftest.py` 的 `E2E_DATABASE_URL` 与 `SYNC_DATABASE_URL` 取自守卫构造的本地默认连接，固定指向 `127.0.0.1:25432/tomori_test`，用户名和口令取自 `config/application.example.yml`，不随 `TEST_DATABASE_URL` 或其他配置覆盖切换。
 > - E2E 夹具复用父级 `tests/integration/conftest.py` 提供的跨平台文件锁 `/tmp/tomori-integration-pg.lock`（`integration.e2e.guard.interprocess_file_lock`），用于串行化对 `tomori_test` 的迁移与 TRUNCATE，避免并发死锁。
 
-测试登录凭据定义在 `tests/integration/conftest.py:DEMO_CREDENTIALS`（与 `src/backend/tomori/services/auth.py:seed_demo_data()` 一致，不同于 `src/database/seed.sql` 中的纯 SQL 演示口令）。
+测试默认登录凭据由 `tests/integration/conftest.py` 从 `Settings` 动态读取（`DEMO_ADMIN_PASSWORD`、`DEMO_INSPECTOR_PASSWORD`、`DEMO_TECHNICIAN_PASSWORD` 与本地开发数据库口令统一在顶层默认配置文件 [`config/application.example.yml`](../config/application.example.yml) 声明；应用运行时与集成测试默认凭据均从配置模板读取，不嵌入这些模板默认凭据；单元测试可保留公开占位串或弱口令作为负向拒绝样例，部分集成夹具与用例亦使用独立于模板的测试专用构造密钥或口令；与 `src/backend/tomori/services/auth.py:seed_demo_data()` 一致，不同于 `src/database/seed.sql` 中的纯 SQL 演示口令）。
 
 ## 4. 运行测试命令
 

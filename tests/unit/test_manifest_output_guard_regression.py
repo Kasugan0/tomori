@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 import pytest
-import yaml  # type: ignore[import-untyped]
+import yaml
 
 from tomori.vision.dataset_prep import DatasetPrepConfig, DatasetSourceSpec, prepare_dataset
 from unit.test_vision_etl_and_eda import _seed_minimal_source

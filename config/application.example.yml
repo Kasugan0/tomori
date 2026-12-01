@@ -1,56 +1,75 @@
-# 项目目录结构规范要求的结构化配置参考模板；所有值均为占位符。
-# 键名直接对应 src/backend/.env.example 和 Settings 的环境变量；JWT_ALGORITHM 为 Settings 可选项。
-# E2E_BACKEND_PORT、E2E_FRONTEND_PORT 为测试配置；TOMORI_WEIGHTS_DIR、
-# YOLO_WEIGHTS_FILE 为 Compose 配置，并非 Settings 字段。
-# Pydantic Settings 优先从环境变量读取配置，其次读取 src/backend/.env，不加载本 YAML。
-# Compose（src/backend/compose.yaml）使用环境变量插值与默认值，支持无需 .env 启动；本文件不是运行时配置。
+# Tomori 公共照明故障巡检与维修工单管理系统 — 运行时默认配置文件
+#
+# 配置加载优先级（由高到低）：
+#   1. Settings(...) 显式初始化参数（init_settings）
+#   2. 进程环境变量（env_settings）
+#   3. src/backend/.env（本地可选覆盖文件，已 gitignore）
+#   4. config/application.local.yml（本地私有覆盖，已 gitignore）
+#   5. config/application.yml（部署/本地环境配置，已 gitignore）
+#   6. Pydantic file secrets（显式启用时）
+#   7. config/application.example.yml（本文件：开箱即用本地开发默认项）
+#
+# 生产环境安全护栏（APP_ENV=production）：
+#   - 严禁从本文件回退读取任何密钥或口令（JWT_SECRET_KEY、TOMORI_PG_PASSWORD、
+#     DATABASE_URL、TEST_DATABASE_URL、E2E_DATABASE_URL、DEMO_*_PASSWORD），
+#     必须通过环境变量、config/application.yml 或受控密钥注入显式提供强随机凭据。
+#   - 校验器强制拒绝开发默认占位密钥/弱 JWT 密钥，以及开发默认/弱数据库密码。
 
-# 运行环境
-APP_ENV: "<APP_ENV>"
-TZ: "<TZ>"
-SEED_DEMO: "<SEED_DEMO>"
+# ── 运行环境与演示数据 ──
+APP_ENV: "development"
+TZ: "Asia/Shanghai"
+SEED_DEMO: true
+SEED_DEMO_PROFILE: "rich"
 
-# 数据库与宿主机连接地址
-TOMORI_PG_HOST: "<TOMORI_PG_HOST>"
-TOMORI_PG_PORT: "<TOMORI_PG_PORT>"
-TOMORI_PG_USER: "<TOMORI_PG_USER>"
-TOMORI_PG_PASSWORD: "<TOMORI_PG_PASSWORD>"
-TOMORI_PG_DB: "<TOMORI_PG_DB>"
-TOMORI_PG_TEST_DB: "<TOMORI_PG_TEST_DB>"
-DATABASE_URL: "<DATABASE_URL>"
-TEST_DATABASE_URL: "<TEST_DATABASE_URL>"
-E2E_DATABASE_URL: "<E2E_DATABASE_URL>"
+# ── 本地非生产演示角色初始口令（仅非生产环境 seed-demo / init-db 使用） ──
+DEMO_ADMIN_PASSWORD: "Tomori#Admin2026"
+DEMO_INSPECTOR_PASSWORD: "Tomori#Inspect2026"
+DEMO_TECHNICIAN_PASSWORD: "Tomori#Tech2026"
 
-# 服务监听与跨域
-BACKEND_HOST: "<BACKEND_HOST>"
-BACKEND_PORT: "<BACKEND_PORT>"
-FRONTEND_HOST: "<FRONTEND_HOST>"
-FRONTEND_PORT: "<FRONTEND_PORT>"
-E2E_BACKEND_PORT: "<E2E_BACKEND_PORT>"
-E2E_FRONTEND_PORT: "<E2E_FRONTEND_PORT>"
-CORS_ORIGINS: "<CORS_ORIGINS>"
+# ── PostgreSQL 17 连接参数 ──
+TOMORI_PG_HOST: "127.0.0.1"
+TOMORI_PG_PORT: 25432
+TOMORI_PG_USER: "tomori"
+TOMORI_PG_PASSWORD: "tomori_dev_password"
+TOMORI_PG_DB: "tomori_dev"
+TOMORI_PG_TEST_DB: "tomori_test"
 
-# 身份认证
-JWT_SECRET_KEY: "<JWT_SECRET_KEY>"
-JWT_ALGORITHM: "<JWT_ALGORITHM>"
-JWT_ACCESS_TOKEN_EXPIRE_MINUTES: "<JWT_ACCESS_TOKEN_EXPIRE_MINUTES>"
+# 留空时由 Settings 基于上方 TOMORI_PG_*（含密码 URL 编码）动态拼装连接串；
+# 如需自定义完整连接参数，可在 application.yml / .env / 环境变量中显式指定。
+DATABASE_URL: ""
+TEST_DATABASE_URL: ""
+E2E_DATABASE_URL: ""
 
-# 图片存储
-UPLOAD_DIR: "<UPLOAD_DIR>"
-# 可选；不设置时自动查找演示图片目录。
-DEMO_ASSETS_DIR: "<DEMO_ASSETS_DIR>"
-MAX_UPLOAD_SIZE_MB: "<MAX_UPLOAD_SIZE_MB>"
-ALLOWED_IMAGE_EXTENSIONS: "<ALLOWED_IMAGE_EXTENSIONS>"
+# ── 服务监听、隔离测试端口与跨域 ──
+BACKEND_HOST: "127.0.0.1"
+BACKEND_PORT: 18141
+FRONTEND_HOST: "127.0.0.1"
+FRONTEND_PORT: 15173
+E2E_BACKEND_PORT: 18142
+E2E_FRONTEND_PORT: 15174
+CORS_ORIGINS: "http://127.0.0.1:15173,http://localhost:15173"
 
-# 视觉推理与 Compose 权重挂载
-YOLO_WEIGHTS_PATH: "<YOLO_WEIGHTS_PATH>"
-YOLO_FALLBACK_MODEL: "<YOLO_FALLBACK_MODEL>"
-TOMORI_WEIGHTS_DIR: "<TOMORI_WEIGHTS_DIR>"
-YOLO_WEIGHTS_FILE: "<YOLO_WEIGHTS_FILE>"
-YOLO_DEVICE: "<YOLO_DEVICE>"
-YOLO_CONF_THRESHOLD: "<YOLO_CONF_THRESHOLD>"
-YOLO_IOU_THRESHOLD: "<YOLO_IOU_THRESHOLD>"
-YOLO_IMG_SIZE: "<YOLO_IMG_SIZE>"
-YOLO_INFERENCE_ENABLED: "<YOLO_INFERENCE_ENABLED>"
-YOLO_INFERENCE_MODE: "<YOLO_INFERENCE_MODE>"
-YOLO_AUTOINSTALL: "<YOLO_AUTOINSTALL>"
+# ── 身份认证（本值为本地开发占位密钥，APP_ENV=production 下严禁使用） ──
+JWT_SECRET_KEY: "replace-with-local-dev-secret-at-least-32-bytes"
+JWT_ALGORITHM: "HS256"
+JWT_ACCESS_TOKEN_EXPIRE_MINUTES: 60
+
+# ── 巡检与维修实景图片存储 ──
+UPLOAD_DIR: "./uploads"
+# 可选；为 null 时自动查找仓库内或容器内 assets/demo 演示图片目录
+DEMO_ASSETS_DIR: null
+MAX_UPLOAD_SIZE_MB: 15
+ALLOWED_IMAGE_EXTENSIONS: "jpg,jpeg,png,webp"
+
+# ── YOLO26 视觉推理与容器权重挂载 ──
+YOLO_WEIGHTS_PATH: "./vision/weights/best.pt"
+YOLO_FALLBACK_MODEL: "yolo26s.pt"
+TOMORI_WEIGHTS_DIR: "./deploy/weights"
+YOLO_WEIGHTS_FILE: "best_e2e.onnx"
+YOLO_DEVICE: "cpu"
+YOLO_CONF_THRESHOLD: 0.25
+YOLO_IOU_THRESHOLD: 0.45
+YOLO_IMG_SIZE: 1280
+YOLO_INFERENCE_ENABLED: true
+YOLO_INFERENCE_MODE: "auto"
+YOLO_AUTOINSTALL: false

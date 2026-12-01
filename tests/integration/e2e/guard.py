@@ -32,9 +32,25 @@ for _path_entry in (str(REPO_ROOT / "src" / "backend"), str(REPO_ROOT / "tests")
     if _path_entry not in sys.path:
         sys.path.insert(0, _path_entry)
 DEFAULT_LOCK_DIR = REPO_ROOT / ".team" / "runtime" / "e2e.lock"
-DEFAULT_E2E_DATABASE_URL = (
-    "postgresql+psycopg://tomori:tomori_dev_password@127.0.0.1:25432/tomori_test"
-)
+
+
+def default_e2e_database_url() -> str:
+    """Build the isolated test URL from the public example configuration."""
+    import yaml
+    from sqlalchemy.engine import URL
+
+    values = yaml.safe_load((REPO_ROOT / "config/application.example.yml").read_text())
+    return URL.create(
+        "postgresql+psycopg",
+        username=str(values["TOMORI_PG_USER"]),
+        password=str(values["TOMORI_PG_PASSWORD"]),
+        host="127.0.0.1",
+        port=25432,
+        database="tomori_test",
+    ).render_as_string(hide_password=False)
+
+
+DEFAULT_E2E_DATABASE_URL = default_e2e_database_url()
 
 E2E_BACKEND_PORT = 18142
 E2E_FRONTEND_PORT = 15174
@@ -79,7 +95,9 @@ def interprocess_file_lock(lock_path: Path) -> Iterator[None]:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def is_port_listening(port: int, *, host: str = "127.0.0.1", timeout: float = 0.5) -> bool:
+def is_port_listening(
+    port: int, *, host: str = "127.0.0.1", timeout: float = 0.5
+) -> bool:
     """Return True if a TCP listener accepts connections on `port` (IPv4 or IPv6 loopback)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock4:
         sock4.settimeout(timeout)
@@ -353,7 +371,8 @@ def status_e2e(
         held_pid = meta.get("pid")
         alive_str = (
             str(_pid_is_alive(held_pid))
-            if isinstance(held_pid, int) and meta.get("hostname") == socket.gethostname()
+            if isinstance(held_pid, int)
+            and meta.get("hostname") == socket.gethostname()
             else "unknown"
         )
         _emit(
@@ -386,16 +405,23 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser(
-        "status", help="Show E2E lock metadata, 4-port status, and tomori_test readiness"
+        "status",
+        help="Show E2E lock metadata, 4-port status, and tomori_test readiness",
     )
 
-    claim_p = sub.add_parser("claim", help="Verify 4 E2E ports + tomori_test and acquire e2e.lock")
+    claim_p = sub.add_parser(
+        "claim", help="Verify 4 E2E ports + tomori_test and acquire e2e.lock"
+    )
     claim_p.add_argument("--owner", default=None, help="Lease owner identifier")
     claim_p.add_argument("--lock-dir", type=Path, default=DEFAULT_LOCK_DIR)
 
-    rel_p = sub.add_parser("release", help="Verify 4 E2E ports stopped and release e2e.lock")
+    rel_p = sub.add_parser(
+        "release", help="Verify 4 E2E ports stopped and release e2e.lock"
+    )
     rel_p.add_argument("--owner", default=None, help="Expected lease owner identifier")
-    rel_p.add_argument("--force", action="store_true", help="Skip owner and port checks")
+    rel_p.add_argument(
+        "--force", action="store_true", help="Skip owner and port checks"
+    )
     rel_p.add_argument("--lock-dir", type=Path, default=DEFAULT_LOCK_DIR)
 
     return parser
@@ -408,7 +434,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "claim":
         return claim_e2e(owner=args.owner, lock_dir=args.lock_dir)
     if args.command == "release":
-        return release_e2e(owner=args.owner, force=bool(args.force), lock_dir=args.lock_dir)
+        return release_e2e(
+            owner=args.owner, force=bool(args.force), lock_dir=args.lock_dir
+        )
     return 2  # pragma: no cover
 
 

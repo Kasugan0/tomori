@@ -25,7 +25,7 @@ Tomori 文档按业务、设计、实现与验证组织。初次体验从部署�
 | 测试执行和模型评估范围 | [测试说明](07-测试说明.md) |
 | 启动、配置和使用 | [部署与使用说明](08-部署与使用说明.md) |
 
-配置键的纯占位参考见 [application.example.yml](../config/application.example.yml)，实际配置参考 [src/backend/.env.example](../src/backend/.env.example) 并通过环境变量或 `src/backend/.env` 提供；运行时不自动加载 YAML。
+默认运行时配置位于 [application.example.yml](../config/application.example.yml)（统一承载本地开发数据库密码、开发占位 `JWT_SECRET_KEY` 与 `DEMO_ADMIN_PASSWORD`、`DEMO_INSPECTOR_PASSWORD`、`DEMO_TECHNICIAN_PASSWORD` 初始演示口令；应用运行时、`compose.yaml` 与集成测试默认凭据均从配置模板读取、不嵌入上述模板默认凭据；单元测试可保留公开占位串或弱口令负向测试样例，部分测试夹具与用例亦可使用测试专用构造密钥或口令）；加载优先级为 `Settings 显式参数 > 进程环境变量 > src/backend/.env > config/application.local.yml > config/application.yml > file secrets（显式启用时）> config/application.example.yml`（支持 `TOMORI_CONFIG_DIR` 覆盖配置目录，环境变量覆盖示例见 [src/backend/.env.example](../src/backend/.env.example)；`APP_ENV=production` 下拒绝从 `application.example.yml` 回退读取敏感密钥与密码并强制拦截弱密钥）。
 
 [rental-sequence.puml](diagrams/rental-sequence.puml) 及其 [SVG](images/rental-sequence.svg) 按课程作业目录结构命名，实际内容为公共照明故障报障、派工和验收业务顺序图（不涉及租车业务）；[order-state.puml](diagrams/order-state.puml) 描述工单及关联实体的状态流转。非功能约束与核验方法见[需求规格](02-需求规格说明.md#非功能需求与核验说明)。
 
