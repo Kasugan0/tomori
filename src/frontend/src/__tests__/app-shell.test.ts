@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { AxiosHeaders } from 'axios'
+import ArcoVue from '@arco-design/web-vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import AppShell from '@/layouts/AppShell.vue'
 import { apiClient } from '@/shared/api'
@@ -25,7 +27,7 @@ beforeEach(() => {
     return { data: {}, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter; useAuthStore(pinia).clearSession(); vi.unstubAllGlobals() })
+afterEach(() => { apiClient.defaults.adapter = originalAdapter; useAuthStore(pinia).clearSession(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 async function openShell() {
   const blank = { template: '<div />' }
@@ -33,15 +35,80 @@ async function openShell() {
   await router.push('/tickets')
   await router.isReady()
   const wrapper = mount(AppShell, { global: { plugins: [pinia, router], stubs: {
-    ElTag: { template: '<span><slot /></span>' },
-    ElAlert: { template: '<div><slot name="title" /><slot /></div>' },
-    ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot name="header" /><slot /><slot name="footer" /></div>' },
+    ATag: { template: '<span><slot /></span>' },
+    AAlert: { template: '<div><slot name="title" /><slot /></div>' },
+    AModal: { props: ['visible'], template: '<div v-if="visible"><slot name="title" /><slot /><slot name="footer" /></div>' },
+    AInputPassword: { props: ['modelValue', 'disabled', 'placeholder'], emits: ['update:modelValue'], template: '<input :value="modelValue" :disabled="disabled" :placeholder="placeholder" @input="$emit(\'update:modelValue\', $event.target.value)" />' },
+    AButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
   } } })
   await flushPromises()
   return { wrapper, router }
 }
 
 describe('application shell', () => {
+  it('opens the real password modal and returns focus after cancellation', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/tickets', component: { template: '<div />' } }] })
+    await router.push('/tickets')
+    await router.isReady()
+    const wrapper = mount(AppShell, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false } } })
+    await flushPromises()
+    const trigger = wrapper.findAll('button').find(button => button.text() === '修改密码')!
+    ;(trigger.element as HTMLButtonElement).focus()
+    await trigger.trigger('click')
+    const modal = wrapper.findComponent(AccessibleModal)
+    const dialog = document.querySelector('[role="dialog"][aria-label="修改登录密码"]')!
+    expect(dialog).not.toBeNull()
+    await vi.waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true))
+    const cancel = Array.from(dialog.querySelectorAll('button')).find(button => button.textContent?.trim() === '取消')!
+    expect(cancel).toBeDefined()
+    cancel.click()
+    await vi.waitFor(() => expect(modal.emitted('close')).toHaveLength(1))
+    expect(document.activeElement).toBe(trigger.element)
+    expect(useAuthStore(pinia).token).toBe('token')
+    wrapper.unmount()
+  })
+
+  it('keeps the real password dialog open during a pending write despite Escape and mask clicks', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
+    let rejectChange!: (error: Error) => void
+    let writes = 0
+    apiClient.defaults.adapter = () => { writes++; return new Promise((_resolve, reject) => { rejectChange = reject }) }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/tickets', component: { template: '<div />' } }] })
+    await router.push('/tickets')
+    await router.isReady()
+    const wrapper = mount(AppShell, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false }, config: { errorHandler: () => {} } } })
+    await wrapper.findAll('button').find(button => button.text() === '修改密码')!.trigger('click')
+    await wrapper.get('input[placeholder="请输入原密码"]').setValue('old-pass')
+    await wrapper.get('input[placeholder="请输入新密码"]').setValue('new-password')
+    const dialog = wrapper.get('[role="dialog"][aria-label="修改登录密码"]')
+    const save = dialog.findAll('button').find(button => button.text() === '确认修改')!
+    await save.trigger('click')
+    expect(save.attributes('disabled')).toBeDefined()
+    expect(dialog.findAll('button').find(button => button.text() === '取消')!.attributes('disabled')).toBeDefined()
+    const modal = wrapper.findComponent(AccessibleModal)
+    document.documentElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect(modal.emitted('update:visible') ?? []).not.toContainEqual([false])
+    const backdrop = dialog.get('.arco-modal-wrapper')
+    await backdrop.trigger('mousedown')
+    await backdrop.trigger('click')
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect(modal.emitted('update:visible') ?? []).not.toContainEqual([false])
+    expect(modal.emitted('close') ?? []).toHaveLength(0)
+    await save.trigger('click')
+    expect(writes).toBe(1)
+    expect(dialog.attributes('style') ?? '').not.toContain('display: none')
+    expect(useAuthStore(pinia).token).toBe('token')
+    rejectChange(new Error('write failed'))
+    await flushPromises()
+    expect(useAuthStore(pinia).token).toBe('token')
+    expect(dialog.find('input[placeholder="请输入原密码"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('reports when all assigned regions are inactive', async () => {
     useAuthStore(pinia).scopeAuthorizations = [{ id: 5, account_id: 2, region_id: 1, region_name: '东区', scope_type: 'REPAIR', is_active: false, valid_from: '2026-01-01', valid_to: null, granted_by_account_id: null, remark: null, created_at: '2026-01-01' }]
     const { wrapper } = await openShell()
@@ -98,6 +165,29 @@ describe('application shell', () => {
     expect(calls.find(call => call.url === '/auth/change-password')?.body).toEqual({ old_password: 'old-test-password', new_password: 'new-test-password' })
     expect(useAuthStore(pinia).token).toBeNull()
     expect(router.currentRoute.value.path).toBe('/login')
+    wrapper.unmount()
+  })
+
+  it('keeps the session and form after a password change fails', async () => {
+    let rejectChange!: (error: Error) => void
+    apiClient.defaults.adapter = () => new Promise((_resolve, reject) => { rejectChange = reject })
+    const { wrapper, router } = await openShell()
+    const errorHandler = vi.fn()
+    wrapper.vm.$.appContext.config.errorHandler = errorHandler
+    await wrapper.findAll('button').find(button => button.text() === '修改密码')!.trigger('click')
+    await wrapper.get('input[placeholder="请输入原密码"]').setValue('old-test-password')
+    await wrapper.get('input[placeholder="请输入新密码"]').setValue('new-test-password')
+    const submit = wrapper.findAll('button').find(button => button.text() === '确认修改')!
+    await submit.trigger('click')
+    expect(submit.attributes('disabled')).toBeDefined()
+    expect(useAuthStore(pinia).token).toBe('token')
+    rejectChange(new Error('change failed'))
+    await flushPromises()
+    expect(errorHandler).toHaveBeenCalled()
+    expect(useAuthStore(pinia).token).toBe('token')
+    expect(router.currentRoute.value.path).toBe('/tickets')
+    expect((wrapper.get('input[placeholder="请输入原密码"]').element as HTMLInputElement).value).toBe('old-test-password')
+    expect(submit.attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 

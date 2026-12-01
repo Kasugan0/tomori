@@ -13,7 +13,7 @@ function navigateConflict(ticketId: number): void {
 
 <template>
   <div v-if="bannerStore.banner" style="margin-bottom: 16px">
-    <el-alert
+    <a-alert
       data-testid="error-banner"
       :data-http-status="String(bannerStore.banner.httpStatus)"
       :data-code="bannerStore.banner.code"
@@ -28,15 +28,13 @@ function navigateConflict(ticketId: number): void {
             <strong data-testid="error-banner-code" style="margin-right: 8px">{{ bannerStore.banner.code }}</strong>
             <span data-testid="error-banner-message">{{ bannerStore.banner.message }}</span>
           </div>
-          <button
-            type="button"
-            class="tomori-btn"
-            style="padding: 4px 10px; font-size: 12px"
+          <a-button
+            size="small"
             data-testid="error-banner-close"
             @click="bannerStore.clear()"
           >
             关闭
-          </button>
+          </a-button>
         </div>
       </template>
 
@@ -44,7 +42,7 @@ function navigateConflict(ticketId: number): void {
         <a
           data-testid="conflict-existing-workorder-link"
           :href="`/tickets/${bannerStore.banner.conflict.existingTicketId}`"
-          style="color: var(--el-color-primary); font-weight: 600; text-decoration: underline"
+          style="color: rgb(var(--primary-6)); font-weight: 600; text-decoration: underline"
           @click.prevent="navigateConflict(bannerStore.banner.conflict.existingTicketId)"
         >
           查看既有工单 #{{ bannerStore.banner.conflict.existingTicketNo }}
@@ -53,6 +51,6 @@ function navigateConflict(ticketId: number): void {
           </span>
         </a>
       </div>
-    </el-alert>
+    </a-alert>
   </div>
 </template>

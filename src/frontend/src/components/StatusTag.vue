@@ -20,6 +20,8 @@ const props = withDefaults(
   },
 )
 
+const colors = { primary: 'arcoblue', success: 'green', warning: 'orange', danger: 'red', info: 'gray' } as const
+
 const meta = computed<StatusDisplayMeta>(() => {
   if (props.kind === 'dispatch') {
     return (
@@ -47,13 +49,7 @@ const meta = computed<StatusDisplayMeta>(() => {
 </script>
 
 <template>
-  <el-tag
-    :data-testid="testid"
-    :data-status="status"
-    :type="meta.tagType"
-    size="small"
-    disable-transitions
-  >
+  <a-tag :data-testid="testid" :data-status="status" :color="colors[meta.tagType]" size="small">
     {{ meta.label }}
-  </el-tag>
+  </a-tag>
 </template>

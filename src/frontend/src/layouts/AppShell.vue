@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { Message } from '@arco-design/web-vue'
 import { changePasswordApi } from '@/api/auth'
 import GlobalErrorBanner from '@/components/GlobalErrorBanner.vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import { useIsDesktop } from '@/shared/breakpoints'
 import { ROLE_LABELS, SCOPE_TYPE_LABELS } from '@/shared/enums'
 import type { RoleCode } from '@/shared/types'
@@ -75,6 +76,10 @@ const regionSummary = computed(() => {
 
 function isActive(path: string): boolean { return route.path === path || route.path.startsWith(`${path}/`) }
 function go(path: string): void { mobileMoreOpen.value = false; bannerStore.clear(); void router.push(path) }
+function handleModalError(error: unknown): void {
+  console.error('打开弹窗失败', error)
+  Message.error('弹窗打开失败，请重试')
+}
 async function handleLogout(): Promise<void> { mobileMoreOpen.value = false; bannerStore.clear(); await authStore.logout(); await router.replace('/login') }
 async function handleChangePassword(): Promise<void> {
   if (!oldSecret.value || !newSecret.value) return
@@ -83,7 +88,7 @@ async function handleChangePassword(): Promise<void> {
     await changePasswordApi({ old_password: oldSecret.value, new_password: newSecret.value })
     passwordDialogVisible.value = false
     oldSecret.value = ''; newSecret.value = ''
-    ElMessage.success('密码已修改，请重新登录')
+    Message.success('密码已修改，请重新登录')
     authStore.clearSession()
     await router.replace('/login')
   } finally { changingPassword.value = false }
@@ -104,9 +109,9 @@ async function handleChangePassword(): Promise<void> {
       <div class="shell-user-card">
         <div class="shell-user-row">
           <div class="shell-user-name">{{ authStore.account?.full_name || authStore.account?.username || '已登录用户' }}</div>
-          <el-tag data-testid="shell-user-role" :data-role="authStore.roleCode || ''" size="small" type="primary" disable-transitions>
+          <a-tag data-testid="shell-user-role" :data-role="authStore.roleCode || ''" size="small" color="arcoblue">
             {{ authStore.roleCode ? ROLE_LABELS[authStore.roleCode] : '' }}
-          </el-tag>
+          </a-tag>
         </div>
         <div data-testid="shell-user-regions" class="shell-user-regions">{{ regionSummary }}</div>
       </div>
@@ -130,8 +135,8 @@ async function handleChangePassword(): Promise<void> {
       </nav>
 
       <div class="shell-sidebar-footer">
-        <button type="button" class="tomori-btn footer-btn" @click="passwordDialogVisible = true">修改密码</button>
-        <button type="button" class="tomori-btn footer-btn logout-btn" data-testid="auth-logout-btn" @click="handleLogout">退出登录</button>
+        <a-button class="footer-btn" @click="passwordDialogVisible = true">修改密码</a-button>
+        <a-button class="footer-btn logout-btn" data-testid="auth-logout-btn" @click="handleLogout">退出登录</a-button>
       </div>
     </aside>
 
@@ -144,16 +149,18 @@ async function handleChangePassword(): Promise<void> {
         </div>
       </div>
       <div class="mobile-actions">
-        <el-tag data-testid="shell-user-role" :data-role="authStore.roleCode || ''" size="small" type="primary" disable-transitions>
+        <a-tag data-testid="shell-user-role" :data-role="authStore.roleCode || ''" size="small" color="arcoblue">
           {{ authStore.roleCode ? ROLE_LABELS[authStore.roleCode] : '' }}
-        </el-tag>
-        <button type="button" class="tomori-btn mobile-logout" data-testid="auth-logout-btn" @click="handleLogout">退出</button>
+        </a-tag>
+        <a-button class="mobile-logout" data-testid="auth-logout-btn" @click="handleLogout">退出</a-button>
       </div>
     </header>
 
     <main class="shell-main">
-      <GlobalErrorBanner />
-      <router-view />
+      <div class="shell-content">
+        <GlobalErrorBanner />
+        <router-view />
+      </div>
     </main>
 
     <nav v-if="!isDesktop" class="shell-mobile-tabbar" aria-label="底部导航">
@@ -182,11 +189,11 @@ async function handleChangePassword(): Promise<void> {
       </button>
     </nav>
 
-    <el-dialog v-if="!isDesktop" v-model="mobileMoreOpen" title="工作台菜单" width="min(560px, 94vw)" :teleported="false" :show-close="false">
-      <template #header>
+    <AccessibleModal v-if="!isDesktop" v-model:visible="mobileMoreOpen" title="工作台菜单" width="min(560px, 94vw)" :render-to-body="false" :closable="false" :footer="false" @error="handleModalError">
+      <template #title>
         <div class="drawer-head">
           <strong>工作台菜单（{{ authStore.account?.full_name || authStore.account?.username || '已登录用户' }}）</strong>
-          <button type="button" class="tomori-btn drawer-close" @click="mobileMoreOpen = false">关闭</button>
+          <a-button class="drawer-close" @click="mobileMoreOpen = false">关闭</a-button>
         </div>
       </template>
       <div id="mobile-more-menu" class="shell-mobile-drawer">
@@ -202,18 +209,18 @@ async function handleChangePassword(): Promise<void> {
           <button type="button" class="drawer-item" @click="mobileMoreOpen = false; passwordDialogVisible = true">修改密码</button>
         </div>
       </div>
-    </el-dialog>
+    </AccessibleModal>
 
-    <el-dialog v-model="passwordDialogVisible" title="修改登录密码" width="min(380px, 92vw)" :teleported="false">
+    <AccessibleModal v-model:visible="passwordDialogVisible" title="修改登录密码" width="min(380px, 92vw)" :render-to-body="false" :mask-closable="!changingPassword" :esc-to-close="!changingPassword" :closable="!changingPassword" @error="handleModalError">
       <div class="password-form">
-        <label><span>原密码</span><input v-model="oldSecret" type="password" class="tomori-input" placeholder="请输入原密码" /></label>
-        <label><span>新密码（至少 8 位）</span><input v-model="newSecret" type="password" class="tomori-input" placeholder="请输入新密码" /></label>
+        <label><span>原密码</span><a-input-password v-model="oldSecret" :disabled="changingPassword" placeholder="请输入原密码" /></label>
+        <label><span>新密码（至少 8 位）</span><a-input-password v-model="newSecret" :disabled="changingPassword" placeholder="请输入新密码" /></label>
       </div>
       <template #footer>
-        <button type="button" class="tomori-btn" @click="passwordDialogVisible = false">取消</button>
-        <button type="button" class="tomori-btn tomori-btn--primary" :disabled="changingPassword || !oldSecret || newSecret.length < 8" @click="handleChangePassword">确认修改</button>
+        <a-button :disabled="changingPassword" @click="passwordDialogVisible = false">取消</a-button>
+        <a-button type="primary" :loading="changingPassword" :disabled="changingPassword || !oldSecret || newSecret.length < 8" @click="handleChangePassword">确认修改</a-button>
       </template>
-    </el-dialog>
+    </AccessibleModal>
   </div>
 </template>
 
@@ -221,7 +228,7 @@ async function handleChangePassword(): Promise<void> {
 .shell-root { display: flex; min-height: 100vh; background: var(--tomori-bg); }
 .shell-root.is-mobile { flex-direction: column; padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px)); }
 .shell-sidebar {
-  width: 236px;
+  width: 240px;
   flex-shrink: 0;
   background: var(--tomori-surface);
   border-right: 1px solid var(--tomori-border);
@@ -262,7 +269,8 @@ async function handleChangePassword(): Promise<void> {
 .logout-btn { color: var(--tomori-danger); border-color: #f98981; }
 .logout-btn:hover:not(:disabled) { background: #ffece8; border-color: var(--tomori-danger); color: var(--tomori-danger); }
 .shell-main { flex: 1; min-width: 0; padding: 24px; }
-.shell-root.is-mobile .shell-main { padding: 16px 12px; }
+.shell-content { width: 100%; min-width: 0; }
+.shell-root.is-mobile .shell-main { padding: 16px; }
 .shell-mobile-header {
   display: flex;
   align-items: center;

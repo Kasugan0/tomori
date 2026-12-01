@@ -9,29 +9,14 @@ const props = defineProps<{
 }>()
 
 const meta = computed(() => (props.priority ? PRIORITY_META[props.priority] : null))
+const colors = { primary: 'arcoblue', warning: 'orange', danger: 'red', info: 'gray' } as const
 </script>
 
 <template>
-  <el-tag
-    v-if="meta"
-    :data-testid="testid"
-    :data-priority="meta.code"
-    :type="meta.tagType"
-    :effect="meta.effect"
-    size="small"
-    disable-transitions
-  >
+  <a-tag v-if="meta" :data-testid="testid" :data-priority="meta.code" :color="colors[meta.tagType]" size="small">
     {{ meta.code }} {{ meta.label }}
-  </el-tag>
-  <el-tag
-    v-else
-    :data-testid="testid"
-    data-priority=""
-    type="info"
-    effect="plain"
-    size="small"
-    disable-transitions
-  >
+  </a-tag>
+  <a-tag v-else :data-testid="testid" data-priority="" color="gray" size="small">
     未分级
-  </el-tag>
+  </a-tag>
 </template>
