@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessageBox } from 'element-plus'
+import { Message } from '@arco-design/web-vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
+import { confirmAction } from '@/shared/confirm'
 import { getDispatchCandidatesApi } from '@/api/dispatches'
 import type { ReviewResolvePayload } from '@/api/operations'
 import AuthImage from '@/components/AuthImage.vue'
@@ -115,6 +117,8 @@ const hasReworkThresholdAlert = computed(() => {
 // AI 候选草稿编辑 / 确认
 const confirmSubmit = useIdempotentSubmit()
 const draftSaving = ref(false)
+const draftUnavailableVisible = ref(false)
+function handleModalError(error: unknown): void { console.error('打开工单弹窗失败', error); Message.error('弹窗打开失败，请重试') }
 const draftTitle = ref('')
 const draftFaultType = ref<FaultType>('LAMP_OUT')
 const draftDescription = ref('')
@@ -130,7 +134,7 @@ const draftRequiresManualNote = computed(() =>
 // 撤销误报
 const cancelSubmit = useIdempotentSubmit()
 const cancelReason = ref('')
-const cancelReasonInputRef = ref<HTMLTextAreaElement | null>(null)
+const cancelReasonInputRef = ref<{ focus: () => void } | null>(null)
 
 // 管理员调级
 const regradeSubmit = useIdempotentSubmit()
@@ -158,7 +162,7 @@ const excludedList = ref<DispatchExcludedItem[]>([])
 const resolveSubmit = useIdempotentSubmit()
 const resolveResolution = ref<ReviewResolution | null>(null)
 const resolveReason = ref('')
-const resolveReasonInputRef = ref<HTMLTextAreaElement | null>(null)
+const resolveReasonInputRef = ref<{ focus: () => void } | null>(null)
 
 // SPECIAL_CLOSE 督促留证（契约：urged_at 带时区 ISO、urged_unit ≤128、urge_evidence_ids ≥1）
 const resolveUrgedAt = ref('')
@@ -315,16 +319,7 @@ async function confirmDialog(
   title: string,
   confirmButtonText = '确认',
 ): Promise<boolean> {
-  try {
-    await ElMessageBox.confirm(message, title, {
-      confirmButtonText,
-      cancelButtonText: '取消',
-      type: 'warning',
-    })
-    return true
-  } catch {
-    return false
-  }
+  return confirmAction({ title, content: message, okText: confirmButtonText, cancelText: '取消' })
 }
 
 function syncDraftFromTicket(detail: FaultTicketOut): void {
@@ -337,6 +332,7 @@ function syncDraftFromTicket(detail: FaultTicketOut): void {
 }
 
 function resetTransientForms(): void {
+  draftUnavailableVisible.value = false
   loadError.value = null
   actionSuccessMessage.value = null
   cancelReason.value = ''
@@ -455,13 +451,14 @@ async function handleConfirmDraft(): Promise<void> {
   const evidences = t.evidences.filter((ev) => ev.ai_result_json !== null)
   if (t.evidences.some((ev) => ev.analysis_id !== null && !ev.ai_result_json) ||
       !evidences.some((ev) => (ev.ai_result_json?.candidates.length ?? 0) > 0)) {
-    await ElMessageBox.alert('此草稿缺少完整候选数据，无法继续确认。请重新分析或人工报障；原草稿仍然存在。', '无法恢复草稿')
+    draftUnavailableVisible.value = true
     return
   }
   const inspection = useInspectionStore()
+  const generation = viewGeneration
   if (inspection.files.length || inspection.hasAnalyzed || inspection.description.trim()) {
     const ok = await confirmDialog('继续将替换巡查页面当前未提交的内容，是否继续？', '恢复草稿')
-    if (!ok) return
+    if (!ok || !isSameContext(generation, t.id) || !canConfirmDraft.value) return
   }
   inspection.resumeDraft(t, evidences)
   await router.push('/inspection/new')
@@ -830,28 +827,28 @@ async function handleSubmitAcceptance(): Promise<void> {
 
 <template>
   <div class="ticket-detail-page workflow-page">
-    <el-alert v-if="detailStale && !ticketsStore.writingTicketIds.includes(ticketId)" type="warning" :closable="false" show-icon>
+    <a-alert v-if="detailStale && !ticketsStore.writingTicketIds.includes(ticketId)" type="warning" :closable="false" show-icon>
       操作已成功，但工单详情刷新失败；下方历史记录和关联数据可能不是最新。请重新加载详情后再操作。
-      <button type="button" class="tomori-btn" @click="loadDetail">重新加载详情</button>
-    </el-alert>
+      <a-button   @click="loadDetail">重新加载详情</a-button>
+    </a-alert>
     <div class="tomori-page-header">
       <div class="page-heading-group">
-        <button type="button" class="tomori-btn" @click="router.push('/tickets')">
+        <a-button   @click="router.push('/tickets')">
           返回工单列表
-        </button>
+        </a-button>
         <h1 class="tomori-page-title">工单详情</h1>
       </div>
-      <button
-        type="button"
-        class="tomori-btn"
+      <a-button
+        
+        
         :disabled="ticketsStore.loadingDetail"
         @click="loadDetail"
       >
         刷新详情
-      </button>
+      </a-button>
     </div>
 
-    <el-alert
+    <a-alert
       v-if="actionSuccessMessage"
       type="success"
       :closable="false"
@@ -859,20 +856,18 @@ async function handleSubmitAcceptance(): Promise<void> {
       style="margin-bottom: 16px"
     >
       {{ actionSuccessMessage }}
-    </el-alert>
+    </a-alert>
 
-    <div v-if="ticketsStore.loadingDetail && !ticket" class="tomori-card state-box">
-      正在加载工单详情...
-    </div>
+    <a-card v-if="ticketsStore.loadingDetail && !ticket" class="state-box">正在加载工单详情...</a-card>
 
-    <div v-else-if="loadError && !ticket" class="tomori-card state-box">
+    <a-card v-else-if="loadError && !ticket" class="state-box">
       <div style="margin-bottom: 12px">{{ loadError }}</div>
-      <button type="button" class="tomori-btn" @click="loadDetail">重新加载</button>
-    </div>
+      <a-button @click="loadDetail">重新加载</a-button>
+    </a-card>
 
     <template v-else-if="ticket">
       <!-- 基本信息与 SLA 摘要 -->
-      <section class="tomori-card ticket-overview">
+      <a-card class="ticket-overview">
         <div class="detail-top-bar">
           <div class="detail-no-group">
             <strong data-testid="workorder-detail-no" class="detail-ticket-no">
@@ -880,44 +875,26 @@ async function handleSubmitAcceptance(): Promise<void> {
             </strong>
             <PriorityTag :priority="ticket.priority" testid="workorder-detail-priority" />
             <StatusTag :status="ticket.status" testid="workorder-detail-status" />
-            <el-tag
-              v-if="ticket.confirmed_by_inspector"
-              data-testid="workorder-detail-confirmed-badge"
-              type="success"
-              size="small"
-              disable-transitions
-            >
-              巡查员已确认
-            </el-tag>
-            <el-tag
-              v-if="isSlaOverdue"
-              data-testid="workorder-sla-overdue-badge"
-              :data-overdue-stage="overdueStage"
-              type="danger"
-              effect="dark"
-              size="small"
-              disable-transitions
-            >
-              SLA 已超时（{{ overdueStage === 'RESPONSE' ? '响应' : '维修' }}）
-            </el-tag>
+            <a-tag v-if="ticket.confirmed_by_inspector" data-testid="workorder-detail-confirmed-badge" color="green" size="small">巡查员已确认</a-tag>
+            <a-tag v-if="isSlaOverdue" data-testid="workorder-sla-overdue-badge" :data-overdue-stage="overdueStage" color="red" size="small">SLA 已超时（{{ overdueStage === 'RESPONSE' ? '响应' : '维修' }}）</a-tag>
           </div>
           <div class="detail-actions-inline">
-            <button
+            <a-button
               v-if="canRegradeTicket"
-              type="button"
-              class="tomori-btn"
+              
+              
               @click="openRegradeDialog"
             >
               手工调级
-            </button>
-            <button
+            </a-button>
+            <a-button
               v-if="canDispatchTicket"
-              type="button"
-              class="tomori-btn tomori-btn--primary"
+              
+              type="primary"
               @click="openDispatchDialog"
             >
               立即派工
-            </button>
+            </a-button>
           </div>
         </div>
 
@@ -952,14 +929,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <span class="meta-label">返修次数</span>
                 <span class="meta-value">
                   <span data-testid="workorder-detail-rework-count">{{ ticket.rework_count }}</span>
-                  <el-tag
-                    v-if="hasReworkThresholdAlert"
-                    type="danger"
-                    size="small"
-                    style="margin-left: 8px"
-                  >
-                    已达返修阈值，本单需管理员强制复核
-                  </el-tag>
+                  <a-tag v-if="hasReworkThresholdAlert" color="red" size="small" style="margin-left: 8px">已达返修阈值，本单需管理员强制复核</a-tag>
                 </span>
               </div>
               <div class="meta-cell">
@@ -1018,7 +988,7 @@ async function handleSubmitAcceptance(): Promise<void> {
         >
           工单已进入「等待管理员人工复核」状态（{{ ticket.manual_review_reason || '返修次数达阈值或多次异常' }}）
         </div>
-      </section>
+      </a-card>
 
       <div class="detail-workspace">
         <div class="detail-main">
@@ -1027,12 +997,12 @@ async function handleSubmitAcceptance(): Promise<void> {
             <p>核对报障与维修影像，完成当前工单的现场处置。</p>
           </div>
           <!-- AI 候选草稿人工确认 / 编辑（仅 AI_CANDIDATE_PENDING 且具备 confirm 权限） -->
-          <section v-if="ticket.status === 'AI_CANDIDATE_PENDING' && canConfirmDraft" class="tomori-card">
+          <a-card v-if="ticket.status === 'AI_CANDIDATE_PENDING' && canConfirmDraft">
             <h3 class="section-heading">AI 候选草稿人工确认与编辑</h3>
 
-            <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
+            <a-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
               AI 候选仅作辅助提示，须由巡查员核对故障类型与现场情况后确认立单；确认后计算维修截止时间，以工单记录为准。
-            </el-alert>
+            </a-alert>
 
             <div v-if="ticket.evidences.length > 0" class="draft-evidences-grid">
               <div v-for="ev in ticket.evidences" :key="ev.id" class="draft-evidence-card">
@@ -1052,9 +1022,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                     :key="cand.candidate_id"
                     class="draft-cand-row"
                   >
-                    <el-tag :type="cand.is_fault_candidate ? 'danger' : 'info'" size="small">
-                      {{ cand.is_fault_candidate ? (cand.candidate_fault_type ? FAULT_TYPE_LABELS[cand.candidate_fault_type] : cand.raw_class) : '正常参照' }}
-                    </el-tag>
+                    <a-tag :color="cand.is_fault_candidate ? 'red' : 'gray'" size="small">{{ cand.is_fault_candidate ? (cand.candidate_fault_type ? FAULT_TYPE_LABELS[cand.candidate_fault_type] : cand.raw_class) : '正常参照' }}</a-tag>
                     <span>置信度 {{ formatConfidence(cand.fused_confidence) }}</span>
                     <span class="cell-sub">{{ cand.diagnostic_summary }}</span>
                   </div>
@@ -1063,66 +1031,37 @@ async function handleSubmitAcceptance(): Promise<void> {
             </div>
 
             <div class="form-grid" style="margin-top: 12px">
-              <div class="form-field">
-                <label class="filter-label">工单标题（必填）</label>
-                <input v-model="draftTitle" type="text" class="tomori-input" placeholder="请输入工单标题" />
-              </div>
+              <label class="form-field"><span class="filter-label">工单标题（必填）</span><a-input v-model="draftTitle" placeholder="请输入工单标题" /></label>
 
-              <div class="form-field">
-                <label class="filter-label">故障类型</label>
-                <el-select v-model="draftFaultType" :teleported="false" style="width: 100%">
-                  <el-option
-                    v-for="opt in faultTypeOptions"
-                    :key="opt.value"
-                    :label="opt.label"
-                    :value="opt.value"
-                  />
-                </el-select>
-              </div>
+              <label class="form-field"><span class="filter-label">故障类型</span><a-select v-model="draftFaultType"><a-option v-for="opt in faultTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select></label>
             </div>
 
-            <div class="form-field" style="margin-top: 10px">
-              <label class="filter-label">现场补充描述</label>
-              <textarea
-                v-model="draftDescription"
-                class="tomori-textarea"
-                placeholder="可补充现场位置、灯杆状况等说明"
-              />
-            </div>
+            <label class="form-field" style="margin-top: 10px"><span class="filter-label">现场补充描述</span><a-textarea v-model="draftDescription" placeholder="可补充现场位置、灯杆状况等说明" /></label>
 
-            <div v-if="draftRequiresManualNote" class="form-field" style="margin-top: 10px">
-              <label class="filter-label" style="color: var(--tomori-danger)">
-                人工判定依据（改为「闪烁 / 电气安全隐患」时必填）
-              </label>
-              <textarea
-                v-model="draftManualNote"
-                class="tomori-textarea"
-                placeholder="请填写人工现场观察依据（必填）"
-              />
-            </div>
+            <label v-if="draftRequiresManualNote" class="form-field" style="margin-top: 10px"><span class="filter-label" style="color: var(--tomori-danger)">人工判定依据（改为「闪烁 / 电气安全隐患」时必填）</span><a-textarea v-model="draftManualNote" placeholder="请填写人工现场观察依据（必填）" /></label>
 
             <p class="cell-sub">请先保存本页草稿修改，再进入巡查页逐条处置；未保存的修改不会带入。</p>
             <div class="form-actions-row">
-              <button
-                type="button"
-                class="tomori-btn"
+              <a-button
+                
+                
                 :disabled="draftSaving || confirmSubmit.isSubmitting.value || draftTitle.trim().length === 0 || (draftRequiresManualNote && draftManualNote.trim().length === 0)"
                 @click="handleSaveDraft"
               >
                 {{ draftSaving ? '保存中...' : '保存草稿修改' }}
-              </button>
-              <button
-                type="button"
-                class="tomori-btn tomori-btn--primary"
+              </a-button>
+              <a-button
+                
+                type="primary"
                 @click="handleConfirmDraft"
               >
                 逐条处置候选
-              </button>
+              </a-button>
             </div>
-          </section>
+          </a-card>
 
           <!-- 巡查员验收与证据对照（H 组锚点） -->
-          <section class="tomori-card">
+          <a-card>
             <h3 class="section-heading">维修前后证据对照与验收</h3>
 
             <div data-testid="accept-evidence-compare" class="evidence-compare-grid">
@@ -1167,24 +1106,25 @@ async function handleSubmitAcceptance(): Promise<void> {
 
               <!-- 可选 1..10 张验收附图上传 -->
               <div class="upload-box">
-                <label class="filter-label">可选上传验收照片（1–10 张静态 JPEG/PNG/WebP，单张 ≤ 15 MiB）</label>
+                <label for="accept-photo-file-input" class="filter-label">可选上传验收照片（1–10 张静态 JPEG/PNG/WebP，单张 ≤ 15 MiB）</label>
                 <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px">
                   <input
+                    id="accept-photo-file-input"
                     ref="acceptFileInputRef"
                     type="file"
                     multiple
                     accept="image/jpeg,image/png,image/webp"
                     @change="onAcceptanceFilesChange"
                   />
-                  <button
+                  <a-button
                     v-if="pendingAcceptFiles.length > 0"
-                    type="button"
-                    class="tomori-btn"
+                    
+                    
                     :disabled="acceptPhotoUploading || ticketWriteBlocked"
                     @click="handleManualUploadAcceptPhotos"
                   >
                     {{ acceptPhotoUploading ? '上传中...' : `立即上传 (${pendingAcceptFiles.length} 张)` }}
-                  </button>
+                  </a-button>
                 </div>
                 <div v-if="uploadedAcceptEvidenceIds.length > 0" class="hint-text" style="margin-top: 4px">
                   本会话已上传待绑定验收照片 {{ uploadedAcceptEvidenceIds.length }} 张（页面刷新后暂存不保留；已上传文件在上方证据对照区查看，重新上传会新增附件）
@@ -1193,35 +1133,35 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <ul v-if="pendingAcceptFiles.length > 0" class="pending-file-list">
                   <li v-for="(file, idx) in pendingAcceptFiles" :key="`${file.name}-${idx}`" class="pending-file-item">
                     <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
-                    <button type="button" class="tomori-btn" style="padding: 2px 8px; font-size: 12px" @click="removePendingAcceptFile(idx)">
+                    <a-button   style="padding: 2px 8px; font-size: 12px" @click="removePendingAcceptFile(idx)">
                       移除
-                    </button>
+                    </a-button>
                   </li>
                 </ul>
               </div>
 
               <div class="accept-decision-buttons">
-                <button
-                  type="button"
+                <a-button
+                  
                   data-testid="accept-pass-btn"
-                  class="tomori-btn"
-                  :class="{ 'tomori-btn--success': acceptDecision === 'APPROVED' }"
+                  
+                  :type="acceptDecision === 'APPROVED' ? 'primary' : 'secondary'" status="success" :aria-pressed="acceptDecision === 'APPROVED'"
                   @click="selectAcceptDecision('APPROVED')"
                 >
                   验收通过（APPROVED）
-                </button>
-                <button
-                  type="button"
+                </a-button>
+                <a-button
+                  
                   data-testid="accept-reject-btn"
-                  class="tomori-btn"
-                  :class="{ 'tomori-btn--danger': acceptDecision === 'REJECTED' }"
+                  
+                  :type="acceptDecision === 'REJECTED' ? 'primary' : 'secondary'" status="danger" :aria-pressed="acceptDecision === 'REJECTED'"
                   @click="selectAcceptDecision('REJECTED')"
                 >
                   驳回返修（REJECTED）
-                </button>
+                </a-button>
               </div>
 
-              <el-alert
+              <a-alert
                 v-if="acceptDecision === 'APPROVED'"
                 type="warning"
                 :closable="false"
@@ -1229,32 +1169,25 @@ async function handleSubmitAcceptance(): Promise<void> {
                 style="margin-top: 10px"
               >
                 通过后工单将关闭，不可再次返修
-              </el-alert>
+              </a-alert>
 
-              <div class="form-field" style="margin-top: 10px">
-                <textarea
-                  v-model="acceptComment"
-                  data-testid="accept-comment-input"
-                  class="tomori-textarea"
-                  placeholder="验收意见（驳回返修时必填）"
-                />
-              </div>
+              <label class="form-field" style="margin-top: 10px"><span class="filter-label">验收意见（驳回返修时必填）</span><a-textarea v-model="acceptComment" :textarea-attrs="{ 'data-testid': 'accept-comment-input' }" placeholder="验收意见（驳回返修时必填）" /></label>
 
               <div class="form-actions-row">
-                <button
-                  type="button"
+                <a-button
+                  
                   data-testid="accept-submit-btn"
-                  class="tomori-btn tomori-btn--primary"
+                  type="primary"
                   :disabled="!canSubmitAcceptance"
                   @click="handleSubmitAcceptance"
                 >
                   {{ acceptSubmit.isSubmitting.value ? '提交中...' : '提交验收结论' }}
-                </button>
+                </a-button>
               </div>
             </div>
 
             <!-- 驳回后同事务生成的返修单即时回显（不依赖 canAcceptTicket，状态切换后仍可见） -->
-            <el-alert
+            <a-alert
               v-if="lastReworkCreated"
               data-testid="acceptance-rework-created"
               :data-round-no="String(lastReworkCreated.round_no)"
@@ -1272,8 +1205,8 @@ async function handleSubmitAcceptance(): Promise<void> {
               <div v-else>
                 已自动生成返修单，工单将重新进入派工（REWORK_PENDING_DISPATCH）
               </div>
-            </el-alert>
-          </section>
+            </a-alert>
+          </a-card>
         </div>
         <aside class="detail-sidebar">
           <div class="workspace-heading">
@@ -1281,64 +1214,40 @@ async function handleSubmitAcceptance(): Promise<void> {
             <p>根据当前状态进行改派、复核或撤销。</p>
           </div>
           <!-- 管理员异常升级与人工复核裁决 -->
-          <section v-if="authStore.roleCode === 'ADMIN'" class="tomori-card">
+          <a-card v-if="authStore.roleCode === 'ADMIN'">
             <h3 class="section-heading">管理员改派与人工复核</h3>
 
             <div class="escalation-toolbar">
-              <button
-                type="button"
+              <a-button
+                
                 data-testid="escalation-reassign-btn"
-                class="tomori-btn tomori-btn--warning"
+                status="warning"
                 :disabled="!canReassignTicket"
                 @click="openReassignDialog"
               >
                 改派 / 超时升级改派
-              </button>
-              <button
-                type="button"
+              </a-button>
+              <a-button
+                
                 data-testid="escalation-manual-review-btn"
-                class="tomori-btn"
+                
                 :disabled="ticket.status !== 'MANUAL_REVIEW'"
                 @click="focusResolveSection"
               >
                 进入人工复核裁决
-              </button>
+              </a-button>
             </div>
 
             <div class="review-resolve-panel">
               <div class="filter-label" style="margin-bottom: 8px">
                 复核裁决选项（仅 MANUAL_REVIEW 状态可提交，不提供默认选中，须显式选择）
               </div>
-              <div class="radio-group-vertical">
-                <label
-                  v-for="opt in resolutionOptions"
-                  :key="opt.value"
-                  class="tomori-checkbox-label"
-                  :class="{ 'is-disabled': !canReviewResolve }"
-                >
-                  <input
-                    v-model="resolveResolution"
-                    type="radio"
-                    name="review-resolution"
-                    :value="opt.value"
-                    :disabled="!canReviewResolve"
-                  />
-                  <span>{{ opt.label }}</span>
-                </label>
-              </div>
+              <a-radio-group :model-value="resolveResolution ?? ''" class="radio-group-vertical" direction="vertical" name="review-resolution" :disabled="!canReviewResolve" @change="(value) => { resolveResolution = value ? value as ReviewResolution : null }">
+                <a-radio v-for="opt in resolutionOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-radio>
+              </a-radio-group>
 
               <div class="form-field" style="margin-top: 10px">
-                <label class="filter-label">
-                  复核裁决理由（必填；选择 SPECIAL_CLOSE 时至少 10 个字）
-                </label>
-                <textarea
-                  ref="resolveReasonInputRef"
-                  v-model="resolveReason"
-                  data-testid="escalation-resolve-reason-input"
-                  class="tomori-textarea"
-                  :disabled="!canReviewResolve"
-                  placeholder="请填写人工复核裁决理由"
-                />
+                <label><span class="filter-label">复核裁决理由（必填；选择 SPECIAL_CLOSE 时至少 10 个字）</span><a-textarea ref="resolveReasonInputRef" v-model="resolveReason" :textarea-attrs="{ 'data-testid': 'escalation-resolve-reason-input' }" :disabled="!canReviewResolve" placeholder="请填写人工复核裁决理由" /></label>
                 <div
                   v-if="resolveResolution === 'SPECIAL_CLOSE' && resolveReason.trim().length > 0 && resolveReason.trim().length < 10"
                   class="tomori-field-error"
@@ -1348,33 +1257,14 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
 
               <div v-if="isSpecialClose" class="urge-fields-block">
-                <div class="form-field">
-                  <label class="filter-label">督促时间（必填；本地时间，提交时转为 UTC）</label>
-                  <input
-                    v-model="resolveUrgedAt"
-                    type="datetime-local"
-                    data-testid="escalation-urged-at-input"
-                    class="tomori-input"
-                    :disabled="!canReviewResolve"
-                  />
-                </div>
+                <label class="form-field"><span class="filter-label">督促时间（必填；本地时间，提交时转为 UTC）</span><a-input v-model="resolveUrgedAt" :input-attrs="{ type: 'datetime-local', 'data-testid': 'escalation-urged-at-input' }" :disabled="!canReviewResolve" /></label>
+
+                <label class="form-field"><span class="filter-label">受督促单位（必填，不超过 128 字）</span><a-input v-model="resolveUrgedUnit" :input-attrs="{ maxlength: 128, 'data-testid': 'escalation-urged-unit-input' }" :disabled="!canReviewResolve" placeholder="填写受督促单位名称" /></label>
 
                 <div class="form-field">
-                  <label class="filter-label">受督促单位（必填，不超过 128 字）</label>
+                  <label for="urge-evidence-file-input" class="filter-label">督促凭证附件（必填，至少 1 张静态图片，≤15 MiB/张）</label>
                   <input
-                    v-model="resolveUrgedUnit"
-                    type="text"
-                    maxlength="128"
-                    data-testid="escalation-urged-unit-input"
-                    class="tomori-input"
-                    :disabled="!canReviewResolve"
-                    placeholder="填写受督促单位名称"
-                  />
-                </div>
-
-                <div class="form-field">
-                  <label class="filter-label">督促凭证附件（必填，至少 1 张静态图片，≤15 MiB/张）</label>
-                  <input
+                    id="urge-evidence-file-input"
                     ref="urgeFileInputRef"
                     type="file"
                     multiple
@@ -1390,14 +1280,14 @@ async function handleSubmitAcceptance(): Promise<void> {
                       class="pending-file-item"
                     >
                       <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
-                      <button
-                        type="button"
-                        class="tomori-btn"
+                      <a-button
+                        
+                        
                         style="padding: 2px 8px; font-size: 12px"
                         @click="removePendingUrgeFile(idx)"
                       >
                         移除
-                      </button>
+                      </a-button>
                     </li>
                   </ul>
                   <div v-if="uploadedUrgeEvidenceIds.length > 0" class="hint-text" style="margin-top: 4px">
@@ -1414,58 +1304,49 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
 
               <div class="form-actions-row">
-                <button
-                  type="button"
+                <a-button
+                  
                   data-testid="escalation-resolve-btn"
-                  class="tomori-btn tomori-btn--primary"
+                  type="primary"
                   :disabled="!canSubmitResolve"
                   @click="handleReviewResolve"
                 >
                   {{ resolveSubmit.isSubmitting.value ? '裁决中...' : '提交人工复核裁决' }}
-                </button>
+                </a-button>
               </div>
             </div>
-          </section>
+          </a-card>
 
           <!-- 派工前撤销误报（保持 DOM 可见 + disabled，符合 §8.5 / R6） -->
-          <section class="tomori-card">
+          <a-card>
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
               <h3 class="section-heading" style="margin: 0">派工前撤销误报</h3>
-              <button
-                type="button"
+              <a-button
+                
                 data-testid="workorder-cancel-btn"
-                class="tomori-btn tomori-btn--danger"
+                status="danger"
                 :disabled="!canCancelTicket"
                 @click="focusCancelReason"
               >
                 撤销误报
-              </button>
+              </a-button>
             </div>
             <div class="cell-sub" style="margin-top: 6px">
               仅 AI_CANDIDATE_PENDING / PENDING_DISPATCH 状态（且巡查员仅可撤销本人报障）允许撤销；REWORK_PENDING_DISPATCH 不可撤销，需由管理员走人工复核裁决。
             </div>
-            <div class="form-field" style="margin-top: 10px">
-              <textarea
-                ref="cancelReasonInputRef"
-                v-model="cancelReason"
-                data-testid="workorder-cancel-reason-input"
-                class="tomori-textarea"
-                :disabled="!canCancelTicket"
-                placeholder="请填写撤销误报原因（必填）"
-              />
-            </div>
+            <label class="form-field" style="margin-top: 10px"><span class="filter-label">撤销误报原因（必填）</span><a-textarea ref="cancelReasonInputRef" v-model="cancelReason" :textarea-attrs="{ 'data-testid': 'workorder-cancel-reason-input' }" :disabled="!canCancelTicket" placeholder="请填写撤销误报原因（必填）" /></label>
             <div class="form-actions-row">
-              <button
-                type="button"
+              <a-button
+                
                 data-testid="workorder-cancel-confirm-btn"
-                class="tomori-btn tomori-btn--danger"
+                status="danger"
                 :disabled="!canCancelTicket || cancelReason.trim().length === 0 || cancelSubmit.isSubmitting.value"
                 @click="handleCancelConfirm"
               >
                 {{ cancelSubmit.isSubmitting.value ? '撤销中...' : '确认撤销' }}
-              </button>
+              </a-button>
             </div>
-          </section>
+          </a-card>
         </aside>
       </div>
 
@@ -1475,7 +1356,7 @@ async function handleSubmitAcceptance(): Promise<void> {
       </div>
       <div class="detail-history-layout">
         <!-- 返修历史 -->
-        <section class="tomori-card">
+        <a-card>
           <h3 class="section-heading">返修历史（{{ ticket.rework_orders.length }}）</h3>
           <div data-testid="rework-history-list" class="rework-history-list">
             <div v-if="ticket.rework_orders.length === 0" class="evidence-empty">
@@ -1491,9 +1372,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <strong class="cell-mono">{{ rw.rework_no }}</strong>
                 <span>第 {{ rw.round_no }} 轮</span>
                 <StatusTag :status="rw.status" kind="rework" />
-                <el-tag v-if="rw.requires_manual_review" type="danger" size="small">
-                  超阈值强制复核
-                </el-tag>
+                <a-tag v-if="rw.requires_manual_review" color="red" size="small">超阈值强制复核</a-tag>
               </div>
               <div class="rework-item-reason">驳回原因：{{ rw.reject_reason }}</div>
               <div v-if="rw.manual_review_decision" class="cell-sub" style="margin-top: 4px">
@@ -1503,10 +1382,10 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
             </div>
           </div>
-        </section>
+        </a-card>
 
         <!-- 维修过程与安全检查记录汇总 -->
-        <section class="tomori-card">
+        <a-card>
           <h3 class="section-heading">维修过程与耗材记录（{{ ticket.repair_processes.length }}）</h3>
           <div v-if="ticket.repair_processes.length === 0" class="evidence-empty">
             暂无维修完工记录
@@ -1515,20 +1394,11 @@ async function handleSubmitAcceptance(): Promise<void> {
             <div v-for="proc in ticket.repair_processes" :key="proc.id" class="process-card">
               <div class="process-header">
                 <strong>维修记录 #{{ proc.id }}</strong>
-                <el-tag :type="proc.electrical_safety_checked ? 'success' : 'danger'" size="small">
-                  {{ proc.electrical_safety_checked ? '电气安全六件套已确认' : '未完成安全检查' }}
-                </el-tag>
+                <a-tag :color="proc.electrical_safety_checked ? 'green' : 'red'" size="small">{{ proc.electrical_safety_checked ? '电气安全六件套已确认' : '未完成安全检查' }}</a-tag>
                 <span class="cell-sub">到场：{{ formatDateTime(proc.arrived_at) }}</span>
               </div>
               <div class="safety-flags-row">
-                <el-tag
-                  v-for="item in SAFETY_CHECKLIST_ITEMS"
-                  :key="item.key"
-                  :type="proc.safety_checklist_json?.[item.key] ? 'success' : 'info'"
-                  size="small"
-                >
-                  {{ item.label }}
-                </el-tag>
+                <a-tag v-for="item in SAFETY_CHECKLIST_ITEMS" :key="item.key" :color="proc.safety_checklist_json?.[item.key] ? 'green' : 'gray'" size="small">{{ item.label }}</a-tag>
               </div>
               <div class="process-field"><strong>安全说明：</strong>{{ proc.safety_note }}</div>
               <div v-if="proc.root_cause" class="process-field"><strong>故障根因：</strong>{{ proc.root_cause }}</div>
@@ -1545,10 +1415,10 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
             </div>
           </div>
-        </section>
+        </a-card>
 
         <!-- 派工记录与验收记录 -->
-        <section class="tomori-card">
+        <a-card>
           <h3 class="section-heading">派工与验收历史</h3>
           <div class="two-col-history">
             <div>
@@ -1579,19 +1449,17 @@ async function handleSubmitAcceptance(): Promise<void> {
               <div v-for="acc in ticket.acceptances" :key="acc.id" class="history-item">
                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
                   <span>验收 #{{ acc.id }}</span>
-                  <el-tag :type="acc.decision === 'APPROVED' ? 'success' : 'danger'" size="small">
-                    {{ acc.decision === 'APPROVED' ? '验收通过 (APPROVED)' : '驳回返修 (REJECTED)' }}
-                  </el-tag>
+                  <a-tag :color="acc.decision === 'APPROVED' ? 'green' : 'red'" size="small">{{ acc.decision === 'APPROVED' ? '验收通过 (APPROVED)' : '驳回返修 (REJECTED)' }}</a-tag>
                 </div>
                 <div class="cell-sub">时间：{{ formatDateTime(acc.accepted_at) }}</div>
                 <div v-if="acc.comment" class="cell-sub">意见：{{ acc.comment }}</div>
               </div>
             </div>
           </div>
-        </section>
+        </a-card>
 
         <!-- 操作审计时间线 -->
-        <section class="tomori-card">
+        <a-card>
           <h3 class="section-heading">操作审计时间线（{{ ticket.timeline.length }}）</h3>
           <div v-if="ticket.timeline.length === 0" class="evidence-empty">暂无审计记录</div>
           <div v-else class="timeline-list">
@@ -1611,161 +1479,90 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
             </div>
           </div>
-        </section>
+        </a-card>
       </div>
 
       <!-- 手工调级弹窗 (:teleported="false") -->
-      <el-dialog
-        v-model="regradeDialogVisible"
-        title="手工调整工单优先级"
-        width="440px"
-        :teleported="false"
-      >
-        <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
+      <AccessibleModal v-model:visible="regradeDialogVisible" title="手工调整工单优先级" width="440px" :render-to-body="false" :mask-closable="!regradeSubmit.isSubmitting.value" :esc-to-close="!regradeSubmit.isSubmitting.value" :closable="!regradeSubmit.isSubmitting.value" @error="handleModalError">
+        <template #default="{ popupContainer }">
+        <a-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
           郑州市令第 152 号规定 48 小时修复基线；本单以已记录的维修截止时间为准，调整优先级不会重置或顺延。
-        </el-alert>
-        <div class="form-field">
-          <label class="filter-label">目标优先级</label>
-          <el-select v-model="regradePriority" :teleported="false" style="width: 100%">
-            <el-option
-              v-for="opt in priorityOptions"
-              :key="opt.value"
-              :label="opt.label"
-              :value="opt.value"
-            />
-          </el-select>
-        </div>
-        <div class="form-field" style="margin-top: 12px">
-          <label class="filter-label">调级原因（必填）</label>
-          <textarea
-            v-model="regradeReason"
-            class="tomori-textarea"
-            placeholder="请填写优先级调整理由"
-          />
-        </div>
+        </a-alert>
+        <label class="form-field"><span class="filter-label">目标优先级</span><a-select v-model="regradePriority" :popup-container="popupContainer" :disabled="regradeSubmit.isSubmitting.value"><a-option v-for="opt in priorityOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select></label>
+        <label class="form-field" style="margin-top: 12px"><span class="filter-label">调级原因（必填）</span><a-textarea v-model="regradeReason" :disabled="regradeSubmit.isSubmitting.value" placeholder="请填写优先级调整理由" /></label>
+        </template>
         <template #footer>
-          <button type="button" class="tomori-btn" @click="regradeDialogVisible = false">取消</button>
-          <button
-            type="button"
-            class="tomori-btn tomori-btn--primary"
+          <a-button :disabled="regradeSubmit.isSubmitting.value" @click="regradeDialogVisible = false">取消</a-button>
+          <a-button
+            
+            type="primary"
             :disabled="regradeReason.trim().length === 0 || regradeSubmit.isSubmitting.value"
             @click="handleRegradeSubmit"
           >
             {{ regradeSubmit.isSubmitting.value ? '提交中...' : '确认调级' }}
-          </button>
+          </a-button>
         </template>
-      </el-dialog>
+      </AccessibleModal>
 
       <!-- 派工弹窗 (:teleported="false") -->
-      <el-dialog
-        v-model="dispatchDialogVisible"
-        title="指派区域授权维修员"
-        width="480px"
-        :teleported="false"
-      >
+      <AccessibleModal v-model:visible="dispatchDialogVisible" title="指派区域授权维修员" width="480px" :render-to-body="false" :mask-closable="!dispatchSubmit.isSubmitting.value" :esc-to-close="!dispatchSubmit.isSubmitting.value" :closable="!dispatchSubmit.isSubmitting.value" @error="handleModalError">
+        <template #default="{ popupContainer }">
         <div v-if="loadingCandidates" class="evidence-empty">正在查询本区域合规维修员...</div>
         <template v-else>
-          <div class="form-field">
-            <label class="filter-label">选择维修员</label>
-            <el-select
-              v-model="dispatchCandidateId"
-              placeholder="请选择接单维修员"
-              :teleported="false"
-              style="width: 100%"
-            >
-              <el-option
-                v-for="c in candidateList"
-                :key="c.account_id"
-                :label="`${c.full_name} (${c.username}) · 在途 ${c.active_dispatch_count}/${c.max_active_dispatch} · 得分 ${c.recommend_score.toFixed(2)}`"
-                :value="c.account_id"
-              />
-              <el-option
-                v-for="ex in excludedList"
-                :key="`ex-${ex.account_id}`"
-                :label="`${ex.full_name} (${ex.username}) · ${getNotEligibleReasonText(ex.reason)}`"
-                :value="ex.account_id"
-                disabled
-              />
-            </el-select>
-          </div>
-          <div class="form-field" style="margin-top: 12px">
-            <label class="filter-label">派工备注（可选）</label>
-            <textarea v-model="dispatchRemark" class="tomori-textarea" placeholder="可填写现场注意事项" />
-          </div>
+          <label class="form-field"><span class="filter-label">选择维修员</span>
+            <a-select :model-value="dispatchCandidateId ?? ''" :popup-container="popupContainer" :disabled="dispatchSubmit.isSubmitting.value" placeholder="请选择接单维修员" @change="(value) => { dispatchCandidateId = typeof value === 'number' ? value : null }">
+              <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} ({{ c.username }}) · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }} · 得分 {{ c.recommend_score.toFixed(2) }}</a-option>
+              <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} ({{ ex.username }}) · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
+            </a-select>
+          </label>
+          <label class="form-field" style="margin-top: 12px"><span class="filter-label">派工备注（可选）</span><a-textarea v-model="dispatchRemark" :disabled="dispatchSubmit.isSubmitting.value" placeholder="可填写现场注意事项" /></label>
+        </template>
         </template>
         <template #footer>
-          <button type="button" class="tomori-btn" @click="dispatchDialogVisible = false">取消</button>
-          <button
-            type="button"
-            class="tomori-btn tomori-btn--primary"
+          <a-button :disabled="dispatchSubmit.isSubmitting.value" @click="dispatchDialogVisible = false">取消</a-button>
+          <a-button
+            
+            type="primary"
             :disabled="dispatchCandidateId === null || dispatchSubmit.isSubmitting.value"
             @click="handleDispatchSubmit"
           >
             {{ dispatchSubmit.isSubmitting.value ? '派工中...' : '确认派工' }}
-          </button>
+          </a-button>
         </template>
-      </el-dialog>
+      </AccessibleModal>
 
       <!-- 改派 / 超时升级改派弹窗 (:teleported="false") -->
-      <el-dialog
-        v-model="reassignDialogVisible"
-        title="改派 / 超时升级改派"
-        width="480px"
-        :teleported="false"
-      >
+      <AccessibleModal v-model:visible="reassignDialogVisible" title="改派 / 超时升级改派" width="480px" :render-to-body="false" :mask-closable="!reassignSubmit.isSubmitting.value" :esc-to-close="!reassignSubmit.isSubmitting.value" :closable="!reassignSubmit.isSubmitting.value" @error="handleModalError">
+        <template #default="{ popupContainer }">
         <div v-if="loadingCandidates" class="evidence-empty">正在查询本区域合规维修员...</div>
         <template v-else>
-          <div class="form-field">
-            <label class="filter-label">选择新接单维修员</label>
-            <el-select
-              v-model="reassignCandidateId"
-              placeholder="请选择接单维修员"
-              :teleported="false"
-              style="width: 100%"
-            >
-              <el-option
-                v-for="c in candidateList"
-                :key="c.account_id"
-                :label="`${c.full_name} (${c.username}) · 在途 ${c.active_dispatch_count}/${c.max_active_dispatch}`"
-                :value="c.account_id"
-              />
-              <el-option
-                v-for="ex in excludedList"
-                :key="`ex-${ex.account_id}`"
-                :label="`${ex.full_name} (${ex.username}) · ${getNotEligibleReasonText(ex.reason)}`"
-                :value="ex.account_id"
-                disabled
-              />
-            </el-select>
-          </div>
-          <div style="margin-top: 12px">
-            <label class="tomori-checkbox-label">
-              <input v-model="reassignEscalate" type="checkbox" class="tomori-checkbox" />
-              <span>标记为超时/异常升级改派（旧派工置为 ESCALATED）</span>
-            </label>
-          </div>
-          <div class="form-field" style="margin-top: 12px">
-            <label class="filter-label">改派原因（必填）</label>
-            <textarea
-              v-model="reassignReason"
-              class="tomori-textarea"
-              placeholder="请填写改派或超时升级改派原因"
-            />
-          </div>
+          <label class="form-field"><span class="filter-label">选择新接单维修员</span>
+            <a-select :model-value="reassignCandidateId ?? ''" :popup-container="popupContainer" :disabled="reassignSubmit.isSubmitting.value" placeholder="请选择接单维修员" @change="(value) => { reassignCandidateId = typeof value === 'number' ? value : null }">
+              <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} ({{ c.username }}) · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }}</a-option>
+              <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} ({{ ex.username }}) · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
+            </a-select>
+          </label>
+          <a-checkbox v-model="reassignEscalate" :disabled="reassignSubmit.isSubmitting.value" style="margin-top: 12px">标记为超时/异常升级改派（旧派工置为 ESCALATED）</a-checkbox>
+          <label class="form-field" style="margin-top: 12px"><span class="filter-label">改派原因（必填）</span><a-textarea v-model="reassignReason" :disabled="reassignSubmit.isSubmitting.value" placeholder="请填写改派或超时升级改派原因" /></label>
+        </template>
         </template>
         <template #footer>
-          <button type="button" class="tomori-btn" @click="reassignDialogVisible = false">取消</button>
-          <button
-            type="button"
-            class="tomori-btn tomori-btn--warning"
+          <a-button :disabled="reassignSubmit.isSubmitting.value" @click="reassignDialogVisible = false">取消</a-button>
+          <a-button
+            
+            status="warning"
             :disabled="reassignCandidateId === null || reassignReason.trim().length === 0 || reassignSubmit.isSubmitting.value"
             @click="handleReassignSubmit"
           >
             {{ reassignSubmit.isSubmitting.value ? '改派中...' : '确认改派' }}
-          </button>
+          </a-button>
         </template>
-      </el-dialog>
+      </AccessibleModal>
     </template>
+    <AccessibleModal v-model:visible="draftUnavailableVisible" title="无法恢复草稿" :render-to-body="false" @error="handleModalError">
+      此草稿缺少完整候选数据，无法继续确认。请重新分析或人工报障；原草稿仍然存在。
+      <template #footer><a-button type="primary" @click="draftUnavailableVisible = false">确定</a-button></template>
+    </AccessibleModal>
   </div>
 </template>
 
@@ -1778,17 +1575,8 @@ async function handleSubmitAcceptance(): Promise<void> {
   overflow-wrap: anywhere;
 }
 
-.ticket-detail-page .tomori-page-header,
-.ticket-detail-page .tomori-card {
-  margin-bottom: 0;
-}
-
-.ticket-detail-page .tomori-card {
-  min-width: 0;
-  padding: 24px;
-  border-radius: 4px;
-  box-shadow: none;
-}
+.ticket-detail-page .tomori-page-header { margin-bottom: 0; }
+.ticket-detail-page :deep(.arco-card) { min-width: 0; }
 
 .page-heading-group,
 .detail-top-bar,
@@ -1898,11 +1686,10 @@ async function handleSubmitAcceptance(): Promise<void> {
 .escalation-toolbar { margin-bottom: 16px; }
 .review-resolve-panel { padding-top: 16px; border-top: 1px solid var(--tomori-border); }
 .radio-group-vertical { display: flex; flex-direction: column; gap: 8px; }
-.radio-group-vertical .tomori-checkbox-label { min-height: 40px; align-items: center; padding: 8px 0; }
-.radio-group-vertical input[type='radio'] { width: 16px; height: 16px; flex-shrink: 0; margin: 0; accent-color: var(--tomori-primary); }
+.radio-group-vertical :deep(.arco-radio) { min-height: 40px; align-items: center; padding: 8px 0; }
 
 .detail-history-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 24px; }
-.detail-history-layout > .tomori-card:nth-child(n + 3) { grid-column: 1 / -1; }
+.detail-history-layout > .arco-card:nth-child(n + 3) { grid-column: 1 / -1; }
 .rework-history-list,
 .process-list { display: flex; flex-direction: column; gap: 0; }
 .rework-item-card,
@@ -1932,14 +1719,14 @@ async function handleSubmitAcceptance(): Promise<void> {
 .cell-sub { font-size: 12px; color: var(--tomori-text-muted); line-height: 1.6; }
 .ticket-detail-page strong { font-weight: 500; }
 
-.ticket-detail-page .tomori-btn { min-height: 40px; white-space: normal; line-height: 1.5; }
-.ticket-detail-page .tomori-input,
-.ticket-detail-page .tomori-select { min-height: 40px; }
+.ticket-detail-page :deep(.arco-btn) { min-height: 40px; white-space: normal; line-height: 1.5; }
+.ticket-detail-page :deep(.arco-input-wrapper),
+.ticket-detail-page :deep(.arco-select-view) { min-height: 40px; }
 .ticket-detail-page input[type='file'] { width: 100%; max-width: 100%; min-height: 40px; font: inherit; color: var(--tomori-text-secondary); }
 .ticket-detail-page input[type='file']::file-selector-button { min-height: 40px; margin-right: 12px; padding: 8px 12px; border: 1px solid #c9cdd4; border-radius: 4px; background: var(--tomori-surface); color: var(--tomori-text); font: inherit; cursor: pointer; }
-.ticket-detail-page :deep(.el-alert) { min-width: 0; }
-.ticket-detail-page :deep(.el-alert__title),
-.ticket-detail-page :deep(.el-alert__description) { font-size: 14px; line-height: 1.6; }
+.ticket-detail-page :deep(.arco-alert) { min-width: 0; }
+.ticket-detail-page :deep(.arco-alert-title),
+.ticket-detail-page :deep(.arco-alert-content) { font-size: 14px; line-height: 1.6; }
 .state-box { padding: 32px 24px; text-align: center; color: var(--tomori-text-secondary); }
 
 @media (max-width: 1199px) {
@@ -1950,7 +1737,7 @@ async function handleSubmitAcceptance(): Promise<void> {
 
 @media (max-width: 767px) {
   .ticket-detail-page { gap: 16px; }
-  .ticket-detail-page .tomori-card { padding: 16px; }
+  .ticket-detail-page :deep(.arco-card-body) { padding: 16px; }
   .ticket-detail-page .tomori-page-header { align-items: flex-start; }
   .page-heading-group { align-items: flex-start; gap: 8px; }
   .detail-summary-layout,
@@ -1958,7 +1745,7 @@ async function handleSubmitAcceptance(): Promise<void> {
   .detail-summary-layout { padding-top: 16px; }
   .detail-deadlines { gap: 16px; }
   .detail-meta-grid { margin-top: 16px; }
-  .detail-history-layout > .tomori-card:nth-child(n + 3) { grid-column: auto; }
+  .detail-history-layout > .arco-card:nth-child(n + 3) { grid-column: auto; }
   .detail-workspace { gap: 24px; }
   .evidence-compare-grid,
   .two-col-history { gap: 24px; }
@@ -1967,11 +1754,11 @@ async function handleSubmitAcceptance(): Promise<void> {
   .form-actions-row > button,
   .accept-decision-buttons > button { flex: 1 1 auto; }
   .detail-sidebar .escalation-toolbar > button { width: 100%; }
-  .ticket-detail-page .tomori-btn,
-  .ticket-detail-page .tomori-input,
-  .ticket-detail-page .tomori-select,
+  .ticket-detail-page :deep(.arco-btn),
+  .ticket-detail-page :deep(.arco-input-wrapper),
+  .ticket-detail-page :deep(.arco-select-view),
   .ticket-detail-page input[type='file'],
   .ticket-detail-page input[type='file']::file-selector-button,
-  .radio-group-vertical .tomori-checkbox-label { min-height: 44px; }
+  .radio-group-vertical :deep(.arco-radio) { min-height: 44px; }
 }
 </style>

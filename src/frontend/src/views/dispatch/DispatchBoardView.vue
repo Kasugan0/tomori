@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { Message } from '@arco-design/web-vue'
+import { confirmAction } from '@/shared/confirm'
 import { getDispatchCandidatesApi } from '@/api/dispatches'
 import { triggerSlaScanApi } from '@/api/operations'
 import { listTicketsApi } from '@/api/tickets'
@@ -332,15 +333,8 @@ async function handleConfirmDispatch(): Promise<void> {
     .filter(Boolean)
     .join('\n')
 
-  try {
-    await ElMessageBox.confirm(summary, reassignMode ? '确认改派工单' : '确认派工', {
-      confirmButtonText: '确认',
-      cancelButtonText: '取消',
-      type: 'info',
-    })
-  } catch {
-    return
-  }
+  const confirmed = await confirmAction({ title: reassignMode ? '确认改派工单' : '确认派工', content: summary, okText: '确认', cancelText: '取消' })
+  if (!confirmed) return
 
   if (token !== authStore.sessionGeneration || selection !== selectionGeneration || selectedTicketId.value !== ticket.id || !canDispatch.value) return
   try {
@@ -375,7 +369,7 @@ async function handleConfirmDispatch(): Promise<void> {
       }
     })
     if (token !== authStore.sessionGeneration) return
-    ElMessage.success(`${ticket.ticket_no} ${reassignMode ? '改派成功' : '派工成功'}`)
+    Message.success(`${ticket.ticket_no} ${reassignMode ? '改派成功' : '派工成功'}`)
     if (selection !== selectionGeneration || selectedTicketId.value !== ticket.id) return
     queueStale.value = true
     selectedDetail.value = null
@@ -402,7 +396,7 @@ async function handleSlaScan(): Promise<void> {
   try {
     const res = await triggerSlaScanApi()
     lastSlaScan.value = res
-    ElMessage.success(
+    Message.success(
       `SLA 扫描完成：标记超时 ${res.marked_overdue}，超时改派 ${res.timeout_reassigned}，通知 ${res.notifications_created}`,
     )
     await loadQueue()
@@ -436,14 +430,14 @@ onMounted(async () => {
 
 <template>
   <div class="dispatch-page">
-    <el-alert v-if="queueStale || (selectedTicket && ticketsStore.staleTicketIds.includes(selectedTicket.id))" type="warning" :closable="false" show-icon>
+    <a-alert v-if="queueStale || (selectedTicket && ticketsStore.staleTicketIds.includes(selectedTicket.id))" type="warning" :closable="false" show-icon>
       操作已成功，但列表或详情刷新失败，显示的信息可能过期。请重新加载后再操作。
-      <button type="button" class="tomori-btn" @click="loadQueue">重新加载</button>
-    </el-alert>
-    <el-alert v-if="detailLoadFailed" type="warning" :closable="false" show-icon>
+      <a-button   @click="loadQueue">重新加载</a-button>
+    </a-alert>
+    <a-alert v-if="detailLoadFailed" type="warning" :closable="false" show-icon>
       工单详情加载失败，已暂停派工和改派。请重新加载后再操作。
-      <button type="button" class="tomori-btn" @click="loadQueue">重新加载</button>
-    </el-alert>
+      <a-button   @click="loadQueue">重新加载</a-button>
+    </a-alert>
     <div class="tomori-page-header">
       <div>
         <h2 class="tomori-page-title">区域派单调度台</h2>
@@ -451,20 +445,20 @@ onMounted(async () => {
           筛选并选择工单，核对区域和截止时间后，选择有授权的维修人员。
         </div>
       </div>
-      <button
-        type="button"
-        class="tomori-btn tomori-btn--warning"
+      <a-button
+        status="warning"
         data-testid="sla-scan-trigger-btn"
         :disabled="slaScanning"
         @click="handleSlaScan"
       >
         {{ slaScanning ? '扫描中...' : '手动触发 SLA 扫描（演示/运维用）' }}
-      </button>
+      </a-button>
     </div>
 
-    <el-alert
+    <a-alert
       v-if="lastSlaScan"
       type="info"
+      closable
       show-icon
       style="margin-bottom: 12px"
       :title="`SLA 扫描结果：标记超时 ${lastSlaScan.marked_overdue} 条，超时回收 ${lastSlaScan.timeout_reassigned} 条，通知创建 ${lastSlaScan.notifications_created} 条`"
@@ -472,66 +466,36 @@ onMounted(async () => {
     />
 
     <div class="dispatch-steps" aria-label="派工步骤"><span><b>01</b> 筛选队列</span><span><b>02</b> 选择工单</span><span><b>03</b> 核对并派工</span></div>
-    <el-row :gutter="16">
+    <a-row :gutter="16">
       <!-- Left: Filters -->
-      <el-col :xs="24" :lg="5" style="margin-bottom: 16px">
-        <div class="tomori-card">
+      <a-col :xs="24" :lg="5" style="margin-bottom: 16px">
+        <a-card>
           <div class="panel-heading"><div><h2>队列筛选</h2><p>缩小需要处理的工单范围</p></div><span>01</span></div>
           <div style="display: flex; flex-direction: column; gap: 10px">
-            <div class="field-label">区域</div>
-            <el-select v-model="filters.region_id" aria-label="区域" clearable :teleported="false" placeholder="全部授权区域" style="width: 100%">
-              <el-option v-for="r in metadataStore.regions" :key="r.id" :label="r.name" :value="r.id" />
-            </el-select>
-            <div class="field-label">优先级</div>
-            <el-select v-model="filters.priority" aria-label="优先级" clearable :teleported="false" placeholder="全部优先级" style="width: 100%">
-              <el-option
-                v-for="p in PRIORITY_META"
-                :key="p.code"
-                :label="`${p.code} ${p.label}`"
-                :value="p.code"
-              />
-            </el-select>
-            <div class="field-label">调度状态</div>
-            <el-select v-model="filters.status" aria-label="调度状态" clearable :teleported="false" placeholder="全部调度态" style="width: 100%">
-              <el-option
-                v-for="st in QUEUE_STATUSES"
-                :key="st"
-                :label="`${TICKET_STATUS_META[st].label} (${st})`"
-                :value="st"
-              />
-            </el-select>
-            <div class="field-label">关键词</div>
-            <input
-              v-model="filters.keyword"
-              aria-label="关键词"
-              type="text"
-              class="tomori-input"
-              placeholder="工单号 / 标题 / 点位"
-              @keyup.enter="loadQueue"
-            />
-            <label class="tomori-checkbox-label">
-              <input v-model="filters.is_sla_overdue" type="checkbox" class="tomori-checkbox" />
-              <span style="font-size: 13px">仅看 SLA 已超时</span>
-            </label>
+            <label><div class="field-label">区域</div><a-select :model-value="filters.region_id" allow-clear placeholder="全部授权区域" @change="(value) => { filters.region_id = typeof value === 'number' ? value : undefined }"><a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }}</a-option></a-select></label>
+            <label><div class="field-label">优先级</div><a-select :model-value="filters.priority" allow-clear placeholder="全部优先级" @change="(value) => { filters.priority = value ? value as PriorityCode : undefined }"><a-option v-for="p in PRIORITY_META" :key="p.code" :value="p.code">{{ p.code }} {{ p.label }}</a-option></a-select></label>
+            <label><div class="field-label">调度状态</div><a-select :model-value="filters.status" allow-clear placeholder="全部调度态" @change="(value) => { filters.status = value ? value as TicketStatus : undefined }"><a-option v-for="st in QUEUE_STATUSES" :key="st" :value="st">{{ TICKET_STATUS_META[st].label }} ({{ st }})</a-option></a-select></label>
+            <label><div class="field-label">关键词</div><a-input v-model="filters.keyword" placeholder="工单号 / 标题 / 点位" @press-enter="loadQueue" /></label>
+            <a-checkbox v-model="filters.is_sla_overdue">仅看 SLA 已超时</a-checkbox>
             <div style="display: flex; gap: 8px">
-              <button
-                type="button"
-                class="tomori-btn tomori-btn--primary"
+              <a-button
+                
+                type="primary"
                 style="flex: 1"
                 :disabled="loadingQueue"
                 @click="loadQueue"
               >
                 刷新队列
-              </button>
-              <button type="button" class="tomori-btn" style="flex: 1" @click="resetFilters">重置</button>
+              </a-button>
+              <a-button   style="flex: 1" @click="resetFilters">重置</a-button>
             </div>
           </div>
-        </div>
-      </el-col>
+        </a-card>
+      </a-col>
 
       <!-- Middle: Queue -->
-      <el-col :xs="24" :lg="12" style="margin-bottom: 16px">
-        <div class="tomori-card">
+      <a-col :xs="24" :lg="12" style="margin-bottom: 16px">
+        <a-card>
           <div class="panel-heading"><div><h2>工单队列（{{ queue.length }}）</h2><p>待派工 / 返修待派工置顶</p></div><span>02</span></div>
           <div v-if="loadingQueue" class="hint-text">加载中...</div>
           <div v-else-if="queue.length === 0" class="hint-text">暂无匹配工单</div>
@@ -553,14 +517,8 @@ onMounted(async () => {
                 <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
                   <strong>{{ t.ticket_no }}</strong>
                   <PriorityTag :priority="t.priority" />
-                  <el-tag
-                    v-if="t.status === 'REWORK_PENDING_DISPATCH' || t.rework_count > 0"
-                    type="danger"
-                    size="small"
-                  >
-                    返修 (第 {{ Math.max(t.rework_count, 1) }} 轮)
-                  </el-tag>
-                  <el-tag v-if="t.is_sla_overdue" type="danger" size="small" effect="dark">超时</el-tag>
+                  <a-tag v-if="t.status === 'REWORK_PENDING_DISPATCH' || t.rework_count > 0" color="red" size="small">返修 (第 {{ Math.max(t.rework_count, 1) }} 轮)</a-tag>
+                  <a-tag v-if="t.is_sla_overdue" color="red" size="small">超时</a-tag>
                 </div>
                 <StatusTag :status="t.status" />
               </div>
@@ -570,36 +528,24 @@ onMounted(async () => {
               </div>
             </div>
           </div>
-        </div>
-      </el-col>
+        </a-card>
+      </a-col>
 
       <!-- Right: Detail & Regional Dispatch -->
-      <el-col :xs="24" :lg="7" style="margin-bottom: 16px">
-        <div v-if="selectedTicket" class="tomori-card">
+      <a-col :xs="24" :lg="7" style="margin-bottom: 16px">
+        <a-card v-if="selectedTicket">
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px">
             <div><div class="panel-eyebrow">03 · 核对并派工</div><h2 class="selected-heading">{{ selectedTicket.ticket_no }}</h2></div>
-            <router-link :to="`/tickets/${selectedTicket.id}`" class="tomori-btn" style="text-decoration: none; padding: 5px 10px; font-size: 12px">
-              工单详情
-            </router-link>
+            <router-link :to="`/tickets/${selectedTicket.id}`" class="quick-link">工单详情</router-link>
           </div>
 
           <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px">
-            <el-tag data-testid="dispatch-region-badge" type="info" size="small" disable-transitions>
-              区域：{{ selectedRegionDisplay }}
-            </el-tag>
+            <a-tag data-testid="dispatch-region-badge" color="gray" size="small">区域：{{ selectedRegionDisplay }}</a-tag>
             <PriorityTag :priority="selectedTicket.priority" />
             <StatusTag :status="selectedTicket.status" />
-            <el-tag
-              v-if="selectedTicket.is_sla_overdue"
-              data-testid="workorder-sla-overdue-badge"
-              :data-overdue-stage="selectedTicket.overdue_stage || 'REPAIR'"
-              type="danger"
-              size="small"
-              disable-transitions
-            >
-              SLA 超时 ({{ selectedTicket.overdue_stage || 'REPAIR' }})
-              {{ formatOverdueDuration(selectedTicket.repair_deadline_at) }}
-            </el-tag>
+            <a-tag v-if="selectedTicket.is_sla_overdue" data-testid="workorder-sla-overdue-badge" :data-overdue-stage="selectedTicket.overdue_stage || 'REPAIR'" color="red" size="small">
+              SLA 超时 ({{ selectedTicket.overdue_stage || 'REPAIR' }}) {{ formatOverdueDuration(selectedTicket.repair_deadline_at) }}
+            </a-tag>
           </div>
 
           <div class="sla-meta-box">
@@ -610,7 +556,7 @@ onMounted(async () => {
             <div v-if="loadingDetail" class="hint-text">正在刷新工单详情...</div>
           </div>
 
-          <el-alert
+          <a-alert
             v-if="selectedTicket.status === 'MANUAL_REVIEW'"
             type="error"
             :closable="false"
@@ -619,16 +565,16 @@ onMounted(async () => {
             title="当前工单处于人工复核中（MANUAL_REVIEW），需先到工单详情页执行复核裁决。"
           />
 
-          <button
-            type="button"
-            class="tomori-btn tomori-btn--primary"
+          <a-button
+            
+            type="primary"
             style="width: 100%; margin: 12px 0"
             data-testid="dispatch-open-btn"
             :disabled="!canOpenDispatch || loadingCandidates"
             @click="openCandidateDrawer"
           >
             {{ loadingCandidates ? '查询区域候选人中...' : isReassignMode ? '加载改派候选维修员' : '加载区域授权维修员推荐列表' }}
-          </button>
+          </a-button>
 
           <div v-if="candidatesOpen && candidatesData">
             <div
@@ -639,16 +585,10 @@ onMounted(async () => {
               本区域当前没有可用维修员
             </div>
 
-            <div style="margin-bottom: 10px">
+            <label style="display: block; margin-bottom: 10px">
               <div class="field-label">选择维修人员（含不合格项 reason 展示）</div>
-              <el-select
-                v-model="selectedTechAccountId"
-                :teleported="false"
-                placeholder="选择区域维修人员"
-                style="width: 100%"
-                data-testid="dispatch-assignee-select"
-              >
-                <el-option
+              <a-select v-model="selectedTechAccountId" placeholder="选择区域维修人员" data-testid="dispatch-assignee-select">
+                <a-option
                   v-for="(item, idx) in candidatesData.candidates"
                   :key="`cand-${item.account_id}`"
                   :value="item.account_id"
@@ -664,22 +604,13 @@ onMounted(async () => {
                       </small>
                     </span>
                     <span>
-                      <el-tag
-                        v-if="idx === 0"
-                        :data-testid="`dispatch-recommended-tag-${item.username}`"
-                        type="success"
-                        size="small"
-                        disable-transitions
-                        style="margin-right: 4px"
-                      >
-                        推荐
-                      </el-tag>
+                      <a-tag v-if="idx === 0" :data-testid="`dispatch-recommended-tag-${item.username}`" color="green" size="small" style="margin-right: 4px">推荐</a-tag>
                       <small>{{ formatConfidence(item.recommend_score) }}</small>
                     </span>
                   </div>
-                </el-option>
+                </a-option>
 
-                <el-option
+                <a-option
                   v-for="ex in candidatesData.excluded"
                   :key="`excl-${ex.account_id}`"
                   :value="ex.account_id"
@@ -700,9 +631,9 @@ onMounted(async () => {
                       {{ getNotEligibleReasonText(ex.reason) }}
                     </span>
                   </div>
-                </el-option>
-              </el-select>
-            </div>
+                </a-option>
+              </a-select>
+            </label>
 
             <div v-if="candidatesData.excluded.length > 0" class="excluded-box">
               <div style="font-weight: 600; margin-bottom: 4px">已排除人员及原因：</div>
@@ -715,28 +646,25 @@ onMounted(async () => {
             <div v-if="isReassignMode" style="margin-top: 10px">
               <label style="display: block">
                 <div class="field-label">改派理由（必填）</div>
-                <textarea v-model="reassignReason" class="tomori-textarea" placeholder="请输入改派原因" />
+                <a-textarea v-model="reassignReason" placeholder="请输入改派原因" />
               </label>
-              <label class="tomori-checkbox-label" style="margin-top: 8px">
-                <input v-model="reassignEscalate" type="checkbox" class="tomori-checkbox" />
-                <span style="font-size: 12px">将原派工标记为已升级 (ESCALATED)</span>
-              </label>
+              <a-checkbox v-model="reassignEscalate" style="margin-top: 8px">将原派工标记为已升级 (ESCALATED)</a-checkbox>
             </div>
             <label v-else style="display: block; margin-top: 10px">
               <div class="field-label">派工备注（可选）</div>
-              <input v-model="dispatchRemark" class="tomori-input" placeholder="派工要求或现场提示" />
+              <a-input v-model="dispatchRemark" placeholder="派工要求或现场提示" />
             </label>
 
-            <button
-              type="button"
-              class="tomori-btn tomori-btn--success"
+            <a-button
+              
+              type="primary" status="success"
               style="width: 100%; margin-top: 12px"
               data-testid="dispatch-confirm-btn"
               :disabled="!canDispatch"
               @click="handleConfirmDispatch"
             >
               {{ dispatchSubmit.isSubmitting.value ? '提交中...' : isReassignMode ? '确认改派' : '确认派工' }}
-            </button>
+            </a-button>
           </div>
 
           <div class="quick-links">
@@ -744,10 +672,10 @@ onMounted(async () => {
             <router-link :to="`/tickets/${selectedTicket.id}`" class="quick-link">手工调级 (Regrade)</router-link>
             <router-link :to="`/tickets/${selectedTicket.id}`" class="quick-link">人工复核裁决</router-link>
           </div>
-        </div>
-        <div v-else class="tomori-card dispatch-empty"><span class="panel-eyebrow">03 · 核对并派工</span><h2>选择一张工单</h2><p>从队列中选择工单后，可查看点位、时限与区域授权维修人员。</p></div>
-      </el-col>
-    </el-row>
+        </a-card>
+        <a-card v-else class="dispatch-empty"><span class="panel-eyebrow">03 · 核对并派工</span><h2>选择一张工单</h2><p>从队列中选择工单后，可查看点位、时限与区域授权维修人员。</p></a-card>
+      </a-col>
+    </a-row>
   </div>
 </template>
 
@@ -777,7 +705,7 @@ onMounted(async () => {
 .quick-link { font-size: 13px; color: #0e42d2; text-decoration: none; }
 .quick-link:hover { text-decoration: underline; }
 .dispatch-option-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.dispatch-empty { padding: 24px; min-height: 150px; }
+.dispatch-empty { min-height: 150px; }
 .dispatch-empty h2 { margin-top: 12px; }
-@media (max-width: 767px) { .dispatch-option-row { flex-wrap: wrap; gap: 4px 8px; } .queue-row { padding: 16px; } .dispatch-page :deep(.el-select__wrapper), .dispatch-page .tomori-input, .dispatch-page .tomori-btn { min-height: 44px; } }
+@media (max-width: 767px) { .dispatch-option-row { flex-wrap: wrap; gap: 4px 8px; } .queue-row { padding: 16px; } .dispatch-page :deep(.arco-select-view), .dispatch-page :deep(.arco-btn) { min-height: 44px; } }
 </style>

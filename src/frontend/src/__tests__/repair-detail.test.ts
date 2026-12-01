@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ElMessageBox } from 'element-plus'
-import { flushPromises, mount } from '@vue/test-utils'
+import ArcoVue from '@arco-design/web-vue'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { setConfirmContext } from '@/shared/confirm'
+import { useAuthStore } from '@/stores/auth'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import RepairDetailView from '@/views/repair/RepairDetailView.vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
 import { useDispatchesStore } from '@/stores/dispatches'
@@ -14,7 +17,10 @@ const safetyIds = ['power-isolated', 'voltage-verified-zero', 'insulation-intact
 let status = 'ACCEPTED'
 let calls: Array<{ method: string | undefined, url: string | undefined, data: unknown }>
 
+enableAutoUnmount(afterEach)
 beforeEach(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
+  vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   calls = []
   status = 'ACCEPTED'
   useDispatchesStore(pinia).myDispatches = []
@@ -35,7 +41,7 @@ beforeEach(() => {
     return { data: response, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter; useDispatchesStore(pinia).myDispatches = []; vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => { useAuthStore(pinia).clearSession(); apiClient.defaults.adapter = originalAdapter; useDispatchesStore(pinia).myDispatches = []; vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 async function openDetail(id = '3') {
   const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -44,25 +50,70 @@ async function openDetail(id = '3') {
   ] })
   await router.push(`/repairs/${id}`)
   await router.isReady()
-  const wrapper = mount(RepairDetailView, { global: { plugins: [pinia, router], stubs: {
-    ElCard: { template: '<div><slot name="header" /><slot /></div>' },
-    ElAlert: { template: '<div><slot /></div>' },
-    ElTag: { template: '<span><slot /></span>' },
-    ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /><slot name="footer" /></div>' },
-  } } })
+  const wrapper = mount(RepairDetailView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false } } })
+  setConfirmContext(wrapper.vm.$.appContext)
   await flushPromises()
   return wrapper
 }
 
 async function checkAll(wrapper: ReturnType<typeof mount>) {
   await wrapper.get('[data-testid="repair-arrival-checkin-btn"]').trigger('click')
-  await wrapper.get('[data-testid="repair-safety-checkbox"]').setValue(true)
-  for (const id of safetyIds) await wrapper.get(`[data-testid="repair-safety-item-${id}"]`).setValue(true)
+  await wrapper.get('[data-testid="repair-safety-checkbox"] input').setValue(true)
+  for (const id of safetyIds) await wrapper.get(`[data-testid="repair-safety-item-${id}"] input`).setValue(true)
   await wrapper.get('[data-testid="repair-safety-note-input"]').setValue('断电验电完成')
   await wrapper.get('[data-testid="repair-process-note-input"]').setValue('更换驱动')
 }
 
+async function respond(text: '确认拒单' | '取消') {
+  const findDialog = () => document.querySelector('[role="dialog"][aria-label="确认拒单"]')
+  await vi.waitFor(() => expect(findDialog()?.contains(document.activeElement)).toBe(true))
+  const dialog = findDialog()!
+  const button = Array.from(dialog.querySelectorAll('button')).find(item => item.textContent?.trim() === text)
+  expect(button).toBeDefined()
+  button!.click()
+  await vi.waitFor(() => expect(dialog.isConnected).toBe(false))
+  await flushPromises()
+}
+
 describe('repair detail workflow', () => {
+  it('keeps escalation open and blocks duplicate submission while its request is pending', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let rejectEscalation!: (error: Error) => void
+    apiClient.defaults.adapter = config => {
+      if (!config.url?.endsWith('/escalate')) return next(config)
+      calls.push({ method: config.method, url: config.url, data: config.data })
+      return new Promise((_resolve, reject) => { rejectEscalation = reject })
+    }
+    const wrapper = await openDetail()
+    await wrapper.get('[data-testid="repair-escalate-btn"]').trigger('click')
+    const dialog = wrapper.get('[role="dialog"][aria-label="异常升级（转管理员人工复核）"]')
+    const modal = wrapper.findComponent(AccessibleModal)
+    const reason = dialog.get('textarea')
+    await reason.setValue('需要封路')
+    const submit = dialog.findAll('button').find(button => button.text() === '确认异常升级')!
+    await submit.trigger('click')
+    expect(submit.attributes('disabled')).toBeDefined()
+    document.documentElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect(modal.emitted('update:visible') ?? []).not.toContainEqual([false])
+    const backdrop = dialog.get('.arco-modal-wrapper')
+    await backdrop.trigger('mousedown')
+    await backdrop.trigger('click')
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect(modal.emitted('update:visible') ?? []).not.toContainEqual([false])
+    expect(modal.emitted('close') ?? []).toHaveLength(0)
+    await submit.trigger('click')
+    expect(calls.filter(call => call.url?.endsWith('/escalate'))).toHaveLength(1)
+    rejectEscalation(new Error('升级失败'))
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect((reason.element as HTMLTextAreaElement).value).toBe('需要封路')
+    wrapper.unmount()
+  })
+
   it.each([false, true])('shows the ticket identity when dispatch has no ticket number (detail fails=%s)', async detailFails => {
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
@@ -246,13 +297,12 @@ describe('repair detail workflow', () => {
 
   it('preserves a rejection reason when confirmation is cancelled', async () => {
     status = 'PENDING_ACCEPT'
-    vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
     const wrapper = await openDetail()
     await wrapper.get('[data-testid="repair-reject-btn"]').trigger('click')
     const reason = wrapper.get('[data-testid="repair-reject-reason-input"]')
     await reason.setValue('设备不足')
     await wrapper.get('[data-testid="repair-reject-confirm-btn"]').trigger('click')
-    await flushPromises()
+    await respond('取消')
     expect(calls.some(call => call.url === '/dispatches/3/reject')).toBe(false)
     expect((reason.element as HTMLTextAreaElement).value).toBe('设备不足')
     wrapper.unmount()
@@ -291,6 +341,7 @@ describe('repair detail workflow', () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
     const wrapper = await openDetail()
     const input = wrapper.get('input[type="file"]')
+    expect(((input.element as HTMLInputElement).labels?.[0]?.textContent ?? '')).toContain('可选上传维修完工照片')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['text'], 'note.txt', { type: 'text/plain' })] })
     await input.trigger('change')
     await flushPromises()
@@ -317,7 +368,6 @@ describe('repair detail workflow', () => {
 
   it('rejects only with a valid reason and confirmed dialog', async () => {
     status = 'PENDING_ACCEPT'
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openDetail()
     await wrapper.get('[data-testid="repair-reject-btn"]').trigger('click')
     const reason = wrapper.get('[data-testid="repair-reject-reason-input"]')
@@ -327,8 +377,7 @@ describe('repair detail workflow', () => {
     await reason.setValue('缺少设备')
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
-    await flushPromises()
-    expect(confirm).toHaveBeenCalledOnce()
+    await respond('确认拒单')
     expect(calls.find(call => call.url === '/dispatches/3/reject')?.data).toEqual({ reject_reason: '缺少设备' })
     expect(wrapper.text()).toContain('已拒单')
     wrapper.unmount()
@@ -386,23 +435,41 @@ describe('repair detail workflow', () => {
     const wrapper = await openDetail()
     const complete = wrapper.get('[data-testid="repair-complete-submit-btn"]')
     expect(complete.attributes('disabled')).toBeDefined()
+    const overall = wrapper.get('[data-testid="repair-safety-checkbox"]')
+    const allInputs = [overall, ...safetyIds.map(id => wrapper.get(`[data-testid="repair-safety-item-${id}"]`))]
+    for (const label of allInputs) {
+      const checkbox = label.get('input').element as HTMLInputElement
+      expect(checkbox.checked).toBe(false)
+      expect(Array.from(checkbox.labels ?? [])).toContain(label.element)
+    }
+    await overall.get('input').setValue(true)
+    for (const label of allInputs.slice(1)) expect((label.get('input').element as HTMLInputElement).checked).toBe(false)
+    expect(complete.attributes('disabled')).toBeDefined()
     await checkAll(wrapper)
     expect(complete.attributes('disabled')).toBeUndefined()
     for (const id of safetyIds) {
-      const checkbox = wrapper.get(`[data-testid="repair-safety-item-${id}"]`)
+      const label = wrapper.get(`[data-testid="repair-safety-item-${id}"]`)
+      const checkbox = label.get('input')
+      expect(Array.from((checkbox.element as HTMLInputElement).labels ?? [])).toContain(label.element)
+      expect((checkbox.element as HTMLInputElement).checked).toBe(true)
+      expect(checkbox.attributes('disabled')).toBeUndefined()
       await checkbox.setValue(false)
+      expect((checkbox.element as HTMLInputElement).checked).toBe(false)
       expect(complete.attributes('disabled')).toBeDefined()
+      await complete.trigger('click')
+      expect(calls.some(call => call.url === '/dispatches/3/complete')).toBe(false)
       await checkbox.setValue(true)
       expect(complete.attributes('disabled')).toBeUndefined()
     }
     await wrapper.get('[data-testid="repair-material-add-btn"]').trigger('click')
     expect(complete.attributes('disabled')).toBeDefined()
     await wrapper.get('[data-testid="repair-material-name-0"]').setValue('驱动器')
+    await wrapper.get('[data-testid="repair-material-qty-0"]').setValue('1.5')
     expect(complete.attributes('disabled')).toBeUndefined()
     await complete.trigger('click')
     await flushPromises()
     const submitted = calls.find(call => call.url === '/dispatches/3/complete')
-    expect(submitted?.data).toMatchObject({ electrical_safety_checked: true, safety_note: '断电验电完成', repair_summary: '更换驱动', safety_checklist: { power_isolated: true, voltage_verified_zero: true, insulation_intact: true, grounding_connected: true, ppe_worn: true }, materials: [{ material_name: '驱动器', quantity: 1 }] })
+    expect(submitted?.data).toMatchObject({ electrical_safety_checked: true, safety_note: '断电验电完成', repair_summary: '更换驱动', safety_checklist: { power_isolated: true, voltage_verified_zero: true, insulation_intact: true, grounding_connected: true, ppe_worn: true }, materials: [{ material_name: '驱动器', quantity: 1.5 }] })
     expect((submitted?.data as { arrived_at: string }).arrived_at).toMatch(/^\d{4}-\d\d-\d\dT/)
     expect(wrapper.text()).toContain('维修完工已提交')
     wrapper.unmount()

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import PriorityTag from '@/components/PriorityTag.vue'
 import StatusTag from '@/components/StatusTag.vue'
@@ -19,6 +19,7 @@ const router = useRouter()
 const dispatchesStore = useDispatchesStore()
 
 const activeTab = ref<WorkbenchTab>('ALL')
+const tabsElement = ref<HTMLElement | null>(null)
 
 const PRIORITY_RANK: Record<PriorityCode, number> = {
   P1: 1,
@@ -33,6 +34,19 @@ const tabs: ReadonlyArray<{ key: WorkbenchTab; label: string }> = [
   { key: 'ACCEPTED', label: '维修中' },
   { key: 'COMPLETED', label: '已完工' },
 ]
+
+function handleTabKey(event: KeyboardEvent): void {
+  const index = tabs.findIndex((tab) => tab.key === activeTab.value)
+  let next: number
+  if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
+  else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length
+  else if (event.key === 'Home') next = 0
+  else if (event.key === 'End') next = tabs.length - 1
+  else return
+  event.preventDefault()
+  activeTab.value = tabs[next].key
+  void nextTick(() => tabsElement.value?.querySelector<HTMLElement>(`[data-tab="${activeTab.value}"]`)?.focus())
+}
 
 function countForTab(tab: WorkbenchTab): number {
   if (tab === 'ALL') return dispatchesStore.myDispatches.length
@@ -87,56 +101,51 @@ onMounted(() => {
   <div class="repair-workbench-page">
     <div class="tomori-page-header">
       <div><h1 class="tomori-page-title">我的维修待办</h1><p class="page-sub">按优先级和截止时间排列。选择任务后接单、到场并完成现场处置。</p></div>
-      <button
-        type="button"
-        class="tomori-btn"
-        :disabled="dispatchesStore.loading"
-        @click="loadMyDispatches"
-      >
+      <a-button :loading="dispatchesStore.loading" :disabled="dispatchesStore.loading" @click="loadMyDispatches">
         {{ dispatchesStore.loading ? '刷新中...' : '刷新待办' }}
-      </button>
+      </a-button>
     </div>
 
     <!-- 状态筛选标签 -->
-    <div class="workbench-tabs" role="tablist">
-      <button
+    <div ref="tabsElement" class="workbench-tabs" role="tablist" aria-label="派工状态" @keydown="handleTabKey">
+      <a-button
         v-for="tab in tabs"
+        :id="`workbench-tab-${tab.key}`"
         :key="tab.key"
-        type="button"
+        :data-tab="tab.key"
         role="tab"
+        aria-controls="workbench-panel"
         :aria-selected="activeTab === tab.key"
-        class="workbench-tab-btn"
-        :class="{ 'is-active': activeTab === tab.key }"
+        :tabindex="activeTab === tab.key ? 0 : -1"
+        :type="activeTab === tab.key ? 'primary' : 'text'"
         @click="activeTab = tab.key"
       >
-        <span>{{ tab.label }}</span>
-        <span class="tab-count">{{ countForTab(tab.key) }}</span>
-      </button>
+        {{ tab.label }} ({{ countForTab(tab.key) }})
+      </a-button>
     </div>
+    <div id="workbench-panel" role="tabpanel" :aria-labelledby="`workbench-tab-${activeTab}`">
 
-    <div v-if="dispatchesStore.loading && dispatchesStore.myDispatches.length === 0" class="tomori-card empty-box">
+    <a-card v-if="dispatchesStore.loading && dispatchesStore.myDispatches.length === 0" class="empty-box">
       正在加载我的派工单...
-    </div>
+    </a-card>
 
-    <div v-else-if="filteredDispatches.length === 0" class="tomori-card empty-box">
+    <a-card v-else-if="filteredDispatches.length === 0" class="empty-box">
       当前分类暂无派工单
-    </div>
+    </a-card>
 
     <div v-else class="dispatch-card-grid">
-      <div
+      <a-card
         v-for="d in filteredDispatches"
         :key="d.id"
         :data-testid="`repair-row-${d.id}`"
-        class="tomori-card dispatch-card"
+        class="dispatch-card"
         :class="{ 'is-overdue-card': isDispatchOverdue(d) }"
         @click="goDetail(d.id)"
       >
         <div class="dispatch-card-top">
           <div class="dispatch-no-wrap">
             <strong class="cell-mono">{{ d.ticket_no || `工单 #${d.ticket_id}` }}</strong>
-            <el-tag v-if="isDispatchOverdue(d)" type="danger" effect="dark" size="small">
-              已超时
-            </el-tag>
+            <a-tag v-if="isDispatchOverdue(d)" color="red" size="small">已超时</a-tag>
           </div>
           <div class="dispatch-tags">
             <PriorityTag :priority="d.ticket_priority ?? null" />
@@ -173,28 +182,19 @@ onMounted(() => {
         <p class="next-step">{{ d.status === 'PENDING_ACCEPT' ? '下一步：核对任务并接单' : d.status === 'ACCEPTED' ? '下一步：到场、安全检查与维修记录' : d.status === 'COMPLETED' ? '查看维修结果与工单进展' : '查看派工状态与历史记录' }}</p>
         <div class="dispatch-card-footer">
           <span class="cell-sub">派工单 #{{ d.id }} · {{ formatDateTime(d.dispatched_at) }}</span>
-          <button
-            type="button"
-            class="tomori-btn tomori-btn--primary"
-            style="padding: 6px 12px; font-size: 13px"
-            @click.stop="goDetail(d.id)"
-          >
-            进入处置
-          </button>
+          <a-button type="primary" size="small" @click.stop="goDetail(d.id)">进入处置</a-button>
         </div>
-      </div>
+      </a-card>
+    </div>
     </div>
   </div>
 </template>
 
 <style scoped>
 .page-sub { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
-.workbench-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 20px; padding: 4px; background: #e5e6eb; width: fit-content; border-radius: 6px; }
-.workbench-tab-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 8px 14px; border-radius: 4px; border: 0; background: transparent; color: var(--tomori-text-secondary); font: inherit; font-size: 13px; cursor: pointer; }
-.workbench-tab-btn.is-active { background: var(--tomori-surface); color: #0e42d2; font-weight: 500; }
-.tab-count { display: inline-block; padding: 1px 6px; border-radius: 4px; background: #f2f3f5; color: var(--tomori-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.workbench-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
 .dispatch-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr)); gap: 16px; }
-.dispatch-card { margin-bottom: 0; cursor: pointer; padding: 20px; transition: border-color 0.15s; display: flex; flex-direction: column; }
+.dispatch-card { cursor: pointer; transition: border-color 0.15s; }
 .dispatch-card:hover { border-color: #94bfff; }
 .dispatch-card.is-overdue-card { border-left: 3px solid var(--tomori-danger); }
 .dispatch-card-top { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
@@ -209,5 +209,5 @@ onMounted(() => {
 .cell-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .cell-sub { font-size: 12px; color: var(--tomori-text-muted); font-variant-numeric: tabular-nums; }
 .empty-box { padding: 32px 16px; text-align: center; color: var(--tomori-text-muted); font-size: 14px; }
-@media (max-width: 767px) { .dispatch-card-grid { grid-template-columns: 1fr; } .dispatch-card { padding: 16px; } .dispatch-card-footer button { min-height: 44px; } .workbench-tab-btn { min-height: 44px; } }
+@media (max-width: 767px) { .dispatch-card-grid { grid-template-columns: 1fr; } .dispatch-card-footer button { min-height: 44px; } .workbench-tabs button { min-height: 44px; } }
 </style>

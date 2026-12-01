@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import ArcoVue from '@arco-design/web-vue'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
-import { ElMessageBox } from 'element-plus'
+import { setConfirmContext } from '@/shared/confirm'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import InspectionReportView from '@/views/inspection/InspectionReportView.vue'
 import { apiClient } from '@/shared/api'
@@ -16,7 +17,10 @@ let ticketError = false
 let visionUnavailable: string | null = null
 let qualityFail = false
 
+enableAutoUnmount(afterEach)
 beforeEach(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
+  vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   calls = []
   ticketError = false
   visionUnavailable = null
@@ -59,37 +63,63 @@ async function openInspection() {
   ] })
   await router.push('/inspection/new')
   await router.isReady()
-  const wrapper = mount({ template: '<router-view />' }, { global: { plugins: [pinia, router], stubs: {
-    ElSelect: { props: ['modelValue'], emits: ['update:modelValue', 'change'], template: '<select :value="modelValue" @change="e => { const v = e.target.value; const x = v !== \u0027\u0027 && !isNaN(Number(v)) ? Number(v) : v; $emit(\u0027update:modelValue\u0027, x); $emit(\u0027change\u0027, x) }"><option value=""></option><slot /></select>' },
-    ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' },
-    ElAlert: { template: '<div><slot name="title" /><slot /></div>' },
-    ElTag: { template: '<span><slot /></span>' }, ElSwitch: true,
+  const wrapper = mount({ template: '<router-view />' }, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: {
+    transition: false,
     AuthImage: { props: ['variant', 'src'], template: '<div data-testid="test-image" :data-variant="variant" :data-src="src"><slot /></div>' },
-    ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /><slot name="footer" /></div>' },
   } } })
+  setConfirmContext(wrapper.vm.$.appContext)
   await flushPromises()
   return { wrapper, router }
 }
 
+async function pick(wrapper: ReturnType<typeof mount>, selector: string, optionText: string) {
+  await wrapper.get(selector).trigger('click')
+  await flushPromises()
+  const option = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).find(item => item.textContent?.trim() === optionText && !item.closest('[style*="display: none"]'))
+  expect(option).toBeDefined()
+  option!.click()
+  await flushPromises()
+}
+
+async function pickField(wrapper: ReturnType<typeof mount>, name: string, value: string) {
+  const label = wrapper.findAll('label').find(item => item.text().startsWith(name))!
+  expect(label).toBeDefined()
+  await label.get('.arco-select').trigger('click')
+  await flushPromises()
+  const option = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).find(item => item.textContent?.trim() === value && !item.closest('[style*="display: none"]'))
+  expect(option).toBeDefined()
+  option!.click()
+  await flushPromises()
+}
+
+async function confirmDialog(title: string, buttonText: string) {
+  const findDialog = () => document.querySelector(`[role="dialog"][aria-label="${title}"]`)
+  await vi.waitFor(() => expect(findDialog()?.contains(document.activeElement)).toBe(true))
+  const dialog = findDialog()!
+  const button = Array.from(dialog.querySelectorAll('button')).find(item => item.textContent?.trim() === buttonText)
+  expect(button).toBeDefined()
+  button!.click()
+  await vi.waitFor(() => expect(dialog.isConnected).toBe(false))
+  await flushPromises()
+}
+
 describe('inspection reporting', () => {
   it.each([false, true])('allows navigation with unsaved description=%s after any required confirmation', async unsaved => {
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const { wrapper, router } = await openInspection()
     if (unsaved) await wrapper.get('[data-testid="inspection-fault-desc-input"]').setValue('现场备注')
-    await router.push('/tickets/5')
+    const navigation = router.push('/tickets/5')
+    if (unsaved) await confirmDialog('离开确认', '离开')
+    await navigation
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tickets/5')
-    expect(confirm).toHaveBeenCalledTimes(unsaved ? 1 : 0)
     expect(calls.some(call => call.url === '/tickets')).toBe(false)
     wrapper.unmount()
   })
 
   it('clears the local AI result only after confirming a point change', async () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const { wrapper } = await openInspection()
-    const pointSelect = wrapper.get('[data-testid="inspection-pole-select"]')
-    await pointSelect.setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
     await input.trigger('change')
@@ -97,10 +127,9 @@ describe('inspection reporting', () => {
     await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="inspection-candidate-item-0"]').exists()).toBe(true)
-    await pointSelect.setValue('3')
-    await flushPromises()
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-3 · 桥头灯')
+    await confirmDialog('更换点位确认', '清除本页结果并更换')
     const inspection = useInspectionStore(pinia)
-    expect(confirm).toHaveBeenCalledOnce()
     expect(inspection.lightingPointId).toBe(3)
     expect(inspection.draftTicket).toBeNull()
     expect(inspection.hasAnalyzed).toBe(false)
@@ -123,16 +152,16 @@ describe('inspection reporting', () => {
       return response
     }
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
     await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
     await flushPromises()
-    if (grade === 'fail') expect(wrapper.get('[data-code="IMAGE_QUALITY_FAIL"]').attributes('title')).toContain('第 1 张质量不合格（画面过暗、过曝或模糊）')
+    if (grade === 'fail') expect(wrapper.get('[data-code="IMAGE_QUALITY_FAIL"]').text()).toContain('第 1 张质量不合格（画面过暗、过曝或模糊）')
     else expect(wrapper.find('[data-code="IMAGE_QUALITY_FAIL"]').exists()).toBe(false)
-    expect(wrapper.find('[title="识别结果仅供人工参考"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="inspection-ai-disclaimer"]').text()).toContain('识别结果仅供人工参考')
     expect(wrapper.get('[data-testid="inspection-candidate-confirm-0"]').attributes('disabled') !== undefined).toBe(grade === 'fail')
     expect(calls.some(call => call.url.endsWith('/confirm'))).toBe(false)
     wrapper.unmount()
@@ -148,7 +177,7 @@ describe('inspection reporting', () => {
       return response
     }
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'empty.png', { type: 'image/png' })] })
     await input.trigger('change')
@@ -174,7 +203,7 @@ describe('inspection reporting', () => {
       return response
     }
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
     await input.trigger('change')
@@ -205,7 +234,9 @@ describe('inspection reporting', () => {
       return response
     }
     const { wrapper } = await openInspection()
-    const options = wrapper.get('[data-testid="inspection-pole-select"]').findAll('option').map(option => option.text())
+    await wrapper.get('[data-testid="inspection-pole-select"]').trigger('click')
+    await flushPromises()
+    const options = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).filter(option => !option.closest('[style*="display: none"]')).map(option => option.textContent?.trim())
     expect(options).toContain('P-2 · 路口灯')
     expect(options).not.toContain('P-3 · 桥头灯')
     wrapper.unmount()
@@ -221,16 +252,15 @@ describe('inspection reporting', () => {
       return response
     }
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
-    const lighting = wrapper.findAll('select').find(select => select.find('option[value="night"]').exists())!
-    await lighting.setValue('night')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
+    await pickField(wrapper, '巡查光照提示', '夜间 (night)')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
     await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[title="第 1 张图像质量提示：图像偏暗；存在模糊"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('第 1 张图像质量提示：图像偏暗；存在模糊')
     expect((calls.find(call => call.url === '/tickets/ai-candidates')?.body as FormData).get('scene_lighting_hint')).toBe('night')
     expect(wrapper.get('[data-testid="inspection-candidate-confirm-0"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
@@ -249,7 +279,7 @@ describe('inspection reporting', () => {
       return response
     }
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     const photo = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'normal.png', { type: 'image/png' })
     Object.defineProperty(input.element, 'files', { configurable: true, value: [photo] })
@@ -272,7 +302,7 @@ describe('inspection reporting', () => {
   it('removes a selected photo before analysis and disables analysis when none remain', async () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([png], 'first.png', { type: 'image/png' }), new File([png], 'second.png', { type: 'image/png' })] })
@@ -290,18 +320,16 @@ describe('inspection reporting', () => {
 
   it('discards local analysis after confirming a different point', async () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const { wrapper } = await openInspection()
-    const point = wrapper.get('[data-testid="inspection-pole-select"]')
-    await point.setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
     await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
     await flushPromises()
-    await point.setValue('3')
-    await flushPromises()
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-3 · 桥头灯')
+    await confirmDialog('更换点位确认', '清除本页结果并更换')
     expect(useInspectionStore(pinia).lightingPointId).toBe(3)
     expect(useInspectionStore(pinia).hasAnalyzed).toBe(false)
     expect(wrapper.find('[data-testid="inspection-candidate-item-0"]').exists()).toBe(false)
@@ -318,60 +346,163 @@ describe('inspection reporting', () => {
         patch = JSON.parse(String(config.data))
         return { data: { id: 5, ticket_no: 'T-5', lighting_point_id: 2, facility_asset_id: (patch as { facility_asset_id: number | null }).facility_asset_id, title: '疑似灭灯', fault_type: 'LAMP_OUT', description: null }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
       }
-      return next(config)
+      const response = await next(config)
+      if (config.url === '/facility-assets') response.data.items.push({ id: 9, lighting_point_id: 2, asset_code: 'A-9', name: '灯杆' })
+      return response
     }
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
     await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
     await flushPromises()
-    await wrapper.get('select[placeholder="未选择（按点位与故障类型分级）"]').setValue('8')
+    await pickField(wrapper, '关联设施资产（可选）', 'A-8 · 灯具')
     await flushPromises()
     expect(patch).toEqual({ facility_asset_id: 8 })
     expect(useInspectionStore(pinia).facilityAssetId).toBe(8)
     expect(useInspectionStore(pinia).draftTicket?.facility_asset_id).toBe(8)
-    await wrapper.get('select[placeholder="未选择（按点位与故障类型分级）"]').setValue('')
+    const asset = wrapper.findAll('label').find(item => item.text().startsWith('关联设施资产（可选）'))!
+    expect(asset.get('.arco-select').text()).toContain('A-8')
+    await pickField(wrapper, '关联设施资产（可选）', 'A-9 · 灯杆')
+    expect(patch).toEqual({ facility_asset_id: 9 })
+    expect(useInspectionStore(pinia).facilityAssetId).toBe(9)
+    expect(useInspectionStore(pinia).draftTicket?.facility_asset_id).toBe(9)
+    expect(asset.get('.arco-select').text()).toContain('A-9')
+    await asset.get('.arco-select-view-clear-btn').trigger('click')
     await flushPromises()
     expect(patch).toEqual({ facility_asset_id: null })
     expect(useInspectionStore(pinia).facilityAssetId).toBeNull()
     expect(useInspectionStore(pinia).draftTicket?.facility_asset_id).toBeNull()
+    expect(asset.get('.arco-select').text()).not.toContain('A-8')
+    expect(asset.get('.arco-select').text()).not.toContain('A-9')
+    expect(asset.get('input').attributes('placeholder')).toBe('未选择（按点位与故障类型分级）')
     wrapper.unmount()
   })
 
   it('restores the previous asset if synchronizing the AI draft fails', async () => {
+    let patch: unknown
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
       if (config.url === '/tickets/5' && config.method === 'patch') {
+        patch = JSON.parse(String(config.data))
         const response: AxiosResponse = { data: { error: { code: 'SERVER_ERROR', message: '保存失败' } }, status: 500, statusText: 'Error', headers: new AxiosHeaders(), config }
         throw new AxiosError('failed', undefined, config, undefined, response)
       }
       return next(config)
     }
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
     await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
     await flushPromises()
-    await wrapper.get('select[placeholder="未选择（按点位与故障类型分级）"]').setValue('8')
+    await pickField(wrapper, '关联设施资产（可选）', 'A-8 · 灯具')
     await flushPromises()
+    expect(patch).toEqual({ facility_asset_id: 8 })
     expect(useInspectionStore(pinia).facilityAssetId).toBeNull()
+    expect(useInspectionStore(pinia).draftTicket?.facility_asset_id).toBeNull()
+    const asset = wrapper.findAll('label').find(item => item.text().startsWith('关联设施资产（可选）'))!
+    expect(asset.get('.arco-select').text()).not.toContain('A-8')
     expect(wrapper.find('[data-testid="inspection-candidate-item-0"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
+  it.each(['change', 'clear'] as const)('restores the selected asset when %s is rejected', async action => {
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let patch: unknown
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/tickets/5' && config.method === 'patch') {
+        patch = JSON.parse(String(config.data))
+        const response: AxiosResponse = { data: { error: { code: 'SERVER_ERROR', message: '保存失败' } }, status: 500, statusText: 'Error', headers: new AxiosHeaders(), config }
+        throw new AxiosError('failed', undefined, config, undefined, response)
+      }
+      const response = await next(config)
+      if (config.url === '/facility-assets') response.data.items.push({ id: 9, lighting_point_id: 2, asset_code: 'A-9', name: '灯杆' })
+      if (config.url === '/tickets/ai-candidates') response.data.ticket.facility_asset_id = 8
+      return response
+    }
+    const { wrapper } = await openInspection()
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
+    await pickField(wrapper, '关联设施资产（可选）', 'A-8 · 灯具')
+    const input = wrapper.get('[data-testid="inspection-photo-input"]')
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
+    await input.trigger('change')
+    await flushPromises()
+    await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
+    await flushPromises()
+    const asset = wrapper.findAll('label').find(item => item.text().startsWith('关联设施资产（可选）'))!
+    expect(asset.get('.arco-select').text()).toContain('A-8')
+    if (action === 'change') await pickField(wrapper, '关联设施资产（可选）', 'A-9 · 灯杆')
+    else await asset.get('.arco-select-view-clear-btn').trigger('click')
+    await flushPromises()
+    expect(patch).toEqual({ facility_asset_id: action === 'change' ? 9 : null })
+    expect(useInspectionStore(pinia).facilityAssetId).toBe(8)
+    expect(useInspectionStore(pinia).draftTicket?.facility_asset_id).toBe(8)
+    expect(asset.get('.arco-select').text()).toContain('A-8')
+    expect(asset.get('.arco-select').text()).not.toContain('A-9')
+    wrapper.unmount()
+  })
+
+  it.each([['point', 'resolve'], ['point', 'reject'], ['session', 'resolve'], ['session', 'reject'], ['unmount', 'resolve'], ['unmount', 'reject']] as const)('ignores a late asset PATCH after %s change (%s)', async (boundary, outcome) => {
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let finish!: () => void
+    const pending = new Promise<void>(resolve => { finish = resolve })
+    let patch: unknown
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/tickets/5' && config.method === 'patch') {
+        patch = JSON.parse(String(config.data))
+        await pending
+        if (outcome === 'reject') {
+          const response: AxiosResponse = { data: { error: { code: 'SERVER_ERROR', message: '迟到错误' } }, status: 500, statusText: 'Error', headers: new AxiosHeaders(), config }
+          throw new AxiosError('failed', undefined, config, undefined, response)
+        }
+        return { data: { id: 5, ticket_no: 'T-5', lighting_point_id: 2, facility_asset_id: 8, title: '疑似灭灯', fault_type: 'LAMP_OUT', description: null }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      }
+      return next(config)
+    }
+    const { wrapper } = await openInspection()
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
+    const input = wrapper.get('[data-testid="inspection-photo-input"]')
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
+    await input.trigger('change')
+    await flushPromises()
+    await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
+    await flushPromises()
+    await pickField(wrapper, '关联设施资产（可选）', 'A-8 · 灯具')
+    expect(patch).toEqual({ facility_asset_id: 8 })
+    if (boundary === 'point') {
+      await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-3 · 桥头灯')
+      await confirmDialog('更换点位确认', '清除本页结果并更换')
+    } else if (boundary === 'session') useAuthStore(pinia).clearSession()
+    else wrapper.unmount()
+    const before = { point: useInspectionStore(pinia).lightingPointId, draft: useInspectionStore(pinia).draftTicket, asset: useInspectionStore(pinia).facilityAssetId }
+    finish()
+    await flushPromises()
+    expect(useInspectionStore(pinia).lightingPointId).toBe(before.point)
+    expect(useInspectionStore(pinia).draftTicket).toBe(before.draft)
+    expect(useInspectionStore(pinia).facilityAssetId).toBe(before.asset)
+    if (boundary === 'point') {
+      expect(before.point).toBe(3)
+      expect(before.draft).toBeNull()
+      expect(wrapper.text()).not.toContain('迟到错误')
+    }
+    if (boundary !== 'unmount') wrapper.unmount()
+  })
+
   it('allows rejecting a candidate and requires an explanation for a flicker reclassification', async () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
     await input.trigger('change')
@@ -379,10 +510,10 @@ describe('inspection reporting', () => {
     await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="inspection-candidate-reject-0"]').trigger('click')
-    await flushPromises()
+    await confirmDialog('剔除候选确认', '确认剔除')
     expect(wrapper.get('[data-testid="inspection-candidate-item-0"]').text()).toContain('已剔除')
     await wrapper.get('[data-testid="inspection-candidate-edit-0"]').trigger('click')
-    await wrapper.findAll('select').at(-1)!.setValue('FLICKERING')
+    await pickField(wrapper, '改判故障类型', '闪烁 (FLICKERING)')
     await wrapper.findAll('button').find(button => button.text() === '保存改判')!.trigger('click')
     expect(wrapper.get('[data-testid="inspection-candidate-item-0"]').text()).toContain('已剔除')
     await wrapper.get('textarea[placeholder="可填写修改理由或现场人工依据"]').setValue('现场观察到闪烁')
@@ -394,20 +525,18 @@ describe('inspection reporting', () => {
 
   it('keeps the original point and AI draft when a point change is cancelled', async () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
     const { wrapper } = await openInspection()
-    const pointSelect = wrapper.get('[data-testid="inspection-pole-select"]')
-    await pointSelect.setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
     await wrapper.get('[data-testid="inspection-ai-analyze-btn"]').trigger('click')
     await flushPromises()
-    await pointSelect.setValue('3')
-    await flushPromises()
-    expect(confirm).toHaveBeenCalledOnce()
-    expect((pointSelect.element as HTMLSelectElement).value).toBe('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-3 · 桥头灯')
+    await confirmDialog('更换点位确认', '取消')
+    expect(wrapper.get('[data-testid="inspection-pole-select"]').text()).toContain('P-2')
+    expect(useInspectionStore(pinia).lightingPointId).toBe(2)
     expect(wrapper.find('[data-testid="inspection-candidate-item-0"]').exists()).toBe(true)
     wrapper.unmount()
   })
@@ -415,9 +544,8 @@ describe('inspection reporting', () => {
   it.each([false, true])('gates candidate confirmation on image quality (failed=%s)', async failed => {
     qualityFail = failed
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const { wrapper, router } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     const file = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })
     Object.defineProperty(input.element, 'files', { configurable: true, value: [file] })
@@ -435,10 +563,10 @@ describe('inspection reporting', () => {
       expect(candidate.attributes('disabled')).toBeUndefined()
       await candidate.trigger('click')
       expect(wrapper.get('[data-testid="inspection-candidate-item-0"]').attributes('data-decision')).toBe('confirmed')
-      await wrapper.get('[data-testid="inspection-fault-type-select"]').setValue('LAMP_OUT')
+      await pick(wrapper, '[data-testid="inspection-fault-type-select"]', '灭灯')
       expect(submit.attributes('disabled')).toBeUndefined()
       await submit.trigger('click')
-      await flushPromises()
+      await confirmDialog('提交故障工单确认', '确认提交')
       expect(calls.find(call => call.url === '/tickets/5/confirm')?.body).toMatchObject({ fault_type: 'LAMP_OUT', candidate_decisions: [{ evidence_id: 10, candidate_id: 'c1', decision: 'confirmed' }] })
       expect(router.currentRoute.value.path).toBe('/tickets/5')
     }
@@ -449,7 +577,7 @@ describe('inspection reporting', () => {
     visionUnavailable = code
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     const file = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'site.png', { type: 'image/png' })
     Object.defineProperty(input.element, 'files', { configurable: true, value: [file] })
@@ -469,8 +597,8 @@ describe('inspection reporting', () => {
   it('requires a manual observation note for a flickering fault', async () => {
     const { wrapper } = await openInspection()
     await wrapper.get('[data-testid="inspection-manual-mode-toggle"]').trigger('click')
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
-    await wrapper.get('[data-testid="inspection-fault-type-select"]').setValue('FLICKERING')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
+    await pick(wrapper, '[data-testid="inspection-fault-type-select"]', '闪烁 (FLICKERING)')
     const submit = wrapper.get('[data-testid="inspection-submit-btn"]')
     expect(submit.attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('人工判定依据')
@@ -481,7 +609,7 @@ describe('inspection reporting', () => {
 
   it('rejects non-image attachments and disables analysis', async () => {
     const { wrapper } = await openInspection()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['hello'], 'not-image.txt', { type: 'text/plain' })] })
     await input.trigger('change')
@@ -492,10 +620,11 @@ describe('inspection reporting', () => {
   })
 
   it('keeps the unsaved form when the user cancels navigation', async () => {
-    vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
     const { wrapper, router } = await openInspection()
     await wrapper.get('[data-testid="inspection-fault-desc-input"]').setValue('未提交的观察')
-    await router.push('/tickets/5')
+    const navigation = router.push('/tickets/5')
+    await confirmDialog('离开确认', '留下')
+    await navigation
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/inspection/new')
     expect((wrapper.get('[data-testid="inspection-fault-desc-input"]').element as HTMLTextAreaElement).value).toBe('未提交的观察')
@@ -503,16 +632,15 @@ describe('inspection reporting', () => {
   })
 
   it('requires a point before allowing manual report submission', async () => {
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const { wrapper, router } = await openInspection()
     await wrapper.get('[data-testid="inspection-manual-mode-toggle"]').trigger('click')
     const submit = wrapper.get('[data-testid="inspection-submit-btn"]')
     expect(submit.attributes('disabled')).toBeDefined()
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     expect(submit.attributes('disabled')).toBeUndefined()
     await wrapper.get('[data-testid="inspection-fault-desc-input"]').setValue('灯具熄灭')
     await submit.trigger('click')
-    await flushPromises()
+    await confirmDialog('提交故障工单确认', '确认提交')
     expect(calls.find(call => call.url === '/tickets')?.body).toMatchObject({ lighting_point_id: 2, fault_type: 'LAMP_OUT', description: '灯具熄灭' })
     expect(router.currentRoute.value.path).toBe('/tickets/5')
     wrapper.unmount()
@@ -520,13 +648,12 @@ describe('inspection reporting', () => {
 
   it('keeps the manual draft after a duplicate response', async () => {
     ticketError = true
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const { wrapper, router } = await openInspection()
     await wrapper.get('[data-testid="inspection-manual-mode-toggle"]').trigger('click')
-    await wrapper.get('[data-testid="inspection-pole-select"]').setValue('2')
+    await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
     await wrapper.get('[data-testid="inspection-fault-desc-input"]').setValue('未修好')
     await wrapper.get('[data-testid="inspection-submit-btn"]').trigger('click')
-    await flushPromises()
+    await confirmDialog('提交故障工单确认', '确认提交')
     expect(router.currentRoute.value.path).toBe('/inspection/new')
     expect((wrapper.get('[data-testid="inspection-fault-desc-input"]').element as HTMLTextAreaElement).value).toBe('未修好')
     wrapper.unmount()

@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { Message } from '@arco-design/web-vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
+import { confirmAction } from '@/shared/confirm'
 import AuthImage from '@/components/AuthImage.vue'
 import { patchTicketApi } from '@/api/tickets'
 import { isApiError } from '@/shared/api'
@@ -54,6 +56,8 @@ const showAnnotatedImage = ref(false)
 const submitting = ref(false)
 const submittedSuccess = ref(false)
 const assetSyncInProgress = ref(false)
+let assetRequest = 0
+onBeforeUnmount(() => { assetRequest++ })
 
 // Edit candidate dialog state
 const editDialogVisible = ref(false)
@@ -275,16 +279,7 @@ onBeforeRouteLeave(async () => {
     store.description.trim().length > 0 ||
     store.manualNote.trim().length > 0
   if (!hasUnsaved) return true
-  try {
-    await ElMessageBox.confirm('当前有未提交的巡查图片或候选处置记录，确定离开本页吗？', '离开确认', {
-      confirmButtonText: '离开',
-      cancelButtonText: '留下',
-      type: 'warning',
-    })
-    return true
-  } catch {
-    return false
-  }
+  return confirmAction({ title: '离开确认', content: '当前有未提交的巡查图片或候选处置记录，确定离开本页吗？', okText: '离开', cancelText: '留下' })
 })
 
 // AI 分析草稿与候选处置绑定分析时的点位（Lead 裁决方案 b）：
@@ -294,22 +289,19 @@ const previousPointId = ref<number | null>(store.lightingPointId)
 async function handlePointChange(pointId: number | string | null | undefined): Promise<void> {
   const numericId = typeof pointId === 'number' ? pointId : null
   if (store.hasAnalyzed && numericId !== previousPointId.value) {
+    let confirmed = false
     try {
-      await ElMessageBox.confirm(
-        'AI 分析草稿与候选处置记录绑定原点位；更换点位将清除本页分析结果，原草稿仍然存在。新点位需重新分析。确认更换？',
-        '更换点位确认',
-        {
-          confirmButtonText: '清除本页结果并更换',
-          cancelButtonText: '取消',
-          type: 'warning',
-        },
-      )
-      store.discardAnalysis()
-    } catch {
+      confirmed = await confirmAction({ title: '更换点位确认', content: 'AI 分析草稿与候选处置记录绑定原点位；更换点位将清除本页分析结果，原草稿仍然存在。新点位需重新分析。确认更换？', okText: '清除本页结果并更换', cancelText: '取消' })
+    } catch (error) {
+      console.error('更换点位确认失败', error)
+      Message.error('确认弹窗打开失败，请重试')
+    }
+    if (!confirmed) {
       store.lightingPointId = previousPointId.value
       syncRegionFromPoint()
       return
     }
+    store.discardAnalysis()
   }
   store.lightingPointId = numericId
   store.facilityAssetId = null
@@ -321,19 +313,26 @@ async function handlePointChange(pointId: number | string | null | undefined): P
 // 失败还原选择；未分析/人工模式仅更新本页选择，不自动猜测。
 async function handleAssetChange(assetId: number | string | null | undefined): Promise<void> {
   const numericId = typeof assetId === 'number' ? assetId : null
+  const request = ++assetRequest
   const draft = store.draftTicket
   if (!store.hasAnalyzed || !draft || store.manualMode || numericId === draft.facility_asset_id) {
+    assetSyncInProgress.value = false
     store.facilityAssetId = numericId
     return
   }
+  const session = authStore.sessionGeneration
+  const pointId = store.lightingPointId
+  const isCurrent = () => request === assetRequest && session === authStore.sessionGeneration && pointId === store.lightingPointId && store.draftTicket?.id === draft.id && store.hasAnalyzed && !store.manualMode
   assetSyncInProgress.value = true
   try {
-    store.draftTicket = await patchTicketApi(draft.id, { facility_asset_id: numericId })
+    const updated = await patchTicketApi(draft.id, { facility_asset_id: numericId })
+    if (!isCurrent()) return
+    store.draftTicket = updated
     store.facilityAssetId = numericId
   } catch {
-    store.facilityAssetId = draft.facility_asset_id
+    if (isCurrent()) store.facilityAssetId = draft.facility_asset_id
   } finally {
-    assetSyncInProgress.value = false
+    if (request === assetRequest) assetSyncInProgress.value = false
   }
 }
 
@@ -466,11 +465,12 @@ function openEditCandidate(item: FlattenedCandidateItem): void {
   editDialogVisible.value = true
 }
 
+function handleModalError(error: unknown): void { console.error('打开改判弹窗失败', error); Message.error('弹窗打开失败，请重试') }
 function saveEditCandidate(): void {
   if (!editingItem.value) return
   const trimmedNote = editNote.value.trim()
   if (MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(editFaultType.value) && !trimmedNote) {
-    ElMessage.warning('此候选改判为闪烁或电气安全隐患时必须填写改判说明')
+    Message.warning('此候选改判为闪烁或电气安全隐患时必须填写改判说明')
     return
   }
   store.decideCandidate(
@@ -491,20 +491,8 @@ function saveEditCandidate(): void {
 
 async function rejectCandidate(item: FlattenedCandidateItem): Promise<void> {
   if (store.hasQualityFail) return
-  try {
-    await ElMessageBox.confirm(
-      `确认剔除候选 #${item.flatIndex + 1}（${getCandidateDisplayTitle(item)}，置信度 ${formatConfidence(item.candidate.fused_confidence)}）？`,
-      '剔除候选确认',
-      {
-        confirmButtonText: '确认剔除',
-        cancelButtonText: '取消',
-        type: 'warning',
-      },
-    )
-    store.decideCandidate(item.evidenceId, item.candidate.candidate_id, 'rejected')
-  } catch {
-    // User cancelled
-  }
+  const confirmed = await confirmAction({ title: '剔除候选确认', content: `确认剔除候选 #${item.flatIndex + 1}（${getCandidateDisplayTitle(item)}，置信度 ${formatConfidence(item.candidate.fused_confidence)}）？`, okText: '确认剔除', cancelText: '取消' })
+  if (confirmed) store.decideCandidate(item.evidenceId, item.candidate.candidate_id, 'rejected')
 }
 
 async function handleSubmit(): Promise<void> {
@@ -517,21 +505,14 @@ async function handleSubmit(): Promise<void> {
     : `#${store.lightingPointId}`
   const photoCount = store.files.length || store.evidences.length
 
-  try {
-    await ElMessageBox.confirm(
-      store.manualMode
-        ? `将提交 1 个点位人工报障单（${pointDisplay}，附 ${photoCount} 张静态图片，故障类型：${FAULT_TYPE_LABELS[store.faultType]}），确认提交？`
-        : `将提交 1 个故障点位（${pointDisplay}，附 ${photoCount} 张静态图），处置故障候选 ${store.faultCandidates.length} 条（确认 ${confirmedCount} / 修改 ${modifiedCount} / 剔除 ${rejectedCount}）。确认提交并进入待派工？`,
-      '提交故障工单确认',
-      {
-        confirmButtonText: '确认提交',
-        cancelButtonText: '再核对一下',
-        type: 'info',
-      },
-    )
-  } catch {
-    return
-  }
+  const confirmed = await confirmAction({
+    title: '提交故障工单确认',
+    content: store.manualMode
+      ? `将提交 1 个点位人工报障单（${pointDisplay}，附 ${photoCount} 张静态图片，故障类型：${FAULT_TYPE_LABELS[store.faultType]}），确认提交？`
+      : `将提交 1 个故障点位（${pointDisplay}，附 ${photoCount} 张静态图），处置故障候选 ${store.faultCandidates.length} 条（确认 ${confirmedCount} / 修改 ${modifiedCount} / 剔除 ${rejectedCount}）。确认提交并进入待派工？`,
+    okText: '确认提交', cancelText: '再核对一下',
+  })
+  if (!confirmed) return
 
   submitting.value = true
   try {
@@ -539,7 +520,7 @@ async function handleSubmit(): Promise<void> {
       store.submitConfirmedOrManual(key, markReplayed),
     )
     submittedSuccess.value = true
-    ElMessage.success(
+    Message.success(
       ticketSubmit.lastReplayed.value
         ? `工单 ${created.ticket_no} 已存在（幂等重放）`
         : `工单 ${created.ticket_no} 已提交`,
@@ -566,14 +547,14 @@ async function handleSubmit(): Promise<void> {
     <div class="tomori-page-header">
       <div><h1 class="tomori-page-title">巡查报障与静态图 AI 候选确认</h1><p class="page-sub">选择现场点位，核对影像候选，再填写故障详情并提交。</p></div>
       <div class="header-actions">
-        <button
-          type="button"
-          class="tomori-btn"
+        <a-button
+          
+          
           data-testid="inspection-manual-mode-toggle"
           @click="store.manualMode = !store.manualMode"
         >
           {{ store.manualMode ? '切回 AI 候选确认模式' : '切换人工填报模式' }}
-        </button>
+        </a-button>
       </div>
     </div>
 
@@ -583,76 +564,38 @@ async function handleSubmit(): Promise<void> {
     </div>
 
     <!-- Step 1: Point Selection -->
-    <div class="tomori-card">
+    <a-card class="inspection-section">
       <div class="section-head"><span class="step-index">01</span><div><h2 class="section-heading">选择照明点位</h2><p>确认故障位置，并按需要关联设施资产。</p></div></div>
       <div class="form-grid">
-        <div>
+        <label>
           <div class="field-label">照明点位（必填）</div>
-          <el-select
-            v-model="store.lightingPointId"
-            :disabled="store.analyzeInProgress"
-            placeholder="请选择授权区域内的照明点位"
-            filterable
-            :teleported="false"
-            style="width: 100%"
-            data-testid="inspection-pole-select"
-            @change="handlePointChange"
-          >
-            <el-option
-              v-for="pt in visiblePoints"
-              :key="pt.id"
-              :label="`${pt.point_code} · ${pt.name}`"
-              :value="pt.id"
-              :data-testid="`inspection-pole-option-${pt.point_code}`"
-            />
-          </el-select>
+          <a-select :model-value="store.lightingPointId ?? undefined" :disabled="store.analyzeInProgress" placeholder="请选择授权区域内的照明点位" allow-search data-testid="inspection-pole-select" @change="(value) => handlePointChange(typeof value === 'number' ? value : null)">
+            <a-option v-for="pt in visiblePoints" :key="pt.id" :value="pt.id" :data-testid="`inspection-pole-option-${pt.point_code}`">{{ pt.point_code }} · {{ pt.name }}</a-option>
+          </a-select>
           <div v-if="selectedPoint" class="hint-text" style="margin-top: 6px">
             路段：{{ selectedPoint.road_name }}
             <span v-if="selectedPoint.region_name"> · 区域：{{ selectedPoint.region_name }}</span>
           </div>
-        </div>
+        </label>
 
-        <div>
+        <label>
           <div class="field-label">关联设施资产（可选）</div>
-          <el-select
-            v-model="store.facilityAssetId"
-            placeholder="未选择（按点位与故障类型分级）"
-            clearable
-            filterable
-            :teleported="false"
-            :disabled="!store.lightingPointId || store.analyzeInProgress || assetSyncInProgress"
-            style="width: 100%"
-            @change="handleAssetChange"
-          >
-            <el-option
-              v-for="asset in pointAssets"
-              :key="asset.id"
-              :label="`${asset.asset_code} · ${asset.name}`"
-              :value="asset.id"
-            />
-          </el-select>
-        </div>
+          <a-select :model-value="store.facilityAssetId ?? ''" placeholder="未选择（按点位与故障类型分级）" allow-clear allow-search :disabled="!store.lightingPointId || store.analyzeInProgress || assetSyncInProgress" @change="(value) => handleAssetChange(typeof value === 'number' ? value : null)">
+            <a-option v-for="asset in pointAssets" :key="asset.id" :value="asset.id">{{ asset.asset_code }} · {{ asset.name }}</a-option>
+          </a-select>
+        </label>
 
-        <div>
+        <label>
           <div class="field-label">巡查光照提示</div>
-          <el-select
-            v-model="store.sceneLightingHint"
-            :teleported="false"
-            style="width: 100%"
-          >
-            <el-option
-              v-for="opt in SCENE_LIGHTING_OPTIONS"
-              :key="opt.value"
-              :label="opt.label"
-              :value="opt.value"
-            />
-          </el-select>
-        </div>
+          <a-select v-model="store.sceneLightingHint">
+            <a-option v-for="opt in SCENE_LIGHTING_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option>
+          </a-select>
+        </label>
       </div>
-    </div>
+    </a-card>
 
     <!-- Step 2 & 3: Static Photo Batch Upload (1..10, <= 15 MiB) & AI Analyze -->
-    <div class="tomori-card">
+    <a-card class="inspection-section">
       <div class="section-head"><span class="step-index">02</span><div><h2 class="section-heading">上传巡查图片并分析</h2><p>可选择 1–10 张静态图片，单张不超过 15 MiB。</p></div></div>
       <p v-if="!store.lightingPointId" class="hint-text" style="margin-top: 0">
         未选择照明点位时上传控件已禁用，请先选择照明点位。
@@ -664,21 +607,22 @@ async function handleSubmit(): Promise<void> {
           type="file"
           multiple
           accept="image/jpeg,image/png,image/webp"
+          aria-label="上传巡查图片（1–10 张静态 JPEG/PNG/WebP，单张不超过 15 MiB）"
           class="photo-file-input"
           data-testid="inspection-photo-input"
           :disabled="!store.lightingPointId"
           @change="handleFileChange"
         />
 
-        <button
-          type="button"
-          class="tomori-btn tomori-btn--primary"
+        <a-button
+          
+          type="primary"
           data-testid="inspection-ai-analyze-btn"
           :disabled="!canAnalyze"
           @click="handleAnalyze"
         >
           {{ store.analyzeInProgress ? '分析中...' : `开始智能分析（已选 ${store.files.length}/10 张）` }}
-        </button>
+        </a-button>
 
         <span data-testid="inspection-ai-status" class="hint-text">
           <template v-if="store.analyzeInProgress">
@@ -699,18 +643,11 @@ async function handleSubmit(): Promise<void> {
       <div v-if="store.files.length > 0" class="file-chips">
         <div v-for="(file, idx) in store.files" :key="`${file.name}-${idx}`" class="file-chip">
           <span class="file-chip-name">{{ idx + 1 }}. {{ file.name }}（{{ formatFileSize(file.size) }}）</span>
-          <button
-            type="button"
-            class="chip-remove"
-            :aria-label="`移除第 ${idx + 1} 张图片 ${file.name}`"
-            @click="removeSelectedFile(idx)"
-          >
-            移除
-          </button>
+          <a-button type="text" status="danger" size="small" :aria-label="`移除第 ${idx + 1} 张图片 ${file.name}`" @click="removeSelectedFile(idx)">移除</a-button>
         </div>
       </div>
 
-      <el-alert
+      <a-alert
         v-if="activePhotoError"
         data-testid="inspection-photo-error"
         :data-code="activePhotoError.code"
@@ -721,7 +658,7 @@ async function handleSubmit(): Promise<void> {
         style="margin-top: 10px"
       />
 
-      <el-alert
+      <a-alert
         v-if="store.visionFallback"
         data-testid="inspection-vision-disabled"
         :data-code="store.visionFallback.code"
@@ -735,9 +672,9 @@ async function handleSubmit(): Promise<void> {
         <div>
           兜底动作：<code>data-fallback-action="MANUAL_REPORT"</code> — 已为您开启人工报障模式，请直接在下方填写故障类型与现场描述后提交（已选图片将随工单上传）。
         </div>
-      </el-alert>
+      </a-alert>
 
-      <el-alert
+      <a-alert
         v-if="store.hasBaselineMode"
         data-testid="inspection-baseline-banner"
         title="当前为基线兜底推理模式（baseline_pretrained_opencv），融合置信度已封顶 ≤ 0.65，严禁自动勾选，必须由巡查员逐条人工复核。"
@@ -746,14 +683,14 @@ async function handleSubmit(): Promise<void> {
         show-icon
         style="margin-top: 10px"
       />
-    </div>
+    </a-card>
 
     <!-- Step 4: Disclaimers + Multi-image Overlay + Candidate Cards -->
-    <div class="tomori-card">
+    <a-card class="inspection-section">
       <div class="section-head"><span class="step-index">03</span><div><h2 class="section-heading">核对影像与候选</h2><p>查看图片标记，对故障候选逐条确认、修改或剔除。</p></div></div>
 
       <!-- Always-visible non-collapsible AI safety disclaimers -->
-      <el-alert
+      <a-alert
         data-testid="inspection-ai-disclaimer"
         :title="disclaimerText"
         type="info"
@@ -770,16 +707,7 @@ async function handleSubmit(): Promise<void> {
 
       <!-- Reference box toggle & disposition progress -->
       <div v-if="store.hasAnalyzed" class="toolbar-row">
-        <label class="tomori-checkbox-label">
-          <input
-            v-model="store.showReferenceBoxes"
-            type="checkbox"
-            class="tomori-checkbox"
-          />
-          <span>
-            显示夜间亮灯/白天灭灯参照框 (is_fault_candidate=false，共 {{ store.referenceCandidates.length }} 条)
-          </span>
-        </label>
+        <a-checkbox v-model="store.showReferenceBoxes">显示夜间亮灯/白天灭灯参照框 (is_fault_candidate=false，共 {{ store.referenceCandidates.length }} 条)</a-checkbox>
 
         <span class="hint-text">
           故障候选处置进度：<strong>{{ store.faultDisposedCount }} / {{ store.faultCandidates.length }}</strong>
@@ -805,16 +733,16 @@ async function handleSubmit(): Promise<void> {
       <!-- Multi-image Evidence Switcher & Interactive bbox_norm Viewer -->
       <div v-if="activeEvidence" class="evidence-viewer-wrap">
         <div class="evidence-tabs">
-          <button
+          <a-button
             v-for="(ev, idx) in store.evidences"
             :key="ev.id || idx"
-            type="button"
-            class="tomori-btn"
-            :class="{ 'tomori-btn--primary': activeEvidenceIndex === idx }"
+            
+            
+            :type="activeEvidenceIndex === idx ? 'primary' : 'secondary'"
             @click="activeEvidenceIndex = idx"
           >
             第 {{ idx + 1 }} 张
-          </button>
+          </a-button>
         </div>
 
         <div class="evidence-meta-bar">
@@ -823,21 +751,10 @@ async function handleSubmit(): Promise<void> {
             场景光照：<strong>{{ activeEvidenceResult.image_quality.scene_lighting }}</strong> ·
             分辨率：{{ activeImageWidth }}×{{ activeImageHeight }}
           </span>
-          <label
-            class="tomori-checkbox-label"
-            :class="{ 'is-disabled': !activeAnnotatedUrl }"
-          >
-            <input
-              v-model="showAnnotatedImage"
-              type="checkbox"
-              class="tomori-checkbox"
-              :disabled="!activeAnnotatedUrl"
-            />
-            <span>查看后端标注图 (annotated_image_url)</span>
-          </label>
+          <a-checkbox v-model="showAnnotatedImage" :disabled="!activeAnnotatedUrl">查看后端标注图 (annotated_image_url)</a-checkbox>
         </div>
 
-        <el-alert
+        <a-alert
           v-if="activeEvidenceResult?.image_quality?.quality_grade === 'warn' && activeEvidenceResult.image_quality.warnings?.length"
           type="warning"
           :closable="false"
@@ -897,20 +814,8 @@ async function handleSubmit(): Promise<void> {
         >
           <div class="candidate-header">
             <div class="candidate-title-wrap">
-              <el-tag
-                v-if="item.candidate.is_fault_candidate"
-                type="danger"
-                size="small"
-              >
-                故障候选
-              </el-tag>
-              <el-tag
-                v-else
-                type="info"
-                size="small"
-              >
-                {{ getReferenceTagLabel(item) }}
-              </el-tag>
+              <a-tag v-if="item.candidate.is_fault_candidate" color="red" size="small">故障候选</a-tag>
+              <a-tag v-else color="gray" size="small">{{ getReferenceTagLabel(item) }}</a-tag>
               <span
                 :data-testid="`inspection-candidate-label-${item.flatIndex}`"
                 class="candidate-label-text"
@@ -931,13 +836,7 @@ async function handleSubmit(): Promise<void> {
           </div>
 
           <div class="candidate-meta">
-            <button
-              type="button"
-              class="evidence-jump-btn"
-              @click="activeEvidenceIndex = item.evidenceIndex"
-            >
-              第 {{ item.evidenceIndex + 1 }} 张图
-            </button>
+            <a-button type="text" size="small" @click="activeEvidenceIndex = item.evidenceIndex">第 {{ item.evidenceIndex + 1 }} 张图</a-button>
             <span>处置状态：<strong>{{ getDecisionTagLabel(item) }}</strong></span>
           </div>
 
@@ -945,18 +844,13 @@ async function handleSubmit(): Promise<void> {
 
           <div class="candidate-severity-row">
             <span class="severity-hint-label">AI 建议严重度：</span>
-            <el-tag
-              v-if="item.candidate.suggested_severity_hint !== 'none'"
-              :type="PRIORITY_META[item.candidate.suggested_severity_hint].tagType"
-              size="small"
-            >
-              {{ item.candidate.suggested_severity_hint }}
-              {{ PRIORITY_META[item.candidate.suggested_severity_hint].label }}
-            </el-tag>
-            <el-tag v-else type="info" size="small" effect="plain">无建议（参照/非故障）</el-tag>
+            <a-tag v-if="item.candidate.suggested_severity_hint !== 'none'" :color="item.candidate.suggested_severity_hint === 'P1' ? 'red' : item.candidate.suggested_severity_hint === 'P2' ? 'orange' : item.candidate.suggested_severity_hint === 'P3' ? 'arcoblue' : 'gray'" size="small">
+              {{ item.candidate.suggested_severity_hint }} {{ PRIORITY_META[item.candidate.suggested_severity_hint].label }}
+            </a-tag>
+            <a-tag v-else color="gray" size="small">无建议（参照/非故障）</a-tag>
           </div>
 
-          <el-alert
+          <a-alert
             v-if="item.candidate.opencv_roi_metrics.fusion_status === 'low_confidence_conflict'"
             :data-testid="`inspection-candidate-conflict-${item.flatIndex}`"
             type="warning"
@@ -965,144 +859,98 @@ async function handleSubmit(): Promise<void> {
             style="margin-bottom: 10px"
           >
             AI 判断存在物理矛盾，请重点复核
-          </el-alert>
+          </a-alert>
 
           <div class="candidate-actions">
-            <button
-              type="button"
-              class="tomori-btn tomori-btn--primary"
+            <a-button
+              
+              type="primary"
               :data-testid="`inspection-candidate-confirm-${item.flatIndex}`"
               :disabled="!item.candidate.is_fault_candidate || store.hasQualityFail"
               :title="item.candidate.is_fault_candidate ? '确认为故障' : '正常参照框不可直接确认成故障，请使用修改或剔除'"
               @click="confirmCandidate(item)"
             >
               确认故障
-            </button>
-            <button
-              type="button"
-              class="tomori-btn"
+            </a-button>
+            <a-button
+              
+              
               :data-testid="`inspection-candidate-edit-${item.flatIndex}`"
               :disabled="store.hasQualityFail"
               @click="openEditCandidate(item)"
             >
               修改判定
-            </button>
-            <button
-              type="button"
-              class="tomori-btn tomori-btn--danger"
+            </a-button>
+            <a-button
+              
+              status="danger"
               :data-testid="`inspection-candidate-reject-${item.flatIndex}`"
               :disabled="store.hasQualityFail"
               @click="rejectCandidate(item)"
             >
               剔除
-            </button>
+            </a-button>
           </div>
         </div>
       </div>
-    </div>
+    </a-card>
 
     <!-- Step 5: Fault Form & Hard-Gated Submit -->
-    <div class="tomori-card">
+    <a-card class="inspection-section">
       <div class="section-head"><span class="step-index">04</span><div><h2 class="section-heading">填写故障详情并提交</h2><p>记录现场情况与人工判断依据，核对后提交工单。</p></div></div>
       <div class="form-grid">
-        <div>
+        <label>
           <div class="field-label">{{ store.manualMode ? '故障类型' : '工单主故障类型（从保留候选中选择）' }}</div>
-          <el-select
-            v-if="store.manualMode"
-            v-model="store.faultType"
-            :teleported="false"
-            style="width: 100%"
-            data-testid="inspection-fault-type-select"
-          >
-            <el-option
-              v-for="opt in FAULT_TYPE_OPTIONS"
-              :key="opt.value"
-              :label="opt.label"
-              :value="opt.value"
-            />
-          </el-select>
-          <el-select v-else v-model="store.selectedMainFaultType" :teleported="false" style="width: 100%" data-testid="inspection-fault-type-select">
-            <el-option v-for="type in store.retainedFaultTypes" :key="type" :label="FAULT_TYPE_LABELS[type]" :value="type" />
-          </el-select>
-        </div>
+          <a-select v-if="store.manualMode" v-model="store.faultType" data-testid="inspection-fault-type-select"><a-option v-for="opt in FAULT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select>
+          <a-select v-else :model-value="store.selectedMainFaultType ?? undefined" data-testid="inspection-fault-type-select" @change="(value) => { store.selectedMainFaultType = typeof value === 'string' ? value as FaultType : null }"><a-option v-for="type in store.retainedFaultTypes" :key="type" :value="type">{{ FAULT_TYPE_LABELS[type] }}</a-option></a-select>
+        </label>
 
-        <div>
-          <div class="field-label">工单标题（可选）</div>
-          <input
-            v-model="store.title"
-            type="text"
-            class="tomori-input"
-            placeholder="工单标题（可选）"
-          />
-        </div>
+        <label><div class="field-label">工单标题（可选）</div><a-input v-model="store.title" placeholder="工单标题（可选）" /></label>
       </div>
 
-      <div style="margin-top: 12px">
+      <label style="display: block; margin-top: 12px">
         <div class="field-label">现场情况描述</div>
-        <textarea
-          v-model="store.description"
-          class="tomori-textarea"
-          data-testid="inspection-fault-desc-input"
-          placeholder="现场情况描述"
-        />
-      </div>
+        <a-textarea v-model="store.description" :textarea-attrs="{ 'data-testid': 'inspection-fault-desc-input' }" placeholder="现场情况描述" />
+      </label>
 
       <div v-if="requiresManualNote" style="margin-top: 12px">
-        <div class="field-label" style="color: var(--tomori-danger)">
+        <label><div class="field-label" style="color: var(--tomori-danger)">
           人工判定依据（闪烁 / 电气安全隐患必填）
         </div>
-        <textarea
-          v-model="store.manualNote"
-          class="tomori-textarea"
-          data-testid="inspection-manual-note-input"
-          placeholder="请填写人工判定依据（闪烁/电气隐患必填）"
-        />
+        <a-textarea v-model="store.manualNote" :textarea-attrs="{ 'data-testid': 'inspection-manual-note-input' }" placeholder="请填写人工判定依据（闪烁/电气隐患必填）" /></label>
         <div v-if="store.manualNote.trim().length === 0" class="tomori-field-error">
           AI 严禁自动判定闪烁或电气安全隐患，请先填写现场人工判定依据
         </div>
       </div>
 
       <div style="margin-top: 12px">
-        <label class="tomori-checkbox-label">
-          <input v-model="store.safetyFlag" type="checkbox" class="tomori-checkbox" />
-          <span>标记存在紧急公共安全风险（safety_flag，触发 P1 特急分级）</span>
-        </label>
+        <a-checkbox v-model="store.safetyFlag">标记存在紧急公共安全风险（safety_flag，触发 P1 特急分级）</a-checkbox>
       </div>
 
       <div class="submit-row">
-        <button
-          type="button"
-          class="tomori-btn tomori-btn--success"
+        <a-button
+          
+          type="primary" status="success"
           data-testid="inspection-submit-btn"
           :disabled="!canSubmit"
           @click="handleSubmit"
         >
           {{ submitting || ticketSubmit.isSubmitting.value ? '提交中...' : store.manualMode ? '提交人工报障单' : '确认候选并提交工单' }}
-        </button>
+        </a-button>
         <span v-if="!canSubmit && submitGateHint" class="hint-text">
           {{ submitGateHint }}
         </span>
       </div>
-    </div>
+    </a-card>
 
-    <!-- Edit candidate modal (:teleported="false") -->
-    <el-dialog
-      v-model="editDialogVisible"
-      title="修改 AI 候选判定"
-      width="min(92vw, 420px)"
-      :teleported="false"
-    >
-      <div style="display: flex; flex-direction: column; gap: 12px">
-        <div>
+    <!-- Edit candidate modal -->
+    <AccessibleModal v-model:visible="editDialogVisible" title="修改 AI 候选判定" width="min(92vw, 420px)" :render-to-body="false" @error="handleModalError">
+      <template #default="{ popupContainer }"><div style="display: flex; flex-direction: column; gap: 12px">
+        <label>
           <div class="field-label">改判故障类型</div>
-          <el-select v-model="editFaultType" :teleported="false" style="width: 100%">
-            <el-option
-              v-for="opt in FAULT_TYPE_OPTIONS"
-              :key="opt.value"
-              :label="opt.label"
-              :value="opt.value"
-            />
-          </el-select>
+          <a-select v-model="editFaultType" :popup-container="popupContainer">
+            <a-option v-for="opt in FAULT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option>
+          </a-select>
           <div
             v-if="MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(editFaultType)"
             class="hint-text"
@@ -1110,22 +958,17 @@ async function handleSubmit(): Promise<void> {
           >
             改判为闪烁或电气隐患时必须在下方填写该候选的人工判定依据
           </div>
-        </div>
-        <div>
+        </label>
+        <label>
           <div class="field-label">改判说明（可选）</div>
-          <textarea
-            v-model="editNote"
-            maxlength="512"
-            class="tomori-textarea"
-            placeholder="可填写修改理由或现场人工依据"
-          />
-        </div>
-      </div>
+          <a-textarea v-model="editNote" :textarea-attrs="{ maxlength: 512 }" placeholder="可填写修改理由或现场人工依据" />
+        </label>
+      </div></template>
       <template #footer>
-        <button type="button" class="tomori-btn" @click="editDialogVisible = false">取消</button>
-        <button type="button" class="tomori-btn tomori-btn--primary" @click="saveEditCandidate">保存改判</button>
+        <a-button @click="editDialogVisible = false">取消</a-button>
+        <a-button type="primary" @click="saveEditCandidate">保存改判</a-button>
       </template>
-    </el-dialog>
+    </AccessibleModal>
   </div>
 </template>
 
@@ -1133,6 +976,7 @@ async function handleSubmit(): Promise<void> {
 .inspection-page {
   min-width: 0;
 }
+.inspection-section { margin-bottom: 16px; }
 
 .page-sub { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
 .workflow-overview { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding: 16px 20px; margin: 0 0 16px; background: var(--tomori-surface); border: 1px solid var(--tomori-border); border-radius: 6px; }
@@ -1209,15 +1053,6 @@ async function handleSubmit(): Promise<void> {
 
 .file-chip-name {
   word-break: break-word;
-}
-
-.chip-remove {
-  border: none;
-  background: transparent;
-  color: var(--tomori-danger);
-  cursor: pointer;
-  font-size: 12px;
-  padding: 0 4px;
 }
 
 .confirm-notice-bar {
@@ -1391,16 +1226,6 @@ async function handleSubmit(): Promise<void> {
   margin-bottom: 8px;
 }
 
-.evidence-jump-btn {
-  border: 1px solid #dcdfe6;
-  background: #f5f7fa;
-  border-radius: 4px;
-  padding: 2px 8px;
-  font-size: 12px;
-  color: var(--tomori-primary);
-  cursor: pointer;
-}
-
 .candidate-summary {
   margin: 0 0 10px;
   font-size: 13px;
@@ -1437,6 +1262,6 @@ async function handleSubmit(): Promise<void> {
 @media (max-width: 767px) {
   .workflow-overview { gap: 10px 16px; padding: 16px; }
   .workflow-overview p { flex-basis: 100%; margin: 0; }
-  .inspection-page :deep(.el-select__wrapper), .inspection-page .tomori-input, .candidate-actions .tomori-btn, .submit-row .tomori-btn, .upload-action-row .tomori-btn { min-height: 44px; }
+  .inspection-page :deep(.arco-select-view), .inspection-page :deep(.arco-input-wrapper), .candidate-actions :deep(.arco-btn), .submit-row :deep(.arco-btn), .upload-action-row :deep(.arco-btn) { min-height: 44px; }
 }
 </style>

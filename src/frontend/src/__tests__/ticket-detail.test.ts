@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import ArcoVue from '@arco-design/web-vue'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
-import { ElMessageBox } from 'element-plus'
+import { setConfirmContext } from '@/shared/confirm'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import TicketDetailView from '@/views/tickets/TicketDetailView.vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
 import { useAuthStore } from '@/stores/auth'
@@ -15,7 +17,10 @@ let ticketStatus = 'PENDING_ACCEPTANCE'
 let rejectRefresh = false
 let calls: Array<{ method: string | undefined, url: string, body: unknown }>
 
+enableAutoUnmount(afterEach)
 beforeEach(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
+  vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   ticketStatus = 'PENDING_ACCEPTANCE'
   rejectRefresh = false
   calls = []
@@ -56,19 +61,140 @@ async function openTicket() {
   ] })
   await router.push('/tickets/5')
   await router.isReady()
-  const wrapper = mount(TicketDetailView, { global: { plugins: [pinia, router], stubs: {
-    ElAlert: { template: '<div><slot name="title" /><slot /></div>' },
-    ElTag: { template: '<span><slot /></span>' },
-    ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /><slot name="footer" /></div>' },
-    ElSelect: { props: ['modelValue'], emits: ['update:modelValue', 'change'], template: '<select :value="modelValue" @change="e => { const v = e.target.value; const x = v !== \u0027\u0027 && !isNaN(Number(v)) ? Number(v) : v; $emit(\u0027update:modelValue\u0027, x); $emit(\u0027change\u0027, x) }"><option value=""></option><slot /></select>' },
-    ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}<slot /></option>' },
-    ElCollapse: { template: '<div><slot /></div>' }, ElCollapseItem: { template: '<div><slot /></div>' },
-  } } })
+  const wrapper = mount(TicketDetailView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false } } })
+  setConfirmContext(wrapper.vm.$.appContext)
   await flushPromises()
   return wrapper
 }
 
+async function respond(title: string, text: string) {
+  const findDialog = () => document.querySelector(`[role="dialog"][aria-label="${title}"]`)
+  await vi.waitFor(() => expect(findDialog()?.contains(document.activeElement)).toBe(true))
+  const dialog = findDialog()!
+  const button = Array.from(dialog.querySelectorAll('button')).find(item => item.textContent?.trim() === text)
+  expect(button).toBeDefined()
+  button!.click()
+  await vi.waitFor(() => expect(dialog.isConnected).toBe(false))
+  await flushPromises()
+}
+
+async function choose(wrapper: ReturnType<typeof mount>, labelText: string, optionText: string) {
+  const label = wrapper.findAll('label').find(item => item.text().startsWith(labelText))!
+  expect(label).toBeDefined()
+  expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
+  const select = label.get('.arco-select')
+  await select.trigger('click')
+  await flushPromises()
+  const option = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).find(item => item.textContent?.includes(optionText) && !item.closest('[style*="display: none"]'))
+  expect(option).toBeDefined()
+  option!.click()
+  await flushPromises()
+}
+
 describe('ticket detail actions', () => {
+  it('keeps the dispatch modal open while pending and mounts its dropdown inside the dialog', async () => {
+    ticketStatus = 'PENDING_DISPATCH'
+    useAuthStore(pinia).roleCode = 'ADMIN'
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let rejectDispatch!: (error: Error) => void
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/tickets/5/dispatch') {
+        calls.push({ method: config.method, url: config.url, body: JSON.parse(String(config.data)) })
+        return new Promise((_resolve, reject) => { rejectDispatch = reject })
+      }
+      const response = await next(config)
+      if (config.url?.endsWith('/dispatch-candidates')) response.data.excluded = [{ account_id: 9, username: 'busy', full_name: '满载人员', reason: 'MAX_ACTIVE_DISPATCH', active_dispatch_count: 5, max_active_dispatch: 5 }]
+      return response
+    }
+    const wrapper = await openTicket()
+    await wrapper.findAll('button').find(button => button.text() === '立即派工')!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[role="dialog"][aria-label="指派区域授权维修员"]')
+    const modal = wrapper.findAllComponents(AccessibleModal).find(item => item.props('title') === '指派区域授权维修员')!
+    await dialog.get('.arco-select').trigger('click')
+    await flushPromises()
+    const options = Array.from(dialog.element.querySelectorAll<HTMLElement>('.arco-select-option'))
+    expect(options.length).toBe(2)
+    const disabled = options.find(item => item.textContent?.includes('满载人员'))!
+    expect(disabled.classList.contains('arco-select-option-disabled')).toBe(true)
+    disabled.click()
+    await flushPromises()
+    expect(dialog.findAll('button').find(button => button.text() === '确认派工')!.attributes('disabled')).toBeDefined()
+    options.find(item => item.textContent?.includes('维修员'))!.click()
+    await flushPromises()
+    const submit = dialog.findAll('button').find(button => button.text() === '确认派工')!
+    await submit.trigger('click')
+    document.documentElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    const backdrop = dialog.get('.arco-modal-wrapper')
+    await backdrop.trigger('mousedown')
+    await backdrop.trigger('click')
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect(modal.emitted('update:visible') ?? []).not.toContainEqual([false])
+    await submit.trigger('click')
+    expect(calls.filter(call => call.url === '/tickets/5/dispatch')).toHaveLength(1)
+    rejectDispatch(new Error('派工失败'))
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each(['route', 'session'] as const)('closes the unavailable draft modal when %s changes', async boundary => {
+    ticketStatus = 'AI_CANDIDATE_PENDING'
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url === '/tickets/6') response.data = { ...response.data, id: 6, ticket_no: 'T-6', status: 'PENDING_DISPATCH' }
+      return response
+    }
+    const wrapper = await openTicket()
+    const modal = wrapper.findAllComponents(AccessibleModal).find(item => item.props('title') === '无法恢复草稿')!
+    await wrapper.findAll('button').find(button => button.text() === '逐条处置候选')!.trigger('click')
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect(wrapper.find('[role="dialog"][aria-label="无法恢复草稿"]').exists()).toBe(true)
+    if (boundary === 'route') await wrapper.vm.$router.push('/tickets/6')
+    else useAuthStore(pinia).clearSession()
+    await flushPromises()
+    expect(modal.props('visible')).toBe(false)
+    const dialog = wrapper.get('[role="dialog"][aria-label="无法恢复草稿"]')
+    dialog.get('.arco-modal').trigger('transitionend')
+    await vi.waitFor(() => expect(dialog.attributes('style')).toContain('display: none'))
+    wrapper.unmount()
+  })
+
+  it.each(['route', 'session'] as const)('does not resume a draft if %s changes while confirmation is open', async boundary => {
+    ticketStatus = 'AI_CANDIDATE_PENDING'
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url === '/tickets/5' && config.method === 'get') response.data = { ...response.data, evidences: [{ id: 10, evidence_type: 'INSPECTION_PHOTO', analysis_id: 'analysis-1', ai_result_json: { image_width: 100, image_height: 100, image_quality: { quality_grade: 'pass', warnings: [] }, candidates: [{ candidate_id: 'c1', is_fault_candidate: true, candidate_fault_type: 'LAMP_OUT', raw_class: 'lamp_out', fused_confidence: 0.9, bbox_norm: [0.1, 0.2, 0.5, 0.8] }] } }] }
+      if (config.url === '/tickets/6') response.data = { ...response.data, id: 6, ticket_no: 'T-6', status: 'PENDING_DISPATCH' }
+      return response
+    }
+    const inspection = useInspectionStore(pinia)
+    inspection.description = '尚未保存的现场备注'
+    const wrapper = await openTicket()
+    await wrapper.findAll('button').find(button => button.text() === '逐条处置候选')!.trigger('click')
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="恢复草稿"]')).not.toBeNull())
+    if (boundary === 'route') {
+      await wrapper.vm.$router.push('/tickets/6')
+      await flushPromises()
+      await respond('恢复草稿', '确认')
+      expect(wrapper.vm.$router.currentRoute.value.path).toBe('/tickets/6')
+    } else {
+      useAuthStore(pinia).clearSession()
+      await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="恢复草稿"]')).toBeNull())
+    }
+    expect(inspection.description).toBe('尚未保存的现场备注')
+    expect(inspection.draftTicket).toBeNull()
+    expect(calls.some(call => call.method !== 'get')).toBe(false)
+    wrapper.unmount()
+  })
+
   it('saves a candidate draft with optional description and note cleared', async () => {
     ticketStatus = 'AI_CANDIDATE_PENDING'
     const next = apiClient.defaults.adapter
@@ -95,13 +221,11 @@ describe('ticket detail actions', () => {
       if (config.url === '/tickets/5' && config.method === 'get') response.data = { ...response.data, evidences: [{ id: 10, evidence_type: 'INSPECTION_PHOTO', analysis_id: 'analysis-1', ai_result_json: { candidates: [{ candidate_id: 'c1', is_fault_candidate: true, candidate_fault_type: 'LAMP_OUT', raw_class: 'lamp_out', fused_confidence: 0.9, bbox_norm: [0.1, 0.2, 0.5, 0.8] }] } }] }
       return response
     }
-    vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
     const inspection = useInspectionStore(pinia)
     inspection.description = '尚未保存的现场备注'
     const wrapper = await openTicket()
     await wrapper.findAll('button').find(button => button.text() === '逐条处置候选')!.trigger('click')
-    await flushPromises()
-    expect(ElMessageBox.confirm).toHaveBeenCalledOnce()
+    await respond('恢复草稿', '取消')
     expect(inspection.description).toBe('尚未保存的现场备注')
     expect(inspection.draftTicket).toBeNull()
     expect(wrapper.vm.$router.currentRoute.value.path).toBe('/tickets/5')
@@ -113,7 +237,6 @@ describe('ticket detail actions', () => {
     ticketStatus = 'MANUAL_REVIEW'
     useAuthStore(pinia).roleCode = 'ADMIN'
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     let uploaded = false
@@ -132,11 +255,12 @@ describe('ticket detail actions', () => {
     await wrapper.get('[data-testid="escalation-urged-at-input"]').setValue('2026-01-02T10:30')
     await wrapper.get('[data-testid="escalation-urged-unit-input"]').setValue('维护单位')
     const input = wrapper.get('[data-testid="escalation-urge-evidence-input"]')
+    expect(((input.element as HTMLInputElement).labels?.[0]?.textContent ?? '')).toContain('督促凭证附件')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'proof.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
     await wrapper.get('[data-testid="escalation-resolve-btn"]').trigger('click')
-    await flushPromises()
+    await respond('确认复核裁决', '确认裁决')
     expect(calls.filter(call => call.url === '/tickets/5/evidences' && call.method === 'post')).toHaveLength(1)
     expect(calls.some(call => call.url.endsWith('/review-resolve'))).toBe(false)
     expect(wrapper.text()).toContain('工单详情刷新失败')
@@ -145,7 +269,6 @@ describe('ticket detail actions', () => {
 
   it('requires a refresh before acceptance when photo upload succeeds but detail reload fails', async () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     let uploaded = false
@@ -160,12 +283,13 @@ describe('ticket detail actions', () => {
     }
     const wrapper = await openTicket()
     const input = wrapper.get('.acceptance-action-panel input[type="file"]')
+    expect(((input.element as HTMLInputElement).labels?.[0]?.textContent ?? '')).toContain('可选上传验收照片')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'proof.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
     await wrapper.get('[data-testid="accept-pass-btn"]').trigger('click')
     await wrapper.get('[data-testid="accept-submit-btn"]').trigger('click')
-    await flushPromises()
+    await respond('确认验收通过', '确认通过')
     expect(calls.filter(call => call.url === '/tickets/5/evidences' && call.method === 'post')).toHaveLength(1)
     expect(calls.some(call => call.url === '/tickets/5/acceptance')).toBe(false)
     expect(wrapper.text()).toContain('照片上传成功，请重新加载后继续提交验收')
@@ -196,8 +320,7 @@ describe('ticket detail actions', () => {
     await wrapper.findAll('button').find(button => button.text() === '取消')!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '立即派工')!.trigger('click')
     await flushPromises()
-    const select = wrapper.get('select[placeholder="请选择接单维修员"]')
-    await select.setValue('7')
+    await choose(wrapper, '选择维修员', '维修员 (tech)')
     expect(wrapper.findAll('button').find(button => button.text() === '确认派工')!.attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
@@ -238,8 +361,6 @@ describe('ticket detail actions', () => {
   })
 
   it('does not approve the previous ticket after navigation during confirmation', async () => {
-    let confirm!: (value: unknown) => void
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => new Promise<unknown>(resolve => { confirm = resolve }) as ReturnType<typeof ElMessageBox.confirm>)
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
@@ -250,12 +371,11 @@ describe('ticket detail actions', () => {
     const wrapper = await openTicket()
     await wrapper.get('[data-testid="accept-pass-btn"]').trigger('click')
     await wrapper.get('[data-testid="accept-submit-btn"]').trigger('click')
-    expect(ElMessageBox.confirm).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="确认验收通过"]')).not.toBeNull())
     await wrapper.vm.$router.push('/tickets/6')
     await flushPromises()
     expect(wrapper.text()).toContain('另一张工单')
-    confirm('confirm')
-    await flushPromises()
+    await respond('确认验收通过', '确认通过')
     expect(calls.some(call => call.url.endsWith('/acceptance'))).toBe(false)
     expect(wrapper.text()).toContain('另一张工单')
     wrapper.unmount()
@@ -302,7 +422,7 @@ describe('ticket detail actions', () => {
     const wrapper = await openTicket()
     await wrapper.get('[data-testid="escalation-reassign-btn"]').trigger('click')
     await flushPromises()
-    await wrapper.get('select[placeholder="请选择接单维修员"]').setValue('7')
+    await choose(wrapper, '选择新接单维修员', '维修员 (tech)')
     const reason = wrapper.get('textarea[placeholder="请填写改派或超时升级改派原因"]')
     await reason.setValue('原人员不可用')
     await wrapper.findAll('button').find(button => button.text() === '确认改派')!.trigger('click')
@@ -349,7 +469,7 @@ describe('ticket detail actions', () => {
     expect(calls.some(call => call.url === '/tickets/5/reassign')).toBe(false)
     await wrapper.get('[data-testid="escalation-reassign-btn"]').trigger('click')
     await flushPromises()
-    await wrapper.get('select[placeholder="请选择接单维修员"]').setValue('7')
+    await choose(wrapper, '选择新接单维修员', '维修员 (tech)')
     const escalation = wrapper.findAll('label').find(label => label.text().includes('标记为超时/异常升级改派'))!
     await escalation.get('input[type="checkbox"]').setValue(true)
     await wrapper.get('textarea[placeholder="请填写改派或超时升级改派原因"]').setValue('原派工超时')
@@ -426,7 +546,6 @@ describe('ticket detail actions', () => {
     ticketStatus = 'MANUAL_REVIEW'
     useAuthStore(pinia).roleCode = 'ADMIN'
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openTicket()
     const reason = wrapper.get('[data-testid="escalation-resolve-reason-input"]')
     const focus = vi.spyOn(reason.element as HTMLTextAreaElement, 'focus')
@@ -458,7 +577,7 @@ describe('ticket detail actions', () => {
     await flushPromises()
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
-    await flushPromises()
+    await respond('确认复核裁决', '确认裁决')
     const upload = calls.find(call => call.url === '/tickets/5/evidences')?.body as FormData
     expect(upload.get('evidence_type')).toBe('ACCEPTANCE_PHOTO')
     expect(calls.find(call => call.url.endsWith('/review-resolve'))?.body).toEqual({ resolution: 'SPECIAL_CLOSE', reason: '已多次督促并核实处理结果', urged_at: new Date('2026-01-02T10:30').toISOString(), urged_unit: '维护单位', urge_evidence_ids: [99] })
@@ -467,7 +586,6 @@ describe('ticket detail actions', () => {
 
   it('uploads an acceptance photo early and excludes a removed pending photo', async () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openTicket()
     const input = wrapper.get('.acceptance-action-panel input[type="file"]')
     const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
@@ -484,7 +602,7 @@ describe('ticket detail actions', () => {
     expect(wrapper.text()).not.toContain('removed.png')
     await wrapper.get('[data-testid="accept-pass-btn"]').trigger('click')
     await wrapper.get('[data-testid="accept-submit-btn"]').trigger('click')
-    await flushPromises()
+    await respond('确认验收通过', '确认通过')
     expect(calls.filter(call => call.url === '/tickets/5/evidences')).toHaveLength(1)
     expect(calls.find(call => call.url === '/tickets/5/acceptance')?.body).toMatchObject({ decision: 'APPROVED', evidence_ids: [99] })
     wrapper.unmount()
@@ -493,7 +611,6 @@ describe('ticket detail actions', () => {
   it('uploads a pending acceptance photo before binding it to approval', async () => {
     ticketStatus = 'PENDING_ACCEPTANCE'
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openTicket()
     const input = wrapper.get('.acceptance-action-panel input[type="file"]')
     const photo = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'accept.png', { type: 'image/png' })
@@ -503,7 +620,7 @@ describe('ticket detail actions', () => {
     expect(wrapper.text()).toContain('accept.png')
     await wrapper.get('[data-testid="accept-pass-btn"]').trigger('click')
     await wrapper.get('[data-testid="accept-submit-btn"]').trigger('click')
-    await flushPromises()
+    await respond('确认验收通过', '确认通过')
     const upload = calls.find(call => call.url === '/tickets/5/evidences')?.body as FormData
     expect(upload.get('evidence_type')).toBe('ACCEPTANCE_PHOTO')
     expect((upload.get('files') as File).name).toBe('accept.png')
@@ -520,7 +637,7 @@ describe('ticket detail actions', () => {
     await flushPromises()
     const submit = wrapper.findAll('button').find(button => button.text() === '确认派工')!
     expect(submit.attributes('disabled')).toBeDefined()
-    await wrapper.get('select[placeholder="请选择接单维修员"]').setValue('7')
+    await choose(wrapper, '选择维修员', '维修员 (tech)')
     await wrapper.get('textarea[placeholder="可填写现场注意事项"]').setValue('现场断电')
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
@@ -537,7 +654,7 @@ describe('ticket detail actions', () => {
     await wrapper.get('[data-testid="escalation-reassign-btn"]').trigger('click')
     await flushPromises()
     const submit = wrapper.findAll('button').find(button => button.text() === '确认改派')!
-    await wrapper.get('select[placeholder="请选择接单维修员"]').setValue('7')
+    await choose(wrapper, '选择新接单维修员', '维修员 (tech)')
     expect(submit.attributes('disabled')).toBeDefined()
     await wrapper.get('textarea[placeholder="请填写改派或超时升级改派原因"]').setValue('原人员请假')
     await submit.trigger('click')
@@ -570,7 +687,6 @@ describe('ticket detail actions', () => {
 
   it('blocks resuming a draft when an analysis record has no candidate result', async () => {
     ticketStatus = 'AI_CANDIDATE_PENDING'
-    const alert = vi.spyOn(ElMessageBox, 'alert').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.alert>)
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
@@ -581,17 +697,16 @@ describe('ticket detail actions', () => {
     const wrapper = await openTicket()
     await wrapper.findAll('button').find(button => button.text() === '逐条处置候选')!.trigger('click')
     await flushPromises()
-    expect(alert).toHaveBeenCalledOnce()
+    expect(wrapper.get('[role="dialog"][aria-label="无法恢复草稿"]').text()).toContain('候选')
     expect(calls.some(call => call.url.endsWith('/confirm'))).toBe(false)
     wrapper.unmount()
   })
 
   it('saves a candidate draft and refuses to resume it without AI evidence', async () => {
     ticketStatus = 'AI_CANDIDATE_PENDING'
-    const alert = vi.spyOn(ElMessageBox, 'alert').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.alert>)
     const wrapper = await openTicket()
     await wrapper.get('input[placeholder="请输入工单标题"]').setValue('已核对路灯')
-    await wrapper.findAll('select').find(select => select.find('option[value="FLICKERING"]').exists())!.setValue('FLICKERING')
+    await choose(wrapper, '故障类型', '闪烁')
     await wrapper.get('textarea[placeholder="可补充现场位置、灯杆状况等说明"]').setValue('路口光源间歇闪烁')
     const save = wrapper.findAll('button').find(button => button.text() === '保存草稿修改')!
     expect(save.attributes('disabled')).toBeDefined()
@@ -601,7 +716,7 @@ describe('ticket detail actions', () => {
     expect(calls.find(call => call.method === 'patch' && call.url === '/tickets/5')?.body).toMatchObject({ title: '已核对路灯', fault_type: 'FLICKERING', description: '路口光源间歇闪烁', manual_note: '目视确认反复闪烁' })
     await wrapper.findAll('button').find(button => button.text() === '逐条处置候选')!.trigger('click')
     await flushPromises()
-    expect(alert).toHaveBeenCalledOnce()
+    expect(wrapper.get('[role="dialog"][aria-label="无法恢复草稿"]').text()).toContain('候选')
     wrapper.unmount()
   })
 
@@ -612,7 +727,7 @@ describe('ticket detail actions', () => {
     await wrapper.findAll('button').find(button => button.text() === '手工调级')!.trigger('click')
     const submit = wrapper.findAll('button').find(button => button.text() === '确认调级')!
     expect(submit.attributes('disabled')).toBeDefined()
-    await wrapper.findAll('select').find(select => select.find('option[value="P1"]').exists())!.setValue('P1')
+    await choose(wrapper, '目标优先级', 'P1 特急')
     await wrapper.get('textarea[placeholder="请填写优先级调整理由"]').setValue('现场情况变更')
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
@@ -624,7 +739,6 @@ describe('ticket detail actions', () => {
 
   it('requires a reason and confirmation to cancel a pending ticket', async () => {
     ticketStatus = 'PENDING_DISPATCH'
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openTicket()
     const submit = wrapper.get('[data-testid="workorder-cancel-confirm-btn"]')
     const reason = wrapper.get('[data-testid="workorder-cancel-reason-input"]')
@@ -636,8 +750,7 @@ describe('ticket detail actions', () => {
     await reason.setValue('重复报障')
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
-    await flushPromises()
-    expect(confirm).toHaveBeenCalledOnce()
+    await respond('确认撤销误报', '确认撤销')
     expect(calls.find(call => call.url.endsWith('/cancel'))?.body).toEqual({ cancel_reason: '重复报障' })
     expect(wrapper.text()).toContain('工单已撤销')
     expect(wrapper.get('[data-testid="workorder-cancel-btn"]').attributes('disabled')).toBeDefined()
@@ -647,20 +760,29 @@ describe('ticket detail actions', () => {
   it('requires an explicit administrative review decision and reason', async () => {
     ticketStatus = 'MANUAL_REVIEW'
     useAuthStore(pinia).roleCode = 'ADMIN'
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openTicket()
     const submit = wrapper.get('[data-testid="escalation-resolve-btn"]')
+    const radios = wrapper.findAll('input[type="radio"]')
+    expect(radios.length).toBeGreaterThan(1)
+    for (const radio of radios) {
+      expect((radio.element as HTMLInputElement).checked).toBe(false)
+      expect(radio.attributes('disabled')).toBeUndefined()
+      expect(((radio.element as HTMLInputElement).labels?.[0]?.textContent ?? '').trim()).not.toBe('')
+    }
     expect(submit.attributes('disabled')).toBeDefined()
     await wrapper.get('input[value="SPECIAL_CLOSE"]').setValue(true)
+    expect((wrapper.get('input[value="SPECIAL_CLOSE"]').element as HTMLInputElement).checked).toBe(true)
     await wrapper.get('[data-testid="escalation-resolve-reason-input"]').setValue('短理由')
     expect(submit.attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('不得少于 10 个字')
     await wrapper.get('[data-testid="escalation-urged-unit-input"]').setValue('维护单位')
     await wrapper.get('input[value="APPROVE_REASSIGN"]').setValue(true)
+    expect((wrapper.get('input[value="SPECIAL_CLOSE"]').element as HTMLInputElement).checked).toBe(false)
+    expect((wrapper.get('input[value="APPROVE_REASSIGN"]').element as HTMLInputElement).checked).toBe(true)
     expect(wrapper.find('[data-testid="escalation-urged-unit-input"]').exists()).toBe(false)
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
-    await flushPromises()
+    await respond('确认复核裁决', '确认裁决')
     expect(calls.find(call => call.url.endsWith('/review-resolve'))?.body).toEqual({ resolution: 'APPROVE_REASSIGN', reason: '短理由' })
     expect(wrapper.text()).toContain('管理员人工复核裁决已完成')
     wrapper.unmount()
@@ -684,12 +806,10 @@ describe('ticket detail actions', () => {
 
   it('asks for confirmation before approval and blocks writes if refresh fails', async () => {
     rejectRefresh = true
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openTicket()
     await wrapper.get('[data-testid="accept-pass-btn"]').trigger('click')
     await wrapper.get('[data-testid="accept-submit-btn"]').trigger('click')
-    await flushPromises()
-    expect(confirm).toHaveBeenCalledOnce()
+    await respond('确认验收通过', '确认通过')
     expect(calls.find(call => call.url.endsWith('/acceptance'))?.body).toEqual({ decision: 'APPROVED', comment: null })
     expect(wrapper.text()).toContain('刷新失败')
     expect(wrapper.find('[data-testid="accept-submit-btn"]').exists()).toBe(false)

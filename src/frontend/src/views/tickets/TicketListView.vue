@@ -120,191 +120,57 @@ onMounted(() => {
   <div class="ticket-list-page">
     <div class="tomori-page-header">
       <div><h1 class="tomori-page-title">故障工单列表</h1><p class="page-sub">按状态、优先级与点位查找工单，进入详情跟进处理。</p></div>
-      <button
-        type="button"
-        class="tomori-btn"
-        :disabled="ticketsStore.loadingList"
-        @click="loadTickets(currentPage)"
-      >
-        刷新列表
-      </button>
+      <a-button :loading="ticketsStore.loadingList" :disabled="ticketsStore.loadingList" @click="loadTickets(currentPage)">刷新列表</a-button>
     </div>
 
     <!-- 筛选区 -->
-    <section class="tomori-card filter-card">
+    <a-card class="filter-card">
       <div class="filter-grid">
-        <div class="filter-field">
-          <label class="filter-label">工单状态</label>
-          <el-select
-            v-model="filterStatus"
-            clearable
-            placeholder="全部状态"
-            :teleported="false"
-            style="width: 100%"
-            @change="handleSearch"
-          >
-            <el-option
-              v-for="opt in statusOptions"
-              :key="opt.value"
-              :label="opt.label"
-              :value="opt.value"
-            />
-          </el-select>
-        </div>
+        <label class="filter-field"><span class="filter-label">工单状态</span><a-select v-model="filterStatus" allow-clear placeholder="全部状态" @change="handleSearch"><a-option v-for="opt in statusOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select></label>
 
-        <div class="filter-field">
-          <label class="filter-label">优先级</label>
-          <el-select
-            v-model="filterPriority"
-            clearable
-            placeholder="全部优先级"
-            :teleported="false"
-            style="width: 100%"
-            @change="handleSearch"
-          >
-            <el-option
-              v-for="opt in priorityOptions"
-              :key="opt.value"
-              :label="opt.label"
-              :value="opt.value"
-            />
-          </el-select>
-        </div>
+        <label class="filter-field"><span class="filter-label">优先级</span><a-select v-model="filterPriority" allow-clear placeholder="全部优先级" @change="handleSearch"><a-option v-for="opt in priorityOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select></label>
 
-        <div class="filter-field">
-          <label class="filter-label">SLA 超时</label>
-          <el-select
-            v-model="filterOverdue"
-            clearable
-            placeholder="全部 SLA 状态"
-            :teleported="false"
-            style="width: 100%"
-            @change="handleSearch"
-          >
-            <el-option label="已超时" value="true" />
-            <el-option label="未超时" value="false" />
-          </el-select>
-        </div>
+        <label class="filter-field"><span class="filter-label">SLA 超时</span><a-select v-model="filterOverdue" allow-clear placeholder="全部 SLA 状态" @change="handleSearch"><a-option value="true">已超时</a-option><a-option value="false">未超时</a-option></a-select></label>
 
-        <div class="filter-field filter-field--keyword">
-          <label class="filter-label">关键词</label>
-          <input
-            v-model="filterKeyword"
-            type="text"
-            class="tomori-input"
-            placeholder="搜索工单号 / 标题 / 点位"
-            @keyup.enter="handleSearch"
-          />
-        </div>
+        <label class="filter-field filter-field--keyword"><span class="filter-label">关键词</span><a-input v-model="filterKeyword" placeholder="搜索工单号 / 标题 / 点位" @press-enter="handleSearch" /></label>
       </div>
 
       <div class="filter-actions">
-        <button type="button" class="tomori-btn tomori-btn--primary" @click="handleSearch">
-          查询
-        </button>
-        <button type="button" class="tomori-btn" @click="handleReset">
-          重置
-        </button>
+        <a-button type="primary" @click="handleSearch">查询</a-button>
+        <a-button @click="handleReset">重置</a-button>
       </div>
-    </section>
+    </a-card>
 
     <div class="results-head"><h2>工单记录</h2><span>{{ ticketsStore.loadingList ? '正在更新…' : `共 ${ticketsStore.total} 张工单` }}</span></div>
     <!-- 列表区（v-if / v-else 互斥挂载，确保 workorder-row-* 唯一命中） -->
-    <section v-if="isDesktop" class="tomori-card">
-      <div v-if="ticketsStore.loadingList" class="list-empty-state">加载中...</div>
-      <div v-else-if="ticketsStore.list.length === 0" class="list-empty-state">
-        暂无符合条件的故障工单
-      </div>
-      <div v-else class="table-scroll-wrap">
-        <table class="workorder-table">
-          <thead>
-            <tr>
-              <th>工单号</th>
-              <th>优先级</th>
-              <th>状态</th>
-              <th>标题 / 点位 / 类型</th>
-              <th>响应时限</th>
-              <th>维修截止时间</th>
-              <th>返修</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="ticket in ticketsStore.list"
-              :key="ticket.id"
-              :data-testid="`workorder-row-${ticket.ticket_no}`"
-              class="workorder-table-row"
-              :class="{ 'is-overdue': isTicketOverdue(ticket) }"
-              @click="goDetail(ticket.id)"
-            >
-              <td class="cell-mono">
-                <div>{{ ticket.ticket_no }}</div>
-                <div class="cell-sub">{{ formatDateTime(ticket.created_at) }}</div>
-              </td>
-              <td>
-                <PriorityTag :priority="ticket.priority" />
-              </td>
-              <td>
-                <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center">
-                  <StatusTag :status="ticket.status" />
-                  <el-tag v-if="isTicketOverdue(ticket)" type="danger" effect="dark" size="small">
-                    超时
-                  </el-tag>
-                </div>
-              </td>
-              <td>
-                <div class="cell-title">{{ ticket.title }}</div><div v-if="ticket.point_code" class="cell-mono point-code">{{ ticket.point_code }}</div>
-                <div class="cell-sub">
-                  {{ FAULT_TYPE_LABELS[ticket.fault_type] }}
-                  <span v-if="ticket.point_name || ticket.point_code">
-                    · {{ ticket.point_name || ticket.point_code }}
-                  </span>
-                  <span v-if="ticket.region_name"> · {{ ticket.region_name }}</span>
-                </div>
-              </td>
-              <td class="cell-deadline">
-                {{ formatResponseDeadline(ticket.response_deadline_at) }}
-              </td>
-              <td class="cell-deadline">
-                <div>{{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}</div>
-                <div v-if="isTicketOverdue(ticket) && ticket.repair_deadline_at" class="overdue-sub">
-                  {{ formatOverdueDuration(ticket.repair_deadline_at) }}
-                </div>
-              </td>
-              <td class="cell-center">
-                <span v-if="ticket.rework_count > 0" class="rework-pill">
-                  {{ ticket.rework_count }} 轮
-                </span>
-                <span v-else class="cell-sub">0</span>
-              </td>
-              <td>
-                <button
-                  type="button"
-                  class="tomori-btn"
-                  style="padding: 5px 10px; font-size: 12px"
-                  @click.stop="goDetail(ticket.id)"
-                >
-                  详情
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+    <a-card v-if="isDesktop">
+      <a-table :data="ticketsStore.list" :loading="ticketsStore.loadingList" :pagination="false" row-key="id" :scroll="{ x: 1100 }">
+        <template #tr="{ record }"><tr :data-testid="record ? `workorder-row-${record.ticket_no}` : undefined" class="workorder-table-row" :class="{ 'is-overdue': record && isTicketOverdue(record as FaultTicketOut) }" @click="record && goDetail(record.id)" /></template>
+        <template #columns>
+          <a-table-column title="工单号"><template #cell="{ record }"><div class="cell-mono">{{ record.ticket_no }}</div><div class="cell-sub">{{ formatDateTime(record.created_at) }}</div></template></a-table-column>
+          <a-table-column title="优先级"><template #cell="{ record }"><PriorityTag :priority="record.priority" /></template></a-table-column>
+          <a-table-column title="状态"><template #cell="{ record }"><div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center"><StatusTag :status="record.status" /><a-tag v-if="isTicketOverdue(record as FaultTicketOut)" color="red" size="small">超时</a-tag></div></template></a-table-column>
+          <a-table-column title="标题 / 点位 / 类型"><template #cell="{ record }"><div class="cell-title">{{ record.title }}</div><div v-if="record.point_code" class="cell-mono point-code">{{ record.point_code }}</div><div class="cell-sub">{{ FAULT_TYPE_LABELS[(record as FaultTicketOut).fault_type] }}<span v-if="record.point_name || record.point_code"> · {{ record.point_name || record.point_code }}</span><span v-if="record.region_name"> · {{ record.region_name }}</span></div></template></a-table-column>
+          <a-table-column title="响应时限"><template #cell="{ record }"><span class="cell-deadline">{{ formatResponseDeadline(record.response_deadline_at) }}</span></template></a-table-column>
+          <a-table-column title="维修截止时间"><template #cell="{ record }"><div class="cell-deadline">{{ formatRepairDeadline(record.repair_deadline_at, record.status) }}</div><div v-if="isTicketOverdue(record as FaultTicketOut) && record.repair_deadline_at" class="overdue-sub">{{ formatOverdueDuration(record.repair_deadline_at) }}</div></template></a-table-column>
+          <a-table-column title="返修"><template #cell="{ record }"><span v-if="record.rework_count > 0" class="rework-pill">{{ record.rework_count }} 轮</span><span v-else class="cell-sub">0</span></template></a-table-column>
+          <a-table-column title="操作"><template #cell="{ record }"><a-button size="small" @click.stop="goDetail(record.id)">详情</a-button></template></a-table-column>
+        </template>
+        <template #empty>暂无符合条件的故障工单</template>
+      </a-table>
+    </a-card>
 
     <section v-else class="mobile-card-list">
-      <div v-if="ticketsStore.loadingList" class="tomori-card list-empty-state">加载中...</div>
-      <div v-else-if="ticketsStore.list.length === 0" class="tomori-card list-empty-state">
+      <a-card v-if="ticketsStore.loadingList" class="list-empty-state">加载中...</a-card>
+      <a-card v-else-if="ticketsStore.list.length === 0" class="list-empty-state">
         暂无符合条件的故障工单
-      </div>
-      <div
+      </a-card>
+      <a-card
         v-for="ticket in ticketsStore.list"
         v-else
         :key="ticket.id"
         :data-testid="`workorder-row-${ticket.ticket_no}`"
-        class="tomori-card workorder-mobile-card"
+        class="workorder-mobile-card"
         :class="{ 'is-overdue': isTicketOverdue(ticket) }"
         @click="goDetail(ticket.id)"
       >
@@ -327,21 +193,13 @@ onMounted(() => {
           <div>维修截止：{{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}</div>
           <div v-if="ticket.point_code" class="cell-mono">点位 {{ ticket.point_code }}</div>
         </div>
-        <div class="mobile-footer"><span v-if="isTicketOverdue(ticket)" class="overdue-sub">已超时</span><span v-else class="cell-sub">返修 {{ ticket.rework_count }} 轮</span><button type="button" class="tomori-btn" @click.stop="goDetail(ticket.id)">查看工单</button></div>
-      </div>
+        <div class="mobile-footer"><span v-if="isTicketOverdue(ticket)" class="overdue-sub">已超时</span><span v-else class="cell-sub">返修 {{ ticket.rework_count }} 轮</span><a-button @click.stop="goDetail(ticket.id)">查看工单</a-button></div>
+      </a-card>
     </section>
 
     <!-- 分页 -->
     <div v-if="ticketsStore.total > 0" class="pagination-wrap">
-      <el-pagination
-        v-model:current-page="currentPage"
-        v-model:page-size="pageSize"
-        :total="ticketsStore.total"
-        :page-sizes="[10, 20, 50]"
-        layout="total, sizes, prev, pager, next"
-        @current-change="handlePageChange"
-        @size-change="handleSizeChange"
-      />
+      <a-pagination v-model:current="currentPage" v-model:page-size="pageSize" :total="ticketsStore.total" :page-size-options="[10, 20, 50]" show-total show-page-size @change="handlePageChange" @page-size-change="handleSizeChange" />
     </div>
   </div>
 </template>
@@ -349,7 +207,7 @@ onMounted(() => {
 <style scoped>
 .ticket-list-page { min-width: 0; }
 .page-sub { margin: 4px 0 0; font-size: 13px; color: var(--tomori-text-secondary); }
-.filter-card { padding: 20px; }
+.filter-card { margin-bottom: 0; }
 .filter-grid { display: grid; grid-template-columns: repeat(3, minmax(120px, 1fr)) minmax(220px, 1.5fr); gap: 16px; }
 .filter-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .filter-label { font-size: 13px; font-weight: 500; color: var(--tomori-text-secondary); }
@@ -364,7 +222,7 @@ onMounted(() => {
 .workorder-table-row { cursor: pointer; transition: background-color 0.15s; }
 .workorder-table-row:hover { background-color: #f7faff; }
 .workorder-table-row.is-overdue td:first-child { border-left: 3px solid var(--tomori-danger); }
-.workorder-mobile-card { cursor: pointer; padding: 16px; }
+.workorder-mobile-card { cursor: pointer; }
 .workorder-mobile-card.is-overdue { border-left: 3px solid var(--tomori-danger); }
 .mobile-card-top { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .mobile-card-top > div { flex-wrap: wrap; }
@@ -383,5 +241,5 @@ onMounted(() => {
 .list-empty-state { padding: 32px 16px; text-align: center; color: var(--tomori-text-muted); font-size: 14px; }
 .pagination-wrap { display: flex; justify-content: flex-end; margin-top: 16px; overflow-x: auto; }
 @media (max-width: 1199px) { .filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 560px) { .filter-grid { grid-template-columns: 1fr; } .filter-card { padding: 16px; } .pagination-wrap { justify-content: flex-start; } }
+@media (max-width: 560px) { .filter-grid { grid-template-columns: 1fr; } .pagination-wrap { justify-content: flex-start; } }
 </style>

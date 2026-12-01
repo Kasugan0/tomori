@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import ArcoVue from '@arco-design/web-vue'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
-import { ElMessageBox } from 'element-plus'
+import { setConfirmContext } from '@/shared/confirm'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import DispatchBoardView from '@/views/dispatch/DispatchBoardView.vue'
 import { apiClient } from '@/shared/api'
@@ -17,7 +18,10 @@ let emptyCandidates = false
 let multipleTickets = false
 let calls: Array<{ url: string, method: string | undefined, body: unknown, params?: Record<string, unknown> }>
 
+enableAutoUnmount(afterEach)
 beforeEach(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
+  vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   status = 'PENDING_DISPATCH'
   failDetail = false
   emptyCandidates = false
@@ -53,28 +57,77 @@ beforeEach(() => {
     return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks(); useErrorBannerStore(pinia).clear(); useAuthStore(pinia).clearSession() })
+afterEach(() => { useAuthStore(pinia).clearSession(); apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks(); vi.unstubAllGlobals(); useErrorBannerStore(pinia).clear() })
 
-async function openBoard(interactiveFilters = false, initialRoute = '/dispatch') {
+async function openBoard(initialRoute = '/dispatch') {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/dispatch', component: DispatchBoardView },
     { path: '/tickets/:ticketId', component: { template: '<div />' } },
   ] })
   await router.push(initialRoute)
   await router.isReady()
-  const wrapper = mount(DispatchBoardView, { global: { plugins: [pinia, router], stubs: {
-    ElAlert: { props: ['title'], template: '<div>{{ title }}<slot /></div>' }, ElTag: { template: '<span><slot /></span>' },
-    ElSelect: interactiveFilters ? { props: ['modelValue'], emits: ['update:modelValue'], template: '<select :value="modelValue" @change="e => { const v = e.target.value; $emit(\u0027update:modelValue\u0027, v !== \u0027\u0027 && !isNaN(Number(v)) ? Number(v) : v) }"><option value=""></option><slot /></select>' } : { template: '<div><slot /></div>' },
-    ElOption: interactiveFilters ? { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' } : { template: '<div><slot /></div>' },
-    ElRow: { template: '<div><slot /></div>' }, ElCol: { template: '<div><slot /></div>' },
-  } } })
+  const wrapper = mount(DispatchBoardView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false } } })
+  setConfirmContext(wrapper.vm.$.appContext)
   await flushPromises()
   return wrapper
 }
 
+async function choose(wrapper: ReturnType<typeof mount>, labelText: string, optionText: string) {
+  const label = wrapper.findAll('label').find(item => item.text().startsWith(labelText))!
+  expect(label).toBeDefined()
+  expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
+  await label.get('.arco-select').trigger('click')
+  await flushPromises()
+  const option = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).find(item => item.textContent?.includes(optionText) && !item.closest('[style*="display: none"]'))
+  expect(option).toBeDefined()
+  option!.click()
+  await flushPromises()
+}
+
+async function respond(text: '确认' | '取消') {
+  const findDialog = () => Array.from(document.querySelectorAll('[role="dialog"]')).find(item => ['确认派工', '确认改派工单'].includes(item.getAttribute('aria-label') ?? ''))
+  await vi.waitFor(() => expect(findDialog()?.contains(document.activeElement)).toBe(true))
+  const dialog = findDialog()!
+  const button = Array.from(dialog.querySelectorAll('button')).find(item => item.textContent?.trim() === text)
+  expect(button).toBeDefined()
+  button!.click()
+  await vi.waitFor(() => expect(dialog.isConnected).toBe(false))
+  await flushPromises()
+}
+
 describe('dispatch board', () => {
-  it('records a non-recommended technician choice as a manual dispatch', async () => {
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
+  it('clears all filter selects on reset and omits them from the queue request', async () => {
+    const wrapper = await openBoard()
+    await choose(wrapper, '区域', '东区')
+    await choose(wrapper, '优先级', 'P1 特急')
+    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
+    const region = wrapper.findAll('label').find(label => label.text().startsWith('区域'))!
+    const priority = wrapper.findAll('label').find(label => label.text().startsWith('优先级'))!
+    const state = wrapper.findAll('label').find(label => label.text().startsWith('调度状态'))!
+    expect(region.get('.arco-select').text()).toContain('东区')
+    await region.get('.arco-select-view-clear-btn').trigger('click')
+    await flushPromises()
+    expect(region.get('.arco-select').text()).not.toContain('东区')
+    expect(region.get('input').attributes('placeholder')).toBe('全部授权区域')
+    await choose(wrapper, '区域', '东区')
+    const beforeReset = calls.filter(call => call.url === '/tickets').length
+    await wrapper.findAll('button').find(button => button.text() === '重置')!.trigger('click')
+    await flushPromises()
+    expect(region.get('.arco-select').text()).not.toContain('东区')
+    expect(priority.get('.arco-select').text()).not.toContain('P1')
+    expect(state.get('.arco-select').text()).not.toContain('待派工')
+    expect(region.get('input').attributes('placeholder')).toBe('全部授权区域')
+    expect(priority.get('input').attributes('placeholder')).toBe('全部优先级')
+    expect(state.get('input').attributes('placeholder')).toBe('全部调度态')
+    const resetCalls = calls.filter(call => call.url === '/tickets').slice(beforeReset)
+    expect(resetCalls.length).toBeGreaterThan(1)
+    for (const call of resetCalls) expect(call.params).toMatchObject({ region_id: undefined, priority: undefined })
+    expect(resetCalls.map(call => call.params?.status)).toEqual(expect.arrayContaining(['PENDING_DISPATCH', 'MANUAL_REVIEW']))
+    wrapper.unmount()
+  })
+
+  it('resets the selected technician when changing tickets and defaults again on reopen', async () => {
+    multipleTickets = true
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
@@ -82,12 +135,91 @@ describe('dispatch board', () => {
       if (config.url?.endsWith('/dispatch-candidates')) response.data.candidates.push({ account_id: 8, username: 'alternate', full_name: '另一维修员', scope_authorization_id: 12, active_dispatch_count: 1, max_active_dispatch: 5, skill_match: true, on_time_rate: 0.9, recommend_score: 0.8 })
       return response
     }
-    const wrapper = await openBoard(true)
+    const wrapper = await openBoard()
+    await wrapper.get('[data-testid="dispatch-queue-row-T-5"]').trigger('click')
+    await flushPromises()
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="dispatch-assignee-select"]').setValue('8')
-    await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
+    await choose(wrapper, '选择维修人员', '另一维修员 (alternate)')
+    expect(wrapper.get('[data-testid="dispatch-assignee-select"]').text()).toContain('另一维修员')
+    await wrapper.get('[data-testid="dispatch-queue-row-T-6"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="dispatch-assignee-select"]').exists()).toBe(false)
+    expect(calls.some(call => call.method === 'post')).toBe(false)
+    await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="dispatch-assignee-select"]').text()).toContain('维修员')
+    expect(wrapper.get('[data-testid="dispatch-assignee-select"]').text()).not.toContain('另一维修员')
+    wrapper.unmount()
+  })
+
+  it('does not dispatch if the session changes while confirmation is open', async () => {
+    const wrapper = await openBoard()
+    await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="确认派工"]')).not.toBeNull())
+    expect(calls.some(call => call.url === '/tickets/5/dispatch')).toBe(false)
+    useAuthStore(pinia).clearSession()
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="确认派工"]')).toBeNull())
+    await flushPromises()
+    expect(calls.some(call => call.url === '/tickets/5/dispatch')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('blocks changing the ticket while confirmation owns focus and cancels without writing', async () => {
+    multipleTickets = true
+    const wrapper = await openBoard()
+    await wrapper.get('[data-testid="dispatch-queue-row-T-5"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="确认派工"]')?.contains(document.activeElement)).toBe(true))
+    await wrapper.get('[data-testid="dispatch-queue-row-T-6"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
+    expect(calls.some(call => call.url === '/tickets/5/dispatch')).toBe(false)
+    await respond('取消')
+    expect(calls.some(call => call.url === '/tickets/5/dispatch')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('prevents selecting an excluded technician through the real dropdown', async () => {
+    const wrapper = await openBoard()
+    await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
+    await flushPromises()
+    const select = wrapper.get('[data-testid="dispatch-assignee-select"]')
+    await select.trigger('click')
+    await flushPromises()
+    const excluded = document.querySelector<HTMLElement>('[data-testid="dispatch-assignee-option-busy"]')!
+    expect(excluded.classList.contains('arco-select-option-disabled')).toBe(true)
+    expect(excluded.textContent).toContain('满载')
+    excluded.click()
+    await flushPromises()
+    expect(select.text()).toContain('维修员')
+    expect(select.text()).not.toContain('满载人员')
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
+    await respond('确认')
+    expect(calls.find(call => call.url === '/tickets/5/dispatch')?.body).toMatchObject({ technician_account_id: 7, scope_authorization_id: 11 })
+    wrapper.unmount()
+  })
+
+  it('records a non-recommended technician choice as a manual dispatch', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url?.endsWith('/dispatch-candidates')) response.data.candidates.push({ account_id: 8, username: 'alternate', full_name: '另一维修员', scope_authorization_id: 12, active_dispatch_count: 1, max_active_dispatch: 5, skill_match: true, on_time_rate: 0.9, recommend_score: 0.8 })
+      return response
+    }
+    const wrapper = await openBoard()
+    await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
+    await flushPromises()
+    await choose(wrapper, '选择维修人员', '另一维修员 (alternate)')
+    await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
+    await respond('确认')
     expect(calls.filter(call => call.url === '/tickets/5/dispatch')).toHaveLength(1)
     expect(calls.find(call => call.url === '/tickets/5/dispatch')?.body).toEqual({ technician_account_id: 8, scope_authorization_id: 12, dispatch_mode: 'MANUAL', remark: null })
     wrapper.unmount()
@@ -228,7 +360,7 @@ describe('dispatch board', () => {
 
   it('selects the queue ticket requested by a deep link', async () => {
     multipleTickets = true
-    const wrapper = await openBoard(false, '/dispatch?ticketId=5')
+    const wrapper = await openBoard('/dispatch?ticketId=5')
     expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
     expect(calls.some(call => call.url === '/tickets/5')).toBe(true)
     wrapper.unmount()
@@ -236,16 +368,16 @@ describe('dispatch board', () => {
 
   it('sorts the queue, selects a ticket and applies dispatch filters', async () => {
     multipleTickets = true
-    const wrapper = await openBoard(true)
+    const wrapper = await openBoard()
     const rows = wrapper.findAll('[data-testid^="dispatch-queue-row-"]')
     expect(rows.map(row => row.attributes('data-testid'))).toEqual(['dispatch-queue-row-T-6', 'dispatch-queue-row-T-5'])
     expect(rows[0].text()).toContain('超时')
     await wrapper.get('[data-testid="dispatch-queue-row-T-5"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
-    await wrapper.get('select[aria-label="区域"]').setValue('1')
-    await wrapper.get('select[aria-label="优先级"]').setValue('P1')
-    await wrapper.get('select[aria-label="调度状态"]').setValue('PENDING_DISPATCH')
+    await choose(wrapper, '区域', '东区')
+    await choose(wrapper, '优先级', 'P1 特急')
+    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
     await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
     await flushPromises()
     expect(calls.filter(call => call.url === '/tickets').at(-1)?.params).toMatchObject({ region_id: 1, priority: 'P1', status: 'PENDING_DISPATCH' })
@@ -254,8 +386,8 @@ describe('dispatch board', () => {
 
   it('filters overdue queue tickets by keyword and resets both fields', async () => {
     const wrapper = await openBoard()
-    await wrapper.get('input[aria-label="关键词"]').setValue(' 东路 ')
-    await wrapper.findAll('input[type="checkbox"].tomori-checkbox')[0].setValue(true)
+    await wrapper.get('input[placeholder="工单号 / 标题 / 点位"]').setValue(' 东路 ')
+    await wrapper.findAll('label').find(label => label.text().includes('仅看 SLA 已超时'))!.get('input').setValue(true)
     await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
     await flushPromises()
     const searched = calls.filter(call => call.url === '/tickets').at(-1)
@@ -269,14 +401,13 @@ describe('dispatch board', () => {
 
   it('submits an explicitly escalated reassignment', async () => {
     status = 'IN_REPAIR'
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openBoard()
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
     await wrapper.get('textarea[placeholder="请输入改派原因"]').setValue('原任务需升级')
-    await wrapper.findAll('input[type="checkbox"].tomori-checkbox').at(-1)!.setValue(true)
+    await wrapper.findAll('label').find(label => label.text().includes('将原派工标记为已升级'))!.get('input').setValue(true)
     await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
-    await flushPromises()
+    await respond('确认')
     expect(calls.find(call => call.url === '/tickets/5/reassign')?.body).toMatchObject({ reason: '原任务需升级', escalate: true })
     wrapper.unmount()
   })
@@ -290,23 +421,29 @@ describe('dispatch board', () => {
     expect(calls.filter(call => call.url === '/tickets').length).toBeGreaterThan(initialLoads)
     expect(wrapper.text()).toContain('标记超时 2 条')
     expect(wrapper.text()).toContain('通知创建 3 条')
+    const alert = wrapper.findAll('.arco-alert').find(item => item.text().includes('标记超时 2 条'))!
+    await alert.get('.arco-alert-close-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('标记超时 2 条')
+    await wrapper.get('[data-testid="sla-scan-trigger-btn"]').trigger('click')
+    await flushPromises()
+    expect(calls.filter(call => call.method === 'post' && call.url === '/sla/scan')).toHaveLength(2)
+    expect(wrapper.text()).toContain('标记超时 2 条')
     wrapper.unmount()
   })
 
   it('keeps dispatch unchanged when confirmation is cancelled', async () => {
-    vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
     const wrapper = await openBoard()
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
-    await flushPromises()
+    await respond('取消')
     expect(calls.some(call => call.url === '/tickets/5/dispatch')).toBe(false)
     expect(wrapper.find('[data-testid="dispatch-confirm-btn"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
   it('refreshes candidates if the selected technician becomes ineligible', async () => {
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
@@ -320,7 +457,7 @@ describe('dispatch board', () => {
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
-    await flushPromises()
+    await respond('确认')
     expect(calls.filter(call => call.url.endsWith('/dispatch-candidates'))).toHaveLength(2)
     expect(wrapper.find('[data-testid="dispatch-confirm-btn"]').exists()).toBe(true)
     wrapper.unmount()
@@ -346,23 +483,28 @@ describe('dispatch board', () => {
   })
 
   it('loads the queue and eligible candidates and submits the recommended technician', async () => {
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openBoard()
     expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').text()).toContain('T-5')
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-testid="dispatch-assignee-option-busy"]').attributes('data-eligible')).toBe('false')
+    await wrapper.get('[data-testid="dispatch-assignee-select"]').trigger('click')
+    await flushPromises()
+    const busy = document.querySelector('[data-testid="dispatch-assignee-option-busy"]')!
+    expect(busy.getAttribute('data-eligible')).toBe('false')
+    expect(busy.getAttribute('data-reason')).toBe('MAX_ACTIVE_DISPATCH')
+    expect(busy.classList.contains('arco-select-option-disabled')).toBe(true)
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    await flushPromises()
     expect(wrapper.get('[data-testid="dispatch-confirm-btn"]').attributes('disabled')).toBeUndefined()
     await wrapper.get('input[placeholder="派工要求或现场提示"]').setValue('请注意断电')
     await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
-    await flushPromises()
+    await respond('确认')
     expect(calls.find(call => call.url === '/tickets/5/dispatch')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, dispatch_mode: 'AUTO_RECOMMENDED', remark: '请注意断电' })
     wrapper.unmount()
   })
 
   it('requires a reason to reassign an active dispatch', async () => {
     status = 'IN_REPAIR'
-    vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
     const wrapper = await openBoard()
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
@@ -371,7 +513,7 @@ describe('dispatch board', () => {
     await wrapper.get('textarea[placeholder="请输入改派原因"]').setValue('原维修员无法继续')
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
-    await flushPromises()
+    await respond('确认')
     expect(calls.find(call => call.url === '/tickets/5/reassign')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, reason: '原维修员无法继续', escalate: false })
     wrapper.unmount()
   })
