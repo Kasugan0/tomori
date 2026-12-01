@@ -71,12 +71,12 @@ async function handleSubmit(): Promise<void> {
           <div><strong>维修验收</strong><span>完成安全检查，留存维修证据。</span></div>
         </div>
       </section>
-      <section class="login-card tomori-card" aria-labelledby="login-title">
+      <a-card class="login-card" aria-labelledby="login-title">
         <div class="login-header">
           <h2 id="login-title" class="login-title">登录工作台</h2>
           <p class="login-subtitle">使用管理员分配的账号登录。系统将进入角色对应的工作台。</p>
         </div>
-        <el-alert
+        <a-alert
           v-if="loginError"
           data-testid="auth-login-error"
           :data-code="loginError.code"
@@ -87,20 +87,18 @@ async function handleSubmit(): Promise<void> {
           class="login-alert"
         >
           <div class="login-error-code">错误码：{{ loginError.code }}</div>
-        </el-alert>
-        <form class="login-form" @submit.prevent="handleSubmit">
-          <label class="login-field">
-            <span class="login-label">用户名</span>
-            <input v-model="username" type="text" class="tomori-input" autocomplete="username" placeholder="请输入账号名" data-testid="auth-username-input" :disabled="submitting" />
-          </label>
-          <label class="login-field">
-            <span class="login-label">密码</span>
-            <input v-model="secret" type="password" class="tomori-input" autocomplete="current-password" placeholder="请输入密码" data-testid="auth-password-input" :disabled="submitting" />
-          </label>
-          <button type="submit" class="tomori-btn tomori-btn--primary login-submit-btn" data-testid="auth-login-submit" :disabled="!canSubmit">{{ submitting ? '登录中...' : '登 录' }}</button>
-        </form>
+        </a-alert>
+        <a-form :model="{ username, secret }" layout="vertical" @submit-success="handleSubmit">
+          <a-form-item field="username" label="用户名">
+            <a-input v-model="username" :input-attrs="{ autocomplete: 'username', 'data-testid': 'auth-username-input' }" placeholder="请输入账号名" :disabled="submitting" size="large" />
+          </a-form-item>
+          <a-form-item field="secret" label="密码">
+            <a-input-password v-model="secret" :input-attrs="{ autocomplete: 'current-password', 'data-testid': 'auth-password-input' }" placeholder="请输入密码" :disabled="submitting" size="large" />
+          </a-form-item>
+          <a-button html-type="submit" type="primary" long size="large" data-testid="auth-login-submit" :disabled="!canSubmit" :loading="submitting">{{ submitting ? '登录中...' : '登录' }}</a-button>
+        </a-form>
         <p class="login-help">忘记密码或缺少区域授权时，请联系系统管理员。</p>
-      </section>
+      </a-card>
     </div>
   </main>
 </template>
@@ -117,7 +115,8 @@ async function handleSubmit(): Promise<void> {
 .workflow-note div { display: flex; flex-direction: column; gap: 3px; }
 .workflow-note strong { font-size: 14px; font-weight: 500; color: var(--tomori-text); }
 .workflow-note span { color: var(--tomori-text-muted); font-size: 13px; }
-.login-card { width: 100%; padding: 32px; margin: 0; border: 1px solid var(--tomori-border); border-radius: 12px; }
+.login-card { width: 100%; margin: 0; border: 1px solid var(--tomori-border); border-radius: 12px; }
+.login-card :deep(.arco-card-body) { padding: 32px; }
 .login-header { margin-bottom: 24px; }
 .login-title { margin: 0 0 8px; font-size: 24px; font-weight: 600; color: var(--tomori-text); }
 .login-subtitle { margin: 0; font-size: 13px; color: var(--tomori-text-secondary); line-height: 1.7; }
@@ -130,5 +129,5 @@ async function handleSubmit(): Promise<void> {
 .login-submit-btn { width: 100%; min-height: 44px; margin-top: 6px; font-weight: 500; }
 .login-help { margin: 20px 0 0; font-size: 12px; color: var(--tomori-text-muted); line-height: 1.7; }
 @media (max-width: 800px) { .login-page { padding: 32px 20px; } .login-layout { max-width: 440px; grid-template-columns: 1fr; gap: 28px; } .login-intro h1 { font-size: 28px; margin: 16px 0 8px; } .login-intro h1 br { display: none; } .intro-copy { font-size: 13px; } .workflow-note { display: none; } }
-@media (max-width: 420px) { .login-page { padding: 24px 16px; } .login-card { padding: 24px; } }
+@media (max-width: 420px) { .login-page { padding: 24px 16px; } .login-card :deep(.arco-card-body) { padding: 24px; } }
 </style>

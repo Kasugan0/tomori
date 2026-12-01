@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import '@/styles/admin.css'
 import { onMounted, ref } from 'vue'
+import { Message } from '@arco-design/web-vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import { listAuditLogsApi } from '@/api/operations'
 import { formatDateTime } from '@/shared/format'
 import type { AuditLogOut } from '@/shared/types'
@@ -22,8 +24,8 @@ const filters = ref<{
   actor_account_id: number | undefined
   action: string
   resource_type: string
-  ticket_id: string | number
-  response_status: string | number
+  ticket_id: string
+  response_status: string
   page: number
 }>({
   actor_account_id: undefined,
@@ -77,6 +79,11 @@ function handleReset(): void {
   void load(1)
 }
 
+function handleModalError(error: unknown): void {
+  console.error('打开审计明细失败', error)
+  Message.error('弹窗打开失败，请重试')
+}
+
 function openDetail(log: AuditLogOut): void {
   activeLog.value = log
   detailDialogVisible.value = true
@@ -99,7 +106,7 @@ onMounted(async () => {
         <h2 class="tomori-page-title">操作审计日志（只读）</h2>
         <p class="admin-page-description">按操作人、业务动作与请求状态追溯操作记录，查看请求载荷和业务快照。</p>
       </div>
-      <button type="button" class="tomori-btn" :disabled="loading" @click="load()">刷新</button>
+      <a-button :loading="loading" :disabled="loading" @click="load()">刷新</a-button>
     </header>
 
     <section class="admin-panel admin-filters" aria-labelledby="audit-filter-title">
@@ -108,69 +115,31 @@ onMounted(async () => {
         <p class="admin-section-hint">可组合操作人、动作、资源及请求结果筛选。</p>
       </div>
       <div class="filter-row">
-        <div class="filter-field">
-          <label id="audit-actor-filter-label" class="filter-label">操作人</label>
-          <el-select
-            v-model="filters.actor_account_id"
-            clearable
-            filterable
-            :teleported="false"
-            placeholder="全部操作人"
-            aria-label="操作人"
-          >
-            <el-option
-              v-for="acc in metadataStore.accounts"
-              :key="acc.id"
-              :label="`${acc.full_name} (${acc.username})`"
-              :value="acc.id"
-            />
-          </el-select>
-        </div>
+        <label class="filter-field">
+          <span class="filter-label">操作人</span>
+          <a-select :model-value="filters.actor_account_id" allow-clear allow-search placeholder="全部操作人" @change="(value) => { filters.actor_account_id = typeof value === 'number' ? value : undefined }">
+            <a-option v-for="acc in metadataStore.accounts" :key="acc.id" :value="acc.id">{{ acc.full_name }} ({{ acc.username }})</a-option>
+          </a-select>
+        </label>
         <div class="filter-field filter-field--wide">
           <label class="filter-label" for="audit-action">业务动作</label>
-          <input
-            id="audit-action"
-            v-model="filters.action"
-            class="tomori-input"
-            placeholder="动作 (如 TICKET_DISPATCHED)"
-            @keyup.enter="handleSearch"
-          />
+          <a-input v-model="filters.action" :input-attrs="{ id: 'audit-action' }" placeholder="动作 (如 TICKET_DISPATCHED)" @press-enter="handleSearch" />
         </div>
         <div class="filter-field filter-field--compact">
           <label class="filter-label" for="audit-resource">资源类型</label>
-          <input
-            id="audit-resource"
-            v-model="filters.resource_type"
-            class="tomori-input"
-            placeholder="资源类型"
-            @keyup.enter="handleSearch"
-          />
+          <a-input v-model="filters.resource_type" :input-attrs="{ id: 'audit-resource' }" placeholder="资源类型" @press-enter="handleSearch" />
         </div>
         <div class="filter-field filter-field--compact">
           <label class="filter-label" for="audit-ticket">工单 ID</label>
-          <input
-            id="audit-ticket"
-            v-model="filters.ticket_id"
-            type="number"
-            class="tomori-input"
-            placeholder="工单 ID"
-            @keyup.enter="handleSearch"
-          />
+          <a-input v-model="filters.ticket_id" :input-attrs="{ id: 'audit-ticket', type: 'number' }" placeholder="工单 ID" @press-enter="handleSearch" />
         </div>
         <div class="filter-field filter-field--compact">
           <label class="filter-label" for="audit-status">HTTP 状态</label>
-          <input
-            id="audit-status"
-            v-model="filters.response_status"
-            type="number"
-            class="tomori-input"
-            placeholder="HTTP 状态"
-            @keyup.enter="handleSearch"
-          />
+          <a-input v-model="filters.response_status" :input-attrs="{ id: 'audit-status', type: 'number' }" placeholder="HTTP 状态" @press-enter="handleSearch" />
         </div>
         <div class="filter-actions">
-          <button type="button" class="tomori-btn tomori-btn--primary" :disabled="loading" @click="handleSearch">筛选</button>
-          <button type="button" class="tomori-btn" @click="handleReset">重置</button>
+          <a-button type="primary" :disabled="loading" @click="handleSearch">筛选</a-button>
+          <a-button @click="handleReset">重置</a-button>
         </div>
       </div>
     </section>
@@ -184,74 +153,27 @@ onMounted(async () => {
         <span v-if="!loading" class="admin-result-total">共 <strong>{{ total }}</strong> 条记录</span>
       </div>
       <div class="admin-table-scroll" role="region" aria-label="操作审计日志，可横向滚动查看请求编号与快照入口" tabindex="0" data-testid="audit-log-table">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th scope="col">时间</th>
-              <th scope="col">操作人</th>
-              <th scope="col">动作</th>
-              <th scope="col">资源 / 工单</th>
-              <th scope="col">HTTP / 错误码</th>
-              <th scope="col">request_id</th>
-              <th scope="col">幂等键</th>
-              <th scope="col">明细</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="loading">
-              <td colspan="8" class="admin-table-state" role="status">正在加载审计记录…</td>
-            </tr>
-            <tr v-else-if="logs.length === 0">
-              <td colspan="8" class="admin-table-state"><strong>暂无审计记录</strong><p>调整筛选条件后重试。</p></td>
-            </tr>
-            <tr v-for="(log, idx) in logs" v-else :key="log.id" :data-testid="`audit-log-row-${idx}`">
-              <td class="timestamp">{{ formatDateTime(log.created_at) }}</td>
-              <td>
-                <div class="cell-stack">
-                  <span>{{ log.actor_username || '匿名' }}</span>
-                  <span class="cell-secondary">{{ log.actor_role_code || '-' }}</span>
-                </div>
-              </td>
-              <td><code>{{ log.action }}</code></td>
-              <td>
-                <div class="cell-stack">
-                  <span>{{ log.resource_type }} #{{ log.resource_id || '-' }}</span>
-                  <router-link
-                    v-if="log.ticket_id"
-                    :to="`/tickets/${log.ticket_id}`"
-                    class="admin-ticket-link"
-                  >
-                    [工单#{{ log.ticket_id }}]
-                  </router-link>
-                </div>
-              </td>
-              <td>
-                <div class="cell-stack">
-                  <span><el-tag size="small" :type="log.response_status < 400 ? 'success' : 'danger'">{{ log.response_status }}</el-tag></span>
-                  <code v-if="log.error_code" class="cell-secondary">{{ log.error_code }}</code>
-                </div>
-              </td>
-              <td><code>{{ log.request_id }}</code></td>
-              <td><code>{{ log.idempotency_key || '—' }}</code></td>
-              <td>
-                <button type="button" class="tomori-btn admin-row-action" @click="openDetail(log)">快照</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <a-table :data="logs" :loading="loading" :pagination="false" row-key="id" size="medium" :scroll="{ x: 1100 }">
+          <template #tr="{ rowIndex }"><tr :data-testid="`audit-log-row-${rowIndex}`" /></template>
+          <template #columns>
+            <a-table-column title="时间"><template #cell="{ record }">{{ formatDateTime(record.created_at) }}</template></a-table-column>
+            <a-table-column title="操作人"><template #cell="{ record }"><div class="cell-stack"><span>{{ record.actor_username || '匿名' }}</span><span class="cell-secondary">{{ record.actor_role_code || '-' }}</span></div></template></a-table-column>
+            <a-table-column title="动作"><template #cell="{ record }"><code>{{ record.action }}</code></template></a-table-column>
+            <a-table-column title="资源 / 工单"><template #cell="{ record }"><div class="cell-stack"><span>{{ record.resource_type }} #{{ record.resource_id || '-' }}</span><router-link v-if="record.ticket_id" :to="`/tickets/${record.ticket_id}`" class="admin-ticket-link">[工单#{{ record.ticket_id }}]</router-link></div></template></a-table-column>
+            <a-table-column title="HTTP / 错误码"><template #cell="{ record }"><div class="cell-stack"><span><a-tag size="small" :color="record.response_status < 400 ? 'green' : 'red'">{{ record.response_status }}</a-tag></span><code v-if="record.error_code" class="cell-secondary">{{ record.error_code }}</code></div></template></a-table-column>
+            <a-table-column title="request_id"><template #cell="{ record }"><code>{{ record.request_id }}</code></template></a-table-column>
+            <a-table-column title="幂等键"><template #cell="{ record }"><code>{{ record.idempotency_key || '—' }}</code></template></a-table-column>
+            <a-table-column title="明细"><template #cell="{ record }"><a-button size="small" @click="openDetail(record as AuditLogOut)">快照</a-button></template></a-table-column>
+          </template>
+          <template #empty><strong>暂无审计记录</strong><p>调整筛选条件后重试。</p></template>
+        </a-table>
       </div>
       <div v-if="total > pageSize" class="admin-pagination">
-        <el-pagination
-          v-model:current-page="filters.page"
-          :page-size="pageSize"
-          :total="total"
-          layout="total, prev, pager, next"
-          @current-change="(p: number) => load(p)"
-        />
+        <a-pagination v-model:current="filters.page" :page-size="pageSize" :total="total" show-total @change="(p: number) => load(p)" />
       </div>
     </section>
 
-    <el-dialog v-model="detailDialogVisible" title="审计记录明细（只读）" width="760px" :teleported="false">
+    <AccessibleModal v-model:visible="detailDialogVisible" title="审计记录明细（只读）" width="760px" :render-to-body="false" @error="handleModalError">
       <div v-if="activeLog" class="admin-audit-detail">
         <dl class="admin-audit-context">
           <dt>请求方法</dt>
@@ -271,8 +193,8 @@ onMounted(async () => {
         </section>
       </div>
       <template #footer>
-        <button type="button" class="tomori-btn" @click="detailDialogVisible = false">关闭</button>
+        <a-button @click="detailDialogVisible = false">关闭</a-button>
       </template>
-    </el-dialog>
+    </AccessibleModal>
   </div>
 </template>

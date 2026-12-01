@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import ArcoVue from '@arco-design/web-vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -9,10 +10,68 @@ import { useAuthStore } from '@/stores/auth'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 
 const originalAdapter = apiClient.defaults.adapter
-beforeEach(() => { useAuthStore(pinia).clearSession() })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter })
+beforeEach(() => { vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true })); useAuthStore(pinia).clearSession() })
+afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.unstubAllGlobals() })
 
 describe('notification center', () => {
+  it('associates the real reading filter input and requests the selected unread state', async () => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'INSPECTOR'
+    const queries: Array<Record<string, unknown>> = []
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/notifications') queries.push({ ...config.params })
+      return { data: { items: [], total: 0, page: 1, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push('/notifications')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue] } })
+    await flushPromises()
+    const label = wrapper.findAll('label').find(item => item.text().includes('阅读状态'))!
+    expect(label).toBeDefined()
+    expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
+    await label.get('.arco-select').trigger('click')
+    await flushPromises()
+    const option = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).find(item => item.textContent?.trim() === '仅未读' && !item.closest('[style*="display: none"]'))
+    expect(option).toBeDefined()
+    option!.click()
+    await flushPromises()
+    expect(queries.at(-1)).toMatchObject({ is_read: false, page: 1 })
+    wrapper.unmount()
+  })
+
+  it('exposes selected tabs and moves selection and focus with navigation keys', async () => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'ADMIN'
+    apiClient.defaults.adapter = async config => ({ data: { items: [], total: 0, page: 1, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push('/notifications')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue] } })
+    await flushPromises()
+    const mine = wrapper.get('#notification-tab-mine')
+    const dead = wrapper.get('#notification-tab-dead_letters')
+    expect(wrapper.findAll('[role="tablist"]')).toHaveLength(1)
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(2)
+    expect(mine.element.tagName).toBe('BUTTON')
+    expect(mine.attributes('aria-selected')).toBe('true')
+    expect(dead.attributes('tabindex')).toBe('-1')
+    for (const [key, target] of [['ArrowRight', dead], ['ArrowLeft', mine], ['End', dead], ['Home', mine]] as const) {
+      await wrapper.get('[role="tablist"]').trigger('keydown', { key })
+      await flushPromises()
+      expect(target.attributes('aria-selected')).toBe('true')
+      expect(wrapper.findAll('[role="tab"][tabindex="0"]')).toHaveLength(1)
+      expect(document.activeElement).toBe(target.element)
+      expect(wrapper.get('[role="tabpanel"]').attributes('aria-labelledby')).toBe(target.attributes('id'))
+    }
+    await dead.trigger('click')
+    expect(dead.attributes('aria-selected')).toBe('true')
+    expect(wrapper.text()).toContain('暂无死信任务')
+    wrapper.unmount()
+  })
+
   it('loads the selected page of the dead-letter queue for an administrator', async () => {
     const auth = useAuthStore(pinia)
     auth.token = 'token'
@@ -28,9 +87,8 @@ describe('notification center', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
     await router.push('/notifications?tab=dead-letters')
     await router.isReady()
-    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router], stubs: {
-      ElSelect: true, ElOption: true, ElTag: true,
-      ElPagination: { emits: ['update:currentPage', 'current-change'], template: '<button @click="$emit(\u0027update:currentPage\u0027, 2); $emit(\u0027current-change\u0027, 2)">下一页</button>' },
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue], stubs: {
+      APagination: { emits: ['update:current', 'change'], template: '<button @click="$emit(\u0027update:current\u0027, 2); $emit(\u0027change\u0027, 2)">下一页</button>' },
     } } })
     await flushPromises()
     expect(wrapper.get('[data-testid="notification-row-17"]').text()).toContain('失败消息第1页')
@@ -50,7 +108,7 @@ describe('notification center', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }, { path: '/repairs', component: { template: '<div />' } }] })
     await router.push('/notifications')
     await router.isReady()
-    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router], stubs: { ElSelect: true, ElOption: true, ElTag: true, ElPagination: true } } })
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     const row = wrapper.get('[data-testid="notification-row-4"]')
     expect(row.text()).toContain('查看我的待办')
@@ -75,7 +133,7 @@ describe('notification center', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }, { path: '/tickets/:ticketId', component: { template: '<div />' } }] })
     await router.push('/notifications?tab=dead-letters')
     await router.isReady()
-    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router], stubs: { ElSelect: true, ElOption: true, ElTag: true, ElPagination: true } } })
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     await wrapper.get('[data-testid="notification-retry-btn"]').trigger('click')
     await flushPromises()
@@ -99,7 +157,7 @@ describe('notification center', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
     await router.push('/notifications')
     await router.isReady()
-    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router], stubs: { ElSelect: true, ElOption: true, ElTag: true, ElPagination: true } } })
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     const markRead = wrapper.get('[data-testid="notification-row-3"] button')
     await markRead.trigger('click')
@@ -122,13 +180,13 @@ describe('notification center', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
     await router.push('/notifications')
     await router.isReady()
-    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router], stubs: {
-      ElSelect: { props: ['modelValue'], emits: ['update:modelValue', 'change'], template: '<select :value="modelValue" @change="e => { $emit(\u0027update:modelValue\u0027, e.target.value); $emit(\u0027change\u0027, e.target.value) }"><slot /></select>' },
-      ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' }, ElTag: true,
-      ElPagination: { emits: ['current-change'], template: '<button @click="$emit(\u0027current-change\u0027, 2)">下一页</button>' },
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue], stubs: {
+      ASelect: { props: ['modelValue'], emits: ['update:modelValue', 'change'], template: '<select :value="modelValue" @change="e => { $emit(\u0027update:modelValue\u0027, e.target.value); $emit(\u0027change\u0027, e.target.value) }"><slot /></select>' },
+      AOption: { props: ['value'], template: '<option :value="value"><slot /></option>' },
+      APagination: { emits: ['update:current', 'change'], template: '<button @click="$emit(\u0027update:current\u0027, 2); $emit(\u0027change\u0027, 2)">下一页</button>' },
     } } })
     await flushPromises()
-    await wrapper.get('select[aria-label="阅读状态"]').setValue('unread')
+    await wrapper.findAll('label').find(item => item.text().includes('阅读状态'))!.get('select').setValue('unread')
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ is_read: false, page: 1 })
     await wrapper.get('input[placeholder^="事件类型"]').setValue(' TICKET_DISPATCHED ')
@@ -136,7 +194,7 @@ describe('notification center', () => {
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ is_read: false, event_type: 'TICKET_DISPATCHED', page: 1 })
     await wrapper.get('input[placeholder^="事件类型"]').setValue('TICKET_ACCEPTED')
-    await wrapper.get('input[placeholder^="事件类型"]').trigger('keyup.enter')
+    await wrapper.get('input[placeholder^="事件类型"]').trigger('keydown', { key: 'Enter' })
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ is_read: false, event_type: 'TICKET_ACCEPTED', page: 1 })
     await wrapper.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
@@ -163,7 +221,7 @@ describe('notification center', () => {
     ] })
     await router.push('/notifications')
     await router.isReady()
-    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router], stubs: { ElSelect: true, ElOption: true, ElTag: true, ElPagination: true } } })
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     expect(wrapper.get('[data-testid="notification-row-3"]').classes()).toContain('is-unread')
     await wrapper.findAll('button').find(button => button.text() === '标记已读')!.trigger('click')
@@ -195,7 +253,7 @@ describe('notification center', () => {
     ] })
     await router.push('/notifications?tab=dead-letters')
     await router.isReady()
-    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router], stubs: { ElSelect: true, ElOption: true, ElTag: true, ElPagination: true } } })
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     expect(wrapper.get('[data-testid="notification-row-17"]').text()).toContain('连接失败')
     await wrapper.get('[data-testid="notification-retry-btn"]').trigger('click')
@@ -205,9 +263,9 @@ describe('notification center', () => {
     await flushPromises()
     expect(requests).toContain('post /notifications/17/acknowledge')
     expect(requests.filter(request => request === 'get /notifications/dead-letters')).toHaveLength(3)
-    await wrapper.findAll('button').find(button => button.text().startsWith('我的通知'))!.trigger('click')
+    await wrapper.findAll('[role="tab"]').find(button => button.text().startsWith('我的通知'))!.trigger('click')
     await flushPromises()
-    await wrapper.findAll('button').find(button => button.text().startsWith('死信队列'))!.trigger('click')
+    await wrapper.findAll('[role="tab"]').find(button => button.text().startsWith('死信队列'))!.trigger('click')
     await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '查看工单 #5')!.trigger('click')
     await flushPromises()
@@ -230,10 +288,13 @@ describe('notification center', () => {
     ] })
     await router.push('/notifications')
     await router.isReady()
-    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router], stubs: { ElSelect: true, ElOption: true, ElTag: true, ElPagination: true } } })
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     expect(seen).toEqual(['/notifications'])
     expect(wrapper.text()).not.toContain('死信队列')
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(1)
+    expect(wrapper.get('[role="tab"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('[role="tabpanel"]').attributes('aria-labelledby')).toBe('notification-tab-mine')
     const row = wrapper.get('[data-testid="notification-row-3"]')
     expect(row.text()).toContain('查看派工 #9')
     await row.get('button').trigger('click')

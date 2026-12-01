@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import '@/styles/admin.css'
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { Message } from '@arco-design/web-vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import {
   createAccountApi,
   listAccountsApi,
@@ -103,6 +104,11 @@ function handleResetFilters(): void {
   void load(1)
 }
 
+function handleModalError(error: unknown): void {
+  console.error('打开账号弹窗失败', error)
+  Message.error('弹窗打开失败，请重试')
+}
+
 function openCreate(): void {
   editing.value = null
   form.value = {
@@ -145,11 +151,11 @@ function openResetPassword(acc: AccountOut): void {
 
 async function handleSave(): Promise<void> {
   if (!form.value.full_name.trim()) {
-    ElMessage.warning('姓名必填')
+    Message.warning('姓名必填')
     return
   }
-  if (form.value.max_active_dispatch < 1 || form.value.max_active_dispatch > 20) {
-    ElMessage.warning('在途派单上限须在 1–20 之间')
+  if (!Number.isInteger(form.value.max_active_dispatch) || form.value.max_active_dispatch < 1 || form.value.max_active_dispatch > 20) {
+    Message.warning('在途派单上限须在 1–20 之间')
     return
   }
   saving.value = true
@@ -165,15 +171,15 @@ async function handleSave(): Promise<void> {
         max_active_dispatch: form.value.max_active_dispatch,
         status: isSelf ? undefined : form.value.status,
       })
-      ElMessage.success('账号信息已更新')
+      Message.success('账号信息已更新')
     } else {
       const uname = form.value.username.trim()
       if (!USERNAME_PATTERN.test(uname)) {
-        ElMessage.warning('用户名须 3–64 位小写字母/数字开头，可含 _ . -')
+        Message.warning('用户名须 3–64 位小写字母/数字开头，可含 _ . -')
         return
       }
       if (form.value.secret.length < 8) {
-        ElMessage.warning('初始密码不少于 8 位')
+        Message.warning('初始密码不少于 8 位')
         return
       }
       await createAccountApi({
@@ -187,7 +193,7 @@ async function handleSave(): Promise<void> {
         skills: form.value.skills,
         max_active_dispatch: form.value.max_active_dispatch,
       })
-      ElMessage.success('账号已创建')
+      Message.success('账号已创建')
     }
     dialogVisible.value = false
     await load()
@@ -200,13 +206,13 @@ async function handleSave(): Promise<void> {
 
 async function handleResetPassword(): Promise<void> {
   if (!resetTarget.value || resetSecret.value.length < 8) {
-    ElMessage.warning('新密码至少 8 位')
+    Message.warning('新密码至少 8 位')
     return
   }
   saving.value = true
   try {
     await resetAccountPasswordApi(resetTarget.value.id, resetSecret.value)
-    ElMessage.success(`已重置 ${resetTarget.value.username} 密码（旧 Token 已吊销）`)
+    Message.success(`已重置 ${resetTarget.value.username} 密码（旧 Token 已吊销）`)
     resetDialogVisible.value = false
   } catch (err: unknown) {
     if (isApiError(err)) bannerStore.showFromApiError(err)
@@ -228,7 +234,7 @@ onMounted(() => {
         <h2 class="tomori-page-title">账号与角色管理（一账号一角色）</h2>
         <p class="admin-page-description">管理人员资料、维修技能与在途派单上限，维护账号状态及登录凭证。</p>
       </div>
-      <button type="button" class="tomori-btn tomori-btn--primary" @click="openCreate">新建账号</button>
+      <a-button type="primary" @click="openCreate">新建账号</a-button>
     </header>
 
     <section class="admin-panel admin-filters" aria-labelledby="account-filter-title">
@@ -237,33 +243,25 @@ onMounted(() => {
         <p class="admin-section-hint">按角色、账号状态与人员信息查询。</p>
       </div>
       <div class="filter-row">
-        <div class="filter-field">
-          <label id="account-role-filter-label" class="filter-label">系统角色</label>
-          <el-select v-model="filters.role_code" clearable :teleported="false" placeholder="全部角色" aria-label="系统角色">
-            <el-option v-for="r in roleOptions" :key="r.code" :label="`${r.name} (${r.code})`" :value="r.code" />
-          </el-select>
-        </div>
-        <div class="filter-field filter-field--compact">
-          <label id="account-status-filter-label" class="filter-label">账号状态</label>
-          <el-select v-model="filters.status" clearable :teleported="false" placeholder="全部状态" aria-label="账号状态">
-            <el-option label="ACTIVE" value="ACTIVE" />
-            <el-option label="DISABLED" value="DISABLED" />
-            <el-option label="LOCKED" value="LOCKED" />
-          </el-select>
-        </div>
+        <label class="filter-field">
+          <span class="filter-label">系统角色</span>
+          <a-select :model-value="filters.role_code" allow-clear placeholder="全部角色" @change="(value) => { filters.role_code = value ? value as RoleCode : undefined }">
+            <a-option v-for="r in roleOptions" :key="r.code" :value="r.code">{{ r.name }} ({{ r.code }})</a-option>
+          </a-select>
+        </label>
+        <label class="filter-field filter-field--compact">
+          <span class="filter-label">账号状态</span>
+          <a-select :model-value="filters.status" allow-clear placeholder="全部状态" @change="(value) => { filters.status = value ? value as AccountStatus : undefined }">
+            <a-option value="ACTIVE">ACTIVE</a-option><a-option value="DISABLED">DISABLED</a-option><a-option value="LOCKED">LOCKED</a-option>
+          </a-select>
+        </label>
         <div class="filter-field filter-field--wide">
           <label class="filter-label" for="account-keyword">人员关键词</label>
-          <input
-            id="account-keyword"
-            v-model="filters.keyword"
-            class="tomori-input"
-            placeholder="用户名 / 姓名 / 工号"
-            @keyup.enter="handleSearch"
-          />
+          <a-input v-model="filters.keyword" :input-attrs="{ id: 'account-keyword' }" placeholder="用户名 / 姓名 / 工号" @press-enter="handleSearch" />
         </div>
         <div class="filter-actions">
-          <button type="button" class="tomori-btn tomori-btn--primary" :disabled="loading" @click="handleSearch">查询</button>
-          <button type="button" class="tomori-btn" @click="handleResetFilters">重置</button>
+          <a-button type="primary" :disabled="loading" @click="handleSearch">查询</a-button>
+          <a-button @click="handleResetFilters">重置</a-button>
         </div>
       </div>
       <div v-if="roles.length > 0" class="admin-role-reference">
@@ -286,169 +284,51 @@ onMounted(() => {
         <span v-if="!loading" class="admin-result-total">共 <strong>{{ total }}</strong> 个账号</span>
       </div>
       <div class="admin-table-scroll" role="region" aria-label="账号列表，可横向滚动查看全部字段与操作" tabindex="0">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th scope="col">ID</th>
-              <th scope="col">用户名</th>
-              <th scope="col">姓名</th>
-              <th scope="col">工号 / 手机</th>
-              <th scope="col">角色</th>
-              <th scope="col">技能标签</th>
-              <th scope="col">在途上限</th>
-              <th scope="col">状态</th>
-              <th scope="col">最近登录</th>
-              <th scope="col">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="loading">
-              <td colspan="10" class="admin-table-state" role="status">正在加载账号列表…</td>
-            </tr>
-            <tr v-else-if="accounts.length === 0">
-              <td colspan="10" class="admin-table-state"><strong>暂无账号</strong><p>调整筛选条件，或通过“新建账号”添加人员。</p></td>
-            </tr>
-            <tr v-for="acc in accounts" v-else :key="acc.id" :data-testid="`account-row-${acc.id}`">
-              <td class="numeric">{{ acc.id }}</td>
-              <td><code>{{ acc.username }}</code></td>
-              <td class="cell-primary">
-                {{ acc.full_name }}
-                <el-tag v-if="acc.id === authStore.account?.id" size="small" type="primary">
-                  本人
-                </el-tag>
-              </td>
-              <td>
-                <div class="cell-stack">
-                  <span>{{ acc.employee_no || '—' }}</span>
-                  <span class="cell-secondary numeric">{{ acc.phone || '—' }}</span>
-                </div>
-              </td>
-              <td>
-                <el-tag size="small">{{ ROLE_LABELS[acc.role_code] }} ({{ acc.role_code }})</el-tag>
-              </td>
-              <td class="cell-description">{{ acc.skills.join(', ') || '—' }}</td>
-              <td class="numeric">{{ acc.max_active_dispatch }}</td>
-              <td>
-                <el-tag size="small" :type="acc.status === 'ACTIVE' ? 'success' : 'danger'">
-                  {{ acc.status }}
-                </el-tag>
-              </td>
-              <td class="timestamp">{{ formatDateTime(acc.last_login_at) }}</td>
-              <td>
-                <div class="row-actions">
-                  <button type="button" class="tomori-btn admin-row-action" @click="openEdit(acc)">编辑</button>
-                  <button type="button" class="tomori-btn admin-row-action" @click="openResetPassword(acc)">重置密码</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <a-table :data="accounts" :loading="loading" :pagination="false" row-key="id" size="medium" :scroll="{ x: 1200 }">
+          <template #tr="{ record }"><tr :data-testid="record ? `account-row-${record.id}` : undefined" /></template>
+          <template #columns>
+            <a-table-column title="ID" data-index="id" />
+            <a-table-column title="用户名"><template #cell="{ record }"><code>{{ record.username }}</code></template></a-table-column>
+            <a-table-column title="姓名"><template #cell="{ record }">{{ record.full_name }} <a-tag v-if="record.id === authStore.account?.id" size="small" color="arcoblue">本人</a-tag></template></a-table-column>
+            <a-table-column title="工号 / 手机"><template #cell="{ record }"><div class="cell-stack"><span>{{ record.employee_no || '—' }}</span><span class="cell-secondary numeric">{{ record.phone || '—' }}</span></div></template></a-table-column>
+            <a-table-column title="角色"><template #cell="{ record }"><a-tag size="small">{{ ROLE_LABELS[(record as AccountOut).role_code] }} ({{ record.role_code }})</a-tag></template></a-table-column>
+            <a-table-column title="技能标签"><template #cell="{ record }">{{ record.skills.join(', ') || '—' }}</template></a-table-column>
+            <a-table-column title="在途上限" data-index="max_active_dispatch" />
+            <a-table-column title="状态"><template #cell="{ record }"><a-tag size="small" :color="record.status === 'ACTIVE' ? 'green' : 'red'">{{ record.status }}</a-tag></template></a-table-column>
+            <a-table-column title="最近登录"><template #cell="{ record }">{{ formatDateTime(record.last_login_at) }}</template></a-table-column>
+            <a-table-column title="操作"><template #cell="{ record }"><div class="row-actions"><a-button size="small" @click="openEdit(record as AccountOut)">编辑</a-button><a-button size="small" @click="openResetPassword(record as AccountOut)">重置密码</a-button></div></template></a-table-column>
+          </template>
+          <template #empty><strong>暂无账号</strong><p>调整筛选条件，或通过“新建账号”添加人员。</p></template>
+        </a-table>
       </div>
       <div v-if="total > pageSize" class="admin-pagination">
-        <el-pagination
-          v-model:current-page="page"
-          :page-size="pageSize"
-          :total="total"
-          layout="total, prev, pager, next"
-          @current-change="(p: number) => load(p)"
-        />
+        <a-pagination v-model:current="page" :page-size="pageSize" :total="total" show-total @change="(p: number) => load(p)" />
       </div>
     </section>
 
-    <el-dialog
-      v-model="dialogVisible"
-      :title="editing ? `编辑账号：${editing.username}` : '新建账号'"
-      width="640px"
-      :teleported="false"
-    >
-      <p class="admin-dialog-intro">{{ editing ? '用户名和角色创建后不可修改；当前登录管理员不能修改自己的账号状态。' : '为账号指定一个系统角色，并录入人员信息与初始密码。' }}</p>
-      <div class="dialog-grid">
-        <label>
-          <div class="field-label">用户名</div>
-          <input
-            v-model="form.username"
-            class="tomori-input"
-            :disabled="Boolean(editing)"
-            placeholder="小写字母/数字开头，3–64位"
-          />
-        </label>
-        <label v-if="!editing">
-          <div class="field-label">初始密码</div>
-          <input v-model="form.secret" type="password" class="tomori-input" placeholder="至少 8 位" />
-        </label>
-        <label>
-          <div class="field-label">姓名</div>
-          <input v-model="form.full_name" class="tomori-input" />
-        </label>
-        <div>
-          <div id="account-form-role-label" class="field-label">角色</div>
-          <el-select v-model="form.role_code" :disabled="Boolean(editing)" :teleported="false" style="width: 100%" aria-label="角色">
-            <el-option v-for="r in roleOptions" :key="r.code" :label="`${r.name} (${r.code})`" :value="r.code" />
-          </el-select>
+    <AccessibleModal v-model:visible="dialogVisible" :title="editing ? `编辑账号：${editing.username}` : '新建账号'" width="640px" :render-to-body="false" :mask-closable="!saving" :esc-to-close="!saving" :closable="!saving" @error="handleModalError">
+      <template #default="{ popupContainer }">
+        <p class="admin-dialog-intro">{{ editing ? '用户名和角色创建后不可修改；当前登录管理员不能修改自己的账号状态。' : '为账号指定一个系统角色，并录入人员信息与初始密码。' }}</p>
+        <div class="dialog-grid">
+          <label><div class="field-label">用户名</div><a-input v-model="form.username" :disabled="Boolean(editing) || saving" placeholder="小写字母/数字开头，3–64位" /></label>
+          <label v-if="!editing"><div class="field-label">初始密码</div><a-input-password v-model="form.secret" :disabled="saving" placeholder="至少 8 位" /></label>
+          <label><div class="field-label">姓名</div><a-input v-model="form.full_name" :disabled="saving" /></label>
+          <label><div class="field-label">角色</div><a-select v-model="form.role_code" :disabled="Boolean(editing) || saving" :popup-container="popupContainer"><a-option v-for="r in roleOptions" :key="r.code" :value="r.code">{{ r.name }} ({{ r.code }})</a-option></a-select></label>
+          <label><div class="field-label">工号（可选）</div><a-input v-model="form.employee_no" :disabled="saving" placeholder="如 EMP-001" /></label>
+          <label><div class="field-label">手机号</div><a-input v-model="form.phone" :disabled="saving" /></label>
+          <label><div class="field-label">邮箱（可选）</div><a-input v-model="form.email" :input-attrs="{ type: 'email' }" :disabled="saving" /></label>
+          <label><div class="field-label">在途派单上限（1–20）</div><a-input :model-value="Number.isNaN(form.max_active_dispatch) ? '' : String(form.max_active_dispatch)" :input-attrs="{ type: 'number', min: 1, max: 20 }" :disabled="saving" @input="(value: string) => { form.max_active_dispatch = value.trim() ? Number(value) : NaN }" /></label>
+          <label v-if="editing"><div class="field-label">账号状态（禁止修改自身状态）</div><a-select v-model="form.status" :disabled="isEditingSelf || saving" :popup-container="popupContainer"><a-option value="ACTIVE">ACTIVE</a-option><a-option value="DISABLED">DISABLED</a-option><a-option value="LOCKED">LOCKED</a-option></a-select><p v-if="isEditingSelf" class="field-help field-help--warning">不能修改当前登录管理员自己的账号状态</p></label>
+          <label class="field-full"><div class="field-label">维修技能（多选）</div><a-select v-model="form.skills" multiple :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in FAULT_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
         </div>
-        <label>
-          <div class="field-label">工号（可选）</div>
-          <input v-model="form.employee_no" class="tomori-input" placeholder="如 EMP-001" />
-        </label>
-        <label>
-          <div class="field-label">手机号</div>
-          <input v-model="form.phone" class="tomori-input" />
-        </label>
-        <label>
-          <div class="field-label">邮箱（可选）</div>
-          <input v-model="form.email" type="email" class="tomori-input" />
-        </label>
-        <label>
-          <div class="field-label">在途派单上限（1–20）</div>
-          <input v-model.number="form.max_active_dispatch" type="number" min="1" max="20" class="tomori-input" />
-        </label>
-        <div v-if="editing">
-          <div id="account-form-status-label" class="field-label">账号状态（禁止修改自身状态）</div>
-          <el-select
-            v-model="form.status"
-            :disabled="isEditingSelf"
-            :teleported="false"
-            style="width: 100%"
-            aria-label="账号状态（禁止修改自身状态）"
-          >
-            <el-option label="ACTIVE" value="ACTIVE" />
-            <el-option label="DISABLED" value="DISABLED" />
-            <el-option label="LOCKED" value="LOCKED" />
-          </el-select>
-          <p v-if="isEditingSelf" class="field-help field-help--warning">
-            不能修改当前登录管理员自己的账号状态
-          </p>
-        </div>
-        <div class="field-full">
-          <div id="account-skills-label" class="field-label">维修技能（多选）</div>
-          <el-select v-model="form.skills" multiple :teleported="false" style="width: 100%" aria-label="维修技能（多选）">
-            <el-option
-              v-for="(label, code) in FAULT_TYPE_LABELS"
-              :key="code"
-              :label="label"
-              :value="code"
-            />
-          </el-select>
-        </div>
-      </div>
-      <template #footer>
-        <button type="button" class="tomori-btn" @click="dialogVisible = false">取消</button>
-        <button type="button" class="tomori-btn tomori-btn--primary" :disabled="saving" @click="handleSave">保存</button>
       </template>
-    </el-dialog>
+      <template #footer><a-button :disabled="saving" @click="dialogVisible = false">取消</a-button><a-button type="primary" :loading="saving" :disabled="saving" @click="handleSave">保存</a-button></template>
+    </AccessibleModal>
 
-    <el-dialog v-model="resetDialogVisible" title="重置账号密码" width="440px" :teleported="false">
+    <AccessibleModal v-model:visible="resetDialogVisible" title="重置账号密码" width="440px" :render-to-body="false" :mask-closable="!saving" :esc-to-close="!saving" :closable="!saving" @error="handleModalError">
       <p class="admin-dialog-intro">重置后，该账号原有的登录凭证将失效，需使用新密码重新登录。</p>
-      <label>
-        <div class="field-label">为 {{ resetTarget?.username }} 设置新密码</div>
-        <input v-model="resetSecret" type="password" class="tomori-input" placeholder="至少 8 位" />
-      </label>
-      <template #footer>
-        <button type="button" class="tomori-btn" @click="resetDialogVisible = false">取消</button>
-        <button type="button" class="tomori-btn tomori-btn--primary" :disabled="saving" @click="handleResetPassword">
-          确认重置
-        </button>
-      </template>
-    </el-dialog>
+      <label><div class="field-label">为 {{ resetTarget?.username }} 设置新密码</div><a-input-password v-model="resetSecret" :disabled="saving" placeholder="至少 8 位" /></label>
+      <template #footer><a-button :disabled="saving" @click="resetDialogVisible = false">取消</a-button><a-button type="primary" :loading="saving" :disabled="saving" @click="handleResetPassword">确认重置</a-button></template>
+    </AccessibleModal>
   </div>
 </template>

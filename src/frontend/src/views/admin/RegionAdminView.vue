@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import '@/styles/admin.css'
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { Message } from '@arco-design/web-vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import { createRegionApi, listRegionsApi, updateRegionApi } from '@/api/admin'
 import { isApiError } from '@/shared/api'
 import { formatDateTime } from '@/shared/format'
@@ -72,6 +73,11 @@ async function load(): Promise<void> {
   }
 }
 
+function handleModalError(error: unknown): void {
+  console.error('打开区域编辑弹窗失败', error)
+  Message.error('弹窗打开失败，请重试')
+}
+
 function openCreate(): void {
   editing.value = null
   form.value = {
@@ -100,7 +106,11 @@ function openEdit(region: MaintenanceRegionOut): void {
 
 async function handleSave(): Promise<void> {
   if (!form.value.name.trim()) {
-    ElMessage.warning('区域名称必填')
+    Message.warning('区域名称必填')
+    return
+  }
+  if (!Number.isInteger(form.value.level) || form.value.level < 1 || form.value.level > 3) {
+    Message.warning('区域层级必须为 1 至 3 的整数')
     return
   }
   saving.value = true
@@ -113,10 +123,10 @@ async function handleSave(): Promise<void> {
         description: form.value.description.trim() || null,
         is_active: form.value.is_active,
       })
-      ElMessage.success('区域信息已更新')
+      Message.success('区域信息已更新')
     } else {
       if (!form.value.region_code.trim()) {
-        ElMessage.warning('区域编码必填')
+        Message.warning('区域编码必填')
         return
       }
       await createRegionApi({
@@ -126,7 +136,7 @@ async function handleSave(): Promise<void> {
         level: form.value.level,
         description: form.value.description.trim() || null,
       })
-      ElMessage.success('区域已创建')
+      Message.success('区域已创建')
     }
     dialogVisible.value = false
     await load()
@@ -141,7 +151,7 @@ async function toggleActive(region: MaintenanceRegionOut): Promise<void> {
   togglingId.value = region.id
   try {
     await updateRegionApi(region.id, { is_active: !region.is_active })
-    ElMessage.success(region.is_active ? `已停用 ${region.name}` : `已启用 ${region.name}`)
+    Message.success(region.is_active ? `已停用 ${region.name}` : `已启用 ${region.name}`)
     await load()
   } catch (err: unknown) {
     if (isApiError(err)) bannerStore.showFromApiError(err)
@@ -164,8 +174,8 @@ onMounted(() => {
         <p class="admin-page-description">维护片区、道路与路段的归属关系，管理可用于派单的运维区域。</p>
       </div>
       <div class="admin-header-actions">
-        <button type="button" class="tomori-btn" :disabled="loading" @click="load">刷新</button>
-        <button type="button" class="tomori-btn tomori-btn--primary" @click="openCreate">新增区域</button>
+        <a-button :loading="loading" :disabled="loading" @click="load">刷新</a-button>
+        <a-button type="primary" @click="openCreate">新增区域</a-button>
       </div>
     </header>
 
@@ -177,22 +187,16 @@ onMounted(() => {
       <div class="filter-row">
         <div class="filter-field filter-field--wide">
           <label class="filter-label" for="region-keyword">区域关键词</label>
-          <input
-            id="region-keyword"
-            v-model="filterKeyword"
-            type="text"
-            class="tomori-input"
-            placeholder="区域编码 / 名称 / 说明"
-          />
+          <a-input v-model="filterKeyword" :input-attrs="{ id: 'region-keyword' }" placeholder="区域编码 / 名称 / 说明" />
         </div>
-        <div class="filter-field filter-field--compact">
-          <label id="region-active-label" class="filter-label">区域状态</label>
-          <el-select v-model="filterActive" :teleported="false" aria-label="区域状态">
-            <el-option label="全部状态" value="all" />
-            <el-option label="仅启用" value="active" />
-            <el-option label="仅停用" value="inactive" />
-          </el-select>
-        </div>
+        <label class="filter-field filter-field--compact">
+          <span class="filter-label">区域状态</span>
+          <a-select v-model="filterActive">
+            <a-option value="all">全部状态</a-option>
+            <a-option value="active">仅启用</a-option>
+            <a-option value="inactive">仅停用</a-option>
+          </a-select>
+        </label>
       </div>
     </section>
 
@@ -205,121 +209,72 @@ onMounted(() => {
         <span v-if="!loading" class="admin-result-total">显示 <strong>{{ filteredRegions.length }}</strong> / {{ regions.length }} 个区域</span>
       </div>
       <div class="admin-table-scroll" role="region" aria-label="区域目录，可横向滚动查看全部字段与操作" tabindex="0">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th scope="col">区域编码</th>
-              <th scope="col">区域名称</th>
-              <th scope="col">层级</th>
-              <th scope="col">父区域</th>
-              <th scope="col">状态</th>
-              <th scope="col">说明</th>
-              <th scope="col">创建时间</th>
-              <th scope="col">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="loading">
-              <td colspan="8" class="admin-table-state" role="status">正在加载区域目录…</td>
-            </tr>
-            <tr v-else-if="filteredRegions.length === 0">
-              <td colspan="8" class="admin-table-state"><strong>暂无区域数据</strong><p>调整关键词或区域状态，或通过“新增区域”建立档案。</p></td>
-            </tr>
-            <tr
-              v-for="region in filteredRegions"
-              v-else
-              :key="region.id"
-              :data-testid="`region-row-${region.id}`"
-            >
-              <td><code>{{ region.region_code }}</code></td>
-              <td class="cell-primary">{{ region.name }}</td>
-              <td class="numeric">{{ region.level }}</td>
-              <td>
-                <span v-if="region.parent_region_id">
-                  {{ regionMap.get(region.parent_region_id)?.name || `#${region.parent_region_id}` }}
-                </span>
-                <span v-else>—</span>
-              </td>
-              <td>
-                <el-tag :type="region.is_active ? 'success' : 'info'" size="small">
-                  {{ region.is_active ? '启用' : '停用' }}
-                </el-tag>
-              </td>
-              <td class="cell-description">{{ region.description || '—' }}</td>
-              <td class="timestamp">{{ formatDateTime(region.created_at) }}</td>
-              <td>
-                <div class="row-actions">
-                  <button type="button" class="tomori-btn admin-row-action" @click="openEdit(region)">编辑</button>
-                  <button
-                    type="button"
-                    class="tomori-btn admin-row-action"
-                    :class="region.is_active ? 'tomori-btn--danger' : 'tomori-btn--success'"
-                    :disabled="togglingId === region.id"
-                    @click="toggleActive(region)"
-                  >
-                    {{ region.is_active ? '停用' : '启用' }}
-                  </button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <a-table :data="filteredRegions" :loading="loading" :pagination="false" row-key="id" size="medium" :scroll="{ x: 1040 }">
+          <template #tr="{ record }"><tr :data-testid="record ? `region-row-${record.id}` : undefined" /></template>
+          <template #columns>
+            <a-table-column title="区域编码"><template #cell="{ record }"><code>{{ record.region_code }}</code></template></a-table-column>
+            <a-table-column title="区域名称" data-index="name" />
+            <a-table-column title="层级" data-index="level" />
+            <a-table-column title="父区域"><template #cell="{ record }">{{ record.parent_region_id ? regionMap.get(record.parent_region_id)?.name || `#${record.parent_region_id}` : '—' }}</template></a-table-column>
+            <a-table-column title="状态"><template #cell="{ record }"><a-tag :color="record.is_active ? 'green' : 'gray'" size="small">{{ record.is_active ? '启用' : '停用' }}</a-tag></template></a-table-column>
+            <a-table-column title="说明"><template #cell="{ record }">{{ record.description || '—' }}</template></a-table-column>
+            <a-table-column title="创建时间"><template #cell="{ record }">{{ formatDateTime(record.created_at) }}</template></a-table-column>
+            <a-table-column title="操作"><template #cell="{ record }"><div class="row-actions"><a-button size="small" @click="openEdit(record as MaintenanceRegionOut)">编辑</a-button><a-button size="small" :status="record.is_active ? 'danger' : 'success'" :disabled="togglingId === record.id" @click="toggleActive(record as MaintenanceRegionOut)">{{ record.is_active ? '停用' : '启用' }}</a-button></div></template></a-table-column>
+          </template>
+          <template #empty><strong>暂无区域数据</strong><p>调整关键词或区域状态，或通过“新增区域”建立档案。</p></template>
+        </a-table>
       </div>
     </section>
 
-    <el-dialog
-      v-model="dialogVisible"
+    <AccessibleModal
+      v-model:visible="dialogVisible"
       :title="editing ? '编辑运维区域' : '新增运维区域'"
       width="520px"
-      :teleported="false"
+      :render-to-body="false"
+      :mask-closable="!saving"
+      :esc-to-close="!saving"
+      :closable="!saving"
+      @error="handleModalError"
     >
+      <template #default="{ popupContainer }">
       <p class="admin-dialog-intro">区域层级用于组织片区、道路与路段；区域编码创建后不可修改。</p>
       <div class="dialog-grid dialog-grid--single">
         <label>
           <div class="field-label">区域编码</div>
-          <input v-model="form.region_code" class="tomori-input" :disabled="Boolean(editing)" placeholder="如 WH-HGY-01" />
+          <a-input v-model="form.region_code" :disabled="Boolean(editing) || saving" placeholder="如 WH-HGY-01" />
         </label>
         <label>
           <div class="field-label">区域名称</div>
-          <input v-model="form.name" class="tomori-input" placeholder="如 洪山区-虎泉街" />
+          <a-input v-model="form.name" :disabled="saving" placeholder="如 洪山区-虎泉街" />
         </label>
         <label>
           <div class="field-label">层级（1 片区 / 2 道路 / 3 路段）</div>
-          <input v-model.number="form.level" type="number" min="1" max="3" class="tomori-input" />
+          <a-input :model-value="Number.isNaN(form.level) ? '' : String(form.level)" :input-attrs="{ type: 'number', min: 1, max: 3, step: 1 }" :disabled="saving" @input="(value: string) => { form.level = value.trim() === '' ? NaN : Number(value) }" />
         </label>
-        <div>
-          <div id="region-parent-label" class="field-label">上级区域（可选）</div>
-          <el-select
-            v-model="form.parent_region_id"
-            :teleported="false"
-            clearable
+        <label>
+          <span class="field-label">上级区域（可选）</span>
+          <a-select
+            :model-value="form.parent_region_id ?? undefined"
+            allow-clear
+            :disabled="saving"
+            :popup-container="popupContainer"
             placeholder="无上级区域"
-            aria-label="上级区域（可选）"
-            style="width: 100%"
+            @change="(value) => { form.parent_region_id = typeof value === 'number' ? value : null }"
           >
-            <el-option
-              v-for="cand in parentCandidates"
-              :key="cand.id"
-              :label="`${cand.name} (${cand.region_code})`"
-              :value="cand.id"
-            />
-          </el-select>
-        </div>
+            <a-option v-for="cand in parentCandidates" :key="cand.id" :value="cand.id">{{ cand.name }} ({{ cand.region_code }})</a-option>
+          </a-select>
+        </label>
         <label>
           <div class="field-label">说明</div>
-          <textarea v-model="form.description" class="tomori-textarea" />
+          <a-textarea v-model="form.description" :disabled="saving" />
         </label>
-        <label v-if="editing" class="tomori-checkbox-label">
-          <input v-model="form.is_active" type="checkbox" class="tomori-checkbox" />
-          <span>启用该区域（停用后禁止向此区域新派单）</span>
-        </label>
+        <a-checkbox v-if="editing" v-model="form.is_active" :disabled="saving">启用该区域（停用后禁止向此区域新派单）</a-checkbox>
       </div>
-      <template #footer>
-        <button type="button" class="tomori-btn" @click="dialogVisible = false">取消</button>
-        <button type="button" class="tomori-btn tomori-btn--primary" :disabled="saving" @click="handleSave">
-          保存
-        </button>
       </template>
-    </el-dialog>
+      <template #footer>
+        <a-button :disabled="saving" @click="dialogVisible = false">取消</a-button>
+        <a-button type="primary" :loading="saving" :disabled="saving" @click="handleSave">保存</a-button>
+      </template>
+    </AccessibleModal>
   </div>
 </template>

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import '@/styles/admin.css'
 import { onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { Message } from '@arco-design/web-vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import {
   createLightingPointApi,
   listLightingPointsApi,
@@ -89,6 +90,15 @@ function handleReset(): void {
   void load(1)
 }
 
+function handleModalError(error: unknown): void {
+  console.error('打开照明点位弹窗失败', error)
+  Message.error('弹窗打开失败，请重试')
+}
+
+function numericInput(value: string): number {
+  return value.trim() === '' ? NaN : Number(value)
+}
+
 function openCreate(): void {
   editing.value = null
   dialogError.value = ''
@@ -131,13 +141,17 @@ function openEdit(point: LightingPointOut): void {
 
 async function handleSave(): Promise<void> {
   if (!form.value.name.trim() || !form.value.road_name.trim()) {
-    ElMessage.warning('点位名称与道路名称必填')
+    Message.warning('点位名称与道路名称必填')
+    return
+  }
+  if (!Number.isInteger(form.value.lamp_count) || form.value.lamp_count < 1 || !Number.isFinite(form.value.longitude) || !Number.isFinite(form.value.latitude)) {
+    Message.warning('请填写有效的灯头数量和经纬度')
     return
   }
   const heightTrimmed = String(form.value.install_height_m).trim()
   const parsedHeight = heightTrimmed === '' ? null : Number(heightTrimmed)
   if (parsedHeight !== null && Number.isNaN(parsedHeight)) {
-    ElMessage.warning('安装高度格式不正确')
+    Message.warning('安装高度格式不正确')
     return
   }
   saving.value = true
@@ -157,10 +171,10 @@ async function handleSave(): Promise<void> {
         status: form.value.status,
         description: form.value.description.trim() || null,
       })
-      ElMessage.success('点位已更新')
+      Message.success('点位已更新')
     } else {
       if (!form.value.point_code.trim() || form.value.region_id === undefined) {
-        ElMessage.warning('点位编码与所属区域必填')
+        Message.warning('点位编码与所属区域必填')
         return
       }
       await createLightingPointApi({
@@ -176,7 +190,7 @@ async function handleSave(): Promise<void> {
         power_supply_type: form.value.power_supply_type,
         description: form.value.description.trim() || null,
       })
-      ElMessage.success('点位已创建')
+      Message.success('点位已创建')
     }
     dialogVisible.value = false
     await load()
@@ -184,7 +198,7 @@ async function handleSave(): Promise<void> {
     if (isApiError(err)) {
       if (err.error.code === 'POINT_HAS_ACTIVE_TICKET') {
         dialogError.value = '该点位存在活跃故障工单，暂不允许变更所属区域 (422 POINT_HAS_ACTIVE_TICKET)'
-        ElMessage.error('该点位存在活跃故障工单，禁止变更所属区域')
+        Message.error('该点位存在活跃故障工单，禁止变更所属区域')
       } else if (err.error.message) {
         dialogError.value = err.error.message
       }
@@ -212,7 +226,7 @@ onMounted(async () => {
         <h2 class="tomori-page-title">照明点位档案管理</h2>
         <p class="admin-page-description">按区域和道路查找照明点位，维护位置、灯头数量与运行状态，为故障定位提供依据。</p>
       </div>
-      <button type="button" class="tomori-btn tomori-btn--primary" @click="openCreate">新增照明点位</button>
+      <a-button type="primary" @click="openCreate">新增照明点位</a-button>
     </header>
 
     <section class="admin-panel admin-filters" aria-labelledby="point-filter-title">
@@ -221,47 +235,25 @@ onMounted(async () => {
         <p class="admin-section-hint">组合区域、状态与关键词后查询。</p>
       </div>
       <div class="filter-row">
-        <div class="filter-field">
-          <label id="point-region-filter-label" class="filter-label">区域范围</label>
-          <el-select
-            v-model="filters.region_id"
-            placeholder="全部区域"
-            clearable
-            :teleported="false"
-            aria-label="区域范围"
-          >
-            <el-option
-              v-for="r in metadataStore.regions"
-              :key="r.id"
-              :label="r.name"
-              :value="r.id"
-            />
-          </el-select>
-        </div>
-        <div class="filter-field filter-field--compact">
-          <label id="point-status-filter-label" class="filter-label">点位状态</label>
-          <el-select v-model="filters.status" placeholder="全部状态" clearable :teleported="false" aria-label="点位状态">
-            <el-option
-              v-for="(label, code) in POINT_STATUS_LABELS"
-              :key="code"
-              :label="label"
-              :value="code"
-            />
-          </el-select>
-        </div>
+        <label class="filter-field">
+          <span class="filter-label">区域范围</span>
+          <a-select :model-value="filters.region_id" placeholder="全部区域" allow-clear @change="(value) => { filters.region_id = typeof value === 'number' ? value : undefined }">
+            <a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }}</a-option>
+          </a-select>
+        </label>
+        <label class="filter-field filter-field--compact">
+          <span class="filter-label">点位状态</span>
+          <a-select :model-value="filters.status" placeholder="全部状态" allow-clear @change="(value) => { filters.status = value ? value as LightingPointStatus : undefined }">
+            <a-option v-for="(label, code) in POINT_STATUS_LABELS" :key="code" :value="code">{{ label }}</a-option>
+          </a-select>
+        </label>
         <div class="filter-field filter-field--wide">
           <label class="filter-label" for="point-keyword">点位关键词</label>
-          <input
-            id="point-keyword"
-            v-model="filters.keyword"
-            class="tomori-input"
-            placeholder="点位编码 / 名称 / 道路"
-            @keyup.enter="handleSearch"
-          />
+          <a-input v-model="filters.keyword" :input-attrs="{ id: 'point-keyword' }" placeholder="点位编码 / 名称 / 道路" @press-enter="handleSearch" />
         </div>
         <div class="filter-actions">
-          <button type="button" class="tomori-btn tomori-btn--primary" :disabled="loading" @click="handleSearch">查询</button>
-          <button type="button" class="tomori-btn" @click="handleReset">重置</button>
+          <a-button type="primary" :disabled="loading" @click="handleSearch">查询</a-button>
+          <a-button @click="handleReset">重置</a-button>
         </div>
       </div>
     </section>
@@ -275,158 +267,46 @@ onMounted(async () => {
         <span v-if="!loading" class="admin-result-total">共 <strong>{{ total }}</strong> 个点位</span>
       </div>
       <div class="admin-table-scroll" role="region" aria-label="照明点位列表，可横向滚动查看全部字段与操作" tabindex="0">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th scope="col">点位编码</th>
-              <th scope="col">点位名称</th>
-              <th scope="col">所属区域</th>
-              <th scope="col">道路 / 等级</th>
-              <th scope="col">灯头数</th>
-              <th scope="col">供电</th>
-              <th scope="col">状态</th>
-              <th scope="col">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="loading">
-              <td colspan="8" class="admin-table-state" role="status">正在加载照明点位…</td>
-            </tr>
-            <tr v-else-if="points.length === 0">
-              <td colspan="8" class="admin-table-state"><strong>暂无点位数据</strong><p>调整筛选条件，或通过“新增照明点位”建立档案。</p></td>
-            </tr>
-            <tr
-              v-for="point in points"
-              v-else
-              :key="point.id"
-              :data-testid="`point-row-${point.point_code}`"
-            >
-              <td><code>{{ point.point_code }}</code></td>
-              <td class="cell-primary">{{ point.name }}</td>
-              <td>{{ point.region_name || `区域#${point.region_id}` }}</td>
-              <td>
-                <div class="cell-stack">
-                  <span>{{ point.road_name }}</span>
-                  <span class="cell-secondary">{{ ROAD_LEVEL_LABELS[point.road_level] }}</span>
-                </div>
-              </td>
-              <td class="numeric">{{ point.lamp_count }}</td>
-              <td>{{ POWER_SUPPLY_LABELS[point.power_supply_type] }}</td>
-              <td>
-                <el-tag size="small" :type="point.status === 'IN_SERVICE' ? 'success' : 'info'">
-                  {{ POINT_STATUS_LABELS[point.status] }}
-                </el-tag>
-              </td>
-              <td>
-                <button type="button" class="tomori-btn admin-row-action" @click="openEdit(point)">编辑</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <a-table :data="points" :loading="loading" :pagination="false" row-key="id" size="medium" :scroll="{ x: 1040 }">
+          <template #tr="{ record }"><tr :data-testid="record ? `point-row-${record.point_code}` : undefined" /></template>
+          <template #columns>
+            <a-table-column title="点位编码"><template #cell="{ record }"><code>{{ record.point_code }}</code></template></a-table-column>
+            <a-table-column title="点位名称" data-index="name" />
+            <a-table-column title="所属区域"><template #cell="{ record }">{{ record.region_name || `区域#${record.region_id}` }}</template></a-table-column>
+            <a-table-column title="道路 / 等级"><template #cell="{ record }"><div class="cell-stack"><span>{{ record.road_name }}</span><span class="cell-secondary">{{ ROAD_LEVEL_LABELS[(record as LightingPointOut).road_level] }}</span></div></template></a-table-column>
+            <a-table-column title="灯头数" data-index="lamp_count" />
+            <a-table-column title="供电"><template #cell="{ record }">{{ POWER_SUPPLY_LABELS[(record as LightingPointOut).power_supply_type] }}</template></a-table-column>
+            <a-table-column title="状态"><template #cell="{ record }"><a-tag size="small" :color="record.status === 'IN_SERVICE' ? 'green' : 'gray'">{{ POINT_STATUS_LABELS[(record as LightingPointOut).status] }}</a-tag></template></a-table-column>
+            <a-table-column title="操作"><template #cell="{ record }"><a-button size="small" @click="openEdit(record as LightingPointOut)">编辑</a-button></template></a-table-column>
+          </template>
+          <template #empty><strong>暂无点位数据</strong><p>调整筛选条件，或通过“新增照明点位”建立档案。</p></template>
+        </a-table>
       </div>
       <div v-if="total > pageSize" class="admin-pagination">
-        <el-pagination
-          v-model:current-page="page"
-          :page-size="pageSize"
-          :total="total"
-          layout="total, prev, pager, next"
-          @current-change="(p: number) => load(p)"
-        />
+        <a-pagination v-model:current="page" :page-size="pageSize" :total="total" show-total @change="(p: number) => load(p)" />
       </div>
     </section>
 
-    <el-dialog
-      v-model="dialogVisible"
-      :title="editing ? '编辑照明点位' : '新增照明点位'"
-      width="640px"
-      :teleported="false"
-    >
-      <p class="admin-dialog-intro">道路等级用于故障分级；供电方式仅记录设施属性，不提供供电控制。</p>
-      <el-alert
-        v-if="dialogError"
-        type="error"
-        :closable="false"
-        show-icon
-        class="dialog-error"
-        :title="dialogError"
-      />
-      <div class="dialog-grid">
-        <label>
-          <div class="field-label">点位编码</div>
-          <input v-model="form.point_code" class="tomori-input" :disabled="Boolean(editing)" placeholder="如 SL-WH-HGY-00187" />
-        </label>
-        <div>
-          <div id="point-form-region-label" class="field-label">所属区域</div>
-          <el-select v-model="form.region_id" :teleported="false" style="width: 100%" aria-label="所属区域">
-            <el-option v-for="r in metadataStore.regions" :key="r.id" :label="r.name" :value="r.id" />
-          </el-select>
+    <AccessibleModal v-model:visible="dialogVisible" :title="editing ? '编辑照明点位' : '新增照明点位'" width="640px" :render-to-body="false" :mask-closable="!saving" :esc-to-close="!saving" :closable="!saving" @error="handleModalError">
+      <template #default="{ popupContainer }">
+        <p class="admin-dialog-intro">道路等级用于故障分级；供电方式仅记录设施属性，不提供供电控制。</p>
+        <a-alert v-if="dialogError" type="error" :closable="false" show-icon class="dialog-error" :title="dialogError" />
+        <div class="dialog-grid">
+          <label><div class="field-label">点位编码</div><a-input v-model="form.point_code" :disabled="Boolean(editing) || saving" placeholder="如 SL-WH-HGY-00187" /></label>
+          <label><div class="field-label">所属区域</div><a-select v-model="form.region_id" :popup-container="popupContainer" :disabled="saving"><a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }}</a-option></a-select></label>
+          <label><div class="field-label">点位名称</div><a-input v-model="form.name" :disabled="saving" placeholder="如 雄楚大道 K3+250 左侧第 7 杆" /></label>
+          <label><div class="field-label">道路名称</div><a-input v-model="form.road_name" :disabled="saving" placeholder="如 雄楚大道" /></label>
+          <label><div class="field-label">道路等级（故障分级关键输入）</div><a-select v-model="form.road_level" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in ROAD_LEVEL_LABELS" :key="code" :value="code">{{ label }} ({{ code }})</a-option></a-select></label>
+          <label><div class="field-label">灯头数量</div><a-input :model-value="Number.isNaN(form.lamp_count) ? '' : String(form.lamp_count)" :input-attrs="{ type: 'number', min: 1 }" :disabled="saving" @input="(value: string) => { form.lamp_count = numericInput(value) }" /></label>
+          <label><div class="field-label">经度</div><a-input :model-value="Number.isNaN(form.longitude) ? '' : String(form.longitude)" :input-attrs="{ type: 'number', step: 0.0000001 }" :disabled="saving" @input="(value: string) => { form.longitude = numericInput(value) }" /></label>
+          <label><div class="field-label">纬度</div><a-input :model-value="Number.isNaN(form.latitude) ? '' : String(form.latitude)" :input-attrs="{ type: 'number', step: 0.0000001 }" :disabled="saving" @input="(value: string) => { form.latitude = numericInput(value) }" /></label>
+          <label><div class="field-label">安装高度 (m，可选)</div><a-input v-model="form.install_height_m" :input-attrs="{ type: 'number', step: 0.1 }" :disabled="saving" /></label>
+          <label><div class="field-label">供电方式（纯属性，无控制能力）</div><a-select v-model="form.power_supply_type" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in POWER_SUPPLY_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
+          <label v-if="editing"><div class="field-label">点位状态</div><a-select v-model="form.status" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in POINT_STATUS_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
+          <label class="field-full"><div class="field-label">说明</div><a-textarea v-model="form.description" :disabled="saving" /></label>
         </div>
-        <label>
-          <div class="field-label">点位名称</div>
-          <input v-model="form.name" class="tomori-input" placeholder="如 雄楚大道 K3+250 左侧第 7 杆" />
-        </label>
-        <label>
-          <div class="field-label">道路名称</div>
-          <input v-model="form.road_name" class="tomori-input" placeholder="如 雄楚大道" />
-        </label>
-        <div>
-          <div id="point-road-level-label" class="field-label">道路等级（故障分级关键输入）</div>
-          <el-select v-model="form.road_level" :teleported="false" style="width: 100%" aria-label="道路等级（故障分级关键输入）">
-            <el-option
-              v-for="(label, code) in ROAD_LEVEL_LABELS"
-              :key="code"
-              :label="`${label} (${code})`"
-              :value="code"
-            />
-          </el-select>
-        </div>
-        <label>
-          <div class="field-label">灯头数量</div>
-          <input v-model.number="form.lamp_count" type="number" min="1" class="tomori-input" />
-        </label>
-        <label>
-          <div class="field-label">经度</div>
-          <input v-model.number="form.longitude" type="number" step="0.0000001" class="tomori-input" />
-        </label>
-        <label>
-          <div class="field-label">纬度</div>
-          <input v-model.number="form.latitude" type="number" step="0.0000001" class="tomori-input" />
-        </label>
-        <label>
-          <div class="field-label">安装高度 (m，可选)</div>
-          <input v-model="form.install_height_m" type="number" step="0.1" class="tomori-input" />
-        </label>
-        <div>
-          <div id="point-power-label" class="field-label">供电方式（纯属性，无控制能力）</div>
-          <el-select v-model="form.power_supply_type" :teleported="false" style="width: 100%" aria-label="供电方式（纯属性，无控制能力）">
-            <el-option
-              v-for="(label, code) in POWER_SUPPLY_LABELS"
-              :key="code"
-              :label="label"
-              :value="code"
-            />
-          </el-select>
-        </div>
-        <div v-if="editing">
-          <div id="point-form-status-label" class="field-label">点位状态</div>
-          <el-select v-model="form.status" :teleported="false" style="width: 100%" aria-label="点位状态">
-            <el-option
-              v-for="(label, code) in POINT_STATUS_LABELS"
-              :key="code"
-              :label="label"
-              :value="code"
-            />
-          </el-select>
-        </div>
-        <label class="field-full">
-          <div class="field-label">说明</div>
-          <textarea v-model="form.description" class="tomori-textarea" />
-        </label>
-      </div>
-      <template #footer>
-        <button type="button" class="tomori-btn" @click="dialogVisible = false">取消</button>
-        <button type="button" class="tomori-btn tomori-btn--primary" :disabled="saving" @click="handleSave">保存</button>
       </template>
-    </el-dialog>
+      <template #footer><a-button :disabled="saving" @click="dialogVisible = false">取消</a-button><a-button type="primary" :loading="saving" :disabled="saving" @click="handleSave">保存</a-button></template>
+    </AccessibleModal>
   </div>
 </template>

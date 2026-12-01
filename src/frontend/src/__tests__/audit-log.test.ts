@@ -1,15 +1,54 @@
-import { afterEach, describe, expect, it } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import ArcoVue from '@arco-design/web-vue'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { AxiosHeaders } from 'axios'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import AuditLogView from '@/views/admin/AuditLogView.vue'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
 
 const originalAdapter = apiClient.defaults.adapter
-afterEach(() => { apiClient.defaults.adapter = originalAdapter })
+enableAutoUnmount(afterEach)
+beforeEach(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
+  vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
+})
+afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe('audit log', () => {
+  it('loads remote page two once and opens the second row snapshot', async () => {
+    const pages: number[] = []
+    apiClient.defaults.adapter = async config => {
+      if (config.url !== '/audit-logs') return { data: { items: [], total: 0 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      pages.push(Number(config.params.page))
+      const rows = [1, 2].map(id => ({ id, actor_username: 'admin', actor_role_code: 'ADMIN', action: 'UPDATE', resource_type: 'ticket', resource_id: id, ticket_id: id, response_status: 200, request_id: `req-${id}`, method: 'POST', path: '/tickets', request_payload: { selected: id }, business_snapshot_json: { row: id }, created_at: '2026-01-01' }))
+      return { data: { items: rows, total: 61, page: Number(config.params.page), page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/audit', component: AuditLogView }, { path: '/tickets/:ticketId', component: { template: '<div />' } }] })
+    await router.push('/audit')
+    await router.isReady()
+    const wrapper = mount(AuditLogView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false } } })
+    await flushPromises()
+    const count = pages.length
+    await wrapper.findAll('li.arco-pagination-item').find(item => item.text() === '2')!.trigger('click')
+    await flushPromises()
+    expect(pages).toHaveLength(count + 1)
+    expect(pages.at(-1)).toBe(2)
+    const beforeEnter = pages.length
+    await wrapper.get('#audit-action').setValue('UPDATE')
+    await wrapper.get('#audit-action').trigger('keydown', { key: 'Enter', code: 'Enter', keyCode: 13 })
+    await flushPromises()
+    expect(pages).toHaveLength(beforeEnter + 1)
+    expect(pages.at(-1)).toBe(1)
+    const row = wrapper.get('[data-testid="audit-log-row-1"]')
+    expect(row.text()).toContain('req-2')
+    await row.get('button').trigger('click')
+    expect(wrapper.get('[aria-label="请求载荷 JSON，可滚动查看"]').text()).toContain('"selected": 2')
+    expect(wrapper.get('[aria-label="业务快照 JSON，可滚动查看"]').text()).toContain('"row": 2')
+    wrapper.unmount()
+  })
+
   it('shows an anonymous failed request and its error code in the audit trail', async () => {
     apiClient.defaults.adapter = async config => ({
       data: config.url === '/audit-logs'
@@ -20,10 +59,7 @@ describe('audit log', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/audit', component: AuditLogView }] })
     await router.push('/audit')
     await router.isReady()
-    const wrapper = mount(AuditLogView, { global: { plugins: [pinia, router], stubs: {
-      ElSelect: true, ElOption: true, ElTag: { template: '<span><slot /></span>' }, ElPagination: true,
-      ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /><slot name="footer" /></div>' },
-    } } })
+    const wrapper = mount(AuditLogView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false } } })
     await flushPromises()
     const row = wrapper.get('[data-testid="audit-log-row-0"]')
     expect(row.text()).toContain('匿名')
@@ -52,13 +88,21 @@ describe('audit log', () => {
     ] })
     await router.push('/audit')
     await router.isReady()
-    const wrapper = mount(AuditLogView, { global: { plugins: [pinia, router], stubs: {
-      ElSelect: { props: ['modelValue'], emits: ['update:modelValue'], template: '<select :value="modelValue" @change="$emit(\u0027update:modelValue\u0027, Number($event.target.value))"><slot /></select>' }, ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' }, ElTag: { template: '<span><slot /></span>' }, ElPagination: true,
-      ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /><slot name="footer" /></div>' },
-    } } })
+    const wrapper = mount(AuditLogView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false } } })
     await flushPromises()
-    expect(wrapper.get('[data-testid="audit-log-row-0"]').text()).toContain('req-1')
-    await wrapper.get('select[aria-label="操作人"]').setValue('7')
+    const row = wrapper.get('[data-testid="audit-log-row-0"]')
+    expect(row.element.tagName).toBe('TR')
+    expect(row.text()).toContain('req-1')
+    expect(row.get('a[href="/tickets/5"]').text()).toContain('工单#5')
+    const label = wrapper.findAll('label').find(item => item.text().includes('操作人'))!
+    expect(label).toBeDefined()
+    expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
+    await label.get('.arco-select').trigger('click')
+    await flushPromises()
+    const option = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).find(item => item.textContent?.trim() === '维修员 (tech)' && !item.closest('[style*="display: none"]'))
+    expect(option).toBeDefined()
+    option!.click()
+    await flushPromises()
     await wrapper.get('input[placeholder="资源类型"]').setValue(' ticket ')
     await wrapper.get('input[placeholder="动作 (如 TICKET_DISPATCHED)"]').setValue(' TICKET_DISPATCHED ')
     await wrapper.get('input[placeholder="工单 ID"]').setValue('5')
@@ -66,10 +110,16 @@ describe('audit log', () => {
     await wrapper.findAll('button').find(button => button.text() === '筛选')!.trigger('click')
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ actor_account_id: 7, resource_type: 'ticket', action: 'TICKET_DISPATCHED', ticket_id: 5, response_status: 409, page: 1 })
-    await wrapper.get('[data-testid="audit-log-row-0"] button').trigger('click')
+    const trigger = wrapper.get('[data-testid="audit-log-row-0"] button')
+    ;(trigger.element as HTMLButtonElement).focus()
+    await trigger.trigger('click')
+    const dialog = wrapper.get('[role="dialog"][aria-label="审计记录明细（只读）"]')
+    await vi.waitFor(() => expect(dialog.element.contains(document.activeElement)).toBe(true))
+    expect(dialog.findAll('input, textarea').length).toBe(0)
     expect(wrapper.text()).toContain('technician_account_id')
     expect(wrapper.text()).toContain('DISPATCHED')
     await wrapper.findAll('button').find(button => button.text() === '关闭')!.trigger('click')
+    await vi.waitFor(() => expect(wrapper.findComponent(AccessibleModal).emitted('close')).toHaveLength(1))
     await wrapper.findAll('button').find(button => button.text() === '重置')!.trigger('click')
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ action: undefined, ticket_id: undefined, response_status: undefined, page: 1 })

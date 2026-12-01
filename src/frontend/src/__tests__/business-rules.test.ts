@@ -1,20 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import ArcoVue from '@arco-design/web-vue'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
-import { ElMessageBox } from 'element-plus'
+import { setConfirmContext } from '@/shared/confirm'
+import AccessibleModal from '@/components/AccessibleModal.vue'
 import BusinessRuleAdminView from '@/views/admin/BusinessRuleAdminView.vue'
 import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
+import { useAuthStore } from '@/stores/auth'
 
 const originalAdapter = apiClient.defaults.adapter
 let writes: Array<{ method: string | undefined, url: string | undefined, body: unknown }>
 let rejectSave = false
 let savedRules: Array<Record<string, unknown>> = []
+enableAutoUnmount(afterEach)
 beforeEach(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
+  vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   writes = []
   rejectSave = false
   savedRules = []
-  vi.spyOn(ElMessageBox, 'confirm').mockImplementation(() => Promise.resolve('confirm') as ReturnType<typeof ElMessageBox.confirm>)
   apiClient.defaults.adapter = async config => {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
     if (config.method !== 'get') writes.push({ method: config.method, url: config.url, body })
@@ -26,31 +31,84 @@ beforeEach(() => {
     return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks() })
+afterEach(() => { useAuthStore(pinia).clearSession(); apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 async function openRules() {
-  const wrapper = mount(BusinessRuleAdminView, { global: { plugins: [pinia], stubs: {
-    ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /><slot name="footer" /></div>' },
-  } } })
+  const wrapper = mount(BusinessRuleAdminView, { attachTo: document.body, global: { plugins: [pinia, ArcoVue], stubs: { transition: false } } })
+  setConfirmContext(wrapper.vm.$.appContext)
   await flushPromises()
   return wrapper
 }
 
+async function confirmButton(text: '确认' | '取消') {
+  const findDialog = () => Array.from(document.querySelectorAll('[role="dialog"]')).find(element => ['确认发布新版本', '确认更改启用状态', '停用当前版本', '启用历史版本'].includes(element.getAttribute('aria-label') ?? ''))
+  await vi.waitFor(() => expect(findDialog()).toBeDefined())
+  const dialog = findDialog()!
+  expect(dialog).toBeDefined()
+  await vi.waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true))
+  const button = Array.from(dialog.querySelectorAll('button')).find(item => item.textContent?.trim() === text)
+  expect(button).toBeDefined()
+  button!.click()
+  await vi.waitFor(() => expect(dialog.isConnected).toBe(false))
+  await flushPromises()
+}
+
 describe('business rule versions', () => {
+  it('keeps the parent editor open and prevents duplicate publication while saving', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let rejectPublish!: (error: Error) => void
+    apiClient.defaults.adapter = config => {
+      if (config.method !== 'post') return next(config)
+      writes.push({ method: config.method, url: config.url, body: typeof config.data === 'string' ? JSON.parse(config.data) : config.data })
+      return new Promise((_resolve, reject) => { rejectPublish = reject })
+    }
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    const modal = wrapper.findComponent(AccessibleModal)
+    const dialog = wrapper.get('[role="dialog"][aria-label="调整响应与维修时限"]')
+    const publish = dialog.findAll('button').find(button => button.text() === '发布新版本')!
+    await publish.trigger('click')
+    await confirmButton('确认')
+    expect(publish.attributes('disabled')).toBeDefined()
+    document.documentElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect(modal.emitted('update:visible') ?? []).not.toContainEqual([false])
+    const backdrop = dialog.get('.arco-modal-wrapper')
+    await backdrop.trigger('mousedown')
+    await backdrop.trigger('click')
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect(modal.emitted('update:visible') ?? []).not.toContainEqual([false])
+    expect(modal.emitted('close') ?? []).toHaveLength(0)
+    await publish.trigger('click')
+    expect(writes).toHaveLength(1)
+    rejectPublish(new Error('network error'))
+    await flushPromises()
+    expect(modal.props('visible')).toBe(true)
+    expect(dialog.text()).toContain('network error')
+    wrapper.unmount()
+  })
+
   it('preserves rule edits when publication is cancelled and publishes only after confirmation', async () => {
-    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
     const deadline = wrapper.findAll('input[type="number"]')[0]
     await deadline.setValue('36')
     const publish = wrapper.findAll('button').find(button => button.text() === '发布新版本')!
+    ;(publish.element as HTMLButtonElement).focus()
     await publish.trigger('click')
-    await flushPromises()
+    await confirmButton('取消')
     expect(writes).toEqual([])
     expect((deadline.element as HTMLInputElement).value).toBe('36')
+    expect(wrapper.findComponent(AccessibleModal).props('visible')).toBe(true)
+    const parentDialog = wrapper.get('[role="dialog"][aria-label="调整响应与维修时限"]')
+    expect(parentDialog.element.contains(document.activeElement)).toBe(true)
     await publish.trigger('click')
-    await flushPromises()
+    await confirmButton('确认')
     expect(writes).toHaveLength(1)
     expect(writes[0]).toMatchObject({ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36 } } })
     wrapper.unmount()
@@ -84,14 +142,12 @@ describe('business rule versions', () => {
     await input.setValue('历史说明')
     await wrapper.findAll('button').find(button => button.text() === '保存说明和状态')!.trigger('click')
     await flushPromises()
-    expect(ElMessageBox.confirm).not.toHaveBeenCalled()
     expect(writes).toEqual([{ method: 'patch', url: '/business-rules/8', body: { description: '历史说明', is_active: false } }])
     wrapper.unmount()
   })
 
   it('keeps metadata edits open if activation confirmation is cancelled', async () => {
     savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: false, created_at: '2026-01-01T00:00:00Z' }]
-    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
@@ -99,7 +155,7 @@ describe('business rule versions', () => {
     await wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]').setValue('保留的说明')
     await wrapper.get('input[type="checkbox"]').setValue(true)
     await wrapper.findAll('button').find(button => button.text() === '保存说明和状态')!.trigger('click')
-    await flushPromises()
+    await confirmButton('取消')
     expect(writes).toHaveLength(0)
     expect((wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]').element as HTMLInputElement).value).toBe('保留的说明')
     wrapper.unmount()
@@ -118,7 +174,7 @@ describe('business rule versions', () => {
     const wrapper = await openRules()
     await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
-    await flushPromises()
+    await confirmButton('确认')
     expect(wrapper.get('[role="alert"]').text()).toContain('分级规则 / 第 1 项 / 匹配情形 / 第 2 项 / fault_type：条件不合法')
     expect(wrapper.findAll('button').some(button => button.text() === '发布新版本')).toBe(true)
     wrapper.unmount()
@@ -132,7 +188,7 @@ describe('business rule versions', () => {
     await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
     await wrapper.get('input[placeholder="留空表示不单独设置"]').setValue('')
     await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
-    await flushPromises()
+    await confirmButton('确认')
     expect(writes[0]).toMatchObject({ method: 'post', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36, response_minutes: null, emergency_notice_hours: 24 } } })
     wrapper.unmount()
   })
@@ -166,8 +222,7 @@ describe('business rule versions', () => {
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
     await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === action)!.trigger('click')
-    await flushPromises()
-    expect(ElMessageBox.confirm).toHaveBeenCalledOnce()
+    await confirmButton('确认')
     expect(writes).toEqual([{ method: 'patch', url: '/business-rules/8', body: { is_active: expected } }])
     wrapper.unmount()
   })
@@ -191,7 +246,7 @@ describe('business rule versions', () => {
     expect(writes).toHaveLength(0)
     await numbers[3].setValue('8')
     await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
-    await flushPromises()
+    await confirmButton('确认')
     expect(writes[0]).toMatchObject({ method: 'post', body: { rule_code: 'dispatch_scoring_weights', rule_value: { weights: { workload: 0.5, skill: 0.3, on_time_rate: 0.2 }, max_recommendations: 8, overload_penalty_factor: 0 } } })
     wrapper.unmount()
   })
@@ -213,15 +268,23 @@ describe('business rule versions', () => {
     await publish.trigger('click')
     expect(wrapper.text()).toContain('请至少设置一个条件')
     await importance.setValue(true)
-    const conditions = branch.get('.condition').findAll('select')
-    await conditions[0].setValue('LAMP_OUT')
-    await conditions[1].setValue('MAIN')
-    await conditions[2].setValue('false')
+    const condition = branch.get('.condition')
+    for (const [name, value] of [['故障类型', '灭灯'], ['道路等级', '主干道'], ['安全隐患', '无']] as const) {
+      const label = condition.findAll('label').find(item => item.text().startsWith(name))!
+      expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
+      await label.get('.arco-select').trigger('click')
+      await flushPromises()
+      const option = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).find(item => item.textContent?.trim() === value && !item.closest('[style*="display: none"]'))
+      expect(option).toBeDefined()
+      expect(label.element.closest('[role="dialog"]')?.contains(option!)).toBe(true)
+      option!.click()
+      await flushPromises()
+    }
     await branch.findAll('button').find(button => button.text() === '上移')!.trigger('click')
     branch = wrapper.findAll('.branch')[2]
     expect((branch.get('input[maxlength="64"]').element as HTMLInputElement).value).toBe('R_NEW')
     await publish.trigger('click')
-    await flushPromises()
+    await confirmButton('确认')
     expect(writes[0]).toMatchObject({ method: 'post', body: { rule_code: 'grading_rules', rule_value: { rules: [expect.anything(), expect.anything(), { rule_id: 'R_NEW', priority: 'P3', any: [{ asset_importance_in: ['CRITICAL'], fault_type: 'LAMP_OUT', road_level: 'MAIN', safety_flag: false }] }, expect.anything()] } } })
     wrapper.unmount()
   })
@@ -235,20 +298,18 @@ describe('business rule versions', () => {
     await wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]').setValue('新说明')
     await wrapper.get('input[type="checkbox"]').setValue(true)
     await wrapper.findAll('button').find(button => button.text() === '保存说明和状态')!.trigger('click')
-    await flushPromises()
-    expect(ElMessageBox.confirm).toHaveBeenCalledOnce()
+    await confirmButton('确认')
     expect(writes[0]).toMatchObject({ method: 'patch', url: '/business-rules/8', body: { description: '新说明', is_active: true } })
     wrapper.unmount()
   })
 
   it('does not change an enabled version when confirmation is cancelled', async () => {
     savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: true, created_at: '2026-01-01T00:00:00Z' }]
-    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
     await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === '停用')!.trigger('click')
-    await flushPromises()
+    await confirmButton('取消')
     expect(writes).toHaveLength(0)
     expect(wrapper.text()).toContain('当前启用 · 版本 2')
     wrapper.unmount()
@@ -295,7 +356,7 @@ describe('business rule versions', () => {
     await numbers[0].setValue('36')
     await numbers[1].setValue('45')
     await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
-    await flushPromises()
+    await confirmButton('确认')
     expect(writes[0]).toMatchObject({ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36, response_minutes: 45, emergency_notice_hours: 24 } } })
     wrapper.unmount()
   })
@@ -306,7 +367,8 @@ describe('business rule versions', () => {
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
-    await flushPromises()
+    await confirmButton('确认')
+    expect(wrapper.findComponent(AccessibleModal).props('visible')).toBe(true)
     expect(wrapper.text()).toContain('维修截止时间：不可用')
     expect(wrapper.findAll('button').some(button => button.text() === '发布新版本')).toBe(true)
     wrapper.unmount()

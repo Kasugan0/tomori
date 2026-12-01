@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import type { RouteLocationRaw } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { Message } from '@arco-design/web-vue'
 import { listDeadLetterNotificationsApi, listReworkOrdersApi, triggerSlaScanApi } from '@/api/operations'
 import { listTicketsApi } from '@/api/tickets'
 import PriorityTag from '@/components/PriorityTag.vue'
@@ -91,7 +91,7 @@ async function handleSlaScan(): Promise<void> {
   try {
     const res = await triggerSlaScanApi()
     lastSlaScan.value = res
-    ElMessage.success(`SLA 扫描完成：标记超时 ${res.marked_overdue} 条，超时回收 ${res.timeout_reassigned} 条，新增通知 ${res.notifications_created} 条`)
+    Message.success(`SLA 扫描完成：标记超时 ${res.marked_overdue} 条，超时回收 ${res.timeout_reassigned} 条，新增通知 ${res.notifications_created} 条`)
     await loadSummary()
   } catch {
     // 全局错误横幅已在响应拦截器呈现
@@ -111,17 +111,18 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
         <p class="page-sub">查看待派工、超时与人工复核情况，进入对应队列处置。</p>
       </div>
       <div class="header-actions">
-        <router-link to="/dispatch" class="tomori-btn tomori-btn--primary link-btn">进入派工调度台</router-link>
-        <button type="button" class="tomori-btn" data-testid="sla-scan-trigger-btn" :disabled="slaScanning" @click="handleSlaScan">
+        <router-link v-slot="{ navigate }" to="/dispatch" custom><a-button type="primary" @click="navigate">进入派工调度台</a-button></router-link>
+        <a-button data-testid="sla-scan-trigger-btn" :loading="slaScanning" :disabled="slaScanning" @click="handleSlaScan">
           {{ slaScanning ? '扫描中…' : '执行超时扫描' }}
-        </button>
-        <button type="button" class="tomori-btn" :disabled="loading" @click="loadSummary">{{ loading ? '刷新中…' : '刷新' }}</button>
+        </a-button>
+        <a-button :loading="loading" :disabled="loading" @click="loadSummary">{{ loading ? '刷新中…' : '刷新' }}</a-button>
       </div>
     </header>
 
-    <el-alert
+    <a-alert
       v-if="lastSlaScan"
       type="info"
+      closable
       show-icon
       class="scan-alert"
       :title="`超时扫描已完成：标记超时 ${lastSlaScan.marked_overdue} 条，接单超时回收 ${lastSlaScan.timeout_reassigned} 条，新增通知 ${lastSlaScan.notifications_created} 条`"
@@ -135,12 +136,14 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
       </div>
       <div class="urgent-grid">
         <router-link v-for="card in urgentCards" :key="card.key" :to="card.target" class="summary-card is-urgent" :class="`tone-${card.tone}`" :data-testid="`dashboard-summary-card-${card.key}`">
+          <a-card class="summary-card-inner" :bordered="false">
           <div class="summary-head">
             <span class="summary-label">{{ card.label }}</span>
             <span class="summary-go">查看</span>
           </div>
           <div class="summary-value">{{ loading ? '—' : card.value }}</div>
           <div class="summary-hint">{{ card.hint }}</div>
+          </a-card>
         </router-link>
       </div>
     </section>
@@ -152,17 +155,19 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
       </div>
       <div class="flow-grid">
         <router-link v-for="card in flowCards" :key="card.key" :to="card.target" class="summary-card" :class="`tone-${card.tone}`" :data-testid="`dashboard-summary-card-${card.key}`">
+          <a-card class="summary-card-inner" :bordered="false">
           <div class="summary-head">
             <span class="summary-label">{{ card.label }}</span>
             <span class="summary-go">查看</span>
           </div>
           <div class="summary-value is-compact">{{ loading ? '—' : card.value }}</div>
           <div class="summary-hint">{{ card.hint }}</div>
+          </a-card>
         </router-link>
       </div>
     </section>
 
-    <section class="tomori-card recent-panel">
+    <a-card class="recent-panel">
       <div class="panel-head">
         <div>
           <h2>近期工单动态</h2>
@@ -170,40 +175,25 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
         </div>
         <router-link to="/tickets" class="panel-link">查看全部工单</router-link>
       </div>
-      <div v-if="loading && recentTickets.length === 0" class="empty-state">正在加载近期工单…</div>
-      <div v-else-if="recentTickets.length === 0" class="empty-state">暂无工单记录。</div>
-      <div v-else class="table-wrap">
-        <table class="recent-table">
-          <thead>
-            <tr>
-              <th>工单与故障</th>
-              <th>优先级</th>
-              <th>当前状态</th>
-              <th>维修截止时间</th>
-              <th>创建时间</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="ticket in recentTickets" :key="ticket.id">
-              <td class="primary-cell">
-                <router-link :to="`/tickets/${ticket.id}`" class="ticket-link">{{ ticket.ticket_no }}</router-link>
-                <div class="ticket-title">{{ ticket.title }}</div>
-                <div class="ticket-meta">{{ FAULT_TYPE_LABELS[ticket.fault_type] || ticket.fault_type }}</div>
-              </td>
-              <td><PriorityTag :priority="ticket.priority" /></td>
-              <td>
-                <div class="status-cell">
-                  <StatusTag :status="ticket.status" kind="ticket" />
-                  <span v-if="ticket.is_sla_overdue" class="overdue-pill">已超时</span>
-                </div>
-              </td>
-              <td>{{ deadlineText(ticket) }}</td>
-              <td>{{ formatDateTime(ticket.created_at) }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+      <a-table :data="recentTickets" :loading="loading" :pagination="false" row-key="id" size="medium" :scroll="{ x: 840 }">
+        <template #columns>
+          <a-table-column title="工单与故障">
+            <template #cell="{ record }">
+              <div class="primary-cell">
+                <router-link :to="`/tickets/${record.id}`" class="ticket-link">{{ record.ticket_no }}</router-link>
+                <div class="ticket-title">{{ record.title }}</div>
+                <div class="ticket-meta">{{ FAULT_TYPE_LABELS[(record as FaultTicketOut).fault_type] || record.fault_type }}</div>
+              </div>
+            </template>
+          </a-table-column>
+          <a-table-column title="优先级"><template #cell="{ record }"><PriorityTag :priority="record.priority" /></template></a-table-column>
+          <a-table-column title="当前状态"><template #cell="{ record }"><div class="status-cell"><StatusTag :status="record.status" kind="ticket" /><a-tag v-if="record.is_sla_overdue" color="red" size="small">已超时</a-tag></div></template></a-table-column>
+          <a-table-column title="维修截止时间"><template #cell="{ record }">{{ deadlineText(record as FaultTicketOut) }}</template></a-table-column>
+          <a-table-column title="创建时间"><template #cell="{ record }">{{ formatDateTime(record.created_at) }}</template></a-table-column>
+        </template>
+        <template #empty>暂无工单记录。</template>
+      </a-table>
+    </a-card>
 
     <details class="tomori-card rule-notes">
       <summary>时限与闭环规则说明</summary>
@@ -217,7 +207,7 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
 </template>
 
 <style scoped>
-.dashboard-page { max-width: 1440px; }
+.dashboard-page { min-width: 0; }
 .page-sub, .panel-head p { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
 .header-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .link-btn { text-decoration: none; }
@@ -235,7 +225,7 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
   background: var(--tomori-surface);
   border: 1px solid var(--tomori-border);
   border-radius: 8px;
-  padding: 16px;
+  overflow: hidden;
   transition: border-color 0.15s, background-color 0.15s;
 }
 .summary-card:hover { border-color: #94bfff; background: #fafcff; }
@@ -248,7 +238,7 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
 .summary-value { font-size: 30px; font-weight: 600; line-height: 1.2; margin: 10px 0 6px; font-variant-numeric: tabular-nums; }
 .summary-value.is-compact { font-size: 24px; }
 .summary-hint { font-size: 12px; color: var(--tomori-text-muted); line-height: 1.5; }
-.recent-panel { padding: 18px 20px; }
+.recent-panel :deep(.arco-card-body) { padding: 18px 20px; }
 .panel-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
 .panel-link { color: #0e42d2; font-size: 13px; font-weight: 500; text-decoration: none; white-space: nowrap; }
 .panel-link:hover { text-decoration: underline; }
@@ -270,7 +260,7 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
 @media (max-width: 1100px) { .flow-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 767px) {
   .urgent-grid, .flow-grid { grid-template-columns: 1fr; }
-  .recent-panel { padding: 16px; }
+  .recent-panel :deep(.arco-card-body) { padding: 16px; }
   .panel-head { flex-direction: column; }
 }
 </style>

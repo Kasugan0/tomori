@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import ArcoVue from '@arco-design/web-vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { AxiosError, AxiosHeaders, type AxiosAdapter, type AxiosResponse } from 'axios'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -34,15 +35,16 @@ async function mountLogin(redirect?: string) {
   })
   await router.push({ path: '/login', query: redirect ? { redirect } : {} })
   await router.isReady()
-  const wrapper = mount(LoginView, { global: { plugins: [pinia, router], stubs: { ElAlert: { template: '<div><slot /></div>' } } } })
+  const wrapper = mount(LoginView, { global: { plugins: [pinia, router, ArcoVue] } })
   return { wrapper, router }
 }
 
 beforeEach(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
   sessionStorage.clear()
   useAuthStore(pinia).clearSession()
 })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter })
+afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.unstubAllGlobals() })
 
 describe('login form', () => {
   it.each(['https://example.org/path', '//example.org/path', 'tickets'])('ignores unsafe or nonlocal login redirect %s', async redirect => {

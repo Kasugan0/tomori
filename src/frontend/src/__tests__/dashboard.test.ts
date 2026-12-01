@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import ArcoVue from '@arco-design/web-vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { AxiosHeaders } from 'axios'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -7,7 +8,8 @@ import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
 
 const originalAdapter = apiClient.defaults.adapter
-afterEach(() => { apiClient.defaults.adapter = originalAdapter })
+beforeEach(() => vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true })))
+afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.unstubAllGlobals() })
 
 describe('administrator dashboard', () => {
   it('runs an SLA scan, reloads metrics and opens a recent ticket', async () => {
@@ -27,7 +29,7 @@ describe('administrator dashboard', () => {
     ] })
     await router.push('/dashboard')
     await router.isReady()
-    const wrapper = mount(DashboardView, { global: { plugins: [pinia, router], stubs: { ElTag: { template: '<span><slot /></span>' }, ElAlert: { props: ['title'], template: '<div>{{ title }}<slot /></div>' } } } })
+    const wrapper = mount(DashboardView, { global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     expect(wrapper.text()).toContain('待确认后计算')
     expect(wrapper.text()).toContain('已超时')
@@ -35,6 +37,13 @@ describe('administrator dashboard', () => {
     await flushPromises()
     expect(scans).toBe(1)
     expect(ticketRequests).toBe(14)
+    expect(wrapper.text()).toContain('标记超时 2 条')
+    await wrapper.get('.scan-alert [aria-label="Close"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.scan-alert').exists()).toBe(false)
+    await wrapper.get('[data-testid="sla-scan-trigger-btn"]').trigger('click')
+    await flushPromises()
+    expect(scans).toBe(2)
     expect(wrapper.text()).toContain('标记超时 2 条')
     await wrapper.get('a[href="/tickets/5"]').trigger('click')
     await flushPromises()
@@ -61,7 +70,7 @@ describe('administrator dashboard', () => {
     ] })
     await router.push('/dashboard')
     await router.isReady()
-    const wrapper = mount(DashboardView, { global: { plugins: [pinia, router], stubs: { ElAlert: true } } })
+    const wrapper = mount(DashboardView, { global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     expect(requests.filter(request => request === 'get /tickets')).toHaveLength(7)
     expect(wrapper.get('[data-testid="dashboard-summary-card-pending_dispatch"] .summary-value').text()).toBe('5')
