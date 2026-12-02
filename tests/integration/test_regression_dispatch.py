@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -538,19 +537,20 @@ async def test_concurrent_dispatch_respects_technician_active_cap(
     assert cand["active_dispatch_count"] == 2
     assert cand["max_active_dispatch"] == 3
 
-    # 旧实现可在两次计数后同步放行；行锁修复后第二次计数须等第一笔提交，
-    # 因此第一笔有限等待后放行，避免测试屏障和生产锁形成死锁。
     observations: list[int] = []
-    gate = asyncio.Event()
+    held = asyncio.Event()
+    release = asyncio.Event()
+    holder_pid = None
     original_count = dispatch_service._count_active_dispatches
 
     async def synchronized_count(session: AsyncSession, account_id: int) -> int:
+        nonlocal holder_pid
         count = await original_count(session, account_id)
         observations.append(count)
-        if len(observations) == 2:
-            gate.set()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(gate.wait(), timeout=1)
+        if len(observations) == 1:
+            holder_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            held.set()
+            await release.wait()
         return count
 
     monkeypatch.setattr(dispatch_service, "_count_active_dispatches", synchronized_count)
@@ -565,7 +565,39 @@ async def test_concurrent_dispatch_respects_technician_active_cap(
             headers={**admin_hdr, "Idempotency-Key": new_idem_key("t23-d")},
         )
 
-    results = await asyncio.gather(_dispatch(t1), _dispatch(t2))
+    first_task = asyncio.create_task(_dispatch(t1))
+    second_task: asyncio.Task[Response] | None = None
+    try:
+        await asyncio.wait_for(held.wait(), timeout=15)
+        assert holder_pid is not None
+        second_task = asyncio.create_task(_dispatch(t2))
+        async with AsyncSession(async_engine) as observer:
+            async with asyncio.timeout(15):
+                while True:
+                    await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
+                    blocked = await observer.scalar(
+                        text(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                            "WHERE :pid = ANY(pg_blocking_pids(pid)) "
+                            "AND query ILIKE '%accounts%')"
+                        ),
+                        {"pid": holder_pid},
+                    )
+                    if blocked:
+                        break
+                    assert not second_task.done(), (
+                        "second dispatch did not wait for the account lock"
+                    )
+                    await asyncio.sleep(0.02)
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first_task, second_task), timeout=15)
+    finally:
+        release.set()
+        tasks = [task for task in (first_task, second_task) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     statuses = sorted(r.status_code for r in results)
     assert statuses == [201, 422], [(r.status_code, r.text) for r in results]

@@ -238,7 +238,12 @@ async def authenticate_account(
     secret: str,
 ) -> tuple[Account, str]:
     """校验用户名密码，返回 `(Account, role_code)`；失败一律抛 401 INVALID_CREDENTIALS。"""
-    account = await session.scalar(select(Account).where(Account.username == username))
+    account = await session.scalar(
+        select(Account)
+        .where(Account.username == username)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
     if account is None or not verify_password(secret, account.password_hash):
         raise AppError(INVALID_CREDENTIALS, "用户名或密码错误")
 

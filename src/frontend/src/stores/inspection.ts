@@ -1,4 +1,5 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useAuthStore } from '@/stores/auth'
 import { defineStore } from 'pinia'
 import {
   analyzeAiCandidatesApi,
@@ -58,6 +59,17 @@ export const useInspectionStore = defineStore('inspection', () => {
   const visionFallback = ref<{ code: string; message: string } | null>(null)
   const analyzeInProgress = ref(false)
   const hasAnalyzed = ref(false)
+
+  const auth = useAuthStore()
+  let analysisSequence = 0
+  watch(() => auth.sessionGeneration, () => {
+    reset()
+    lightingPointId.value = null
+    regionId.value = null
+    facilityAssetId.value = null
+    sceneLightingHint.value = 'auto'
+    analyzeInProgress.value = false
+  }, { flush: 'sync' })
 
   const flattenedCandidates = computed<FlattenedCandidateItem[]>(() => {
     const out: FlattenedCandidateItem[] = []
@@ -188,6 +200,8 @@ export const useInspectionStore = defineStore('inspection', () => {
   }
 
   async function analyze(idempotencyKey: string, onReplay?: () => void): Promise<AiCandidatesResponseOut> {
+    const session = auth.sessionGeneration
+    const request = ++analysisSequence
     analyzeInProgress.value = true
     visionFallback.value = null
     photoError.value = null
@@ -201,12 +215,13 @@ export const useInspectionStore = defineStore('inspection', () => {
           scene_lighting_hint: sceneLightingHint.value,
         },
         idempotencyKey,
-        onReplay,
+        () => { if (session === auth.sessionGeneration && request === analysisSequence) onReplay?.() },
       )
+      if (session !== auth.sessionGeneration || request !== analysisSequence) throw new Error('STALE_ANALYSIS')
       applyAnalysisResponse(res)
       return res
     } catch (err) {
-      if (isApiError(err)) {
+      if (session === auth.sessionGeneration && request === analysisSequence && isApiError(err)) {
         const code = err.error.code
         if (err.httpStatus === 503 && (code === 'VISION_DISABLED' || code === 'VISION_TIMEOUT' || code === 'VISION_INFERENCE_FAILED')) {
           visionFallback.value = {
@@ -230,7 +245,7 @@ export const useInspectionStore = defineStore('inspection', () => {
       }
       throw err
     } finally {
-      analyzeInProgress.value = false
+      if (session === auth.sessionGeneration && request === analysisSequence) analyzeInProgress.value = false
     }
   }
 
@@ -270,7 +285,7 @@ export const useInspectionStore = defineStore('inspection', () => {
           safety_flag: safetyFlag.value,
           manual_note: manualNote.value.trim() || undefined,
           title: title.value.trim() || undefined,
-          description: description.value.trim() || undefined,
+          description: description.value.trim() || null,
         },
         idempotencyKey,
         onReplay,
@@ -323,6 +338,8 @@ export const useInspectionStore = defineStore('inspection', () => {
   // 草稿与候选绑定分析时的点位：更换点位必须显式作废分析产物
   // （保留已选图片与填报内容，便于直接重新分析或转人工报障）。
   function discardAnalysis(): void {
+    analysisSequence++
+    analyzeInProgress.value = false
     evidences.value = []
     draftTicket.value = null
     decisions.value = {}
@@ -332,6 +349,8 @@ export const useInspectionStore = defineStore('inspection', () => {
   }
 
   function reset(): void {
+    analysisSequence++
+    analyzeInProgress.value = false
     files.value = []
     evidences.value = []
     draftTicket.value = null

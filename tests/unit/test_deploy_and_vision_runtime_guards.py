@@ -177,9 +177,7 @@ def test_vision_client_pt_only_without_ultralytics_strict_and_require_custom_rai
     pt_weights.write_bytes(b"fake-pt-weights")
 
     # 1) strict_custom mode -> 503 VISION_DISABLED with missing_dependency="ultralytics"
-    strict_cfg = _make_vision_settings(
-        tmp_path, weights_path=pt_weights, mode="strict_custom"
-    )
+    strict_cfg = _make_vision_settings(tmp_path, weights_path=pt_weights, mode="strict_custom")
     strict_client = VisionClient(strict_cfg)
     with pytest.raises(VisionError) as exc_strict:
         strict_client._resolve_backend()
@@ -257,9 +255,7 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
     fake_pkg = fake_backend / "tomori"
     fake_pkg.mkdir(parents=True)
     copied_settings = fake_pkg / "settings.py"
-    copied_settings.write_text(
-        source_file.read_text(encoding="utf-8"), encoding="utf-8"
-    )
+    copied_settings.write_text(source_file.read_text(encoding="utf-8"), encoding="utf-8")
     (fake_backend / ".env").write_text(
         "APP_ENV=development\nJWT_SECRET_KEY={{SECRET_89340929}}\nBACKEND_PORT=19141\n",
         encoding="utf-8",
@@ -271,9 +267,7 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
         encoding="utf-8",
     )
 
-    isolated_mod = _load_isolated_settings_module(
-        copied_settings, "_test_settings_source_copy"
-    )
+    isolated_mod = _load_isolated_settings_module(copied_settings, "_test_settings_source_copy")
     monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
     monkeypatch.delenv("BACKEND_PORT", raising=False)
     monkeypatch.delenv("APP_ENV", raising=False)
@@ -297,12 +291,125 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
     site_pkg.mkdir(parents=True)
     wheel_settings = site_pkg / "settings.py"
     wheel_settings.write_text(source_file.read_text(encoding="utf-8"), encoding="utf-8")
-    wheel_mod = _load_isolated_settings_module(
-        wheel_settings, "_test_settings_wheel_copy"
-    )
+    wheel_mod = _load_isolated_settings_module(wheel_settings, "_test_settings_wheel_copy")
     monkeypatch.chdir(other_cwd)
     monkeypatch.setenv("JWT_SECRET_KEY", "{{SECRET_19118011}}")
     monkeypatch.setenv("BACKEND_PORT", "18141")
     cfg_wheel = wheel_mod.Settings()
     assert cfg_wheel.jwt_secret_key == "{{SECRET_19118011}}"
     assert cfg_wheel.backend_port == 18141
+
+
+def test_disposable_database_guard_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psycopg
+    from integration import conftest as integration
+
+    url = "postgresql+psycopg://tester:password@127.0.0.1:35123/testdb"
+    token = "a" * 64
+    calls: list[str] = []
+
+    def forbidden_connect(*args: Any, **kwargs: Any) -> None:
+        calls.append("connect")
+        raise AssertionError("must reject before connecting")
+
+    monkeypatch.setattr(psycopg, "connect", forbidden_connect)
+    for key in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS"):
+        monkeypatch.delenv(key, raising=False)
+    for key in ("DISPOSABLE", "CONFIRM_URL", "INSTANCE_TOKEN"):
+        monkeypatch.delenv(f"GUARD_{key}", raising=False)
+    with pytest.raises(RuntimeError, match="DISPOSABLE"):
+        integration.verify_disposable_database(url, "GUARD")
+    monkeypatch.setenv("GUARD_DISPOSABLE", "1")
+    with pytest.raises(RuntimeError, match="CONFIRM_URL"):
+        integration.verify_disposable_database(url, "GUARD")
+    monkeypatch.setenv("GUARD_CONFIRM_URL", url)
+    with pytest.raises(RuntimeError, match="INSTANCE_TOKEN"):
+        integration.verify_disposable_database(url, "GUARD")
+    monkeypatch.setenv("GUARD_INSTANCE_TOKEN", token)
+    for unsafe in (
+        url + "?",
+        url + "#",
+        url + "?host=elsewhere",
+        url + "#fragment",
+        url.replace("127.0.0.1", "example.com"),
+        "postgresql+psycopg://tester:password@127.0.0.1:35123/tomori_dev",
+    ):
+        monkeypatch.setenv("GUARD_CONFIRM_URL", unsafe)
+        with pytest.raises(RuntimeError):
+            integration.verify_disposable_database(unsafe, "GUARD")
+    monkeypatch.setenv("GUARD_CONFIRM_URL", url)
+    monkeypatch.setenv("PGHOSTADDR", "192.0.2.1")
+    with pytest.raises(RuntimeError, match="overrides"):
+        integration.verify_disposable_database(url, "GUARD")
+    assert calls == []
+
+
+def test_disposable_database_guard_verifies_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    import psycopg
+    from integration import conftest as integration
+
+    url = "postgresql+psycopg://tester:p%3Fw%231@127.0.0.1:35123/testdb"
+    token = "b" * 64
+    monkeypatch.setenv("GUARD_DISPOSABLE", "1")
+    monkeypatch.setenv("GUARD_CONFIRM_URL", url)
+    monkeypatch.setenv("GUARD_INSTANCE_TOKEN", token)
+    for key in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS"):
+        monkeypatch.delenv(key, raising=False)
+    connection = MagicMock()
+    connect = MagicMock()
+    connect.return_value.__enter__.return_value = connection
+    monkeypatch.setattr(psycopg, "connect", connect)
+    for row in (
+        ("testdb", "tester", "172.17.0.2", "c" * 64),
+        ("other", "tester", "172.17.0.2", token),
+        ("testdb", "other", "172.17.0.2", token),
+        ("testdb", "tester", None, token),
+        None,
+    ):
+        connection.execute.return_value.fetchone.return_value = row
+        with pytest.raises(RuntimeError, match="identity"):
+            integration.verify_disposable_database(url, "GUARD")
+    connection.execute.return_value.fetchone.return_value = (
+        "testdb",
+        "tester",
+        "172.17.0.2",
+        token,
+    )
+    integration.verify_disposable_database(url, "GUARD")
+    assert connect.call_count == 6
+    assert connection.read_only is True
+    assert connect.call_args.kwargs == {
+        "connect_timeout": 5,
+        "options": "-c default_transaction_read_only=on",
+    }
+    encoded_url = "postgresql+psycopg://tester:p%3Fw%231@127.0.0.1:35123/testdb"
+    monkeypatch.setenv("GUARD_CONFIRM_URL", encoded_url)
+    integration.verify_disposable_database(encoded_url, "GUARD")
+    assert connect.call_count == 7
+    connect.side_effect = psycopg.OperationalError("connection failed p?w#1")
+    with pytest.raises(RuntimeError, match="identity") as exc_info:
+        integration.verify_disposable_database(encoded_url, "GUARD")
+    assert "p?w#1" not in str(exc_info.value)
+
+
+def test_conftest_import_has_no_env_side_effects_or_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    import os
+
+    from integration import conftest as integration
+
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    reloaded = importlib.reload(integration)
+    assert not hasattr(reloaded, "DEFAULT_TEST_DATABASE_URL")
+    assert reloaded.resolve_test_database_url() == ""
+    assert "TEST_DATABASE_URL" not in os.environ
+    assert "DATABASE_URL" not in os.environ

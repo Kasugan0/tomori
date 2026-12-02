@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 from pydantic import ValidationError
 
 from tomori.vision import config, contract, errors, image_io, mapping, trainer, whitelist
@@ -645,3 +645,37 @@ def test_end_to_end_vision_client_baseline_enforces_safety_flags(tmp_path: Path)
     assert res.max_fused_confidence <= config.BASELINE_CONFIDENCE_CAP
     assert res.requires_inspector_confirmation is True
     assert res.replaces_electrical_safety_check is False
+
+
+def test_baseline_analyze_bytes_with_real_candidates(tmp_path: Path) -> None:
+    image = Image.new("RGB", (200, 200), "black")
+    ImageDraw.Draw(image).rectangle((40, 40, 79, 79), fill=(0, 255, 0))
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    settings = config.Settings(
+        upload_dir=tmp_path,
+        max_upload_bytes=config.MAX_UPLOAD_BYTES,
+        yolo_weights_path=tmp_path / "missing.pt",
+        yolo_inference_enabled=True,
+        yolo_inference_mode="auto",
+        yolo_img_size=1280,
+        yolo_conf_threshold=0.25,
+        yolo_device="cpu",
+    )
+
+    result = VisionClient(settings).analyze_bytes(
+        buf.getvalue(), filename="green.png", save_annotated=False
+    )
+
+    assert result.inference_mode == "baseline_pretrained_opencv"
+    assert result.ai_is_baseline_mode is True
+    assert result.candidates
+    assert result.max_fused_confidence == max(c.fused_confidence for c in result.candidates)
+    assert result.max_fused_confidence <= config.BASELINE_CONFIDENCE_CAP
+    assert result.requires_inspector_confirmation is True
+    assert result.replaces_electrical_safety_check is False
+    for candidate in result.candidates:
+        assert candidate.fused_confidence <= config.BASELINE_CONFIDENCE_CAP
+        assert candidate.candidate_fault_type not in contract.FORBIDDEN_FAULT_TYPES
+        assert candidate.requires_inspector_confirmation is True
+        assert candidate.replaces_electrical_safety_check is False

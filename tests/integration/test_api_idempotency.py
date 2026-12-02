@@ -468,8 +468,8 @@ async def test_concurrent_advisory_lock_triggers_409_in_progress_real_pg(
         )
 
     async def _req2() -> Any:
-        await async_lock_held.wait()
         try:
+            await asyncio.wait_for(async_lock_held.wait(), timeout=10)
             return await api_client.post(
                 "/api/v1/tickets/ai-candidates",
                 data={"lighting_point_id": str(pt["id"]), "scene_lighting_hint": "night"},
@@ -479,7 +479,22 @@ async def test_concurrent_advisory_lock_triggers_409_in_progress_real_pg(
         finally:
             release_first.set()
 
-    r1, r2 = await asyncio.gather(_req1(), _req2())
+    tasks = [asyncio.create_task(_req1()), asyncio.create_task(_req2())]
+    try:
+        done, pending = await asyncio.wait(tasks, timeout=30)
+        if pending:
+            raise TimeoutError("concurrent requests did not finish")
+        r1, r2 = (task.result() for task in tasks)
+    finally:
+        release_first.set()
+        for task in tasks:
+            task.cancel()
+        done, pending = await asyncio.wait(tasks, timeout=10)
+        for task in done:
+            if not task.cancelled():
+                task.exception()
+        if pending:
+            raise TimeoutError("request tasks did not stop after cancellation")
     assert r1.status_code == 201, r1.text
     assert r2.status_code == 409, r2.text
     assert r2.json()["error"]["code"] == "IDEMPOTENCY_REQUEST_IN_PROGRESS"

@@ -6,13 +6,16 @@ import json
 import uuid
 
 import pytest
+from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from starlette.responses import JSONResponse
 
+from integration.conftest import auth_headers_for, new_idem_key
 from tomori.api.idempotency import IdempotentOutcome, run_idempotent
 from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
+from tomori.models.fault_ticket import FaultTicket
 
 
 @pytest.mark.parametrize("status_code", [400, 409, 500])
@@ -56,15 +59,32 @@ async def test_non_success_rolls_back_and_preserves_response(
         assert json.loads(bytes(response.body)) == {"error": "example"}
         assert response.headers["location"] == "/example"
         assert "x-request-id" in response.headers
-    async with AsyncSession(async_engine) as session:
+        assert not session.in_transaction()
         account = await session.get(Account, account_id)
         assert account is not None and account.full_name == original_name
         assert await session.scalar(select(AuditLog).where(AuditLog.idempotency_key == key)) is None
 
 
 async def test_success_replays_and_exception_rolls_back(
-    asgi_app: object, async_engine: AsyncEngine
+    api_client: AsyncClient, async_engine: AsyncEngine
 ) -> None:
+    admin_headers = await auth_headers_for(api_client, "admin")
+    inspector_headers = await auth_headers_for(api_client, "inspector1")
+    points = await api_client.get("/api/v1/lighting-points", headers=admin_headers)
+    assert points.status_code == 200, points.text
+    point = next(p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001")
+    created = await api_client.post(
+        "/api/v1/tickets",
+        json={
+            "lighting_point_id": point["id"],
+            "fault_type": "LAMP_OUT",
+            "title": "幂等重放测试",
+            "safety_flag": False,
+        },
+        headers={**inspector_headers, "Idempotency-Key": new_idem_key("replay-ticket")},
+    )
+    assert created.status_code == 201, created.text
+    ticket_id = created.json()["id"]
     calls = 0
     key = "success-replay-check"
     async with AsyncSession(async_engine, expire_on_commit=False) as session:
@@ -76,12 +96,17 @@ async def test_success_replays_and_exception_rolls_back(
         async def handler(tx: AsyncSession) -> IdempotentOutcome:
             nonlocal calls
             calls += 1
-            account = await tx.get(Account, account_id)
-            assert account is not None
-            account.full_name = "committed once"
+            ticket = await tx.get(FaultTicket, ticket_id)
+            assert ticket is not None
+            ticket.title = "committed once"
             await tx.flush()
             return IdempotentOutcome(
-                status_code=200, body={"ok": True}, action="TEST_MUTATION", resource_type="ACCOUNT"
+                status_code=200,
+                body={"ok": True},
+                action="TEST_MUTATION",
+                resource_type="FAULT_TICKET",
+                resource_id=ticket_id,
+                ticket_id=ticket_id,
             )
 
         async def invoke() -> JSONResponse:
@@ -106,7 +131,9 @@ async def test_success_replays_and_exception_rolls_back(
         assert calls == 1
     async with AsyncSession(async_engine) as session:
         actor = await session.get(Account, account_id)
-        assert actor is not None and actor.full_name == "committed once"
+        assert actor is not None
+        ticket = await session.get(FaultTicket, ticket_id)
+        assert ticket is not None and ticket.title == "committed once"
         assert (
             len(
                 list(
@@ -121,9 +148,9 @@ async def test_success_replays_and_exception_rolls_back(
         )
 
         async def failing(tx: AsyncSession) -> IdempotentOutcome:
-            account = await tx.get(Account, account_id)
-            assert account is not None
-            account.full_name = "exception must roll back"
+            ticket = await tx.get(FaultTicket, ticket_id)
+            assert ticket is not None
+            ticket.title = "exception must roll back"
             await tx.flush()
             raise RuntimeError("simulated handler failure")
 
@@ -141,9 +168,9 @@ async def test_success_replays_and_exception_rolls_back(
                 user_agent=None,
                 handler=failing,
             )
-    async with AsyncSession(async_engine) as session:
-        account = await session.get(Account, account_id)
-        assert account is not None and account.full_name == "committed once"
+        assert not session.in_transaction()
+        ticket = await session.get(FaultTicket, ticket_id)
+        assert ticket is not None and ticket.title == "committed once"
         assert (
             await session.scalar(
                 select(AuditLog).where(AuditLog.idempotency_key == "exception-check")

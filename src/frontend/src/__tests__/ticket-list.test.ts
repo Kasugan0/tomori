@@ -108,7 +108,7 @@ describe('ticket list filters', () => {
     expect(requests.at(-1)).toMatchObject({ status: 'IN_REPAIR', priority: 'P1', is_sla_overdue: true, keyword: '灯杆', page: 1 })
     await wrapper.findAll('button').find(button => button.text() === '重置')!.trigger('click')
     await flushPromises()
-    expect(requests.at(-1)).toMatchObject({ status: undefined, is_sla_overdue: undefined, keyword: undefined, page: 1 })
+    expect(requests.at(-1)).toMatchObject({ status: undefined, priority: undefined, is_sla_overdue: undefined, keyword: undefined, page: 1 })
     apiClient.defaults.adapter = async config => {
       const response: AxiosResponse = { data: { error: { code: 'SERVER_ERROR', message: '工单查询失败' } }, status: 500, statusText: 'Error', headers: new AxiosHeaders(), config }
       throw new AxiosError('failed', undefined, config, undefined, response)

@@ -64,29 +64,38 @@ const regionMap = computed(() => {
   return map
 })
 
+let loadSequence = 0
+
 async function load(targetPage = page.value): Promise<void> {
   page.value = targetPage
+  const sequence = ++loadSequence
   loading.value = true
   try {
-    const res = await listScopeAuthorizationsApi({
+    const params = {
       account_id: filters.value.account_id,
       region_id: filters.value.region_id,
       scope_type: filters.value.scope_type,
-      is_active:
-        filters.value.is_active === 'true'
-          ? true
-          : filters.value.is_active === 'false'
-            ? false
-            : undefined,
-      page: page.value,
+      is_active: filters.value.is_active === 'true' ? true : filters.value.is_active === 'false' ? false : undefined,
+      page: targetPage,
       page_size: pageSize.value,
-    })
-    scopes.value = res.items
-    total.value = res.total
+    }
+    while (true) {
+      const res = await listScopeAuthorizationsApi(params)
+      if (sequence !== loadSequence) return
+      const lastPage = Math.max(1, Math.ceil(res.total / params.page_size))
+      if (params.page > lastPage) {
+        params.page = lastPage
+        page.value = lastPage
+        continue
+      }
+      scopes.value = res.items
+      total.value = res.total
+      break
+    }
   } catch {
     // 全局错误横幅已处理
   } finally {
-    loading.value = false
+    if (sequence === loadSequence) loading.value = false
   }
 }
 
@@ -209,7 +218,7 @@ onMounted(async () => {
         <label class="filter-field"><span class="filter-label">授权账号</span><a-select :model-value="filters.account_id" allow-clear allow-search placeholder="全部账号" @change="(value) => { filters.account_id = typeof value === 'number' ? value : undefined }"><a-option v-for="acc in metadataStore.accounts" :key="acc.id" :value="acc.id">{{ acc.full_name }} ({{ acc.username }})</a-option></a-select></label>
         <label class="filter-field"><span class="filter-label">区域范围</span><a-select :model-value="filters.region_id" allow-clear placeholder="全部区域" @change="(value) => { filters.region_id = typeof value === 'number' ? value : undefined }"><a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }}</a-option></a-select></label>
         <label class="filter-field"><span class="filter-label">授权类型</span><a-select :model-value="filters.scope_type" allow-clear placeholder="全部授权类型" @change="(value) => { filters.scope_type = value ? value as ScopeType : undefined }"><a-option v-for="(label, code) in SCOPE_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
-        <label class="filter-field filter-field--compact"><span class="filter-label">授权状态</span><a-select v-model="filters.is_active"><a-option value="all">全部状态</a-option><a-option value="true">仅有效</a-option><a-option value="false">仅已停用</a-option></a-select></label>
+        <label class="filter-field filter-field--compact"><span class="filter-label">启用状态</span><a-select v-model="filters.is_active"><a-option value="all">全部状态</a-option><a-option value="true">仅已启用</a-option><a-option value="false">仅已停用</a-option></a-select></label>
         <div class="filter-actions">
           <a-button type="primary" :disabled="loading" @click="handleSearch">查询</a-button>
           <a-button @click="handleReset">重置</a-button>
@@ -222,7 +231,7 @@ onMounted(async () => {
       <div class="admin-result-header">
         <div class="admin-result-heading">
           <h3 id="scope-results-title">授权记录</h3>
-          <p>同时核对授权状态与有效期。</p>
+          <p>同时核对启用状态与有效期限。</p>
         </div>
         <span v-if="!loading" class="admin-result-total">共 <strong>{{ total }}</strong> 条授权</span>
       </div>
@@ -234,12 +243,12 @@ onMounted(async () => {
             <a-table-column title="账号"><template #cell="{ record }"><div v-if="accountMap.get(record.account_id)" class="cell-stack"><span>{{ accountMap.get(record.account_id)?.full_name }}</span><code class="cell-secondary">{{ accountMap.get(record.account_id)?.username }}</code></div><template v-else>#{{ record.account_id }}</template></template></a-table-column>
             <a-table-column title="运维区域"><template #cell="{ record }">{{ record.region_name || regionMap.get(record.region_id) || `区域#${record.region_id}` }}</template></a-table-column>
             <a-table-column title="权限类型"><template #cell="{ record }"><code>{{ record.scope_type }}</code></template></a-table-column>
-            <a-table-column title="有效期"><template #cell="{ record }"><div class="cell-stack"><span>{{ formatDateTime(record.valid_from) }} 起</span><span class="cell-secondary">{{ record.valid_to ? `${formatDateTime(record.valid_to)} 止` : '长期有效' }}</span></div></template></a-table-column>
-            <a-table-column title="状态"><template #cell="{ record }"><a-tag size="small" :color="record.is_active ? 'green' : 'gray'">{{ record.is_active ? '有效' : '已停用' }}</a-tag></template></a-table-column>
+            <a-table-column title="有效期"><template #cell="{ record }"><div class="cell-stack"><span>{{ formatDateTime(record.valid_from) }} 起</span><span class="cell-secondary">{{ record.valid_to ? `${formatDateTime(record.valid_to)} 止` : '无截止时间' }}</span></div></template></a-table-column>
+            <a-table-column title="启用状态"><template #cell="{ record }"><a-tag size="small" :color="record.is_active ? 'green' : 'gray'">{{ record.is_active ? '已启用' : '已停用' }}</a-tag></template></a-table-column>
             <a-table-column title="备注"><template #cell="{ record }">{{ record.remark || '—' }}</template></a-table-column>
             <a-table-column title="操作"><template #cell="{ record }"><a-button v-if="record.is_active" status="danger" size="small" @click="handleDeactivate(record as ScopeAuthorizationOut)">软停用 (DELETE)</a-button></template></a-table-column>
           </template>
-          <template #empty><strong>暂无授权记录</strong><p>调整账号或授权状态，或通过“新增区域授权”授予权限。</p></template>
+          <template #empty><strong>暂无授权记录</strong><p>调整账号或启用状态，或通过“新增区域授权”授予权限。</p></template>
         </a-table>
       </div>
       <div v-if="total > pageSize" class="admin-pagination">

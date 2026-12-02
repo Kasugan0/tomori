@@ -155,8 +155,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:  # pragma: no cover - guarded by argparse required=True
             parser.error(f"Unknown subcommand: {args.subcommand}")
             return 2
-    except Exception:
-        logger.exception("Command '%s' failed", args.subcommand)
+    except Exception as exc:
+        logger.error("Command '%s' failed (%s)", args.subcommand, type(exc).__name__)
         if argv is None:
             raise SystemExit(1) from None
         return 1

@@ -12,6 +12,7 @@ Each test process has a separate baseline, logs, screenshots, and pure-Python 4-
 from __future__ import annotations
 
 import argparse
+import contextlib
 import inspect
 import json
 import os
@@ -36,6 +37,27 @@ for _entry in (str(BACKEND_ROOT), str(ROOT / "tests")):
 from integration.e2e import guard as e2e_guard  # noqa: E402
 
 SUPPORTED_PYTEST_ASYNCIO = "1.5.0"
+COLLECT_TIMEOUT = 300
+GROUP_TIMEOUT = 3600
+CLI_TIMEOUT = 300
+
+
+def run_process(
+    command: list[str], *, timeout: float, **kwargs: Any
+) -> subprocess.CompletedProcess[Any]:
+    proc = subprocess.Popen(command, start_new_session=True, **kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=90)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate(timeout=10)
+        raise
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 def collection_matches(actual: dict[str, str], expected: dict[str, str]) -> bool:
@@ -66,8 +88,16 @@ class Collection:
 def child(mode: str, log_dir: Path, expected: dict[str, str] | None) -> int:
     import integration.e2e.conftest as fixtures
 
+    original = fixtures.LOG_DIR, fixtures.ARTIFACT_DIR
     fixtures.LOG_DIR = log_dir / "run"
     fixtures.ARTIFACT_DIR = log_dir / "artifacts"
+    try:
+        return _child(mode, log_dir, expected)
+    finally:
+        fixtures.LOG_DIR, fixtures.ARTIFACT_DIR = original
+
+
+def _child(mode: str, log_dir: Path, expected: dict[str, str] | None) -> int:
     collection = Collection()
     base_pytest_args = ["-c", str(PYTEST_CONFIG_PATH), "--rootdir", str(ROOT)]
     args = (
@@ -129,6 +159,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    def terminate(_signum: int, _frame: Any) -> None:
+        raise SystemExit("terminated by signal")
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        return _main(argv)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -155,17 +196,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         expected = json.loads(args.manifest.read_text(encoding="utf-8")) if args.manifest else None
         return child(args.child, log_dir, expected)
 
+    database_url = e2e_guard.resolve_e2e_database_url()
+    e2e_guard.verify_e2e_database(database_url)
     env = dict(os.environ)
+    env.update({"DATABASE_URL": database_url, "TEST_DATABASE_URL": database_url})
     env["PYTHONPATH"] = os.pathsep.join([str(BACKEND_ROOT), str(ROOT / "tests")])
     base = [sys.executable, str(Path(__file__).resolve()), "--log-dir", str(log_dir)]
     with (log_dir / "collect.log").open("w", encoding="utf-8") as output:
-        collected = subprocess.run(
+        collected = run_process(
             [*base, "--child", "collect"],
             cwd=ROOT,
             env=env,
             stdout=output,
             stderr=subprocess.STDOUT,
-            check=False,
+            timeout=COLLECT_TIMEOUT,
         )
     if collected.returncode != 0:
         print(f"collection exit={collected.returncode}; see {log_dir / 'collect.log'}")
@@ -184,10 +228,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("collection partition invalid")
         return 2
 
-    def terminate(_signum: int, _frame: Any) -> None:
-        raise SystemExit("terminated by signal")
-
-    signal.signal(signal.SIGTERM, terminate)
     owner = f"e2e-{os.getpid()}"
     exits: dict[str, dict[str, int | str | None]] = {}
     for kind in kinds:
@@ -217,7 +257,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 save_state()
                 with (group_dir / "pytest.log").open("w", encoding="utf-8") as output:
-                    run = subprocess.run(
+                    run = run_process(
                         [
                             sys.executable,
                             str(Path(__file__).resolve()),
@@ -232,7 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         env={**env, "TOMORI_E2E_SEED_GROUP": "1" if kind == "seed" else "0"},
                         stdout=output,
                         stderr=subprocess.STDOUT,
-                        check=False,
+                        timeout=GROUP_TIMEOUT,
                     )
                 state["pytest"] = run.returncode
             except BaseException as exc:

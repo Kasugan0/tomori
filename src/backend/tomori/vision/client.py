@@ -240,9 +240,20 @@ def _validate_metrics_names(names_obj: Any) -> None:
     expected = list(config.RAW_CLASSES)
     parsed: list[str] | None = None
     if isinstance(names_obj, list):
-        parsed = [str(item) for item in names_obj]
+        parsed = names_obj
     elif isinstance(names_obj, dict):
         try:
+            if any(
+                type(key) is not int
+                and not (
+                    isinstance(key, str)
+                    and key.isascii()
+                    and key.isdecimal()
+                    and str(int(key)) == key
+                )
+                for key in names_obj
+            ):
+                raise ValueError("类别索引必须为整数或规范十进制整数字符串")
             ordered = sorted(names_obj.items(), key=lambda kv: int(kv[0]))
         except (TypeError, ValueError) as exc:
             raise _OnnxInvalidArgumentError(
@@ -253,13 +264,17 @@ def _validate_metrics_names(names_obj: Any) -> None:
                     "error_kind": "INVALID_ARGUMENT",
                 },
             ) from exc
-        parsed = [str(val) for _, val in ordered]
+        if [int(key) for key, _ in ordered] != list(range(len(ordered))):
+            raise _OnnxInvalidArgumentError(
+                VISION_DISABLED,
+                "INVALID_ARGUMENT: metrics.json names 索引必须从 0 连续",
+                {"analysis_stage": "CONFIG_CHECK", "error_kind": "INVALID_ARGUMENT"},
+            )
+        parsed = [val for _, val in ordered]
 
     # `names` 必须等于 `RAW_CLASSES` 前缀子集（`trainer.py` `RAW_CLASSES[:nc]` 同义）——
     # `nc=3`/`4`/`2`/`1` 均合法；跳类/`len>4`/非法名/空 `names` 拒绝（`occluded` 弃用 `nc=3` 兼容）
-    if parsed is not None and (
-        not parsed or len(parsed) > len(expected) or parsed != expected[: len(parsed)]
-    ):
+    if not parsed or len(parsed) > len(expected) or parsed != expected[: len(parsed)]:
         raise _OnnxInvalidArgumentError(
             VISION_DISABLED,
             f"INVALID_ARGUMENT: metrics.json 类别列表不匹配（须为 config.RAW_CLASSES 前缀子集）: "
@@ -324,7 +339,7 @@ def validate_onnx_session(
     metadata = _load_metrics_metadata(weights_path, metrics_path=metrics_path)
     if metadata is not None:
         recorded_imgsz = metadata.get("imgsz")
-        if recorded_imgsz is not None:
+        if "imgsz" in metadata:
             if isinstance(recorded_imgsz, bool) or not isinstance(recorded_imgsz, int):
                 raise _OnnxInvalidArgumentError(
                     VISION_DISABLED,
@@ -353,7 +368,7 @@ def validate_onnx_session(
                         "metrics_imgsz": recorded_imgsz,
                     },
                 )
-        if "names" in metadata and metadata["names"] is not None:
+        if "names" in metadata:
             _validate_metrics_names(metadata["names"])
 
     return str(input_node.name), str(output_node.name)
@@ -1077,9 +1092,8 @@ class VisionClient:
         try:
             from tomori.vision import whitelist
 
-            validated = whitelist.validate_file(
-                file_path,
-                max_bytes=self.settings.max_upload_bytes,
+            raw, validated = whitelist.read_validated_file(
+                file_path, max_bytes=self.settings.max_upload_bytes
             )
         except VisionError as exc:
             if exc.http_status in {413, 415, 422} or exc.code in {
@@ -1105,7 +1119,7 @@ class VisionClient:
         try:
             from tomori.vision import image_io
 
-            bgr = image_io.decode_to_bgr(file_path)
+            bgr = image_io.decode_bytes_to_bgr(raw)
         except VisionError as exc:
             if exc.http_status in {413, 415, 422} or exc.code in {
                 VISION_DISABLED,

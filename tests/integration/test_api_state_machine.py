@@ -125,21 +125,48 @@ async def _accept_and_complete(
 
 
 def test_state_machine_constants_match_29_states_and_11_terminals() -> None:
-    """Confirm authoritative 29 states and 11 terminals across 4 state machines."""
-    assert (
-        len(TICKET_STATES) + len(DISPATCH_STATES) + len(REWORK_STATES) + len(NOTIFICATION_STATES)
-        == 29
-    )
-    assert len(TICKET_TERMINAL_STATES) == 2
-    assert len(DISPATCH_TERMINAL_STATES) == 5
-    assert len(REWORK_TERMINAL_STATES) == 3
-    assert len(NOTIFICATION_TERMINAL_STATES) == 1
-    assert (
-        len(TICKET_TERMINAL_STATES)
-        + len(DISPATCH_TERMINAL_STATES)
-        + len(REWORK_TERMINAL_STATES)
-        + len(NOTIFICATION_TERMINAL_STATES)
-    ) == 11
+    """Check the identity of every state and terminal, not just their counts."""
+    assert {
+        "AI_CANDIDATE_PENDING",
+        "PENDING_DISPATCH",
+        "DISPATCHED",
+        "IN_REPAIR",
+        "PENDING_ACCEPTANCE",
+        "REWORK_PENDING_DISPATCH",
+        "MANUAL_REVIEW",
+        "CLOSED",
+        "CANCELLED",
+    } == TICKET_STATES
+    assert {
+        "PENDING_ACCEPT",
+        "ACCEPTED",
+        "REJECTED",
+        "TIMEOUT_REASSIGNED",
+        "COMPLETED",
+        "ESCALATED",
+        "CANCELLED",
+    } == DISPATCH_STATES
+    assert {
+        "PENDING_DISPATCH",
+        "IN_MANUAL_REVIEW",
+        "DISPATCHED",
+        "IN_REPAIR",
+        "PENDING_ACCEPTANCE",
+        "PASSED",
+        "CLOSED_BY_REVIEW",
+        "CANCELLED",
+    } == REWORK_STATES
+    assert {"PENDING", "PROCESSING", "FAILED", "DEAD_LETTER", "SENT"} == NOTIFICATION_STATES
+    assert {"CLOSED", "CANCELLED"} == TICKET_TERMINAL_STATES
+    assert {
+        "REJECTED",
+        "COMPLETED",
+        "TIMEOUT_REASSIGNED",
+        "ESCALATED",
+        "CANCELLED",
+    } == DISPATCH_TERMINAL_STATES
+    assert {"PASSED", "CLOSED_BY_REVIEW", "CANCELLED"} == REWORK_TERMINAL_STATES
+    assert {"SENT"} == NOTIFICATION_TERMINAL_STATES
 
 
 async def test_ticket_and_dispatch_terminals_closed_cancelled_completed_rejected_escalated_timeout(
@@ -444,9 +471,10 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
         f"/api/v1/tickets/{tid_b}/evidences",
         data={"evidence_type": "INSPECTION_PHOTO"},
         files=[("files", ("urge.jpg", make_static_image("JPEG"), "image/jpeg"))],
-        headers=insp_hdr,
+        headers=admin_hdr,
     )
     assert r_ev.status_code == 201, r_ev.text
+    assert r_ev.json()[0]["ticket_id"] == tid_b
     urge_evidence_id = int(r_ev.json()[0]["id"])
 
     r_exit2 = await api_client.post(

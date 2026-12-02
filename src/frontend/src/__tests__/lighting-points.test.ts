@@ -23,6 +23,7 @@ beforeEach(() => {
   failUpdate = false
   rejectHeight = false
   useMetadataStore(pinia).regions = []
+  let points = [{ ...point }]
   apiClient.defaults.adapter = async config => {
     if (config.url === '/lighting-points' && config.method === 'get') queries.push({ ...config.params })
     if (config.method !== 'get') writes.push({ method: config.method, url: config.url, body: typeof config.data === 'string' ? JSON.parse(config.data) : config.data })
@@ -34,7 +35,10 @@ beforeEach(() => {
       const response: AxiosResponse = { data: { error: { code: 'POINT_HAS_ACTIVE_TICKET', message: '存在活跃工单' } }, status: 422, statusText: 'Invalid', headers: new AxiosHeaders(), config }
       throw new AxiosError('invalid', undefined, config, undefined, response)
     }
-    const data = config.url === '/regions' ? [{ id: 1, name: '东区', is_active: true }] : config.method === 'get' ? { items: [point], total: 1, page: 1, page_size: 20 } : point
+    const body = typeof config.data === 'string' ? JSON.parse(config.data) as Partial<typeof point> : config.data as Partial<typeof point>
+    if (config.method === 'patch' && config.url === '/lighting-points/2') points = points.map(item => item.id === 2 ? { ...item, ...body } : item)
+    if (config.method === 'post' && config.url === '/lighting-points') points = [...points, { ...point, ...body, id: 3 }]
+    const data = config.url === '/regions' ? [{ id: 1, name: '东区', is_active: true }, { id: 2, name: '西区', is_active: true }] : config.method === 'get' ? { items: points, total: points.length, page: 1, page_size: 20 } : points.at(-1)
     return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
@@ -167,6 +171,7 @@ describe('lighting point administration', () => {
   it('updates road classification, lamp count and point status', async () => {
     const wrapper = await openPoints()
     await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
+    await choose(wrapper, '所属区域', '西区', true)
     await choose(wrapper, '道路等级（故障分级关键输入）', '主干道 (MAIN)', true)
     await choose(wrapper, '点位状态', '暂停', true)
     await wrapper.get('input[type="number"][min="1"]').setValue('2')
@@ -174,9 +179,15 @@ describe('lighting point administration', () => {
     await field(wrapper, '经度', true).get('input').setValue('114.31')
     await field(wrapper, '纬度', true).get('input').setValue('30.51')
     await wrapper.get('.dialog-grid textarea').setValue('重新核验位置')
+    const priorQueries = queries.length
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
     await flushPromises()
-    expect(writes[0]).toMatchObject({ method: 'patch', url: '/lighting-points/2', body: { road_level: 'MAIN', status: 'SUSPENDED', lamp_count: 2, power_supply_type: 'SOLAR', longitude: 114.31, latitude: 30.51, description: '重新核验位置' } })
+    expect(writes[0]).toMatchObject({ method: 'patch', url: '/lighting-points/2', body: { region_id: 2, road_level: 'MAIN', status: 'SUSPENDED', lamp_count: 2, power_supply_type: 'SOLAR', longitude: 114.31, latitude: 30.51, description: '重新核验位置' } })
+    expect(queries).toHaveLength(priorQueries + 1)
+    expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('区域#2')
+    expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('主干道')
+    expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('暂停')
+    expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('太阳能')
     wrapper.unmount()
   })
 
@@ -224,6 +235,30 @@ describe('lighting point administration', () => {
     wrapper.unmount()
   })
 
+  it.each(['点位名称', '道路名称'])('blocks an update with only %s empty', async name => {
+    const wrapper = await openPoints()
+    await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
+    await field(wrapper, name, true).get('input').setValue(' ')
+    await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+    await flushPromises()
+    expect(writes).toEqual([])
+    expect(wrapper.findComponent(AccessibleModal).props('visible')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('blocks creation with only the point code empty', async () => {
+    const wrapper = await openPoints()
+    await wrapper.findAll('button').find(button => button.text() === '新增照明点位')!.trigger('click')
+    await wrapper.get('input[placeholder="如 雄楚大道 K3+250 左侧第 7 杆"]').setValue('新灯杆')
+    await wrapper.get('input[placeholder="如 雄楚大道"]').setValue('东路')
+    expect(field(wrapper, '所属区域', true).text()).toContain('东区')
+    await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+    await flushPromises()
+    expect(writes).toEqual([])
+    expect(wrapper.findComponent(AccessibleModal).props('visible')).toBe(true)
+    wrapper.unmount()
+  })
+
   it('validates required fields and saves a numeric installation height', async () => {
     const wrapper = await openPoints()
     await wrapper.findAll('button').find(button => button.text() === '新增照明点位')!.trigger('click')
@@ -234,9 +269,13 @@ describe('lighting point administration', () => {
     await wrapper.get('input[placeholder="如 雄楚大道 K3+250 左侧第 7 杆"]').setValue('新灯杆')
     await wrapper.get('input[placeholder="如 雄楚大道"]').setValue('东路')
     await wrapper.get('input[type="number"][step="0.1"]').setValue('9.5')
+    const priorQueries = queries.length
     await save.trigger('click')
     await flushPromises()
     expect(writes[0]).toMatchObject({ method: 'post', url: '/lighting-points', body: { point_code: 'P-3', name: '新灯杆', region_id: 1, install_height_m: 9.5 } })
+    expect(queries).toHaveLength(priorQueries + 1)
+    expect(wrapper.get('[data-testid="point-row-P-3"]').text()).toContain('新灯杆')
+    expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('路口灯')
     wrapper.unmount()
   })
 
@@ -246,8 +285,15 @@ describe('lighting point administration', () => {
     await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
     expect(wrapper.get('input[placeholder="如 SL-WH-HGY-00187"]').attributes('disabled')).toBeDefined()
     await wrapper.get('input[placeholder="如 雄楚大道 K3+250 左侧第 7 杆"]').setValue('修改后')
+    await choose(wrapper, '所属区域', '西区', true)
+    const priorQueries = queries.length
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
     await flushPromises()
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toMatchObject({ method: 'patch', url: '/lighting-points/2', body: { region_id: 2, name: '修改后' } })
+    expect(queries).toHaveLength(priorQueries)
+    expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('路口灯')
+    expect(field(wrapper, '所属区域', true).text()).toContain('西区')
     expect(wrapper.findComponent(AccessibleModal).props('visible')).toBe(true)
     expect(wrapper.findComponent(AccessibleModal).emitted('update:visible') ?? []).not.toContainEqual([false])
     expect(wrapper.findComponent(AccessibleModal).emitted('close') ?? []).toHaveLength(0)

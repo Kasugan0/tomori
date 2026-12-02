@@ -1,4 +1,5 @@
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
+import { useAuthStore } from '@/stores/auth'
 import { defineStore } from 'pinia'
 import {
   acceptDispatchApi,
@@ -18,15 +19,29 @@ export const useDispatchesStore = defineStore('dispatches', () => {
   const total = ref(0)
   const loading = ref(false)
 
+  const auth = useAuthStore()
+  let latestFetch = 0
+  watch(() => auth.sessionGeneration, () => {
+    myDispatches.value = []
+    total.value = 0
+    loading.value = false
+  }, { flush: 'sync' })
+
   async function fetchMine(params?: DispatchListParams): Promise<void> {
+    const session = auth.sessionGeneration
+    const request = ++latestFetch
     loading.value = true
     try {
-      myDispatches.value = await fetchAllPages((page, pageSize) =>
-        listDispatchesApi({ ...params, page, page_size: pageSize }),
-      )
-      total.value = myDispatches.value.length
+      const result = await fetchAllPages((page, pageSize) => {
+        if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
+        return listDispatchesApi({ ...params, page, page_size: pageSize })
+      })
+      if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
+      if (request !== latestFetch) return
+      myDispatches.value = result
+      total.value = result.length
     } finally {
-      loading.value = false
+      if (session === auth.sessionGeneration && request === latestFetch) loading.value = false
     }
   }
 
@@ -45,7 +60,9 @@ export const useDispatchesStore = defineStore('dispatches', () => {
     idempotencyKey: string,
     onReplay?: () => void,
   ): Promise<DispatchRecordOut> {
+    const session = auth.sessionGeneration
     const res = await acceptDispatchApi(dispatchId, idempotencyKey, onReplay)
+    if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
     upsertLocal(res)
     await refreshMineBestEffort()
     return res
@@ -57,14 +74,18 @@ export const useDispatchesStore = defineStore('dispatches', () => {
     idempotencyKey: string,
     onReplay?: () => void,
   ): Promise<DispatchRecordOut> {
+    const session = auth.sessionGeneration
     const res = await rejectDispatchApi(dispatchId, rejectReason, idempotencyKey, onReplay)
+    if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
     upsertLocal(res)
     await refreshMineBestEffort()
     return res
   }
 
   async function escalate(dispatchId: number, escalateReason: string): Promise<DispatchRecordOut> {
+    const session = auth.sessionGeneration
     const res = await escalateDispatchApi(dispatchId, escalateReason)
+    if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
     upsertLocal(res)
     await refreshMineBestEffort()
     return res
@@ -76,7 +97,9 @@ export const useDispatchesStore = defineStore('dispatches', () => {
     idempotencyKey: string,
     onReplay?: () => void,
   ): Promise<CompleteRepairResponseOut> {
+    const session = auth.sessionGeneration
     const res = await completeDispatchApi(dispatchId, payload, idempotencyKey, onReplay)
+    if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
     upsertLocal(res.dispatch)
     await refreshMineBestEffort()
     return res

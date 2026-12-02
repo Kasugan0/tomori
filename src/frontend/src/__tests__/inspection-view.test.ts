@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import ArcoVue from '@arco-design/web-vue'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
 import { setConfirmContext } from '@/shared/confirm'
@@ -48,13 +48,27 @@ beforeEach(() => {
       throw new AxiosError('conflict', undefined, config, undefined, response)
     }
     let data: unknown = { id: 5, ticket_no: 'T-5' }
+    if (url === '/health') data = { upload_limits: { max_files: 10, max_file_bytes: 15 * 1024 * 1024, ai_request_timeout_ms: 30000 } }
     if (url === '/lighting-points') data = { items: [{ id: 2, point_code: 'P-2', name: '路口灯', region_id: 1, road_name: '东路' }, { id: 3, point_code: 'P-3', name: '桥头灯', region_id: 1, road_name: '西路' }], total: 2, page: 1, page_size: 100 }
     if (url === '/facility-assets') data = { items: [{ id: 8, lighting_point_id: 2, asset_code: 'A-8', name: '灯具' }], total: 1, page: 1, page_size: 100 }
     if (url === '/tickets/ai-candidates') data = { ticket: { id: 5, ticket_no: 'T-5', lighting_point_id: 2, facility_asset_id: null, title: '疑似灭灯', fault_type: 'LAMP_OUT', description: null }, evidences: [{ id: 10, ai_result_json: { image_width: 100, image_height: 100, image_quality: { quality_grade: qualityFail ? 'fail' : 'pass', scene_lighting: 'night', warnings: qualityFail ? ['模糊'] : [] }, candidates: [{ candidate_id: 'c1', is_fault_candidate: true, candidate_fault_type: 'LAMP_OUT', raw_class: 'lamp_out', fused_confidence: 0.9, bbox_norm: [0.1, 0.2, 0.5, 0.8], opencv_roi_metrics: { fusion_status: 'consistent' }, suggested_severity_hint: 'none', diagnostic_summary: '疑似灭灯' }] } }] }
     return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks(); vi.unstubAllGlobals(); useInspectionStore(pinia).reset(); useAuthStore(pinia).clearSession() })
+afterEach(() => {
+  apiClient.defaults.adapter = originalAdapter
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  const store = useInspectionStore(pinia)
+  store.reset()
+  store.lightingPointId = null
+  store.regionId = null
+  store.facilityAssetId = null
+  store.sceneLightingHint = 'auto'
+  useMetadataStore(pinia).points = []
+  useMetadataStore(pinia).assets = []
+  useAuthStore(pinia).clearSession()
+})
 
 async function openInspection() {
   const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -559,6 +573,10 @@ describe('inspection reporting', () => {
     if (failed) {
       expect(candidate.attributes('disabled')).toBeDefined()
       expect(wrapper.get('[data-testid="inspection-photo-error"]').attributes('data-code')).toBe('IMAGE_QUALITY_FAIL')
+      ;(wrapper.getComponent('[data-testid="inspection-candidate-confirm-0"]') as VueWrapper).vm.$emit('click', new MouseEvent('click'))
+      await flushPromises()
+      expect(wrapper.get('[data-testid="inspection-candidate-item-0"]').attributes('data-decision')).toBe('pending')
+      expect(calls.some(call => call.url === '/tickets/5/confirm')).toBe(false)
     } else {
       expect(candidate.attributes('disabled')).toBeUndefined()
       await candidate.trigger('click')

@@ -51,6 +51,7 @@ from tomori.services.auth import (
 from tomori.services.exceptions import (
     INVALID_CREDENTIALS,
     RESOURCE_NOT_FOUND,
+    TOKEN_INVALID,
     VALIDATION_ERROR,
     AppError,
 )
@@ -160,6 +161,30 @@ def _add_audit(
     )
 
 
+async def _lock_accounts(
+    session: AsyncSession, principal: CurrentPrincipal, target_id: int
+) -> Account | None:
+    actor_id = principal.account.id
+    token_version = principal.account.token_version
+    accounts: dict[int, Account | None] = {}
+    for account_id in sorted({actor_id, target_id}):
+        accounts[account_id] = await session.scalar(
+            select(Account)
+            .where(Account.id == account_id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+    actor = accounts[actor_id]
+    if (
+        actor is None
+        or actor.status != "ACTIVE"
+        or actor.token_version != token_version
+        or await get_account_role_code(session, actor_id) != principal.role_code
+    ):
+        raise AppError(TOKEN_INVALID, "登录凭证已失效或被吊销，请重新登录")
+    return accounts[target_id]
+
+
 # 1. POST /auth/login
 @router.post("/auth/login", response_model=LoginOut, summary="账号密码登录签发 JWT")
 async def login(
@@ -228,11 +253,14 @@ async def logout(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> StatusOut:
-    principal.account.token_version += 1
+    account = await _lock_accounts(session, principal, principal.account.id)
+    if account is None:
+        raise AppError(INVALID_CREDENTIALS, "账号不存在")
+    account.token_version += 1
     _add_audit(
         session,
         ctx,
-        actor=principal.account,
+        actor=account,
         role_code=principal.role_code,
         action="LOGOUT",
         resource_type="AUTH",
@@ -278,11 +306,12 @@ async def change_password(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> StatusOut:
-    if not verify_password(payload.old_password, principal.account.password_hash):
+    account = await _lock_accounts(session, principal, principal.account.id)
+    if account is None or not verify_password(payload.old_password, account.password_hash):
         raise AppError(INVALID_CREDENTIALS, "原密码错误")
 
-    principal.account.password_hash = hash_password(payload.new_password)
-    principal.account.token_version += 1
+    account.password_hash = hash_password(payload.new_password)
+    account.token_version += 1
     _add_audit(
         session,
         ctx,
@@ -441,7 +470,7 @@ async def update_account(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> AccountOut:
-    acc = await session.scalar(select(Account).where(Account.id == account_id))
+    acc = await _lock_accounts(session, principal, account_id)
     if acc is None:
         raise AppError(
             RESOURCE_NOT_FOUND,
@@ -516,7 +545,7 @@ async def reset_account_password(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> StatusOut:
-    acc = await session.scalar(select(Account).where(Account.id == account_id))
+    acc = await _lock_accounts(session, principal, account_id)
     if acc is None:
         raise AppError(
             RESOURCE_NOT_FOUND,

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { AxiosHeaders } from 'axios'
 import ArcoVue from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
@@ -9,6 +9,8 @@ import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
 import { useAuthStore } from '@/stores/auth'
 import { useErrorBannerStore } from '@/stores/errorBanner'
+
+enableAutoUnmount(afterEach)
 
 const originalAdapter = apiClient.defaults.adapter
 let desktop = true
@@ -27,7 +29,7 @@ beforeEach(() => {
     return { data: {}, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter; useAuthStore(pinia).clearSession(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => { apiClient.defaults.adapter = originalAdapter; useAuthStore(pinia).clearSession(); useErrorBannerStore(pinia).clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 async function openShell() {
   const blank = { template: '<div />' }
@@ -66,7 +68,6 @@ describe('application shell', () => {
     await vi.waitFor(() => expect(modal.emitted('close')).toHaveLength(1))
     expect(document.activeElement).toBe(trigger.element)
     expect(useAuthStore(pinia).token).toBe('token')
-    wrapper.unmount()
   })
 
   it('keeps the real password dialog open during a pending write despite Escape and mask clicks', async () => {
@@ -106,14 +107,12 @@ describe('application shell', () => {
     await flushPromises()
     expect(useAuthStore(pinia).token).toBe('token')
     expect(dialog.find('input[placeholder="请输入原密码"]').exists()).toBe(true)
-    wrapper.unmount()
   })
 
   it('reports when all assigned regions are inactive', async () => {
     useAuthStore(pinia).scopeAuthorizations = [{ id: 5, account_id: 2, region_id: 1, region_name: '东区', scope_type: 'REPAIR', is_active: false, valid_from: '2026-01-01', valid_to: null, granted_by_account_id: null, remark: null, created_at: '2026-01-01' }]
     const { wrapper } = await openShell()
     expect(wrapper.get('[data-testid="shell-user-regions"]').text()).toBe('暂无有效授权')
-    wrapper.unmount()
   })
 
   it('shows administrator access when no region restrictions are present', async () => {
@@ -121,7 +120,6 @@ describe('application shell', () => {
     const { wrapper } = await openShell()
     expect(wrapper.get('[data-testid="shell-user-regions"]').text()).toBe('全区域管理员')
     expect(wrapper.find('[data-testid="nav-desktop-dispatch"]').exists()).toBe(true)
-    wrapper.unmount()
   })
 
   it('shows role-specific desktop navigation and clears the error banner on navigation', async () => {
@@ -138,7 +136,6 @@ describe('application shell', () => {
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/inspection/new')
     expect(useErrorBannerStore(pinia).banner).toBeNull()
-    wrapper.unmount()
   })
 
   it('opens a duplicate-ticket link and clears the banner', async () => {
@@ -149,7 +146,6 @@ describe('application shell', () => {
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tickets/5')
     expect(useErrorBannerStore(pinia).banner).toBeNull()
-    wrapper.unmount()
   })
 
   it('requires both passwords and signs out after a successful change', async () => {
@@ -165,7 +161,6 @@ describe('application shell', () => {
     expect(calls.find(call => call.url === '/auth/change-password')?.body).toEqual({ old_password: 'old-test-password', new_password: 'new-test-password' })
     expect(useAuthStore(pinia).token).toBeNull()
     expect(router.currentRoute.value.path).toBe('/login')
-    wrapper.unmount()
   })
 
   it('keeps the session and form after a password change fails', async () => {
@@ -188,7 +183,6 @@ describe('application shell', () => {
     expect(router.currentRoute.value.path).toBe('/tickets')
     expect((wrapper.get('input[placeholder="请输入原密码"]').element as HTMLInputElement).value).toBe('old-test-password')
     expect(submit.attributes('disabled')).toBeUndefined()
-    wrapper.unmount()
   })
 
   it('shows the technician mobile navigation and expanded menu', async () => {
@@ -214,6 +208,5 @@ describe('application shell', () => {
     expect(calls.some(call => call.url === '/auth/logout')).toBe(true)
     expect(useAuthStore(pinia).token).toBeNull()
     expect(router.currentRoute.value.path).toBe('/login')
-    wrapper.unmount()
   })
 })

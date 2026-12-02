@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,6 +134,18 @@ class Settings:
     yolo_iou_threshold: float = 0.45
     yolo_autoinstall: bool = DEFAULT_AUTOINSTALL
     vision_timeout_seconds: float = VISION_TIMEOUT_SECONDS
+
+    def __post_init__(self) -> None:
+        if isinstance(self.max_upload_bytes, bool) or not isinstance(self.max_upload_bytes, int):
+            raise ValueError("max_upload_bytes 必须为正整数")
+        if self.max_upload_bytes <= 0:
+            raise ValueError("max_upload_bytes 必须为正整数")
+        for name in ("yolo_conf_threshold", "yolo_iou_threshold"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} 必须为 [0, 1] 内的有限数")
+        if not math.isfinite(self.vision_timeout_seconds) or self.vision_timeout_seconds <= 0:
+            raise ValueError("vision_timeout_seconds 必须为有限正数")
 
     @property
     def output_dir(self) -> Path:

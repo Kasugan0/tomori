@@ -150,18 +150,14 @@ async def test_committed_evidence_preserves_original_and_annotated_images(
             await writer.commit()
 
         async with AsyncSession(async_engine) as gc:
-            assert (
-                await cleanup_orphan_uploads_once(gc, upload_dir=tmp_path, now=NOW) == 1
-            )
+            assert await cleanup_orphan_uploads_once(gc, upload_dir=tmp_path, now=NOW) == 1
             assert not orphan.exists()
             assert original.exists() and annotated.exists() and url_annotated.exists()
             await gc.commit()
     finally:
         async with AsyncSession(async_engine) as cleanup:
             if evidence_id is not None:
-                await cleanup.execute(
-                    delete(FaultEvidence).where(FaultEvidence.id == evidence_id)
-                )
+                await cleanup.execute(delete(FaultEvidence).where(FaultEvidence.id == evidence_id))
             if account_id is not None:
                 await cleanup.execute(delete(Account).where(Account.id == account_id))
             await cleanup.commit()

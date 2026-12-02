@@ -544,7 +544,7 @@ onMounted(async () => {
             <PriorityTag :priority="selectedTicket.priority" />
             <StatusTag :status="selectedTicket.status" />
             <a-tag v-if="selectedTicket.is_sla_overdue" data-testid="workorder-sla-overdue-badge" :data-overdue-stage="selectedTicket.overdue_stage || 'REPAIR'" color="red" size="small">
-              SLA 超时 ({{ selectedTicket.overdue_stage || 'REPAIR' }}) {{ formatOverdueDuration(selectedTicket.repair_deadline_at) }}
+              SLA 超时 ({{ selectedTicket.overdue_stage || 'REPAIR' }}) {{ formatOverdueDuration(selectedTicket.overdue_stage === 'RESPONSE' ? selectedTicket.response_deadline_at : selectedTicket.repair_deadline_at) }}
             </a-tag>
           </div>
 

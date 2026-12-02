@@ -71,8 +71,11 @@ const roleOptions = computed<RoleOut[]>(() => {
   }))
 })
 
+let loadSequence = 0
+
 async function load(targetPage = page.value): Promise<void> {
   page.value = targetPage
+  const sequence = ++loadSequence
   loading.value = true
   try {
     const [accRes, roleList] = await Promise.all([
@@ -85,13 +88,14 @@ async function load(targetPage = page.value): Promise<void> {
       }),
       listRolesApi(),
     ])
+    if (sequence !== loadSequence) return
     accounts.value = accRes.items
     total.value = accRes.total
     roles.value = roleList
   } catch {
     // 全局错误横幅已处理
   } finally {
-    loading.value = false
+    if (sequence === loadSequence) loading.value = false
   }
 }
 

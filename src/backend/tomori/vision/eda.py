@@ -227,6 +227,7 @@ def analyze_dataset(
     brightness_sample_size: int = 600,
     seed: int = 42,
     class_names: Sequence[str] = (),
+    box_samples: list[tuple[float, float, tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     """对单个数据集做分辨率/体积/框尺度/类别/亮度/分组规模全量统计（只读）。"""
     rng = random.Random(seed)
@@ -245,7 +246,8 @@ def analyze_dataset(
     byte_sizes: list[float] = []
     resolution_counter: Counter[str] = Counter()
     exif_ori_counter: Counter[int] = Counter()
-    per_image_size: dict[str, tuple[int, int]] = {}
+    per_image_size: dict[tuple[str, ...], tuple[int, int]] = {}
+    stem_size: dict[str, tuple[int, int] | None] = {}
     header_failures = 0
     for path in facts.images:
         header = _read_image_header(path)
@@ -253,7 +255,12 @@ def analyze_dataset(
             header_failures += 1
             continue
         width, height, ori = header
-        per_image_size[path.stem] = (width, height)
+        rel = path.relative_to(facts.root)
+        key = tuple(p for p in rel.with_suffix("").parts if p.lower() != "images")
+        if key in per_image_size:
+            raise ValueError(f"多个图像对应同一标注路径: {rel}")
+        per_image_size[key] = (width, height)
+        stem_size[path.stem] = None if path.stem in stem_size else (width, height)
         exif_ori_counter[ori] += 1
         widths.append(width)
         heights.append(height)
@@ -297,16 +304,27 @@ def analyze_dataset(
     class_image_counter: Counter[int] = Counter()
     coco_buckets: Counter[str] = Counter()
     label_files = 0
+    unmatched_label_files = 0
+    matched_images: set[tuple[str, ...]] = set()
     for label_dir in facts.label_dirs:
         for lbl in sorted(label_dir.rglob("*.txt")):
             label_files += 1
             boxes = _parse_yolo_label_file(lbl)
-            boxes_per_image.append(float(len(boxes)))
-            if not boxes:
-                continue
-            size = per_image_size.get(lbl.stem)
+            rel = lbl.relative_to(facts.root).with_suffix("")
+            key = tuple(p for p in rel.parts if p.lower() not in {"labels", "annotations"})
+            size = per_image_size.get(key)
             if size is None:
+                size = stem_size.get(lbl.stem)
+                matches = [k for k in per_image_size if k[-1] == lbl.stem]
+                if len(matches) > 1:
+                    raise ValueError(f"标注无法唯一匹配同名图片: {lbl}")
+                if size is not None and len(matches) == 1:
+                    key = matches[0]
+            if size is None or key in matched_images:
+                unmatched_label_files += 1
                 continue
+            matched_images.add(key)
+            boxes_per_image.append(float(len(boxes)))
             img_w, img_h = size
             present: set[int] = set()
             for cls_id, _xc, _yc, bw, bh in boxes:
@@ -315,6 +333,8 @@ def analyze_dataset(
                 box_px_w.append(px_w)
                 box_px_h.append(px_h)
                 box_img_dims.append((img_w, img_h))
+                if box_samples is not None:
+                    box_samples.append((px_w, px_h, (img_w, img_h)))
                 box_area_px.append(area)
                 box_rel_area.append(area / float(img_w * img_h) if img_w and img_h else 0.0)
                 class_box_counter[cls_id] += 1
@@ -330,9 +350,14 @@ def analyze_dataset(
             for cls_id in present:
                 class_image_counter[cls_id] += 1
 
+    boxes_per_image.extend([0.0] * (len(per_image_size) - len(matched_images)))
     total_boxes = len(box_area_px)
     report["boxes"] = {
         "label_files": label_files,
+        "unmatched_label_files": unmatched_label_files,
+        "boxes_per_image_scope": (
+            "readable images; missing labels counted as zero; unmatched labels excluded"
+        ),
         "total_boxes": total_boxes,
         "boxes_per_image": _dist_summary(boxes_per_image),
         "pixel_width": _dist_summary(box_px_w),
@@ -349,6 +374,7 @@ def analyze_dataset(
         if total_boxes
         else 0.0,
         "coco_scale_buckets": dict(coco_buckets),
+        "scale_bucket_definition": "custom pixel-area bins: <32², 32²–<96², 96²–<192², >=192²",
         "class_box_counts": {
             (class_names[c] if 0 <= c < len(class_names) else f"class_{c}"): n
             for c, n in sorted(class_box_counter.items())
@@ -420,6 +446,7 @@ def analyze_dataset(
                     "etl_funnel_totals": manifest.get("etl_funnel_totals", {}),
                     "splits": manifest.get("splits", {}),
                     "leakage_checks": manifest.get("leakage_checks", {}),
+                    "verification": "unverified_manifest_claims",
                     "sources": [
                         {
                             "name": s.get("name"),
@@ -570,7 +597,11 @@ def _render_markdown(report: dict[str, Any]) -> str:
         if bx["total_boxes"]:
             lines.append("### 标注框尺度")
             lines.append("")
-            lines.append(f"标注文件 **{bx['label_files']}** 个｜框总数 **{bx['total_boxes']}** 个")
+            lines.append(
+                f"标注文件 **{bx['label_files']}** 个｜"
+                f"未匹配 **{bx['unmatched_label_files']}** 个｜"
+                f"框总数 **{bx['total_boxes']}** 个；每图统计仅含可读图片，缺标注按零框计。"
+            )
             lines.append("")
             lines.append("| 维度 | min | median | mean | p95 | max |")
             lines.append("|---|---:|---:|---:|---:|---:|")
@@ -593,7 +624,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"| `< 0.5%` | {bx['relative_area_lt_0.5pct']:.2%} |")
             lines.append(f"| `< 2%` | {bx['relative_area_lt_2pct']:.2%} |")
             lines.append("")
-            lines.append("| COCO 尺度桶 | 框数 |")
+            lines.append("| 自定义面积分桶（阈值见标签，非标准 COCO 三档） | 框数 |")
             lines.append("|---|---:|")
             for bucket, cnt in bx["coco_scale_buckets"].items():
                 lines.append(f"| `{bucket}` | {cnt} |")
@@ -699,7 +730,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
                     f"`{sp.get('class_box_counts', {})}` | `{sp.get('source_image_counts', {})}` |"
                 )
             lines.append("")
-            lines.append(f"- 跨 split 防泄漏校验：`{mm.get('leakage_checks', {})}`")
+            lines.append(f"- 清单所载跨 split 检查（未复核）：`{mm.get('leakage_checks', {})}`")
             lines.append("")
 
     # --- 分辨率决策对比 ---
@@ -796,30 +827,21 @@ def run_eda(
                     class_names = tuple(str(v) for v in names_obj)
             except Exception:
                 class_names = ()
+        samples: list[tuple[float, float, tuple[int, int]]] = []
         report = analyze_dataset(
             facts,
             brightness_sample_size=brightness_sample_size,
             seed=seed,
             class_names=class_names,
+            box_samples=samples if not primary_box_w else None,
         )
         datasets.append(report)
-        if not primary_box_w:
+        if not primary_box_w and samples:
             primary_name = name
-            per_image_size: dict[str, tuple[int, int]] = {}
-            for path in facts.images:
-                header = _read_image_header(path)
-                if header is not None:
-                    per_image_size[path.stem] = (header[0], header[1])
-            for label_dir in facts.label_dirs:
-                for lbl in sorted(label_dir.rglob("*.txt")):
-                    size = per_image_size.get(lbl.stem)
-                    if size is None:
-                        continue
-                    img_w, img_h = size
-                    for _cls, _xc, _yc, bw, bh in _parse_yolo_label_file(lbl):
-                        primary_box_w.append(bw * img_w)
-                        primary_box_h.append(bh * img_h)
-                        primary_box_dims.append((img_w, img_h))
+            for px_w, px_h, dims in samples:
+                primary_box_w.append(px_w)
+                primary_box_h.append(px_h)
+                primary_box_dims.append(dims)
 
     imgsz_comparison: dict[str, Any] = {}
     if primary_box_w:

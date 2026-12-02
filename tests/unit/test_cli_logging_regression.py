@@ -19,7 +19,7 @@ def fail_after_upgrade(**_kwargs):
     url = "postgresql+psycopg://testuser:" + fake_password + "@localhost/test_db"
     config.set_main_option("sqlalchemy.url", url)
     command.upgrade(config, "head", sql=True)
-    raise RuntimeError("演示授权已撤销")
+    raise RuntimeError("演示授权已撤销: " + url)
 
 cli._cmd_init_db = fail_after_upgrade
 sys.exit(cli.main(["init-db"]))
@@ -38,6 +38,8 @@ sys.exit(cli.main(["init-db"]))
         check=False,
     )
     assert result.returncode == 1
-    assert "演示授权已撤销" in result.stderr
+    assert "RuntimeError" in result.stderr
     assert "postgresql+psycopg://" not in result.stderr
     assert "not-a-real-secret" not in result.stderr
+    assert "postgresql+psycopg://" not in result.stdout
+    assert "not-a-real-secret" not in result.stdout

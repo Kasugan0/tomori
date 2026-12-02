@@ -9,8 +9,10 @@ Strict rules:
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import os
+import re
 import struct
 import sys
 import uuid
@@ -20,6 +22,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
+import psycopg
 import pytest
 import pytest_asyncio
 from alembic import command
@@ -30,6 +33,7 @@ from httpx import ASGITransport, AsyncClient
 from PIL import Image, ImageDraw
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -37,9 +41,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
-from integration.e2e.guard import DEFAULT_E2E_DATABASE_URL, interprocess_file_lock
+from integration.e2e.guard import interprocess_file_lock
 
-DEFAULT_TEST_DATABASE_URL = DEFAULT_E2E_DATABASE_URL
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_ROOT = REPO_ROOT / "src" / "backend"
 ALEMBIC_INI_PATH = BACKEND_ROOT / "alembic.ini"
@@ -91,30 +94,98 @@ def validate_test_database_url(raw_url: str) -> str:
     """Ensure the test database URL targets `tomori_test` and never `tomori_dev`."""
     parsed = urlsplit(raw_url)
     if not parsed.scheme.startswith("postgresql"):
-        raise RuntimeError(
-            f"禁止使用非 PostgreSQL 测试库（严禁 SQLite 替代）: {parsed.scheme!r}"
-        )
+        raise RuntimeError(f"禁止使用非 PostgreSQL 测试库（严禁 SQLite 替代）: {parsed.scheme!r}")
 
     sa_url = make_url(raw_url)
     db_name = sa_url.database or parsed.path.lstrip("/")
     if db_name != "tomori_test" or db_name == "tomori_dev":
-        raise RuntimeError(
-            f"测试库防误连拦截：期望数据库名为 'tomori_test'，实际为 {db_name!r}"
-        )
+        raise RuntimeError(f"测试库防误连拦截：期望数据库名为 'tomori_test'，实际为 {db_name!r}")
     return raw_url
 
 
 def resolve_test_database_url() -> str:
-    """Resolve and validate the isolated `tomori_test` connection URL."""
-    raw = os.environ.get("TEST_DATABASE_URL") or DEFAULT_TEST_DATABASE_URL
-    return validate_test_database_url(raw)
+    """Return explicitly configured `TEST_DATABASE_URL` (empty string when unset)."""
+    return os.environ.get("TEST_DATABASE_URL", "")
+
+
+def verify_disposable_database(raw_url: str, prefix: str) -> None:
+    """Verify explicit consent and the marker on a caller-owned temporary instance."""
+    if os.environ.get(f"{prefix}_DISPOSABLE") != "1":
+        raise RuntimeError(f"{prefix}_DISPOSABLE=1 is required")
+    if os.environ.get(f"{prefix}_CONFIRM_URL") != raw_url:
+        raise RuntimeError(f"{prefix}_CONFIRM_URL must exactly match the URL")
+    token = os.environ.get(f"{prefix}_INSTANCE_TOKEN", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise RuntimeError(f"{prefix}_INSTANCE_TOKEN must be 64 lowercase hex digits")
+    if any(
+        os.environ.get(key) for key in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS")
+    ):
+        raise RuntimeError("libpq host or session overrides are not allowed")
+    if "?" in raw_url or "#" in raw_url:
+        raise RuntimeError(
+            "a literal loopback PostgreSQL TCP URL without query or fragment is required"
+        )
+    try:
+        url = make_url(raw_url)
+    except (ArgumentError, ValueError):
+        raise RuntimeError("invalid PostgreSQL URL") from None
+    loopback = False
+    if url.host:
+        try:
+            loopback = ipaddress.ip_address(url.host).is_loopback
+        except ValueError:
+            loopback = False
+    if (
+        url.drivername not in {"postgresql", "postgresql+psycopg"}
+        or not loopback
+        or not url.port
+        or not url.database
+        or url.database == "tomori_dev"
+        or not url.username
+        or url.query
+    ):
+        raise RuntimeError(
+            "a literal loopback PostgreSQL TCP URL without query parameters is required"
+        )
+    dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)
+    try:
+        with psycopg.connect(
+            dsn,
+            connect_timeout=5,
+            options="-c default_transaction_read_only=on",
+        ) as connection:
+            connection.read_only = True
+            row = connection.execute(
+                "SELECT pg_catalog.current_database(), current_user, "
+                "pg_catalog.inet_server_addr()::text, "
+                "pg_catalog.shobj_description(oid, 'pg_database') "
+                "FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()"
+            ).fetchone()
+    except psycopg.Error:
+        raise RuntimeError("could not verify database identity") from None
+    if not row or row[0] != url.database or row[1] != url.username or not row[2] or row[3] != token:
+        raise RuntimeError("database identity marker mismatch")
+
+
+def verify_engine_target(engine: AsyncEngine) -> None:
+    raw = os.environ.get("TEST_DATABASE_URL", "")
+    if not raw:
+        raise RuntimeError("TEST_DATABASE_URL must be explicitly set")
+    try:
+        configured = make_url(raw)
+    except (ArgumentError, ValueError):
+        raise RuntimeError("invalid TEST_DATABASE_URL") from None
+    if configured != engine.url:
+        raise RuntimeError("engine does not match TEST_DATABASE_URL")
+    verify_disposable_database(raw, "TEST_DATABASE")
 
 
 def _configure_test_env(test_db_url: str) -> None:
-    """Pin process environment to `tomori_test` and ensure test JWT secret exists."""
+    """Pin process environment to test mode and optional explicit test DB URL."""
     os.environ["APP_ENV"] = "test"
-    os.environ["TEST_DATABASE_URL"] = test_db_url
-    os.environ["DATABASE_URL"] = test_db_url
+    if test_db_url:
+        os.environ["TEST_DATABASE_URL"] = test_db_url
+        os.environ["DATABASE_URL"] = test_db_url
     # Demo seed is an env switch (settings.seed_demo, default off and always
     # skipped under APP_ENV=production). Test env wants it on; setdefault keeps
     # explicit overrides (e.g. production-skip probes) possible.
@@ -131,15 +202,14 @@ def _configure_test_env(test_db_url: str) -> None:
     db_session_mod.get_async_sessionmaker.cache_clear()
 
 
-# Pin test env during pytest import/collection so module-level `tomori.main` imports
-# never touch `tomori_dev` or fail on missing `.env` JWT_SECRET_KEY.
-_configure_test_env(resolve_test_database_url())
-
-
 @pytest.fixture(scope="session")
 def test_database_url() -> str:
     """Validated `tomori_test` DSN for the test session."""
-    url = resolve_test_database_url()
+    raw = resolve_test_database_url()
+    if not raw:
+        raise RuntimeError("TEST_DATABASE_URL must be explicitly configured")
+    url = validate_test_database_url(raw)
+    verify_disposable_database(url, "TEST_DATABASE")
     _configure_test_env(url)
     return url
 
@@ -147,6 +217,7 @@ def test_database_url() -> str:
 @pytest.fixture(scope="session")
 def migrated_test_db(test_database_url: str) -> Iterator[str]:
     """Run Alembic `upgrade head` synchronously against `tomori_test` once per session."""
+    verify_disposable_database(test_database_url, "TEST_DATABASE")
     if not ALEMBIC_INI_PATH.is_file():
         raise RuntimeError(f"找不到 Alembic 配置文件: {ALEMBIC_INI_PATH}")
 
@@ -195,9 +266,7 @@ def _ordered_business_table_names() -> list[str]:
 
     names = sorted(name for name in Base.metadata.tables if name != "alembic_version")
     if len(names) != 17:
-        raise RuntimeError(
-            f"期望 17 张业务表，实际元数据扫描到 {len(names)} 张: {names}"
-        )
+        raise RuntimeError(f"期望 17 张业务表，实际元数据扫描到 {len(names)} 张: {names}")
     return names
 
 
@@ -221,12 +290,11 @@ async def real_commit_session(async_engine: AsyncEngine) -> AsyncIterator[AsyncS
         yield session
     finally:
         await session.close()
+        verify_engine_target(async_engine)
         table_names = _ordered_business_table_names()
         quoted = ", ".join(f'"{name}"' for name in table_names)
         async with async_engine.begin() as cleanup_conn:
-            await cleanup_conn.execute(
-                text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE")
-            )
+            await cleanup_conn.execute(text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE"))
             for code, name, desc in _DEFAULT_ROLES:
                 await cleanup_conn.execute(
                     text(
@@ -259,6 +327,7 @@ def serialize_integration_pg_session() -> Iterator[None]:
 
 async def reset_to_post_migration_baseline(engine: AsyncEngine) -> None:
     """Truncate 17 business tables and restore baseline roles + v1 business rules."""
+    verify_engine_target(engine)
     table_names = _ordered_business_table_names()
     quoted = ", ".join(f'"{name}"' for name in table_names)
     async with engine.begin() as conn:
@@ -315,26 +384,28 @@ async def asgi_app(
     from tomori.services.auth import seed_demo_data
     from tomori.settings import get_settings
 
-    await reset_to_post_migration_baseline(async_engine)
-    get_settings.cache_clear()
-    db_session_mod.get_engine.cache_clear()
-    db_session_mod.get_async_sessionmaker.cache_clear()
-
-    settings = get_settings()
-    if settings.seed_demo and settings.app_env.strip().lower() != "production":
-        async with AsyncSession(async_engine) as seed_session, seed_session.begin():
-            await seed_demo_data(seed_session)
-
-    app = create_app()
     try:
+        await reset_to_post_migration_baseline(async_engine)
+        get_settings.cache_clear()
+        db_session_mod.get_engine.cache_clear()
+        db_session_mod.get_async_sessionmaker.cache_clear()
+
+        settings = get_settings()
+        if settings.seed_demo and settings.app_env.strip().lower() != "production":
+            async with AsyncSession(async_engine) as seed_session, seed_session.begin():
+                await seed_demo_data(seed_session)
+
+        app = create_app()
         async with LifespanManager(app):
             yield app
     finally:
-        await db_session_mod.get_engine().dispose()
-        db_session_mod.get_engine.cache_clear()
-        db_session_mod.get_async_sessionmaker.cache_clear()
-        get_settings.cache_clear()
-        await reset_to_post_migration_baseline(async_engine)
+        try:
+            await db_session_mod.get_engine().dispose()
+        finally:
+            db_session_mod.get_engine.cache_clear()
+            db_session_mod.get_async_sessionmaker.cache_clear()
+            get_settings.cache_clear()
+            await reset_to_post_migration_baseline(async_engine)
 
 
 @pytest_asyncio.fixture(scope="function")
@@ -424,10 +495,7 @@ def make_minimal_png_with_dimensions(width: int, height: int) -> bytes:
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     idat = zlib.compress(b"\x00\x00")
     return (
-        b"\x89PNG\r\n\x1a\n"
-        + _chunk(b"IHDR", ihdr)
-        + _chunk(b"IDAT", idat)
-        + _chunk(b"IEND", b"")
+        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
     )
 
 

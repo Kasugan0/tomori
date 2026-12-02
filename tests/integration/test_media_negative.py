@@ -11,14 +11,13 @@ Exact-code assertions (never just `status_code`):
 - duplicate evidence sha256 -> `422 VALIDATION_ERROR` (`reason: DUPLICATE_EVIDENCE`)
 - bad `evidence_type` -> `422 VALIDATION_ERROR`
 - cross-region inspector on `evidences` -> `403 FORBIDDEN_REGION_SCOPE`
-- upload to `CLOSED`/`CANCELLED` ticket -> `422 INVALID_STATE_TRANSITION`
-  （终态守卫已由 `task-141` 在 `ticket_service.py` 补 `_TERMINAL_TICKET_STATUSES`；
-  本文件的 `test_evidence_upload_on_terminal_ticket_returns_422_invalid_state_transition`
-  为该守卫的回归测试，已绿）
+- inspector uploading a repair photo to a `CLOSED` ticket -> `403 FORBIDDEN_ROLE`
 """
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Any
 
 from httpx import AsyncClient
@@ -153,7 +152,7 @@ async def test_exact_15mib_boundary_and_over_15mib_and_over_40mp_boundaries(
 
 
 async def test_evidence_upload_duplicate_and_invalid_type_and_cross_region_guard(
-    api_client: AsyncClient,
+    api_client: AsyncClient, isolated_upload_dir: Path
 ) -> None:
     """evidences upload: duplicate sha256 422, bad evidence_type 422, cross-region 403."""
     admin_hdr = await auth_headers_for(api_client, "admin")
@@ -176,15 +175,28 @@ async def test_evidence_upload_duplicate_and_invalid_type_and_cross_region_guard
     )
     assert r_zd.status_code == 201
     zd_tid = r_zd.json()["id"]
+    before = await api_client.get(f"/api/v1/tickets/{zd_tid}", headers=admin_hdr)
+    assert before.status_code == 200, before.text
+    assert before.json()["status"] in {"AI_CANDIDATE_PENDING", "PENDING_DISPATCH"}
+    files_before = await asyncio.to_thread(
+        lambda: {p: p.read_bytes() for p in isolated_upload_dir.rglob("*") if p.is_file()}
+    )
     jpg = make_static_image("JPEG", bg_color=(12, 88, 144))
     r_cross = await api_client.post(
         f"/api/v1/tickets/{zd_tid}/evidences",
-        data={"evidence_type": "REPAIR_PHOTO"},
+        data={"evidence_type": "INSPECTION_PHOTO"},
         files=[("files", ("r.jpg", jpg, "image/jpeg"))],
         headers=insp_hdr,
     )
-    assert r_cross.status_code == 403
+    assert r_cross.status_code == 403, r_cross.text
     assert _err(r_cross)["code"] == "FORBIDDEN_REGION_SCOPE"
+    after = await api_client.get(f"/api/v1/tickets/{zd_tid}", headers=admin_hdr)
+    assert after.status_code == 200, after.text
+    assert after.json()["evidences"] == before.json()["evidences"]
+    files_after = await asyncio.to_thread(
+        lambda: {p: p.read_bytes() for p in isolated_upload_dir.rglob("*") if p.is_file()}
+    )
+    assert files_after == files_before
 
     # Create a ticket on JS point (inspector1 has INSPECT scope there)
     r_t = await api_client.post(
@@ -232,10 +244,10 @@ async def test_evidence_upload_duplicate_and_invalid_type_and_cross_region_guard
     assert _err(r_dup)["details"]["reason"] == "DUPLICATE_EVIDENCE"
 
 
-async def test_evidence_upload_on_terminal_ticket_returns_422_invalid_state_transition(
-    api_client: AsyncClient,
+async def test_closed_ticket_rejects_inspector_and_admin_evidence_uploads(
+    api_client: AsyncClient, isolated_upload_dir: Path
 ) -> None:
-    """Expect `422 INVALID_STATE_TRANSITION` when uploading to a CLOSED ticket."""
+    """Check the inspector role guard and the admin terminal-state guard."""
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     tech1_hdr = await auth_headers_for(api_client, "tech1")
@@ -299,7 +311,7 @@ async def test_evidence_upload_on_terminal_ticket_returns_422_invalid_state_tran
     assert r_close.status_code == 200
     assert r_close.json()["ticket"]["status"] == "CLOSED"
 
-    # Upload evidence to the CLOSED ticket -> expected contract: 422 INVALID_STATE_TRANSITION
+    # The role check rejects an inspector's repair photo before the terminal-state guard.
     jpg = make_static_image("JPEG", bg_color=(12, 88, 144))
     r_upload = await api_client.post(
         f"/api/v1/tickets/{tid}/evidences",
@@ -307,5 +319,72 @@ async def test_evidence_upload_on_terminal_ticket_returns_422_invalid_state_tran
         files=[("files", ("post-close.jpg", jpg, "image/jpeg"))],
         headers=insp_hdr,
     )
-    assert r_upload.status_code == 422, r_upload.text
-    assert _err(r_upload)["code"] == "INVALID_STATE_TRANSITION"
+    assert r_upload.status_code == 403, r_upload.text
+    assert _err(r_upload)["code"] == "FORBIDDEN_ROLE"
+
+    await _assert_admin_terminal_upload_rejected(
+        api_client, admin_hdr, tid, "CLOSED", isolated_upload_dir
+    )
+
+
+async def _assert_admin_terminal_upload_rejected(
+    api_client: AsyncClient,
+    admin_hdr: dict[str, str],
+    ticket_id: int,
+    expected_status: str,
+    upload_dir: Path,
+) -> None:
+    before = await api_client.get(f"/api/v1/tickets/{ticket_id}", headers=admin_hdr)
+    assert before.status_code == 200, before.text
+    assert before.json()["status"] == expected_status
+    files_before = await asyncio.to_thread(
+        lambda: {p: p.read_bytes() for p in upload_dir.rglob("*") if p.is_file()}
+    )
+    response = await api_client.post(
+        f"/api/v1/tickets/{ticket_id}/evidences",
+        data={"evidence_type": "REPAIR_PHOTO"},
+        files=[("files", ("terminal.jpg", make_static_image("JPEG"), "image/jpeg"))],
+        headers=admin_hdr,
+    )
+    assert response.status_code == 422, response.text
+    assert _err(response)["code"] == "INVALID_STATE_TRANSITION"
+    assert _err(response)["details"]["status"] == expected_status
+    after = await api_client.get(f"/api/v1/tickets/{ticket_id}", headers=admin_hdr)
+    assert after.status_code == 200, after.text
+    assert after.json()["status"] == expected_status
+    assert after.json()["evidences"] == before.json()["evidences"]
+    files_after = await asyncio.to_thread(
+        lambda: {p: p.read_bytes() for p in upload_dir.rglob("*") if p.is_file()}
+    )
+    assert files_after == files_before
+
+
+async def test_admin_evidence_upload_on_cancelled_ticket_is_rejected(
+    api_client: AsyncClient, isolated_upload_dir: Path
+) -> None:
+    admin_hdr = await auth_headers_for(api_client, "admin")
+    insp_hdr = await auth_headers_for(api_client, "inspector1")
+    points = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    point = next(p for p in points if p["point_code"] == "SL-ZZ-JS-0001")
+    created = await api_client.post(
+        "/api/v1/tickets",
+        json={
+            "lighting_point_id": point["id"],
+            "fault_type": "OCCLUDED",
+            "title": "P0-4 撤销后上传探测",
+            "safety_flag": False,
+        },
+        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p04-cancel-create")},
+    )
+    assert created.status_code == 201, created.text
+    ticket_id = created.json()["id"]
+    cancelled = await api_client.post(
+        f"/api/v1/tickets/{ticket_id}/cancel",
+        json={"cancel_reason": "现场复核撤销"},
+        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p04-cancel")},
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "CANCELLED"
+    await _assert_admin_terminal_upload_rejected(
+        api_client, admin_hdr, ticket_id, "CANCELLED", isolated_upload_dir
+    )

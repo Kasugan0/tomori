@@ -321,27 +321,38 @@ async def test_health_vision_probe_exception_reports_degraded(
     from tomori.api.v1.health import health_check
     from tomori.vision.client import VisionClient
 
+    sensitive_path = "/synthetic/models/private-model.bin"
+    sensitive_credential = "synthetic-token-12345"
+
     def unavailable(_self: VisionClient) -> None:
-        raise RuntimeError("model unavailable")
+        raise RuntimeError(f"{sensitive_path} credential={sensitive_credential}")
 
     monkeypatch.setattr(VisionClient, "check_readiness", unavailable)
     session = AsyncMock()
     session.scalar.return_value = 1
     result = await health_check(session=session)
+    assert result["status"] == "ok"
     assert result["database"] == "ok"
     assert result["vision"] == {
         "ready": False,
         "mode": None,
-        "detail": "vision unavailable: RuntimeError",
+        "detail": "视觉推理暂不可用",
     }
+    assert sensitive_path not in str(result)
+    assert sensitive_credential not in str(result)
+    assert "RuntimeError" not in str(result)
 
 
 async def test_health_exposes_real_probe_result(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
-    from tomori.api.v1.health import health_check
+    from tomori.api.v1 import health
+    from tomori.settings import MAX_FILES_PER_REQUEST
     from tomori.vision.client import VisionClient
 
+    monkeypatch.setattr(
+        health, "get_settings", lambda: SimpleNamespace(max_upload_size_bytes=12345)
+    )
     monkeypatch.setattr(
         VisionClient,
         "check_readiness",
@@ -349,11 +360,16 @@ async def test_health_exposes_real_probe_result(monkeypatch: pytest.MonkeyPatch)
     )
     session = AsyncMock()
     session.scalar.return_value = 1
-    result = await health_check(session=session)
+    result = await health.health_check(session=session)
     assert result == {
         "status": "ok",
         "database": "ok",
         "vision": {"ready": True, "mode": "baseline", "detail": "ready"},
+        "upload_limits": {
+            "max_file_bytes": 12345,
+            "max_files": MAX_FILES_PER_REQUEST,
+            "ai_request_timeout_ms": 690_000,
+        },
     }
 
 
@@ -533,18 +549,23 @@ async def test_idempotency_replay_commits_without_handler(
     from tomori.api import idempotency
     from tomori.models.account import Account
     from tomori.models.audit_log import AuditLog
+    from tomori.models.fault_ticket import FaultTicket
 
     prior = AuditLog(
-        request_payload_hash="hash", response_status=201, response_body_json={"id": 42}
+        ticket_id=42,
+        request_payload_hash="hash",
+        response_status=201,
+        response_body_json={"id": 42},
     )
     lookup = AsyncMock(side_effect=[None, prior] if after_lock else [prior])
     monkeypatch.setattr(idempotency, "_find_completed_2xx_record", lookup)
     session, handler = AsyncMock(), AsyncMock()
-    session.scalar.return_value = True
+    ticket = FaultTicket(id=42, region_id=1)
+    session.scalar.side_effect = [True, ticket] if after_lock else [ticket]
     response = await idempotency.run_idempotent(
         session,
         actor=Account(id=7, username="alice"),
-        actor_role_code="INSPECTOR",
+        actor_role_code="ADMIN",
         method="post",
         path="/tickets",
         idempotency_key="valid-key-123",
@@ -557,7 +578,7 @@ async def test_idempotency_replay_commits_without_handler(
     assert response.status_code == 201
     assert response.headers["x-idempotent-replay"] == "true"
     assert lookup.await_count == (2 if after_lock else 1)
-    assert session.scalar.await_count == int(after_lock)
+    assert session.scalar.await_count == 1 + int(after_lock)
     handler.assert_not_awaited()
     session.commit.assert_awaited_once()
     session.rollback.assert_not_awaited()

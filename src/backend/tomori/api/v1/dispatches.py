@@ -522,29 +522,20 @@ async def patch_repair_process_route(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> RepairProcessOut:
-    rp = await session.scalar(
-        select(RepairProcess).where(RepairProcess.id == repair_process_id).with_for_update()
-    )
-    if rp is None:
-        raise AppError(
-            RESOURCE_NOT_FOUND,
-            "维修过程记录不存在",
-            {"resource_type": "REPAIR", "resource_id": repair_process_id},
-        )
-    ticket = await session.scalar(
-        select(FaultTicket).where(FaultTicket.id == rp.ticket_id).with_for_update()
-    )
-    if ticket is None:
-        raise AppError(RESOURCE_NOT_FOUND, "关联工单不存在")
+    before: dict[str, object] = {}
+
+    async def capture_before(repair: RepairProcess) -> None:
+        before.update((await _build_repair_process_out(session, repair)).model_dump(mode="json"))
 
     updated = await patch_repair_process(
         session,
-        repair=rp,
-        ticket=ticket,
+        repair_process_id=repair_process_id,
         payload=payload,
         actor=principal.account,
         actor_role_code=principal.role_code,
+        before_update=capture_before,
     )
+    after = await _build_repair_process_out(session, updated)
     try:
         req_uuid = uuid.UUID(ctx.request_id)
     except ValueError:
@@ -558,18 +549,17 @@ async def patch_repair_process_route(
             action="REPAIR_COMPLETED",
             resource_type="REPAIR",
             resource_id=updated.id,
-            ticket_id=ticket.id,
+            ticket_id=updated.ticket_id,
             method=ctx.method,
             path=ctx.path[:256],
             response_status=200,
-            business_snapshot_json={"patched": True},
+            business_snapshot_json={"before": before, "after": after.model_dump(mode="json")},
             client_ip=ctx.client_ip,
             user_agent=ctx.user_agent[:256] if ctx.user_agent else None,
         )
     )
     await session.commit()
-    await session.refresh(updated)
-    return await _build_repair_process_out(session, updated)
+    return after
 
 
 # 10. GET /material-usages

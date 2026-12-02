@@ -26,6 +26,7 @@ import math
 import os
 import shutil
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -39,6 +40,26 @@ from tomori.vision import config
 # 字段默认值均由此派生，一眼可读，不再散在 `add_argument` 里）。`model` / `project`
 # 为机器特定绝对路径 → CLI `required=True`（不入 `_DEFAULTS`）。
 # ---------------------------------------------------------------------------
+# Ultralytics v8.4.216 ultralytics/data/utils.py IMG_FORMATS.
+_TRAIN_IMAGE_SUFFIXES: Final[frozenset[str]] = frozenset(
+    f".{suffix}"
+    for suffix in (
+        "avif",
+        "bmp",
+        "dng",
+        "heic",
+        "heif",
+        "jp2",
+        "jpeg",
+        "jpg",
+        "mpo",
+        "png",
+        "tif",
+        "tiff",
+        "webp",
+    )
+)
+
 _DEFAULTS: Final[dict[str, Any]] = {
     "run_name": "streetlight_v1",
     "imgsz": config.EXPECTED_YOLO_IMG_SIZE,  # 1280 (D-28)
@@ -175,11 +196,21 @@ def validate_data_yaml(data_yaml: Path) -> tuple[dict[str, Any], list[str], int]
     if isinstance(names_raw, list):
         actual = [str(x) for x in names_raw]
     elif isinstance(names_raw, dict):
-        actual = [str(v) for _, v in sorted(names_raw.items(), key=lambda kv: int(kv[0]))]
+        try:
+            indexed = {
+                int(k): v
+                for k, v in names_raw.items()
+                if type(k) is int or (isinstance(k, str) and k.isdecimal())
+            }
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"data.yaml names 索引无效: {data_yaml}") from exc
+        if len(indexed) != len(names_raw) or set(indexed) != set(range(len(indexed))):
+            raise ValueError(f"data.yaml names 索引必须从 0 连续: {data_yaml}")
+        actual = [str(indexed[i]) for i in range(len(indexed))]
     else:
         raise ValueError(f"data.yaml 缺少合法 names 字段: {data_yaml}")
 
-    if len(actual) > len(vocab) or actual != vocab[: len(actual)]:
+    if not actual or len(actual) > len(vocab) or actual != vocab[: len(actual)]:
         raise ValueError(
             f"data.yaml names 不是 config.RAW_CLASSES 的前缀子集: vocab={vocab}，实际 {actual}"
         )
@@ -187,19 +218,47 @@ def validate_data_yaml(data_yaml: Path) -> tuple[dict[str, Any], list[str], int]
     if nc_val is not None and int(nc_val) != len(actual):
         raise ValueError(f"data.yaml nc={nc_val} 与 names 实际 {len(actual)} 不一致")
 
-    train_count = 0
+    if "train" not in parsed:
+        return parsed, actual, 0
+
     root_str = parsed.get("path")
-    train_rel = parsed.get("train")
-    if isinstance(train_rel, str):
-        base_dir = Path(root_str) if isinstance(root_str, str) else data_yaml.parent
-        train_dir = base_dir / train_rel
-        if train_dir.is_dir():
-            train_count = sum(
-                1
-                for p in train_dir.rglob("*")
-                if p.is_file() and p.suffix.lower() in config.ALLOWED_EXTENSIONS
+    base_dir = Path(root_str) if isinstance(root_str, str) else data_yaml.resolve().parent
+    if not base_dir.is_absolute() and not base_dir.exists():
+        utils: Any = __import__("ultralytics.utils", fromlist=["DATASETS_DIR"])
+        base_dir = Path(utils.DATASETS_DIR) / base_dir
+    base_dir = base_dir.resolve()
+    train_spec = parsed.get("train")
+    entries = train_spec if isinstance(train_spec, list) else [train_spec]
+    images: list[Path] = []
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("data.yaml train 必须是非空路径或路径列表")
+        source = (base_dir / entry).resolve()
+        if not source.exists() and isinstance(train_spec, str) and entry.startswith("../"):
+            source = (base_dir / entry[3:]).resolve()
+        if source.is_dir():
+            images.extend(
+                p
+                for p in source.rglob("*")
+                if p.is_file() and p.suffix.lower() in _TRAIN_IMAGE_SUFFIXES
             )
-    return parsed, actual, train_count
+        elif source.is_file() and source.suffix.lower() in _TRAIN_IMAGE_SUFFIXES:
+            images.append(source)
+        elif source.is_file():
+            for line in source.read_text(encoding="utf-8-sig").splitlines():
+                if not line.strip():
+                    continue
+                image = source.parent / line[2:] if line.startswith("./") else Path(line)
+                image = image.resolve()
+                if image.suffix.lower() not in _TRAIN_IMAGE_SUFFIXES:
+                    continue
+                if image.is_file():
+                    images.append(image)
+        else:
+            raise ValueError(f"train 路径不存在或类型无效: {source}")
+    if not images:
+        raise ValueError("训练集没有可发现的图像")
+    return parsed, actual, len(images)
 
 
 def extract_det_metrics(det_metrics: Any, class_names: Sequence[str]) -> dict[str, Any]:
@@ -283,14 +342,23 @@ def _verify_exported_onnx(onnx_path: Path, expected_imgsz: int) -> dict[str, Any
     }
 
 
-def _write_sha256sums(run_dir: Path, rel_targets: Sequence[str]) -> Path:
+def _write_sha256sums(
+    run_dir: Path,
+    rel_targets: Sequence[str],
+    *,
+    staged_targets: dict[str, Path] | None = None,
+    required_targets: Sequence[str] = (),
+) -> Path:
     lines: list[str] = []
     for rel in rel_targets:
-        target = run_dir / rel
+        target = (staged_targets or {}).get(rel, run_dir / rel)
+        if not target.is_file() and rel in required_targets:
+            raise FileNotFoundError(f"必要发布工件缺失: {target}")
         if target.is_file():
             lines.append(f"{_sha256_file(target)}  {rel}")
     sha_path = run_dir / "SHA256SUMS"
-    sha_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    with sha_path.open("x", encoding="utf-8") as stream:
+        stream.write("\n".join(lines) + ("\n" if lines else ""))
     return sha_path
 
 
@@ -364,7 +432,9 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
     os.environ["YOLO_AUTOINSTALL"] = "False"
     # `data.yaml` 是训练类表权威源：`validate_data_yaml` 返回 `data.yaml.names`
     # （`nc=4`/`nc=3` 均合法），透传给 `metrics.json`/`per_class`/`extract_det_metrics`
-    data_dict, class_names, _train_count = validate_data_yaml(cfg.data_yaml)
+    data_dict, class_names, train_count = validate_data_yaml(cfg.data_yaml)
+    if not cfg.dry_run and not train_count:
+        raise ValueError("真实训练或评估必须指定非空训练集")
     batch = cfg.batch  # 固定整数 batch（>= 1，经 __post_init__ 校验），不做任何探测/取幂
 
     if cfg.dry_run:
@@ -381,6 +451,32 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
             val_map50_95=None,
             dry_run=True,
         )
+
+    if cfg.export_only and cfg.weights_override is not None:
+        candidate = cfg.weights_override.resolve()
+        target_run = (
+            candidate.parent.parent if candidate.parent.name == "weights" else candidate.parent
+        )
+    else:
+        target_run = cfg.project_dir / cfg.run_name
+    target_weights = (
+        candidate.parent
+        if cfg.export_only and cfg.weights_override is not None
+        else target_run / "weights"
+    )
+    if (
+        any((target_run / name).exists() for name in ("metrics.json", "SHA256SUMS"))
+        or (target_weights / "best_e2e.onnx").exists()
+    ):
+        raise FileExistsError(f"运行目录已有发布清单，请使用新目录: {target_run}")
+    if not cfg.export_only and any(
+        (target_weights / name).exists() for name in ("best.pt", "last.pt")
+    ):
+        raise FileExistsError(f"训练目录已有权重，请使用新目录: {target_weights}")
+
+    polish_run = cfg.project_dir / f"{cfg.run_name}_polish"
+    if not cfg.export_only and cfg.mosaic_polish_epochs > 0 and polish_run.exists():
+        raise FileExistsError(f"精修目录已存在，请使用新目录: {polish_run}")
 
     ultralytics_mod: Any = __import__("ultralytics")
     yolo_cls = ultralytics_mod.YOLO
@@ -503,7 +599,17 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
 
     test_summary_default: dict[str, Any] = {}
     test_summary_e2e: dict[str, Any] = {}
-    if isinstance(data_dict.get("test"), str):
+    test_spec = data_dict.get("test")
+    if test_spec is not None and not (
+        (isinstance(test_spec, str) and test_spec.strip())
+        or (
+            isinstance(test_spec, list)
+            and test_spec
+            and all(isinstance(path, str) and path.strip() for path in test_spec)
+        )
+    ):
+        raise ValueError("data.yaml test 必须是非空路径或路径列表")
+    if test_spec:
         test_default = best_model.val(
             data=str(cfg.data_yaml.resolve()),
             imgsz=cfg.imgsz,
@@ -523,140 +629,160 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
         )
         test_summary_e2e = extract_det_metrics(test_e2e, class_names)
 
-    # 导出端到端无 NMS ONNX（不硬写 opset=17，使用 Ultralytics 默认 opset）
-    exported_str = best_model.export(
-        format="onnx",
-        imgsz=cfg.imgsz,
-        nms=False,
-        dynamic=False,
-        simplify=True,
-    )
-    exported_onnx = Path(exported_str)
-    if not exported_onnx.is_file():
-        raise FileNotFoundError(f"ONNX 导出未生成文件: {exported_onnx}")
+    with tempfile.TemporaryDirectory(prefix=".export-", dir=weights_dir) as stage_name:
+        stage = Path(stage_name)
+        # 导出端到端无 NMS ONNX（不硬写 opset=17，使用 Ultralytics 默认 opset）
+        staged_pt = stage / best_pt.name
+        shutil.copy2(best_pt, staged_pt)
+        export_model = yolo_cls(str(staged_pt))
+        exported_str = export_model.export(
+            format="onnx",
+            imgsz=cfg.imgsz,
+            nms=False,
+            dynamic=False,
+            simplify=True,
+        )
+        exported_onnx = Path(exported_str)
+        if not exported_onnx.resolve().is_relative_to(stage.resolve()):
+            raise ValueError("导出器返回隔离目录之外的路径")
+        if not exported_onnx.is_file():
+            raise FileNotFoundError(f"ONNX 导出未生成文件: {exported_onnx}")
 
-    best_e2e_onnx = weights_dir / "best_e2e.onnx"
-    if exported_onnx.resolve() != best_e2e_onnx.resolve():
-        shutil.copy2(exported_onnx, best_e2e_onnx)
+        best_e2e_onnx = weights_dir / "best_e2e.onnx"
+        if exported_onnx.resolve() == best_e2e_onnx.resolve():
+            raise ValueError("导出路径与已发布 ONNX 相同，无法在验证前保护旧产物")
+        onnx_check = _verify_exported_onnx(exported_onnx, expected_imgsz=cfg.imgsz)
 
-    onnx_check = _verify_exported_onnx(best_e2e_onnx, expected_imgsz=cfg.imgsz)
+        prep_manifest_path = cfg.data_yaml.parent / "prep_manifest.json"
+        dataset_manifest: dict[str, Any] | None = None
+        if prep_manifest_path.is_file():
+            try:
+                dataset_manifest = json.loads(prep_manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                dataset_manifest = None
 
-    prep_manifest_path = cfg.data_yaml.parent / "prep_manifest.json"
-    dataset_manifest: dict[str, Any] | None = None
-    if prep_manifest_path.is_file():
-        try:
-            dataset_manifest = json.loads(prep_manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            dataset_manifest = None
+        # 键名用实际文件名：export_only 的 --weights 可为任意文件名，
+        # 固定写 "best.pt" 会让 metrics 哈希与清单同名不同实
+        sha256_map: dict[str, str] = {
+            best_pt.name: _sha256_file(best_pt),
+            "best_e2e.onnx": _sha256_file(exported_onnx),
+        }
+        if not cfg.export_only and last_pt.is_file():
+            sha256_map["last.pt"] = _sha256_file(last_pt)
 
-    # 键名用实际文件名：export_only 的 --weights 可为任意文件名，
-    # 固定写 "best.pt" 会让 metrics 哈希与清单同名不同实
-    sha256_map: dict[str, str] = {
-        best_pt.name: _sha256_file(best_pt),
-        "best_e2e.onnx": _sha256_file(best_e2e_onnx),
-    }
-    if not cfg.export_only and last_pt.is_file():
-        sha256_map["last.pt"] = _sha256_file(last_pt)
-
-    metrics_payload: dict[str, Any] = {
-        "generated_at": datetime.now(tz=UTC).isoformat(),
-        "model_version": cfg.model_version,
-        "base_model": cfg.base_model.name,
-        "ultralytics_version": str(getattr(ultralytics_mod, "__version__", "unknown")),
-        "imgsz": cfg.imgsz,
-        "nms": False,
-        "end2end": True,
-        # 双头契约：显式声明「早停判据头」「部署头」「对照头」，避免再出现头错位静默失配
-        "head_contract": {
-            "deploy_head": "one2one_end2e",
-            "deploy_nms": False,
-            "early_stopping_head": "one2one_end2e",
-            "early_stopping_nms": False,
-            "comparison_head": "one2many_external_nms",
-            "comparison_nms": None,
-            "deploy_artifact": str(best_e2e_onnx.relative_to(run_dir)),
-            "note": (
-                "EarlyStopping 监控训练内 validate() 的 mAP50-95；训练已传 nms=False，"
-                "故早停判据头与 best_e2e.onnx 部署头同为 one2one 端到端头。"
-            ),
-        },
-        "names": {str(idx): cname for idx, cname in enumerate(class_names)},
-        # 早停判据头 == 部署头（权威指标）
-        "val_mAP50": val_metrics_e2e.get("mAP50"),
-        "val_mAP50_95": val_metrics_e2e.get("mAP50_95"),
-        "val_metrics_e2e_head": val_metrics_e2e,
-        "val_metrics_default_head": val_metrics_default,
-        "test_metrics_default_head": test_summary_default,
-        "test_metrics_e2e_head": test_summary_e2e,
-        "onnx_verification": onnx_check,
-        "train_config": {
-            "epochs": cfg.epochs,
-            "patience": cfg.patience,
-            "batch": batch,  # 固定整数 batch（原 requested/probed/resolved/fallback 已收敛为单键）
+        metrics_payload: dict[str, Any] = {
+            "generated_at": datetime.now(tz=UTC).isoformat(),
+            "model_version": cfg.model_version,
+            "base_model": cfg.base_model.name,
+            "ultralytics_version": str(getattr(ultralytics_mod, "__version__", "unknown")),
             "imgsz": cfg.imgsz,
-            "device": cfg.device,
-            "amp": cfg.amp,
-            "optimizer": cfg.optimizer,
-            "lr0": cfg.lr0,
-            "lrf": cfg.lrf,
-            "cos_lr": cfg.cos_lr,
-            "nms": False,  # 早停判据头选择：False = one2one 端到端头（== 部署头）
-            "flipud": cfg.flipud,
-            "fliplr": cfg.fliplr,
-            "hsv_v": cfg.hsv_v,
-            "hsv_s": cfg.hsv_s,
-            "degrees": cfg.degrees,
-            "mosaic": cfg.mosaic,
-            "mixup": cfg.mixup,
-            "copy_paste": cfg.copy_paste,
-            "close_mosaic": cfg.close_mosaic,
-            "mosaic_polish_epochs": cfg.mosaic_polish_epochs,
-            "workers": cfg.workers,
-            "exist_ok": cfg.exist_ok,
-            "seed": cfg.seed,
-            "deterministic": cfg.deterministic,
-        },
-        "early_stopping_diagnostics": _schedule_diagnostics(
-            epochs=cfg.epochs,
-            stopped_epoch_1based=stopped_epoch_1based,
-            lrf=cfg.lrf,
-            cos_lr=cfg.cos_lr,
-            close_mosaic=cfg.close_mosaic,
-        ),
-        "sha256": sha256_map,
-        "dataset_manifest": dataset_manifest,
-    }
+            "nms": False,
+            "end2end": True,
+            # 双头契约：显式声明「早停判据头」「部署头」「对照头」，避免再出现头错位静默失配
+            "head_contract": {
+                "deploy_head": "one2one_end2e",
+                "deploy_nms": False,
+                "early_stopping_head": "one2one_end2e",
+                "early_stopping_nms": False,
+                "comparison_head": "one2many_external_nms",
+                "comparison_nms": None,
+                "deploy_artifact": str(best_e2e_onnx.relative_to(run_dir)),
+                "note": (
+                    "EarlyStopping 监控训练内 validate() 的 mAP50-95；训练已传 nms=False，"
+                    "故早停判据头与 best_e2e.onnx 部署头同为 one2one 端到端头。"
+                ),
+            },
+            "names": {str(idx): cname for idx, cname in enumerate(class_names)},
+            # 早停判据头 == 部署头（权威指标）
+            "val_mAP50": val_metrics_e2e.get("mAP50"),
+            "val_mAP50_95": val_metrics_e2e.get("mAP50_95"),
+            "val_metrics_e2e_head": val_metrics_e2e,
+            "val_metrics_default_head": val_metrics_default,
+            "test_metrics_default_head": test_summary_default,
+            "test_metrics_e2e_head": test_summary_e2e,
+            "onnx_verification": onnx_check,
+            "train_config": {
+                "epochs": cfg.epochs,
+                "patience": cfg.patience,
+                "batch": batch,
+                "imgsz": cfg.imgsz,
+                "device": cfg.device,
+                "amp": cfg.amp,
+                "optimizer": cfg.optimizer,
+                "lr0": cfg.lr0,
+                "lrf": cfg.lrf,
+                "cos_lr": cfg.cos_lr,
+                "nms": False,  # 早停判据头选择：False = one2one 端到端头（== 部署头）
+                "flipud": cfg.flipud,
+                "fliplr": cfg.fliplr,
+                "hsv_v": cfg.hsv_v,
+                "hsv_s": cfg.hsv_s,
+                "degrees": cfg.degrees,
+                "mosaic": cfg.mosaic,
+                "mixup": cfg.mixup,
+                "copy_paste": cfg.copy_paste,
+                "close_mosaic": cfg.close_mosaic,
+                "mosaic_polish_epochs": cfg.mosaic_polish_epochs,
+                "workers": cfg.workers,
+                "exist_ok": cfg.exist_ok,
+                "seed": cfg.seed,
+                "deterministic": cfg.deterministic,
+            },
+            "early_stopping_diagnostics": _schedule_diagnostics(
+                epochs=cfg.epochs,
+                stopped_epoch_1based=stopped_epoch_1based,
+                lrf=cfg.lrf,
+                cos_lr=cfg.cos_lr,
+                close_mosaic=cfg.close_mosaic,
+            ),
+            "sha256": sha256_map,
+            "dataset_manifest": dataset_manifest,
+            "dataset_manifest_verification": "unverified" if dataset_manifest is not None else None,
+        }
 
-    metrics_json = run_dir / "metrics.json"
-    metrics_json.write_text(
-        json.dumps(metrics_payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        metrics_json = run_dir / "metrics.json"
+        with metrics_json.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(metrics_payload, ensure_ascii=False, indent=2) + "\n")
 
-    # 清单 = 本次运行实际评测/导出/写出的文件，按相对 run_dir 的真实路径记录；
-    # last.pt、results.csv、args.yaml 是训练运行产物，export_only 不列
-    sha_targets = [
-        str(best_pt.relative_to(run_dir)),
-        str(best_e2e_onnx.relative_to(run_dir)),
-    ]
-    if not cfg.export_only:
-        sha_targets += ["weights/last.pt", "results.csv", "args.yaml"]
-    sha_targets.append("metrics.json")
-    if not cfg.export_only and (weights_dir / "best_pre_polish.pt").is_file():
-        sha_targets.append("weights/best_pre_polish.pt")
-    sha256sums = _write_sha256sums(run_dir, sha_targets)
+        # 清单 = 本次运行实际评测/导出/写出的文件，按相对 run_dir 的真实路径记录；
+        # last.pt、results.csv、args.yaml 是训练运行产物，export_only 不列
+        sha_targets = [
+            str(best_pt.relative_to(run_dir)),
+            str(best_e2e_onnx.relative_to(run_dir)),
+        ]
+        if not cfg.export_only:
+            sha_targets += ["weights/last.pt", "results.csv", "args.yaml"]
+        sha_targets.append("metrics.json")
+        if not cfg.export_only and (weights_dir / "best_pre_polish.pt").is_file():
+            sha_targets.append("weights/best_pre_polish.pt")
+        for required in (best_pt, exported_onnx, metrics_json):
+            if not required.is_file():
+                raise FileNotFoundError(f"必要发布工件缺失: {required}")
+            _sha256_file(required)
+        sha256sums = _write_sha256sums(
+            run_dir,
+            sha_targets,
+            staged_targets={str(best_e2e_onnx.relative_to(run_dir)): exported_onnx},
+            required_targets=[
+                str(best_pt.relative_to(run_dir)),
+                str(best_e2e_onnx.relative_to(run_dir)),
+                "metrics.json",
+            ],
+        )
+        # 同文件系统硬链接创建最终入口：目标存在时失败，不覆盖竞争者。
+        os.link(exported_onnx, best_e2e_onnx)
 
-    return TrainArtifacts(
-        run_dir=run_dir,
-        best_pt=best_pt,
-        best_e2e_onnx=best_e2e_onnx,
-        metrics_json=metrics_json,
-        sha256sums=sha256sums,
-        batch=batch,
-        val_map50=val_metrics_e2e.get("mAP50"),
-        val_map50_95=val_metrics_e2e.get("mAP50_95"),
-        dry_run=False,
-    )
+        return TrainArtifacts(
+            run_dir=run_dir,
+            best_pt=best_pt,
+            best_e2e_onnx=best_e2e_onnx,
+            metrics_json=metrics_json,
+            sha256sums=sha256sums,
+            batch=batch,
+            val_map50=val_metrics_e2e.get("mAP50"),
+            val_map50_95=val_metrics_e2e.get("mAP50_95"),
+            dry_run=False,
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

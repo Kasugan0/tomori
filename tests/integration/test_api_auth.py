@@ -27,12 +27,8 @@ async def _table_counts(engine: AsyncEngine) -> dict[str, int]:
     async with AsyncSession(engine, expire_on_commit=False) as s:
         return {
             "accounts": int((await s.scalar(select(func.count(Account.id)))) or 0),
-            "fault_tickets": int(
-                (await s.scalar(select(func.count(FaultTicket.id)))) or 0
-            ),
-            "business_rules": int(
-                (await s.scalar(select(func.count(BusinessRule.id)))) or 0
-            ),
+            "fault_tickets": int((await s.scalar(select(func.count(FaultTicket.id)))) or 0),
+            "business_rules": int((await s.scalar(select(func.count(BusinessRule.id)))) or 0),
             "scope_authorizations": int(
                 (await s.scalar(select(func.count(ScopeAuthorization.id)))) or 0
             ),
@@ -208,9 +204,7 @@ async def test_three_role_rbac_403_forbidden_role_zero_dirty_write_and_audit(
     tech_hdr = await auth_headers_for(api_client, "tech1")
 
     # Prepare one real ticket + dispatch so dispatch/acceptance RBAC probes hit real resources
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
-        "items"
-    ]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
     js_point = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     r_ticket = await api_client.post(
         "/api/v1/tickets",
@@ -226,9 +220,7 @@ async def test_three_role_rbac_403_forbidden_role_zero_dirty_write_and_audit(
     ticket_id = r_ticket.json()["id"]
 
     cands = (
-        await api_client.get(
-            f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin_hdr
-        )
+        await api_client.get(f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin_hdr)
     ).json()["candidates"]
     tech1_cand = next(c for c in cands if c["username"] == "tech1")
     r_disp = await api_client.post(
@@ -299,9 +291,7 @@ async def test_three_role_rbac_403_forbidden_role_zero_dirty_write_and_audit(
     )
 
     for resp in (r1, r2, r3, r4, r5, r6):
-        assert resp.status_code == 403, (
-            f"expected 403, got {resp.status_code}: {resp.text}"
-        )
+        assert resp.status_code == 403, f"expected 403, got {resp.status_code}: {resp.text}"
         assert resp.json()["error"]["code"] == "FORBIDDEN_ROLE"
 
     after_counts = await _table_counts(async_engine)
@@ -355,9 +345,7 @@ async def test_admin_cannot_self_disable_and_scope_soft_delete_retained(
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         db_row = await s.scalar(
-            select(ScopeAuthorization).where(
-                ScopeAuthorization.id == target_scope["id"]
-            )
+            select(ScopeAuthorization).where(ScopeAuthorization.id == target_scope["id"])
         )
         assert db_row is not None
         assert db_row.is_active is False

@@ -56,7 +56,7 @@ def _highlight_mask(hsv: _U8, quality: ImageQuality) -> _U8:
     else:  # day
         threshold = max(float(np.percentile(v, 99.5)), 235.0)
 
-    _, mask = cv2.threshold(v, threshold, 255, cv2.THRESH_BINARY)
+    _, mask = cv2.threshold(v, min(threshold, 254.0), 255, cv2.THRESH_BINARY)
     mask = cast(_U8, mask)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     return cast(_U8, cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel))

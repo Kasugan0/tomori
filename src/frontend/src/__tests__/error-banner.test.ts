@@ -1,5 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest'
-import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, getActivePinia, setActivePinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import GlobalErrorBanner from '@/components/GlobalErrorBanner.vue'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 import type { ApiError } from '@/shared/types'
 
@@ -8,6 +11,18 @@ function apiError(code: string, status: number, details: ApiError['error']['deta
 }
 
 describe('API error banner', () => {
+  let previousPinia: ReturnType<typeof getActivePinia>
+
+  beforeEach(() => {
+    previousPinia = getActivePinia()
+    setActivePinia(createPinia())
+  })
+
+  afterEach(() => {
+    useErrorBannerStore().clear()
+    setActivePinia(previousPinia)
+  })
+
   it('preserves server messages and substitutes a missing request ID', () => {
     const store = useErrorBannerStore()
     const error = apiError('UNKNOWN_ERROR', 503)
@@ -36,8 +51,6 @@ describe('API error banner', () => {
     expect(store.banner?.variant).toBe('info')
   })
 
-  beforeEach(() => setActivePinia(createPinia()))
-
   it('shows the existing ticket link for a duplicate', () => {
     const store = useErrorBannerStore()
     store.showFromApiError(apiError('DUPLICATE_ACTIVE_TICKET', 409, {
@@ -47,6 +60,41 @@ describe('API error banner', () => {
     expect(store.banner?.conflict).toEqual({ existingTicketId: 42, existingTicketNo: 'T-42', existingStatus: 'IN_REPAIR' })
     store.clear()
     expect(store.banner).toBeNull()
+  })
+
+  it('navigates to the existing ticket and clears the banner when its link is clicked', async () => {
+    const store = useErrorBannerStore()
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/tickets', component: { template: '<div />' } },
+        { path: '/tickets/:id', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/tickets')
+    await router.isReady()
+    store.showFromApiError(apiError('DUPLICATE_ACTIVE_TICKET', 409, {
+      existing_ticket_id: 42, existing_ticket_no: 'T-42', existing_status: 'IN_REPAIR',
+    }))
+    const wrapper = mount(GlobalErrorBanner, {
+      global: { plugins: [router], stubs: {
+        AAlert: { template: '<div><slot name="title" /><slot /></div>' },
+        AButton: { template: '<button><slot /></button>' },
+      } },
+    })
+    try {
+      const link = wrapper.get('[data-testid="conflict-existing-workorder-link"]')
+      expect(link.attributes('href')).toBe('/tickets/42')
+      expect(link.text()).toContain('T-42')
+      expect(link.text()).toContain('IN_REPAIR')
+      await link.trigger('click')
+      await flushPromises()
+      expect(router.currentRoute.value.fullPath).toBe('/tickets/42')
+      expect(store.banner).toBeNull()
+      expect(wrapper.find('[data-testid="error-banner"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('only creates a conflict link with an ID and ticket number', () => {
@@ -64,6 +112,20 @@ describe('API error banner', () => {
     store.showFromApiError(apiError('UNKNOWN_ERROR', 500))
     expect(store.banner?.message).toContain('req-42')
     expect(store.banner?.variant).toBe('error')
+  })
+
+  it.each(['VISION_DISABLED', 'VISION_INFERENCE_FAILED'])('treats %s as informational', (code) => {
+    const store = useErrorBannerStore()
+    store.showFromApiError(apiError(code, 503))
+    expect(store.banner).toMatchObject({ code, variant: 'info', requestId: 'req-42', conflict: null })
+    expect(store.banner?.message).not.toContain('req-42')
+  })
+
+  it('treats an in-progress request as a warning', () => {
+    const store = useErrorBannerStore()
+    store.showFromApiError(apiError('IDEMPOTENCY_REQUEST_IN_PROGRESS', 503))
+    expect(store.banner).toMatchObject({ code: 'IDEMPOTENCY_REQUEST_IN_PROGRESS', variant: 'warning', requestId: 'req-42', conflict: null })
+    expect(store.banner?.message).not.toContain('req-42')
   })
 
   it('treats vision fallback as informational while preserving the error code', () => {

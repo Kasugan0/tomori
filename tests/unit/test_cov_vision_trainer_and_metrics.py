@@ -13,6 +13,11 @@ from tomori.vision.metrics import assess_quality, to_hsv
 from tomori.vision.trainer import TrainConfig, _write_sha256sums
 
 
+@pytest.fixture(autouse=True)
+def preserve_yolo_autoinstall(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("YOLO_AUTOINSTALL", "original")
+
+
 def test_sha_manifest_contains_actual_existing_bytes(tmp_path: Path) -> None:
     payload = b"example weights"
     (tmp_path / "best.pt").write_bytes(payload)
@@ -44,21 +49,27 @@ def test_training_export_writes_evaluated_heads_and_manifest(
 
     class FakeModel:
         def __init__(self, path: str) -> None:
-            assert Path(path) == weight
+            self.path = Path(path)
+            assert self.path.read_bytes() == b"model"
+            assert self.path == weight or (
+                self.path.parent.parent == weight.parent
+                and self.path.parent.name.startswith(".export-")
+                and self.path.name == weight.name
+            )
 
         def val(self, **kwargs: Any) -> object:
             calls.append(("val", kwargs))
-            return object()
+            return len(calls)
 
         def export(self, **kwargs: Any) -> str:
             calls.append(("export", kwargs))
-            output = tmp_path / "export.onnx"
+            output = self.path.with_suffix(".onnx")
             output.write_bytes(b"onnx")
             return str(output)
 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeModel))
     monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({"test": "test"}, ["a"], 2))
-    monkeypatch.setattr(trainer, "extract_det_metrics", lambda *_: {"mAP50": 0.5, "mAP50_95": 0.4})
+    monkeypatch.setattr(trainer, "extract_det_metrics", lambda result, _: {"mAP50": result / 10})
     monkeypatch.setattr(trainer, "_verify_exported_onnx", lambda *_, **__: {"shape": "ok"})
     cfg = TrainConfig(data_yaml=tmp_path / "data.yaml", export_only=True, weights_override=weight)
     result = trainer.run_training_pipeline(cfg)
@@ -80,9 +91,14 @@ def test_training_export_writes_evaluated_heads_and_manifest(
     )
     assert result.best_e2e_onnx.read_bytes() == b"onnx"
     metrics = json.loads(result.metrics_json.read_text())
-    assert metrics["val_mAP50"] == 0.5
+    assert metrics["val_mAP50"] == 0.1
+    assert metrics["val_metrics_e2e_head"] == {"mAP50": 0.1}
+    assert metrics["val_metrics_default_head"] == {"mAP50": 0.2}
+    assert metrics["test_metrics_default_head"] == {"mAP50": 0.3}
+    assert metrics["test_metrics_e2e_head"] == {"mAP50": 0.4}
     assert metrics["onnx_verification"] == {"shape": "ok"}
-    assert "best_e2e.onnx" in result.sha256sums.read_text()
+    assert f"{hashlib.sha256(b'onnx').hexdigest()}  best_e2e.onnx" in result.sha256sums.read_text()
+    assert not list(tmp_path.glob(".export-*"))
 
 
 @pytest.mark.parametrize("failure", ["missing", "invalid"])
@@ -94,13 +110,13 @@ def test_export_failure_never_writes_success_manifest(
 
     class FakeModel:
         def __init__(self, path: str) -> None:
-            self.path = path
+            self.path = Path(path)
 
         def val(self, **kwargs: Any) -> object:
             return object()
 
         def export(self, **kwargs: Any) -> str:
-            output = tmp_path / "export.onnx"
+            output = self.path.with_suffix(".onnx")
             if failure == "invalid":
                 output.write_bytes(b"invalid")
             return str(output)
@@ -114,10 +130,13 @@ def test_export_failure_never_writes_success_manifest(
     monkeypatch.setattr(trainer, "_verify_exported_onnx", fail_verify)
     cfg = TrainConfig(data_yaml=tmp_path / "data.yaml", export_only=True, weights_override=weight)
     expected = FileNotFoundError if failure == "missing" else ValueError
-    with pytest.raises(expected):
+    message = "ONNX 导出未生成文件" if failure == "missing" else "bad model"
+    with pytest.raises(expected, match=message):
         trainer.run_training_pipeline(cfg)
     assert not (tmp_path / "metrics.json").exists()
     assert not (tmp_path / "SHA256SUMS").exists()
+    assert not (tmp_path / "best_e2e.onnx").exists()
+    assert not list(tmp_path.glob(".export-*"))
 
 
 def test_training_polish_promotes_final_weights(
@@ -155,7 +174,7 @@ def test_training_polish_promotes_final_weights(
             return object()
 
         def export(self, **kwargs: Any) -> str:
-            output = weights / "out.onnx"
+            output = self.path.with_suffix(".onnx")
             output.write_bytes(b"onnx")
             return str(output)
 

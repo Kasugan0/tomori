@@ -44,41 +44,43 @@ def _assign_group_splits(
 
     返回切分目标信息（`split_assignment` / `objective`），供 `prep_manifest.json` 落盘。
     """
+    if enumeration_limit < 0:
+        raise ValueError("enumeration_limit 不能为负")
     n = len(samples)
     if n == 0:
         raise ValueError("清洗后无任何有效样本，无法切分")
 
     uf = _UnionFind(n)
-    by_video_key: dict[str, int] = {}
-    by_rf_key: dict[str, int] = {}
+    by_video_key: dict[tuple[str, str], int] = {}
+    by_rf_key: dict[tuple[str, str], int] = {}
     by_phash_cluster: dict[int, int] = {}
     by_sha: dict[str, int] = {}
 
     for idx, s in enumerate(samples):
-        if s.video_id is not None:
-            vkey = f"{s.source_name}::video::{s.video_id}"
+        for vkey in s.lineage_video_keys:
             prev = by_video_key.get(vkey)
             if prev is not None:
                 uf.union(prev, idx)
             else:
                 by_video_key[vkey] = idx
-        if s.rf_orig_stem is not None:
-            rkey = f"{s.source_name}::rf::{s.rf_orig_stem}"
+        for rkey in s.lineage_rf_keys:
             prev_r = by_rf_key.get(rkey)
             if prev_r is not None:
                 uf.union(prev_r, idx)
             else:
                 by_rf_key[rkey] = idx
-        prev_c = by_phash_cluster.get(s.phash_cluster)
-        if prev_c is not None:
-            uf.union(prev_c, idx)
-        else:
-            by_phash_cluster[s.phash_cluster] = idx
-        prev_sha = by_sha.get(s.content_sha256)
-        if prev_sha is not None:
-            uf.union(prev_sha, idx)
-        else:
-            by_sha[s.content_sha256] = idx
+        if s.phash_cluster >= 0:
+            prev_c = by_phash_cluster.get(s.phash_cluster)
+            if prev_c is not None:
+                uf.union(prev_c, idx)
+            else:
+                by_phash_cluster[s.phash_cluster] = idx
+        if s.content_sha256:
+            prev_sha = by_sha.get(s.content_sha256)
+            if prev_sha is not None:
+                uf.union(prev_sha, idx)
+            else:
+                by_sha[s.content_sha256] = idx
 
     groups_map: dict[int, list[_ImageSample]] = defaultdict(list)
     for idx, s in enumerate(samples):
@@ -153,7 +155,7 @@ def _assign_group_splits(
     enum_groups = sorted(
         (g for g in groups if g.val_test_eligible and g.size > 1),
         key=lambda g: (-g.cls_boxes.get(rarest_cid, 0), -g.size, g.tie_key),
-    )[:_SPLIT_ENUM_LIMIT]
+    )[:enumeration_limit]
     enum_gids = {g.gid for g in enum_groups}
     # 单图池：所有可入 val/test 但未进枚举池的组（单图组 + 被截断的多图组），按稀有度加权排序。
     single_groups = sorted(
@@ -181,7 +183,7 @@ def _assign_group_splits(
         """稀有度加权贪心：把单图池逐组分配到三集，使各类别框数占比最贴近 `ratio`."""
         for g in single_groups:
             best_sp = splits_order[0]
-            best_key: tuple[float, float] | None = None
+            best_key: tuple[int, int, int, float, float] | None = None
             for sp in splits_order:
                 d_cls = 0.0
                 for cid in g.cls_boxes:
@@ -193,7 +195,19 @@ def _assign_group_splits(
                     d_cls += after - before
                 before_i = abs(imgs[sp] / total_images - ratios[sp])
                 after_i = abs((imgs[sp] + g.size) / total_images - ratios[sp])
-                key = (d_cls, after_i - before_i)
+                missing_filled = sum(cls[sp][cid] == 0 for cid in g.cls_boxes)
+                occl_filled = (
+                    min(g.cls_boxes.get(3, 0), max(0, min_occl - cls[sp][3]))
+                    if sp != "train"
+                    else 0
+                )
+                key = (
+                    -missing_filled,
+                    -occl_filled,
+                    -int(imgs[sp] == 0),
+                    d_cls,
+                    after_i - before_i,
+                )
                 if best_key is None or key < best_key:
                     best_key, best_sp = key, sp
             out_assign[g.gid] = best_sp
@@ -272,10 +286,37 @@ def _assign_group_splits(
                 out_assign,
             )
 
-    if best_combo is None:
+    fallback_evaluated = 0
+    if (best_key is None or best_key[2] != 0) and len(eligible_groups) <= 10:
+        for candidate in itertools.product(range(3), repeat=len(eligible_groups)):
+            fallback_evaluated += 1
+            imgs = dict(base_imgs)
+            cls = {sp: Counter(base_cls[sp]) for sp in splits_order}
+            assignment: dict[int, str] = {}
+            for group, sp_idx in zip(eligible_groups, candidate, strict=True):
+                sp = splits_order[sp_idx]
+                assignment[group.gid] = sp
+                imgs[sp] += group.size
+                cls[sp].update(group.cls_boxes)
+            if any(imgs[sp] == 0 for sp in splits_order):
+                continue
+            if any(cls[sp][cid] == 0 for sp in splits_order for cid in present_classes):
+                continue
+            if min_occl and any(cls[sp][3] < min_occl for sp in ("val", "test")):
+                continue
+            cdev, idev = _deviation(cls, imgs)
+            best_key = (0, 0, 0, round(cdev, 4), round(idev, 4), cls["val"][3] - cls["test"][3])
+            best_combo = tuple(splits_order.index(assignment[g.gid]) for g in enum_groups)
+            best_cls, best_assign = cls, assignment
+            break
+
+    if best_combo is None or best_key is None:
+        raise RuntimeError("分层切分搜索未找到满足硬约束的分配")
+
+    if best_key[2] != 0:
         raise RuntimeError(
-            "分层切分无可行解：在给定组原子性约束下无法满足「三集四类全非零"
-            + (f" 且 occluded 双集各 ≥{min_occl} 框」" if min_occl > 0 else "」")
+            f"分层切分搜索未找到满足硬约束的分配: empty_splits={best_key[0]}, "
+            f"missing_class_cells={best_key[1]}, occluded_min_per_split={min_occl}"
         )
 
     # --- 5) 应用最优分配 ---
@@ -313,6 +354,7 @@ def _assign_group_splits(
                 "occluded_boxes_test": best_cls["test"].get(3, 0),
                 "combos_evaluated": n_eval,
                 "combos_feasible": n_feasible,
+                "fallback_combos_evaluated": fallback_evaluated,
             },
         },
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -10,7 +11,7 @@ import sys
 import tarfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 from unittest.mock import Mock
 
 import pytest
@@ -107,9 +108,9 @@ def test_target_uses_compose_identity_and_upload_mount(
 def test_target_rejects_wrong_compose_labels(
     compose: dict[str, Any], service: str, label: str
 ) -> None:
-    compose["containers"][f"{service}-id"]["Config"]["Labels"][
-        f"com.docker.compose.{label}"
-    ] = "wrong"
+    compose["containers"][f"{service}-id"]["Config"]["Labels"][f"com.docker.compose.{label}"] = (
+        "wrong"
+    )
     with pytest.raises(ValueError, match="identity mismatch"):
         backup.target("tomori-prod")
 
@@ -132,9 +133,7 @@ def test_target_rejects_live_database_identity_mismatch(
         backup.target("tomori-prod")
 
 
-@pytest.mark.parametrize(
-    "mounts", [[], [{"Type": "bind", "Destination": "/app/uploads"}]]
-)
+@pytest.mark.parametrize("mounts", [[], [{"Type": "bind", "Destination": "/app/uploads"}]])
 def test_target_rejects_missing_or_nonvolume_upload_mount(
     compose: dict[str, Any], mounts: list[dict[str, str]]
 ) -> None:
@@ -144,17 +143,13 @@ def test_target_rejects_missing_or_nonvolume_upload_mount(
 
 
 @pytest.mark.parametrize("service", ["backend", "frontend", "init"])
-def test_target_rejects_running_application(
-    compose: dict[str, Any], service: str
-) -> None:
+def test_target_rejects_running_application(compose: dict[str, Any], service: str) -> None:
     compose["containers"][f"{service}-id"]["State"]["Running"] = True
     with pytest.raises(ValueError):
         backup.target("tomori-prod")
 
 
-def make_backup(
-    dest: Path, info: dict[str, str], *, unsafe: bool = False
-) -> dict[str, Any]:
+def make_backup(dest: Path, info: dict[str, str], *, unsafe: bool = False) -> dict[str, Any]:
     (dest / "database.dump").write_bytes(b"database")
     with tarfile.open(dest / "uploads.tar.gz", "w:gz") as archive:
         entry = tarfile.TarInfo("../escape" if unsafe else "photo.txt")
@@ -163,8 +158,7 @@ def make_backup(
     manifest = {
         "target": {key: info[key] for key in ("project", "user", "database", "volume")},
         "sha256": {
-            name: backup.digest(dest / name)
-            for name in ("database.dump", "uploads.tar.gz")
+            name: backup.digest(dest / name) for name in ("database.dump", "uploads.tar.gz")
         },
     }
     (dest / "manifest.json").write_text(json.dumps(manifest))
@@ -198,15 +192,81 @@ def test_restore_rejects_bad_checksum_before_writes(
     transfer.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("name", "member_type"),
+    [
+        ("../escape", tarfile.REGTYPE),
+        ("/absolute", tarfile.REGTYPE),
+        ("symlink", tarfile.SYMTYPE),
+        ("hardlink", tarfile.LNKTYPE),
+        ("fifo", tarfile.FIFOTYPE),
+        ("character", tarfile.CHRTYPE),
+        ("block", tarfile.BLKTYPE),
+    ],
+)
 def test_restore_rejects_unsafe_archive_before_writes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, info: dict[str, str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    info: dict[str, str],
+    name: str,
+    member_type: bytes,
 ) -> None:
-    make_backup(tmp_path, info, unsafe=True)
+    manifest = make_backup(tmp_path, info)
+    archive_path = tmp_path / "uploads.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        entry = tarfile.TarInfo(name)
+        entry.type = member_type
+        entry.linkname = "photo.txt"
+        archive.addfile(entry)
+    manifest["sha256"]["uploads.tar.gz"] = backup.digest(archive_path)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     transfer = Mock()
     monkeypatch.setattr(backup, "transfer", transfer)
-    with pytest.raises(ValueError, match="unsafe entry"):
+    with pytest.raises(ValueError, match="^Uploads archive contains an unsafe entry$"):
         backup.restore(tmp_path, info)
     transfer.assert_not_called()
+
+
+def test_backup_writes_transfer_bytes_and_manifest_digests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, info: dict[str, str]
+) -> None:
+    payloads = [b"database bytes", b"uploads bytes"]
+    calls: list[list[str]] = []
+
+    def transfer(args: list[str], stream: BinaryIO, *, reading: bool) -> None:
+        assert reading is False
+        stream.write(payloads[len(calls)])
+        calls.append(args)
+
+    monkeypatch.setattr(backup, "transfer", transfer)
+    dest = tmp_path / "backup"
+    backup.backup(dest, info)
+    assert "pg_dump" in calls[0]
+    assert calls[1][-5:] == ["-czf", "-", "-C", "/data", "."]
+    manifest = json.loads((dest / "manifest.json").read_text())
+    assert manifest["target"] == info
+    for name, payload in zip(("database.dump", "uploads.tar.gz"), payloads, strict=True):
+        assert (dest / name).read_bytes() == payload
+        assert manifest["sha256"][name] == hashlib.sha256(payload).hexdigest()
+
+
+def test_restore_transfers_database_then_uploads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, info: dict[str, str]
+) -> None:
+    make_backup(tmp_path, info)
+    transfers: list[tuple[list[str], bytes]] = []
+
+    def transfer(args: list[str], stream: BinaryIO, *, reading: bool) -> None:
+        assert reading is True
+        transfers.append((args, stream.read()))
+
+    monkeypatch.setattr(backup, "transfer", transfer)
+    backup.restore(tmp_path, info)
+    assert len(transfers) == 2
+    assert "pg_restore" in transfers[0][0]
+    assert transfers[0][1] == (tmp_path / "database.dump").read_bytes()
+    assert transfers[1][0][-4:] == ["-xzf", "-", "-C", "/data"]
+    assert transfers[1][1] == (tmp_path / "uploads.tar.gz").read_bytes()
 
 
 def test_failed_pg_restore_never_extracts_uploads(
@@ -225,7 +285,11 @@ def test_failed_pg_restore_never_extracts_uploads(
 
 @pytest.mark.parametrize("key", ["user", "database", "volume"])
 def test_cli_rejects_unconfirmed_target_before_restore(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, info: dict[str, str], key: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    info: dict[str, str],
+    key: str,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(backup, "target", lambda project: info)
     restore = Mock()
@@ -243,6 +307,11 @@ def test_cli_rejects_unconfirmed_target_before_restore(
     for name, value in expected.items():
         argv.extend([f"--expect-{name}", value])
     monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc:
         backup.main()
+    assert exc.value.code == 2
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "backup.py: error: Provide directory and exact "
+        "--expect-user/--expect-database/--expect-volume"
+    )
     restore.assert_not_called()

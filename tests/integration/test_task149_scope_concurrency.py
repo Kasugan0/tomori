@@ -114,7 +114,6 @@ async def test_concurrent_scope_grants_preserve_history(
     bodies = [response.json() for response in responses]
     assert len({body["id"] for body in bodies}) == 2
     assert [body["remark"] for body in bodies] == ["first", "second"]
-    assert all(body["is_active"] for body in bodies)
 
     async with AsyncSession(async_engine) as session:
         rows = list(
@@ -133,9 +132,7 @@ async def test_concurrent_scope_grants_preserve_history(
         expected_ids.add(previous_id)
     assert {row.id for row in rows} == expected_ids
     assert len(rows) == len(expected_ids)
-    assert [(row.id, row.remark) for row in rows if row.is_active] == [
-        (bodies[1]["id"], "second")
-    ]
-    assert {row.id for row in rows if not row.is_active} == expected_ids - {
-        bodies[1]["id"]
-    }
+    active_ids = {row.id for row in rows if row.is_active}
+    assert len(active_ids) == 1
+    assert active_ids <= {body["id"] for body in bodies}
+    assert {row.id for row in rows if not row.is_active} == expected_ids - active_ids

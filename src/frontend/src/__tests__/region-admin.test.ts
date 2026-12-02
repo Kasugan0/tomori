@@ -112,7 +112,7 @@ describe('region administration', () => {
     const writes: unknown[] = []
     const parent = { id: 1, region_code: 'A', name: '东区', level: 1, is_active: true, parent_region_id: null, description: null, created_at: '2026-01-01' }
     apiClient.defaults.adapter = async config => {
-      if (config.method !== 'get') writes.push(JSON.parse(String(config.data)))
+      if (config.method !== 'get') writes.push({ method: config.method, url: config.url, body: JSON.parse(String(config.data)) })
       return { data: config.method === 'get' ? [parent] : { id: 2 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
     }
     const wrapper = mount(RegionAdminView, { attachTo: document.body, global: { plugins: [pinia, ArcoVue], stubs: { transition: false } } })
@@ -125,7 +125,41 @@ describe('region administration', () => {
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
     await flushPromises()
     expect(writes).toHaveLength(1)
-    expect(writes[0]).toMatchObject({ parent_region_id: null })
+    expect(writes[0]).toMatchObject({ method: 'post', url: '/regions', body: { parent_region_id: null } })
+    expect((writes[0] as { body: unknown }).body).toMatchObject({ parent_region_id: null })
+    wrapper.unmount()
+  })
+
+  it('keeps the region unchanged when the server rejects a cyclic parent chain', async () => {
+    const regions = [
+      { id: 1, region_code: 'A', name: '东区', level: 1, is_active: true, parent_region_id: null, description: null, created_at: '2026-01-01' },
+      { id: 2, region_code: 'B', name: '东路', level: 2, is_active: true, parent_region_id: 1, description: null, created_at: '2026-01-01' },
+    ]
+    const writes: unknown[] = []
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'patch') {
+        writes.push({ method: config.method, url: config.url, body: JSON.parse(String(config.data)) })
+        const response: AxiosResponse = { data: { error: { code: 'VALIDATION_ERROR', message: '父级区域形成循环', details: { field: 'parent_region_id' } } }, status: 422, statusText: 'Unprocessable Entity', headers: new AxiosHeaders(), config }
+        throw new AxiosError('invalid parent', undefined, config, undefined, response)
+      }
+      return { data: regions, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const wrapper = mount(RegionAdminView, { attachTo: document.body, global: { plugins: [pinia, ArcoVue], stubs: { transition: false } } })
+    await flushPromises()
+    await wrapper.get('[data-testid="region-row-1"]').findAll('button')[0].trigger('click')
+    await selectLabel(wrapper, '上级区域（可选）').get('.arco-select').trigger('click')
+    await flushPromises()
+    const option = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).find(element => element.textContent?.trim() === '东路 (B)')
+    expect(option).toBeDefined()
+    option!.click()
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+    await flushPromises()
+    expect(writes).toEqual([{ method: 'patch', url: '/regions/1', body: { name: '东区', parent_region_id: 2, level: 1, description: null, is_active: true } }])
+    expect(useErrorBannerStore(pinia).banner).toMatchObject({ httpStatus: 422, code: 'VALIDATION_ERROR', message: '父级区域形成循环' })
+    expect(wrapper.findComponent(AccessibleModal).props('visible')).toBe(true)
+    expect(wrapper.get('[data-testid="region-row-1"]').findAll('td')[3].text()).toBe('—')
+    expect(wrapper.get('[data-testid="region-row-2"]').findAll('td')[3].text()).toBe('东区')
     wrapper.unmount()
   })
 
@@ -203,9 +237,18 @@ describe('region administration', () => {
       { id: 1, region_code: 'A', name: '东区', level: 3, is_active: true, parent_region_id: null, description: null, created_at: '2026-01-01' },
       { id: 2, region_code: 'B', name: '西区', level: 3, is_active: false, parent_region_id: null, description: null, created_at: '2026-01-01' },
     ]
+    const reads: Array<{ method: string | undefined, url: string | undefined }> = []
     apiClient.defaults.adapter = async config => {
-      if (config.method !== 'get') writes.push({ method: config.method, url: config.url, body: JSON.parse(String(config.data)) })
-      return { data: config.method === 'get' ? regions : { id: 3 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      if (config.method === 'get') {
+        reads.push({ method: config.method, url: config.url })
+        return { data: [...regions], status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      }
+      const body = JSON.parse(String(config.data))
+      writes.push({ method: config.method, url: config.url, body })
+      if (config.method === 'post' && config.url === '/regions') {
+        regions.push({ ...body, id: 3, is_active: true, created_at: '2026-01-02' })
+      }
+      return { data: { id: 3 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
     }
     const wrapper = mount(RegionAdminView, { attachTo: document.body, global: { plugins: [pinia, ArcoVue], stubs: { transition: false } } })
     await flushPromises()
@@ -231,6 +274,10 @@ describe('region administration', () => {
     await save.trigger('click')
     await flushPromises()
     expect(writes).toEqual([{ method: 'post', url: '/regions', body: { region_code: 'C', name: '新区', parent_region_id: 1, level: 2, description: '新建区域' } }])
+    expect(reads).toEqual([{ method: 'get', url: '/regions' }, { method: 'get', url: '/regions' }])
+    await wrapper.get('#region-keyword').setValue('')
+    const createdRow = wrapper.get('[data-testid="region-row-3"]')
+    expect(createdRow.findAll('td').slice(0, 6).map(cell => cell.text())).toEqual(['C', '新区', '2', '东区', '启用', '新建区域'])
     wrapper.unmount()
   })
 })

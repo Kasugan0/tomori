@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import re
 import struct
 import threading
@@ -791,7 +792,7 @@ def cleanup_files(paths: Iterable[Path]) -> None:
             if not candidate.is_dir():
                 candidate.unlink(missing_ok=True)
         except OSError:
-            pass
+            logging.getLogger(__name__).exception("Failed to clean up media file %s", path)
 
 
 def _validate_relative_storage_path(storage_path: str) -> PurePosixPath:

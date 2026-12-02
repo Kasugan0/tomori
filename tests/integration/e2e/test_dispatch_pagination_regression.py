@@ -27,7 +27,8 @@ def test_dispatch_board_loads_old_ticket_beyond_first_page(
     assert response.status_code == 200, response.text
     second = response.json()["items"]
     assert second, "must establish a real second page"
-    old = next((item for item in second if item["id"] == first_id), second[0])
+    old = next((item for item in second if item["id"] == first_id), None)
+    assert old is not None, "the earliest created ticket must appear on the second page"
     login(page, frontend_url, "admin")
     page.goto(f"{frontend_url}/dispatch", wait_until="networkidle")
     page.get_by_test_id(f"dispatch-queue-row-{old['ticket_no']}").wait_for(state="visible")

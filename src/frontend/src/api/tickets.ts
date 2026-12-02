@@ -1,4 +1,7 @@
 import { apiClient } from '@/shared/api'
+import { requireUploadLimits } from '@/shared/uploadLimits'
+import { useAuthStore } from '@/stores/auth'
+import { pinia } from '@/stores/pinia'
 import type {
   AiCandidatesResponseOut,
   EvidenceType,
@@ -76,6 +79,10 @@ export async function analyzeAiCandidatesApi(
   idempotencyKey: string,
   onReplay?: () => void,
 ): Promise<AiCandidatesResponseOut> {
+  const auth = useAuthStore(pinia)
+  const generation = auth.sessionGeneration
+  const limits = await requireUploadLimits(params.files)
+  if (generation !== auth.sessionGeneration) throw new Error('STALE_SESSION')
   const form = new FormData()
   for (const file of params.files) {
     form.append('files', file)
@@ -92,6 +99,7 @@ export async function analyzeAiCandidatesApi(
   form.append('scene_lighting_hint', params.scene_lighting_hint ?? 'auto')
 
   const res = await apiClient.post<AiCandidatesResponseOut>('/tickets/ai-candidates', form, {
+    timeout: limits.ai_request_timeout_ms,
     headers: { 'Idempotency-Key': idempotencyKey },
   })
   if (String(res.headers['x-idempotent-replay']).toLowerCase() === 'true') {
@@ -119,6 +127,10 @@ export async function createManualTicketMultipartApi(
   idempotencyKey: string,
   onReplay?: () => void,
 ): Promise<FaultTicketOut> {
+  const auth = useAuthStore(pinia)
+  const generation = auth.sessionGeneration
+  await requireUploadLimits(params.files)
+  if (generation !== auth.sessionGeneration) throw new Error('STALE_SESSION')
   const form = new FormData()
   form.append('lighting_point_id', String(params.lighting_point_id))
   if (params.facility_asset_id !== undefined && params.facility_asset_id !== null) {
@@ -221,6 +233,10 @@ export async function uploadTicketEvidencesApi(
   files: File[],
   evidenceType: EvidenceType,
 ): Promise<FaultEvidenceOut[]> {
+  const auth = useAuthStore(pinia)
+  const generation = auth.sessionGeneration
+  await requireUploadLimits(files)
+  if (generation !== auth.sessionGeneration) throw new Error('STALE_SESSION')
   const form = new FormData()
   for (const f of files) {
     form.append('files', f)

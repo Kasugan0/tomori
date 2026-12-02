@@ -7,13 +7,20 @@ import { pinia } from '@/stores/pinia'
 import { useAuthStore } from '@/stores/auth'
 
 const originalAdapter = apiClient.defaults.adapter
+const wrappers: Array<ReturnType<typeof mount>> = []
 
 beforeEach(() => {
   useAuthStore(pinia).clearSession()
-  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:rendered'), revokeObjectURL: vi.fn() }))
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = vi.fn(() => 'blob:rendered')
+    static revokeObjectURL = vi.fn()
+  })
 })
 
 afterEach(() => {
+  for (const wrapper of wrappers.splice(0)) {
+    if (!wrapper.vm.$.isUnmounted) wrapper.unmount()
+  }
   apiClient.defaults.adapter = originalAdapter
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -27,6 +34,7 @@ describe('authenticated evidence image', () => {
       return { data: new Blob(['image']), status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
     }
     const wrapper = mount(AuthImage, { props: { src: '/api/v1/media/first' } })
+    wrappers.push(wrapper)
     await flushPromises()
     expect(requested).toEqual(['/media/first'])
     expect(wrapper.get('img').attributes('src')).toBe('blob:rendered')
@@ -47,6 +55,7 @@ describe('authenticated evidence image', () => {
       return { data: new Blob(['image']), status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
     }
     const wrapper = mount(AuthImage, { props: { evidenceId: 12, variant: 'annotated', alt: '现场图' } })
+    wrappers.push(wrapper)
     await flushPromises()
     expect(requested).toEqual(['/evidence/12/annotated'])
     expect(wrapper.get('img').attributes('src')).toBe('blob:rendered')
@@ -61,6 +70,7 @@ describe('authenticated evidence image', () => {
       throw new AxiosError('forbidden', undefined, config, undefined, response)
     }) satisfies AxiosAdapter
     const wrapper = mount(AuthImage, { props: { evidenceId: 9 } })
+    wrappers.push(wrapper)
     await flushPromises()
     expect(wrapper.find('img').exists()).toBe(false)
     expect(wrapper.text()).toContain('暂无图像或无权访问')
@@ -71,6 +81,7 @@ describe('authenticated evidence image', () => {
     const request = vi.fn()
     apiClient.defaults.adapter = request
     const wrapper = mount(AuthImage, { props: { src: 'data:image/png;base64,AA==' } })
+    wrappers.push(wrapper)
     await flushPromises()
     expect(wrapper.get('img').attributes('src')).toBe('data:image/png;base64,AA==')
     expect(request).not.toHaveBeenCalled()

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ArcoVue from '@arco-design/web-vue'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import NotificationCenterView from '@/views/notifications/NotificationCenterView.vue'
@@ -10,8 +10,9 @@ import { useAuthStore } from '@/stores/auth'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 
 const originalAdapter = apiClient.defaults.adapter
+enableAutoUnmount(afterEach)
 beforeEach(() => { vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true })); useAuthStore(pinia).clearSession() })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.unstubAllGlobals() })
+afterEach(() => { useAuthStore(pinia).clearSession(); useErrorBannerStore(pinia).clear(); apiClient.defaults.adapter = originalAdapter; vi.unstubAllGlobals() })
 
 describe('notification center', () => {
   it('associates the real reading filter input and requests the selected unread state', async () => {
@@ -242,9 +243,12 @@ describe('notification center', () => {
     auth.roleCode = 'ADMIN'
     const requests: string[] = []
     const dead = { id: 17, title: '投递失败', body: '失败消息', event_type: 'DISPATCHED', is_read: false, related_ticket_id: 5, created_at: '2026-01-01', attempt_count: 3, max_attempts: 3, last_error: '连接失败' }
+    let deadLetters = [dead, { ...dead, id: 18, title: '另一条投递失败' }]
     apiClient.defaults.adapter = async config => {
       requests.push(`${config.method} ${config.url}`)
-      const items = config.url === '/notifications/dead-letters' ? [dead] : []
+      if (config.method === 'post' && config.url === '/notifications/17/retry') deadLetters = deadLetters.filter(item => item.id !== 17)
+      if (config.method === 'post' && config.url === '/notifications/18/acknowledge') deadLetters = deadLetters.filter(item => item.id !== 18)
+      const items = config.url === '/notifications/dead-letters' ? deadLetters : []
       return { data: { items, total: items.length, page: 1, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
     }
     const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -256,20 +260,23 @@ describe('notification center', () => {
     const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     expect(wrapper.get('[data-testid="notification-row-17"]').text()).toContain('连接失败')
-    await wrapper.get('[data-testid="notification-retry-btn"]').trigger('click')
+    await wrapper.get('[data-testid="notification-row-17"] [data-testid="notification-retry-btn"]').trigger('click')
     await flushPromises()
     expect(requests).toContain('post /notifications/17/retry')
-    await wrapper.get('[data-testid="notification-acknowledge-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="notification-row-17"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="notification-row-18"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="notification-row-18"] [data-testid="notification-acknowledge-btn"]').trigger('click')
     await flushPromises()
-    expect(requests).toContain('post /notifications/17/acknowledge')
+    expect(requests).toContain('post /notifications/18/acknowledge')
+    expect(wrapper.find('[data-testid="notification-row-18"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('暂无死信任务')
     expect(requests.filter(request => request === 'get /notifications/dead-letters')).toHaveLength(3)
     await wrapper.findAll('[role="tab"]').find(button => button.text().startsWith('我的通知'))!.trigger('click')
     await flushPromises()
     await wrapper.findAll('[role="tab"]').find(button => button.text().startsWith('死信队列'))!.trigger('click')
     await flushPromises()
-    await wrapper.findAll('button').find(button => button.text() === '查看工单 #5')!.trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/tickets/5')
+    expect(wrapper.find('[data-testid="notification-row-17"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="notification-row-18"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

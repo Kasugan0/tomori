@@ -36,8 +36,11 @@ const filters = ref<{
   page: 1,
 })
 
+let loadSequence = 0
+
 async function load(targetPage = filters.value.page): Promise<void> {
   filters.value.page = targetPage
+  const sequence = ++loadSequence
   loading.value = true
   try {
     const ticketId = String(filters.value.ticket_id ?? '').trim()
@@ -54,12 +57,13 @@ async function load(targetPage = filters.value.page): Promise<void> {
       page: filters.value.page,
       page_size: pageSize,
     })
+    if (sequence !== loadSequence) return
     logs.value = res.items
     total.value = res.total
   } catch {
     // 全局错误横幅已处理
   } finally {
-    loading.value = false
+    if (sequence === loadSequence) loading.value = false
   }
 }
 

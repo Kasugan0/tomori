@@ -25,15 +25,24 @@ def test_account_second_page_option_and_failure(
                 },
             )
             assert response.status_code == 201, response.text
+            if i == 0:
+                account = response.json()
+    first = api_get(backend_server, admin, "/api/v1/accounts?page=1&page_size=100")
     second = api_get(backend_server, admin, "/api/v1/accounts?page=2&page_size=100")
-    assert second.status_code == 200 and second.json()["items"]
-    account = second.json()["items"][0]
+    assert first.status_code == second.status_code == 200
+    assert account["id"] not in {item["id"] for item in first.json()["items"]}
+    assert account["id"] in {item["id"] for item in second.json()["items"]}
     login(page, frontend_url, "admin")
     page.goto(f"{frontend_url}/audit", wait_until="networkidle")
-    page.locator(".filter-row .el-select").first.click()
-    page.get_by_role("option", name=f"{account['full_name']} ({account['username']})").wait_for(
-        state="visible"
-    )
+    page.get_by_placeholder("全部操作人").click()
+    page.get_by_role("option", name=f"{account['full_name']} ({account['username']})").click()
+    with page.expect_response(
+        lambda r: urlsplit(r.url).path == "/api/v1/audit-logs" and r.request.method == "GET"
+    ) as filtered:
+        page.get_by_role("button", name="筛选", exact=True).click()
+    assert filtered.value.status == 200
+    assert parse_qs(urlsplit(filtered.value.url).query)["actor_account_id"] == [str(account["id"])]
+    assert all(item["actor_account_id"] == account["id"] for item in filtered.value.json()["items"])
     hits: list[str] = []
 
     def fail(route: Any) -> None:

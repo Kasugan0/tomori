@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ArcoVue from '@arco-design/web-vue'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { AxiosHeaders } from 'axios'
+import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
+import { useErrorBannerStore } from '@/stores/errorBanner'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import AuditLogView from '@/views/admin/AuditLogView.vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
@@ -49,6 +50,34 @@ describe('audit log', () => {
     wrapper.unmount()
   })
 
+  it('shows a loading failure and allows retry', async () => {
+    let requests = 0
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/audit-logs') {
+        requests += 1
+        if (requests === 1) {
+          const response: AxiosResponse = { data: { error: { code: 'INTERNAL_ERROR', message: '审计加载失败' } }, status: 500, statusText: 'Error', headers: new AxiosHeaders(), config }
+          throw new AxiosError('failed', undefined, config, undefined, response)
+        }
+        return { data: { items: [], total: 0, page: 1, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      }
+      return { data: { items: [], total: 0, page: 1, page_size: 100 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/audit', component: AuditLogView }] })
+    await router.push('/audit')
+    await router.isReady()
+    const wrapper = mount(AuditLogView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false } } })
+    await flushPromises()
+    expect(requests).toBe(1)
+    expect(useErrorBannerStore(pinia).banner).toMatchObject({ httpStatus: 500, message: '审计加载失败（请求编号：-）' })
+    expect(wrapper.get('[aria-labelledby="audit-results-title"]').attributes('aria-busy')).toBe('false')
+    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(requests).toBe(2)
+    wrapper.unmount()
+    useErrorBannerStore(pinia).clear()
+  })
+
   it('shows an anonymous failed request and its error code in the audit trail', async () => {
     apiClient.defaults.adapter = async config => ({
       data: config.url === '/audit-logs'
@@ -74,7 +103,9 @@ describe('audit log', () => {
 
   it('filters audit records, exposes read-only snapshots, and resets search', async () => {
     const queries: Array<Record<string, unknown>> = []
+    const writes: Array<{ method: string | undefined, url: string | undefined }> = []
     apiClient.defaults.adapter = async config => {
+      if (config.method !== 'get') writes.push({ method: config.method, url: config.url })
       let data: unknown = { items: [], total: 0, page: 1, page_size: 100 }
       if (config.url === '/accounts') data = { items: [{ id: 7, username: 'tech', full_name: '维修员' }], total: 1, page: 1, page_size: 100 }
       if (config.url === '/audit-logs') {
@@ -123,6 +154,7 @@ describe('audit log', () => {
     await wrapper.findAll('button').find(button => button.text() === '重置')!.trigger('click')
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ action: undefined, ticket_id: undefined, response_status: undefined, page: 1 })
+    expect(writes).toEqual([])
     wrapper.unmount()
   })
 })

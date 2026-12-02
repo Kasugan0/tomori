@@ -389,22 +389,25 @@ class Settings(BaseSettings):
                 )
             if not self.database_url.strip() and not self.tomori_pg_password.strip():
                 raise ValueError("database_url or tomori_pg_password is required in production")
-            if self.database_url.strip():
-                parsed = urlsplit(self.database_url.strip())
+            for field in ("database_url", "test_database_url", "e2e_database_url"):
+                raw_url = getattr(self, field).strip()
+                if not raw_url:
+                    continue
+                parsed = urlsplit(raw_url)
                 if (
                     parsed.scheme not in {"postgresql", "postgresql+psycopg"}
                     or not parsed.hostname
                     or not parsed.username
                     or not parsed.path.strip("/")
                 ):
-                    raise ValueError("database_url must be a valid PostgreSQL URL in production")
+                    raise ValueError(f"{field} must be a valid PostgreSQL URL in production")
                 url_pw = unquote(parsed.password) if parsed.password is not None else ""
                 if _is_weak_or_default_db_password(url_pw):
                     raise ValueError(
-                        "database_url must not contain development default "
+                        f"{field} must not contain development default "
                         "or weak password in production"
                     )
-            elif (
+            if not self.database_url.strip() and (
                 not self.tomori_pg_host.strip()
                 or not self.tomori_pg_user.strip()
                 or not self.tomori_pg_db.strip()
@@ -444,7 +447,7 @@ class Settings(BaseSettings):
     # ── Static Inspection & Repair Photo Storage ──
     upload_dir: Path = Path("./uploads")
     demo_assets_dir: Path | None = None
-    max_upload_size_mb: int = Field(default=15, ge=1)
+    max_upload_size_mb: int = Field(default=15, ge=1, le=15)
     allowed_image_extensions: str = "jpg,jpeg,png,webp"
 
     # ── Ultralytics YOLO26 Vision Inference ──
@@ -504,6 +507,10 @@ def validate_compose_builtin_db(settings: Settings) -> None:
         or not settings.tomori_pg_test_db.strip()
     ):
         raise ValueError("Built-in PostgreSQL configuration is incomplete or has invalid host/port")
+
+    for field in ("tomori_pg_user", "tomori_pg_db", "tomori_pg_test_db"):
+        if len(getattr(settings, field).encode("utf-8")) > 63:
+            raise ValueError(f"{field} must not exceed 63 UTF-8 bytes")
 
     if settings.tomori_pg_db == settings.tomori_pg_test_db:
         raise ValueError("Built-in production and test database names must be different")

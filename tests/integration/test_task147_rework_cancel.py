@@ -55,9 +55,7 @@ async def _snapshot(engine: AsyncEngine, ticket_id: int) -> dict[str, Any]:
             (
                 await session.execute(
                     select(AuditLog.__table__)
-                    .where(
-                        AuditLog.ticket_id == ticket_id, AuditLog.response_status < 400
-                    )
+                    .where(AuditLog.ticket_id == ticket_id, AuditLog.response_status < 400)
                     .order_by(AuditLog.id)
                 )
             )
@@ -110,9 +108,7 @@ async def test_cancel_recycled_rework_is_rejected_without_business_writes(
     assert len(before["reworks"]) == 1
     assert before["reworks"][0]["id"] == rework["id"]
     assert before["reworks"][0]["status"] == "PENDING_DISPATCH"
-    recycled_dispatch = next(
-        row for row in before["dispatches"] if row["id"] == dispatch["id"]
-    )
+    recycled_dispatch = next(row for row in before["dispatches"] if row["id"] == dispatch["id"])
     assert recycled_dispatch["status"] == expected_dispatch_status
     assert recycled_dispatch["rework_order_id"] == rework["id"]
 

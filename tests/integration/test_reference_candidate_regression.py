@@ -88,11 +88,11 @@ async def test_reference_modification_can_replace_rejected_fault(
 
     # Reference confirmation is trace-only and cannot supply a final type.
     assert (await attempt([reject, reference])).status_code == 422
-    assert (await attempt([reject, reference, reference])).status_code == 422
+    modified = _decision(ref_id, ref["candidate_id"], "modified", fault_type="LAMP_OUT")
+    assert (await attempt([reject, modified, modified.copy()])).status_code == 422
     assert (
         await attempt([reject, _decision(ref_id, "unknown", "modified", fault_type="LAMP_OUT")])
     ).status_code == 422
-    modified = _decision(ref_id, ref["candidate_id"], "modified", fault_type="LAMP_OUT")
     result = await attempt([reject, modified])
     assert result.status_code == 200, result.text
     assert result.json()["fault_type"] == "LAMP_OUT"

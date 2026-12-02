@@ -36,7 +36,12 @@ from typing import Any
 from PIL import Image, ImageDraw
 from playwright.sync_api import Locator, Page, Request, expect
 
-from integration.e2e.conftest import api_login, create_lighting_point, login, select_option
+from integration.e2e.conftest import (
+    api_login,
+    create_lighting_point,
+    login,
+    select_option,
+)
 
 _CONFIRM_RE = re.compile(r"/api/v1/tickets/(\d+)/confirm$")
 _ANALYZE_PATH = "/api/v1/tickets/ai-candidates"
@@ -372,7 +377,11 @@ def test_asset_analysis_and_resume_with_supplementary_photo(
     page.get_by_test_id("inspection-fault-type-select").click()
     page.get_by_role("option", name="遮挡", exact=True).click()
     page.get_by_test_id("inspection-submit-btn").click()
-    with page.expect_response(lambda r: _CONFIRM_RE.search(r.url) is not None) as result:
+    with page.expect_response(
+        lambda r: (
+            r.url.endswith(f"/api/v1/tickets/{draft['id']}/confirm") and r.request.method == "POST"
+        )
+    ) as result:
         _message_box_click(page, "确认提交")
     assert result.value.status == 200, result.value.text()
     assert result.value.json()["facility_asset_id"] == asset["id"]

@@ -246,6 +246,10 @@ async def test_retry_on_non_dead_letter_returns_422_and_illegal_transitions(
     # Deliver pending via worker to reach SENT, then retry must also be 422
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         await process_due_notifications_once(s, dispatcher=lambda _t: True, now=stale_at)
+    async with AsyncSession(async_engine, expire_on_commit=False) as s:
+        sent = await s.get(NotificationTask, pending_id)
+        assert sent is not None
+        assert sent.status == "SENT"
     r_sent = await api_client.post(f"/api/v1/notifications/{pending_id}/retry", headers=admin_hdr)
     assert r_sent.status_code == 422
     assert _err(r_sent)["code"] == "INVALID_STATE_TRANSITION"

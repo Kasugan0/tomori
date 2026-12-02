@@ -49,6 +49,7 @@ export const useTicketsStore = defineStore('tickets', () => {
   const latestTicketRequests = new Map<number, number>()
   let requestSequence = 0
   let latestDetailRequest = 0
+  let latestListRequest = 0
   const filters = ref<TicketListParams>({ page: 1, page_size: 20 })
   const auth = useAuthStore()
   let sessionVersion = 0
@@ -58,10 +59,14 @@ export const useTicketsStore = defineStore('tickets', () => {
     detail.value = null
     list.value = []
     total.value = 0
+    filters.value = { page: 1, page_size: 20 }
+    writeRevision.value = 0
+    ticketVersions.clear()
     staleTicketIds.value = []
     writingTicketIds.value = []
     writeOwners.clear()
     latestDetailRequest = ++requestSequence
+    latestListRequest = ++requestSequence
     latestTicketRequests.clear()
     loadingDetail.value = false
     loadingList.value = false
@@ -69,16 +74,18 @@ export const useTicketsStore = defineStore('tickets', () => {
 
   async function fetchList(override?: TicketListParams): Promise<void> {
     const session = sessionVersion
+    const request = ++requestSequence
+    latestListRequest = request
     loadingList.value = true
     try {
       const merged = { ...filters.value, ...override }
       filters.value = merged
       const res = await listTicketsApi(merged)
-      if (session !== sessionVersion) return
+      if (session !== sessionVersion || request !== latestListRequest) return
       list.value = res.items
       total.value = res.total
     } finally {
-      if (session === sessionVersion) loadingList.value = false
+      if (session === sessionVersion && request === latestListRequest) loadingList.value = false
     }
   }
 

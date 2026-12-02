@@ -27,6 +27,13 @@ beforeEach(() => {
       const response: AxiosResponse = { data: { error: { code: 'VALIDATION_ERROR', message: '规则无效', details: { errors: [{ loc: ['statutory_deadline_hours'], msg: '不可用' }] } } }, status: 422, statusText: 'Invalid', headers: new AxiosHeaders(), config }
       throw new AxiosError('invalid', undefined, config, undefined, response)
     }
+    if (config.method === 'patch') {
+      const id = Number(config.url?.split('/').at(-1))
+      savedRules = savedRules.map(rule => rule.id === id ? { ...rule, ...body } : rule)
+    }
+    if (config.method === 'post') {
+      savedRules = [...savedRules.map(rule => rule.rule_code === body.rule_code ? { ...rule, is_active: false } : rule), { ...body, id: 9, version: 3, is_active: true, created_at: '2026-01-02T00:00:00Z' }]
+    }
     const data = config.method === 'get' ? { items: savedRules, total: savedRules.length, page: 1, page_size: 100 } : { id: 1 }
     return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
@@ -224,6 +231,8 @@ describe('business rule versions', () => {
     await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === action)!.trigger('click')
     await confirmButton('确认')
     expect(writes).toEqual([{ method: 'patch', url: '/business-rules/8', body: { is_active: expected } }])
+    expect(wrapper.get('[data-testid="rule-version-8"]').text()).toContain(expected ? '启用中' : '已停用')
+    expect(wrapper.get('[data-testid="rule-version-8"]').findAll('button').some(button => button.text() === (expected ? '停用' : '启用'))).toBe(true)
     wrapper.unmount()
   })
 
@@ -300,6 +309,9 @@ describe('business rule versions', () => {
     await wrapper.findAll('button').find(button => button.text() === '保存说明和状态')!.trigger('click')
     await confirmButton('确认')
     expect(writes[0]).toMatchObject({ method: 'patch', url: '/business-rules/8', body: { description: '新说明', is_active: true } })
+    expect(wrapper.get('[data-testid="rule-version-8"]').text()).toContain('新说明')
+    expect(wrapper.get('[data-testid="rule-version-8"]').text()).toContain('启用中')
+    expect(wrapper.text()).not.toContain('旧说明')
     wrapper.unmount()
   })
 
@@ -358,6 +370,9 @@ describe('business rule versions', () => {
     await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
     await confirmButton('确认')
     expect(writes[0]).toMatchObject({ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36, response_minutes: 45, emergency_notice_hours: 24 } } })
+    expect(wrapper.text()).toContain('当前启用 · 版本 3')
+    expect(wrapper.text()).toContain('36 小时')
+    expect(wrapper.text()).toContain('45 分钟')
     wrapper.unmount()
   })
 

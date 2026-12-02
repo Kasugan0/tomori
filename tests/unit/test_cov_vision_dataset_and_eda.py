@@ -241,6 +241,8 @@ def test_yolo_parser_accounts_for_malformed_dropped_clipped_and_kept(
 def test_dataset_cli_real_small_dataset_creates_manifest(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    import random
+
     from PIL import Image, ImageDraw
 
     root = tmp_path / "source"
@@ -251,11 +253,11 @@ def test_dataset_cli_real_small_dataset_creates_manifest(
     (root / "data.yaml").write_text(
         "names: [streetlight_on, streetlight_off, streetlight_damaged]\n"
     )
-    for index in range(3):
-        image = Image.new("RGB", (64, 64), (index * 20, 0, 0))
-        ImageDraw.Draw(image).rectangle((index * 8, 5, index * 8 + 8, 40), fill="white")
+    for index in range(9):
+        image = Image.frombytes("RGB", (64, 64), random.Random(index).randbytes(64 * 64 * 3))
+        ImageDraw.Draw(image).rectangle((index % 3 * 8, 5, index % 3 * 8 + 8, 40), fill="white")
         image.save(images / f"lamp-{index}.png")
-        (labels / f"lamp-{index}.txt").write_text(f"{index} 0.5 0.5 0.5 0.5\n")
+        (labels / f"lamp-{index}.txt").write_text(f"{index % 3} 0.5 0.5 0.5 0.5\n")
     Image.new("RGB", (64, 64), "purple").save(images / "unlabelled.png")
     Image.new("RGB", (64, 64), "blue").save(images / "dropped.png")
     (labels / "dropped.txt").write_text("8 0.5 0.5 0.3 0.3\n")
@@ -281,8 +283,8 @@ def test_dataset_cli_real_small_dataset_creates_manifest(
         == 0
     )
     summary = json.loads(capsys.readouterr().out)
-    assert summary["total_kept_images"] == 3
-    assert sum(summary["split_image_counts"].values()) == 3
+    assert summary["total_kept_images"] == 9
+    assert sum(summary["split_image_counts"].values()) == 9
     assert Path(summary["data_yaml"]).is_file()
     assert Path(summary["manifest"]).is_file()
     source_stats = json.loads(Path(summary["manifest"]).read_text())["sources"][0]
@@ -298,7 +300,7 @@ def test_dataset_cli_real_small_dataset_creates_manifest(
     assert eda.main(["--source", f"merged={out}", "--output-dir", str(report_dir)]) == 0
     report = json.loads((report_dir / "dataset_eda.json").read_text())
     dataset = report["datasets"][0]
-    assert dataset["image_count"] == 3
+    assert dataset["image_count"] == 9
     assert dataset["groups"]["video_id_count"] == 2
     assert dataset["groups"]["metadata_rows"] == 3
     assert dataset["merged_manifest"]["sources"][0]["name"] == "sample"
@@ -399,6 +401,8 @@ def test_materialize_symlink_replacement_and_hardlink_fallback(
 def test_voc_dataset_cli_preserves_label_and_counts_invalid_boxes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    import random
+
     from PIL import Image
 
     root = tmp_path / "voc"
@@ -406,8 +410,9 @@ def test_voc_dataset_cli_preserves_label_and_counts_invalid_boxes(
     labels = root / "annotations"
     images.mkdir(parents=True)
     labels.mkdir()
-    for i, color in enumerate(("red", "green", "blue")):
-        Image.new("RGB", (40, 40), color).save(images / f"lamp{i}.png")
+    for i in range(3):
+        image = Image.frombytes("RGB", (40, 40), random.Random(i).randbytes(40 * 40 * 3))
+        image.save(images / f"lamp{i}.png")
         (labels / f"lamp{i}.xml").write_text(
             "<annotation><size><width>40</width><height>40</height></size>"
             "<object><name>streetlight_on</name><bndbox>"

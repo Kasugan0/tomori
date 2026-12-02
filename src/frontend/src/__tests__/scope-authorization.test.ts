@@ -23,13 +23,15 @@ beforeEach(() => {
   queries = []
   useMetadataStore(pinia).accounts = []
   useMetadataStore(pinia).regions = []
+  let active = true
   apiClient.defaults.adapter = async config => {
+    if (config.url === '/scope-authorizations/4' && config.method === 'delete') active = false
     if (config.url === '/scope-authorizations' && config.method === 'get') queries.push({ ...config.params })
     if (config.method !== 'get') writes.push({ method: config.method, url: config.url, body: typeof config.data === 'string' ? JSON.parse(config.data) : config.data })
     let data: unknown = { id: 4 }
     if (config.url === '/regions') data = [{ id: 1, name: '东区', region_code: 'E' }]
     if (config.url === '/accounts') data = { items: [{ id: 7, username: 'inspector', full_name: '巡查员', role_code: 'INSPECTOR' }, { id: 8, username: 'technician', full_name: '维修员', role_code: 'TECHNICIAN' }, { id: 9, username: 'admin', full_name: '管理员', role_code: 'ADMIN' }], total: 3, page: 1, page_size: 100 }
-    if (config.url === '/scope-authorizations' && config.method === 'get') data = { items: [{ id: 4, account_id: 7, region_id: 1, scope_type: 'INSPECT', is_active: true, valid_from: '2026-01-01' }], total: 1, page: 1, page_size: 20 }
+    if (config.url === '/scope-authorizations' && config.method === 'get') data = { items: [{ id: 4, account_id: 7, region_id: 1, scope_type: 'INSPECT', is_active: active, valid_from: '2026-01-01' }], total: 1, page: 1, page_size: 20 }
     return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
@@ -74,7 +76,7 @@ async function confirmButton(text: string) {
 describe('scope authorization', () => {
   it('associates filter and editor labels with actual select inputs', async () => {
     const wrapper = await openScopes()
-    for (const name of ['授权账号', '区域范围', '授权类型', '授权状态']) {
+    for (const name of ['授权账号', '区域范围', '授权类型', '启用状态']) {
       const label = field(wrapper, name)
       expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
     }
@@ -103,20 +105,34 @@ describe('scope authorization', () => {
     wrapper.unmount()
   })
 
-  it('shows ended authorizations as inactive without offering another deactivation', async () => {
+  it('displays activation and validity independently', async () => {
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
       const response = await next(config)
-      if (config.url === '/scope-authorizations' && config.method === 'get') response.data = { items: [{ id: 4, account_id: 7, region_id: 1, scope_type: 'INSPECT', is_active: false, valid_from: '2026-01-01T00:00:00Z', valid_to: '2026-02-01T00:00:00Z' }], total: 1, page: 1, page_size: 20 }
+      if (config.url === '/scope-authorizations' && config.method === 'get') {
+        response.data = {
+          items: [
+            { id: 4, account_id: 7, region_id: 1, scope_type: 'INSPECT', is_active: false, valid_from: '2026-01-01T00:00:00Z' },
+            { id: 5, account_id: 8, region_id: 1, scope_type: 'REPAIR', is_active: true, valid_from: '2026-01-01T00:00:00Z', valid_to: '2026-02-01T00:00:00Z' },
+          ],
+          total: 2,
+          page: 1,
+          page_size: 20,
+        }
+      }
       return response
     }
     const wrapper = await openScopes()
     const row = wrapper.get('[data-testid="scope-row-7-1-INSPECT"]')
     expect(row.text()).toContain('已停用')
-    expect(row.text()).toContain('止')
-    expect(row.text()).not.toContain('长期有效')
+    expect(row.text()).toContain('无截止时间')
     expect(row.find('button').exists()).toBe(false)
+    const bounded = wrapper.get('[data-testid="scope-row-8-1-REPAIR"]')
+    expect(bounded.text()).toContain('已启用')
+    expect(bounded.text()).toContain('止')
+    expect(bounded.text()).not.toContain('长期有效')
+    expect(bounded.find('button').exists()).toBe(true)
     expect(writes).toHaveLength(0)
     wrapper.unmount()
   })
@@ -148,7 +164,7 @@ describe('scope authorization', () => {
     await choose(wrapper, '授权账号', '巡查员 (inspector)')
     await choose(wrapper, '区域范围', '东区')
     await choose(wrapper, '授权类型', '巡查/验收权 (INSPECT)')
-    await choose(wrapper, '授权状态', '仅已停用')
+    await choose(wrapper, '启用状态', '仅已停用')
     await wrapper.findAll('button').find(button => button.text() === '查询')!.trigger('click')
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ account_id: 7, region_id: 1, scope_type: 'INSPECT', is_active: false, page: 1 })
@@ -192,7 +208,7 @@ describe('scope authorization', () => {
     expect(writes).toHaveLength(0)
     await confirmButton('取消')
     expect(writes).toHaveLength(0)
-    expect(wrapper.get('[data-testid="scope-row-7-1-INSPECT"]').text()).toContain('有效')
+    expect(wrapper.get('[data-testid="scope-row-7-1-INSPECT"]').text()).toContain('已启用')
     wrapper.unmount()
   })
 
@@ -238,6 +254,9 @@ describe('scope authorization', () => {
     await confirmButton('确认停用')
     expect(writes).toHaveLength(1)
     expect(writes[0]).toMatchObject({ method: 'delete', url: '/scope-authorizations/4' })
+    const row = wrapper.get('[data-testid="scope-row-7-1-INSPECT"]')
+    expect(row.text()).toContain('已停用')
+    expect(row.find('button').exists()).toBe(false)
     wrapper.unmount()
   })
 })

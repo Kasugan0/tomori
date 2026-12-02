@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Final
@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.db.types import ensure_utc
+from tomori.models.acceptance_record import AcceptanceRecord
 from tomori.models.account import Account
 from tomori.models.account_role import AccountRole
 from tomori.models.audit_log import AuditLog
@@ -386,43 +387,46 @@ async def _resolve_locked_dispatch_and_ticket(
     dispatch: DispatchRecord | None,
     ticket: FaultTicket | None,
 ) -> tuple[DispatchRecord, FaultTicket]:
-    """锁定派工与工单，统一锁序 ticket → dispatch（与 dispatch_ticket/reassign_ticket 一致）。
-
-    `ticket_id` 为不可变外键，dispatch 可先无锁读取再按序加锁；否则与
-    「先锁工单再锁派工」的路径形成锁序反转，存在跨事务死锁风险。
-    """
-    if dispatch is None:
-        if dispatch_id is None:
-            raise ValueError("Either dispatch_id or dispatch must be provided")
-        dispatch = await session.scalar(
-            select(DispatchRecord).where(DispatchRecord.id == dispatch_id)
-        )
-        if dispatch is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "派工记录不存在",
-                {"resource_type": "DISPATCH", "resource_id": dispatch_id},
-            )
-    if ticket is None:
-        ticket = await session.scalar(
-            select(FaultTicket).where(FaultTicket.id == dispatch.ticket_id).with_for_update()
-        )
-        if ticket is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "关联故障工单不存在",
-                {"resource_type": "FAULT_TICKET", "resource_id": dispatch.ticket_id},
-            )
-    locked_dispatch = await session.scalar(
-        select(DispatchRecord).where(DispatchRecord.id == dispatch.id).with_for_update()
+    """按 ticket → dispatch 加锁，并在等待行锁后刷新 ORM 状态。"""
+    target_id = dispatch_id
+    if target_id is None and dispatch is not None:
+        target_id = dispatch.id
+    if target_id is None:
+        raise ValueError("Either dispatch_id or dispatch must be provided")
+    ticket_id = await session.scalar(
+        select(DispatchRecord.ticket_id).where(DispatchRecord.id == target_id)
     )
-    if locked_dispatch is None:
+    if ticket_id is None:
         raise AppError(
             RESOURCE_NOT_FOUND,
             "派工记录不存在",
-            {"resource_type": "DISPATCH", "resource_id": dispatch.id},
+            {"resource_type": "DISPATCH", "resource_id": target_id},
         )
-    return locked_dispatch, ticket
+    locked_ticket = await session.scalar(
+        select(FaultTicket)
+        .where(FaultTicket.id == ticket_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_ticket is None:
+        raise AppError(
+            RESOURCE_NOT_FOUND,
+            "关联故障工单不存在",
+            {"resource_type": "FAULT_TICKET", "resource_id": ticket_id},
+        )
+    locked_dispatch = await session.scalar(
+        select(DispatchRecord)
+        .where(DispatchRecord.id == target_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_dispatch is None or locked_dispatch.ticket_id != ticket_id:
+        raise AppError(
+            RESOURCE_NOT_FOUND,
+            "派工记录不存在或关联工单已变更",
+            {"resource_type": "DISPATCH", "resource_id": target_id},
+        )
+    return locked_dispatch, locked_ticket
 
 
 async def compute_dispatch_candidates(
@@ -1539,6 +1543,49 @@ async def complete_dispatch(
     return target_dispatch, target_ticket, repair_process, material_usages, [ticket_audit]
 
 
+async def _lock_repair_context(
+    session: AsyncSession, repair_process_id: int
+) -> tuple[RepairProcess, FaultTicket]:
+    identity = (
+        await session.execute(
+            select(RepairProcess.ticket_id, RepairProcess.dispatch_record_id).where(
+                RepairProcess.id == repair_process_id
+            )
+        )
+    ).one_or_none()
+    if identity is None:
+        raise AppError(RESOURCE_NOT_FOUND, "维修过程记录不存在", {"resource_id": repair_process_id})
+    ticket_id, dispatch_id = identity
+    ticket = await session.scalar(
+        select(FaultTicket)
+        .where(FaultTicket.id == ticket_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    dispatch = await session.scalar(
+        select(DispatchRecord)
+        .where(DispatchRecord.id == dispatch_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    repair = await session.scalar(
+        select(RepairProcess)
+        .where(RepairProcess.id == repair_process_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        ticket is None
+        or dispatch is None
+        or repair is None
+        or repair.ticket_id != ticket_id
+        or repair.dispatch_record_id != dispatch_id
+        or dispatch.ticket_id != ticket_id
+    ):
+        raise AppError(RESOURCE_NOT_FOUND, "维修过程关联记录不存在或已变更")
+    return repair, ticket
+
+
 async def patch_repair_process(
     session: AsyncSession,
     *,
@@ -1548,20 +1595,15 @@ async def patch_repair_process(
     payload: RepairProcessPatchIn,
     actor: Account,
     actor_role_code: str,
+    before_update: Callable[[RepairProcess], Awaitable[None]] | None = None,
 ) -> RepairProcess:
     """IN_REPAIR 期间更新维修过程并全量覆盖耗材明细。"""
-    if repair is None:
-        if repair_process_id is None:
-            raise ValueError("Either repair_process_id or repair must be provided")
-        repair = await session.scalar(
-            select(RepairProcess).where(RepairProcess.id == repair_process_id).with_for_update()
-        )
-        if repair is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "维修过程记录不存在",
-                {"resource_type": "REPAIR_PROCESS", "resource_id": repair_process_id},
-            )
+    target_id = repair_process_id
+    if target_id is None and repair is not None:
+        target_id = repair.id
+    if target_id is None:
+        raise ValueError("Either repair_process_id or repair must be provided")
+    repair, ticket = await _lock_repair_context(session, target_id)
 
     if actor_role_code != "ADMIN" and repair.technician_account_id != actor.id:
         raise AppError(
@@ -1575,16 +1617,28 @@ async def patch_repair_process(
             },
         )
 
-    if ticket is None:
-        ticket = await session.scalar(
-            select(FaultTicket).where(FaultTicket.id == repair.ticket_id).with_for_update()
+    accepted = await session.scalar(
+        select(AcceptanceRecord.id).where(AcceptanceRecord.repair_process_id == repair.id).limit(1)
+    )
+    if accepted is not None:
+        raise AppError(
+            INVALID_STATE_TRANSITION,
+            "已有验收记录的维修过程不可修改",
+            {"entity": "repair_processes", "resource_id": repair.id},
         )
-        if ticket is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "关联故障工单不存在",
-                {"resource_type": "FAULT_TICKET", "resource_id": repair.ticket_id},
-            )
+
+    active_dispatch_id = await session.scalar(
+        select(DispatchRecord.id).where(
+            DispatchRecord.ticket_id == ticket.id,
+            DispatchRecord.status.in_(("PENDING_ACCEPT", "ACCEPTED")),
+        )
+    )
+    if active_dispatch_id != repair.dispatch_record_id:
+        raise AppError(
+            INVALID_STATE_TRANSITION,
+            "历史派工的维修过程不可修改",
+            {"entity": "repair_processes", "resource_id": repair.id},
+        )
 
     if ticket.status != "IN_REPAIR":
         raise AppError(
@@ -1654,6 +1708,9 @@ async def patch_repair_process(
 
     if payload.materials is not None:
         _validate_unique_material_codes(payload.materials)
+
+    if before_update is not None:
+        await before_update(repair)
 
     if payload.arrived_at is not None:
         arrived_at = _normalize_optional_utc(payload.arrived_at)

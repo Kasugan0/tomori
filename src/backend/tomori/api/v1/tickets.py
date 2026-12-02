@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from datetime import datetime
 from typing import Any, Final
 
@@ -14,6 +15,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
 
+from tomori.api.access import check_evidence_read_access
+from tomori.api.access import check_ticket_read_access as _check_ticket_read_access
 from tomori.api.deps import (
     CurrentPrincipal,
     RequestContext,
@@ -55,6 +58,7 @@ from tomori.services.auth import get_authorized_region_ids
 from tomori.services.dispatch import compute_dispatch_candidates, dispatch_ticket
 from tomori.services.exceptions import (
     EVIDENCE_NOT_ANNOTATED,
+    FORBIDDEN_ROLE,
     IMAGE_SIZE_EXCEEDED,
     RESOURCE_NOT_FOUND,
     VALIDATION_ERROR,
@@ -67,6 +71,7 @@ from tomori.services.media import (
     validate_and_normalize_image,
     validate_upload_count,
 )
+from tomori.services.state_machine import build_audit_entry
 from tomori.services.ticket_service import (
     analyze_ai_candidates_flow,
     build_ai_evidence_out,
@@ -154,48 +159,6 @@ async def _enrich_ticket_out(session: AsyncSession, ticket: FaultTicket) -> Faul
     )
 
 
-async def _check_ticket_read_access(
-    session: AsyncSession,
-    *,
-    ctx: RequestContext,
-    principal: CurrentPrincipal,
-    ticket: FaultTicket,
-) -> None:
-    if principal.role_code == "ADMIN":
-        return
-    if principal.role_code == "INSPECTOR":
-        await ensure_region_scope(
-            session,
-            ctx=ctx,
-            principal=principal,
-            region_id=ticket.region_id,
-            scope_type="INSPECT",
-            resource_type="FAULT_TICKET",
-            resource_id=ticket.id,
-            ticket_id=ticket.id,
-        )
-        return
-    # TECHNICIAN：本人被派工的工单或拥有该区 REPAIR 授权
-    assigned = await session.scalar(
-        select(DispatchRecord.id).where(
-            DispatchRecord.ticket_id == ticket.id,
-            DispatchRecord.technician_account_id == principal.account.id,
-        )
-    )
-    if assigned is not None:
-        return
-    await ensure_region_scope(
-        session,
-        ctx=ctx,
-        principal=principal,
-        region_id=ticket.region_id,
-        scope_type="REPAIR",
-        resource_type="FAULT_TICKET",
-        resource_id=ticket.id,
-        ticket_id=ticket.id,
-    )
-
-
 # 1. POST /tickets/ai-candidates (幂等 #1)
 @router.post(
     "/tickets/ai-candidates",
@@ -215,7 +178,7 @@ async def create_ai_candidates(
     reject_stream_fields(form)
 
     file_items = form.getlist("files")
-    validate_upload_count(len(file_items), min_count=1, max_count=10)
+    validate_upload_count(len(file_items), min_count=1, max_count=MAX_FILES_PER_REQUEST)
     raw_files: list[tuple[bytes, str | None, str | None]] = []
     file_digests: list[tuple[str, str, int]] = []
     for item in file_items:
@@ -351,7 +314,7 @@ async def create_manual_ticket(
         form = await request.form()
         reject_stream_fields(form)
         file_items = form.getlist("files")
-        validate_upload_count(len(file_items), min_count=0, max_count=10)
+        validate_upload_count(len(file_items), min_count=0, max_count=MAX_FILES_PER_REQUEST)
         for item in file_items:
             if isinstance(item, str):
                 reject_stream_fields({"files": item})
@@ -706,7 +669,34 @@ async def patch_ticket_draft(
         resource_id=ticket.id,
         ticket_id=ticket.id,
     )
+    previous_fault_type = ticket.fault_type
     await patch_ticket_draft_flow(session, ticket=ticket, payload=payload)
+    if payload.model_fields_set:
+        try:
+            request_id = uuid.UUID(ctx.request_id)
+        except ValueError:
+            request_id = uuid.uuid4()
+        session.add(
+            build_audit_entry(
+                action="TICKET_DRAFT_UPDATED",
+                resource_type="FAULT_TICKET",
+                resource_id=ticket.id,
+                ticket_id=ticket.id,
+                actor_account_id=principal.account.id,
+                actor_username=principal.account.username,
+                actor_role_code=principal.role_code,
+                request_id=request_id,
+                method=ctx.method,
+                path=ctx.path,
+                client_ip=ctx.client_ip,
+                user_agent=ctx.user_agent,
+                snapshot={
+                    "previous_fault_type": previous_fault_type,
+                    "fault_type": ticket.fault_type,
+                    "changes": payload.model_dump(mode="json", exclude_unset=True),
+                },
+            )
+        )
     await session.commit()
     await session.refresh(ticket)
     return await _enrich_ticket_out(session, ticket)
@@ -946,6 +936,54 @@ async def list_ticket_evidences(
 
 
 # 10. POST /tickets/{id}/evidences
+async def _check_evidence_write_access(
+    session: AsyncSession,
+    *,
+    ctx: RequestContext,
+    principal: CurrentPrincipal,
+    ticket: FaultTicket,
+    evidence_type: str,
+) -> None:
+    if principal.role_code == "ADMIN":
+        return
+    if principal.role_code == "INSPECTOR":
+        allowed = (
+            evidence_type in {"INSPECTION_PHOTO", "ANNOTATED_PHOTO"}
+            and ticket.status in {"AI_CANDIDATE_PENDING", "PENDING_DISPATCH"}
+        ) or (evidence_type == "ACCEPTANCE_PHOTO" and ticket.status == "PENDING_ACCEPTANCE")
+        if allowed:
+            await ensure_region_scope(
+                session,
+                ctx=ctx,
+                principal=principal,
+                region_id=ticket.region_id,
+                scope_type="INSPECT",
+                resource_type="FAULT_TICKET",
+                resource_id=ticket.id,
+                ticket_id=ticket.id,
+            )
+            return
+    if (
+        principal.role_code == "TECHNICIAN"
+        and evidence_type == "REPAIR_PHOTO"
+        and ticket.status == "IN_REPAIR"
+    ):
+        assigned = await session.scalar(
+            select(DispatchRecord.id).where(
+                DispatchRecord.ticket_id == ticket.id,
+                DispatchRecord.technician_account_id == principal.account.id,
+                DispatchRecord.status == "ACCEPTED",
+            )
+        )
+        if assigned is not None:
+            return
+    raise AppError(
+        FORBIDDEN_ROLE,
+        "当前角色或工单阶段不允许上传此类证据",
+        {"evidence_type": evidence_type, "status": ticket.status},
+    )
+
+
 @router.post(
     "/tickets/{ticket_id}/evidences",
     response_model=list[FaultEvidenceOut],
@@ -968,8 +1006,6 @@ async def upload_ticket_evidences(
             "故障工单不存在",
             {"resource_type": "FAULT_TICKET", "resource_id": ticket_id},
         )
-    await _check_ticket_read_access(session, ctx=ctx, principal=principal, ticket=ticket)
-
     settings = get_settings()
     _reject_oversized_body(request, max_upload_bytes=settings.max_upload_size_bytes)
     form = await request.form()
@@ -982,9 +1018,12 @@ async def upload_ticket_evidences(
         "ACCEPTANCE_PHOTO",
     }:
         raise AppError(VALIDATION_ERROR, "evidence_type 不合法", {"field": "evidence_type"})
+    await _check_evidence_write_access(
+        session, ctx=ctx, principal=principal, ticket=ticket, evidence_type=ev_type
+    )
 
     file_items = form.getlist("files")
-    validate_upload_count(len(file_items), min_count=1, max_count=10)
+    validate_upload_count(len(file_items), min_count=1, max_count=MAX_FILES_PER_REQUEST)
     raw_files: list[tuple[bytes, str | None, str | None]] = []
     for item in file_items:
         if isinstance(item, str):
@@ -1022,20 +1061,7 @@ async def _serve_evidence_file(
             "证据图片不存在",
             {"resource_type": "FAULT_EVIDENCE", "resource_id": evidence_id},
         )
-    if ev.ticket_id is not None:
-        ticket = await session.scalar(select(FaultTicket).where(FaultTicket.id == ev.ticket_id))
-        if ticket is not None:
-            await _check_ticket_read_access(session, ctx=ctx, principal=principal, ticket=ticket)
-    elif principal.role_code != "ADMIN" and ev.uploaded_by_account_id != principal.account.id:
-        await ensure_region_scope(
-            session,
-            ctx=ctx,
-            principal=principal,
-            region_id=0,
-            scope_type="INSPECT",
-            resource_type="FAULT_EVIDENCE",
-            resource_id=ev.id,
-        )
+    await check_evidence_read_access(session, ctx=ctx, principal=principal, evidence=ev)
 
     settings = get_settings()
     try:

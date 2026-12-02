@@ -15,6 +15,7 @@ from tomori.vision import trainer
 def test_export_manifest_describes_actual_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
 ) -> None:
+    monkeypatch.setenv("YOLO_AUTOINSTALL", "original")
     weight = tmp_path / relative
     weight.parent.mkdir(parents=True, exist_ok=True)
     weight.write_bytes(b"selected weight")
@@ -25,13 +26,14 @@ def test_export_manifest_describes_actual_weights(
 
     class FakeModel:
         def __init__(self, path: str) -> None:
-            calls.append(Path(path))
+            self.path = Path(path)
+            calls.append(self.path)
 
         def val(self, **kwargs: object) -> object:
             return object()
 
         def export(self, **kwargs: object) -> str:
-            output = weight.with_suffix(".onnx")
+            output = self.path.with_suffix(".onnx")
             output.write_bytes(b"exported model")
             return str(output)
 
@@ -45,7 +47,13 @@ def test_export_manifest_describes_actual_weights(
         data_yaml=tmp_path / "data.yaml", export_only=True, weights_override=weight
     )
     result = trainer.run_training_pipeline(cfg)
-    assert calls == [weight.resolve()]
+    assert len(calls) == 2
+    assert calls[0] == weight.resolve()
+    staged_weight = calls[1]
+    assert staged_weight.name == weight.name
+    assert staged_weight.parent.parent == weight.parent.resolve()
+    assert staged_weight.parent.name.startswith(".export-")
+    assert not staged_weight.parent.exists()
     run_dir = tmp_path
     assert result.run_dir == run_dir
     metrics = json.loads(result.metrics_json.read_text())

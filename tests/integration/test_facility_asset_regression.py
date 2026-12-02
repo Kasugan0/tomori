@@ -10,16 +10,26 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from httpx import AsyncClient
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import (
     auth_headers_for,
     build_confirm_payload,
+    make_night_normal_lit_png,
     make_occluded_fault_png,
     new_idem_key,
 )
+from tomori.models.fault_evidence import FaultEvidence
+from tomori.models.fault_ticket import FaultTicket
+
+
+def _uploaded_files(upload_dir: Path) -> set[Path]:
+    return {path for path in upload_dir.rglob("*") if path.is_file()}
 
 
 def _err(resp: Any) -> dict[str, Any]:
@@ -53,6 +63,7 @@ async def _ai_candidates(
     *,
     point_id: int | None,
     asset_id: int | None = None,
+    image: bytes | None = None,
 ) -> Any:
     data: dict[str, str] = {"scene_lighting_hint": "night"}
     if point_id is not None:
@@ -62,7 +73,16 @@ async def _ai_candidates(
     return await client.post(
         "/api/v1/tickets/ai-candidates",
         data=data,
-        files=[("files", ("occ.png", make_occluded_fault_png(), "image/png"))],
+        files=[
+            (
+                "files",
+                (
+                    "image.png",
+                    image if image is not None else make_occluded_fault_png(),
+                    "image/png",
+                ),
+            )
+        ],
         headers=headers,
     )
 
@@ -98,6 +118,8 @@ async def test_facility_asset_pass_through_grades_confirmed_ticket_p2(
 
 async def test_facility_asset_validation_guards(
     api_client: AsyncClient,
+    async_engine: AsyncEngine,
+    isolated_upload_dir: Path,
 ) -> None:
     """资产 404 / 跨点位 422 / 资产反解点位（无 lighting_point_id）。"""
     insp_hdr = await auth_headers_for(api_client, "inspector1")
@@ -117,6 +139,10 @@ async def test_facility_asset_validation_guards(
     assert _err(r_404)["code"] == "RESOURCE_NOT_FOUND"
 
     # 2) 资产点位 != 显式 lighting_point_id -> 422
+    async with AsyncSession(async_engine) as session:
+        tickets_before = await session.scalar(select(func.count()).select_from(FaultTicket))
+        evidences_before = await session.scalar(select(func.count()).select_from(FaultEvidence))
+    files_before = _uploaded_files(isolated_upload_dir)
     r_mismatch = await _ai_candidates(
         api_client,
         {**insp_hdr, "Idempotency-Key": new_idem_key("far-mm")},
@@ -125,7 +151,17 @@ async def test_facility_asset_validation_guards(
     )
     assert r_mismatch.status_code == 422, r_mismatch.text
     assert _err(r_mismatch)["code"] == "VALIDATION_ERROR"
-    assert _err(r_mismatch)["details"]["lighting_point_id"] == pt2
+    assert _err(r_mismatch)["message"] == "设施资产不属于指定照明点位"
+    assert _err(r_mismatch)["message_key"] == "error.validation_error"
+    assert _err(r_mismatch)["details"] == {
+        "facility_asset_id": asset_pt1,
+        "lighting_point_id": pt2,
+    }
+    async with AsyncSession(async_engine) as session:
+        assert await session.scalar(select(func.count()).select_from(FaultTicket)) == tickets_before
+        evidence_count = await session.scalar(select(func.count()).select_from(FaultEvidence))
+        assert evidence_count == evidences_before
+    assert _uploaded_files(isolated_upload_dir) == files_before
 
     # 3) 未给点位、仅资产 -> 反解资产所属点位，正常建草稿
     r_reverse = await _ai_candidates(
@@ -134,10 +170,11 @@ async def test_facility_asset_validation_guards(
         point_id=None,
         asset_id=asset_pt1,
     )
-    assert r_reverse.status_code in (200, 201), r_reverse.text
-    body = r_reverse.json()
-    if body["ticket"] is not None:
-        assert body["ticket"]["lighting_point_id"] == pt1
+    assert r_reverse.status_code == 201, r_reverse.text
+    ticket = r_reverse.json()["ticket"]
+    assert ticket is not None
+    assert ticket["lighting_point_id"] == pt1
+    assert ticket["facility_asset_id"] == asset_pt1
 
     # 4) 未选资产 -> 不带该字段也能建草稿（对照组；用 pt2 避开 pt1 已建活跃单）
     r_none = await _ai_candidates(
@@ -147,3 +184,40 @@ async def test_facility_asset_validation_guards(
         asset_id=None,
     )
     assert r_none.status_code in (200, 201), r_none.text
+
+
+async def test_asset_reverse_lookup_zero_candidate(api_client: AsyncClient) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    admin = await auth_headers_for(api_client, "admin")
+    point_id = await _point_id(api_client, admin, "SL-ZZ-JS-0001")
+    asset_id = await _asset_id(api_client, admin, point_id=point_id)
+    response = await _ai_candidates(
+        api_client,
+        {**inspector, "Idempotency-Key": new_idem_key("far-zero")},
+        point_id=None,
+        asset_id=asset_id,
+        image=make_night_normal_lit_png(),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["ticket"] is None
+    assert len(response.json()["evidences"]) == 1
+    assert response.json()["evidences"][0]["ticket_id"] is None
+
+
+async def test_asset_mismatch_denies_unauthorized_scope(api_client: AsyncClient) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    admin = await auth_headers_for(api_client, "admin")
+    point_id = await _point_id(api_client, admin, "SL-ZZ-JS-0001")
+    foreign_point = await _point_id(api_client, admin, "SL-ZZ-ZD-0001")
+    foreign_asset = await _asset_id(api_client, admin, point_id=foreign_point)
+    response = await _ai_candidates(
+        api_client,
+        {**inspector, "Idempotency-Key": new_idem_key("far-denied")},
+        point_id=point_id,
+        asset_id=foreign_asset,
+    )
+    assert response.status_code == 403, response.text
+    error = _err(response)
+    assert error["code"] == "FORBIDDEN_REGION_SCOPE"
+    assert "facility_asset_id" not in error["details"]
+    assert "lighting_point_id" not in error["details"]

@@ -189,10 +189,14 @@ def _clip_and_normalize_box(
     image_height: int,
 ) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]]:
     raw_x1, raw_y1, raw_x2, raw_y2 = box
-    x1 = max(0, min(int(raw_x1), image_width - 1))
-    y1 = max(0, min(int(raw_y1), image_height - 1))
-    x2 = max(x1 + 1, min(int(raw_x2), image_width))
-    y2 = max(y1 + 1, min(int(raw_y2), image_height))
+    if not (raw_x1 < raw_x2 and raw_y1 < raw_y2):
+        raise VisionError(INTERNAL_ERROR, "检测框必须具有正面积", {"box": list(box)})
+    x1 = max(0, min(int(raw_x1), image_width))
+    y1 = max(0, min(int(raw_y1), image_height))
+    x2 = max(0, min(int(raw_x2), image_width))
+    y2 = max(0, min(int(raw_y2), image_height))
+    if x2 <= x1 or y2 <= y1:
+        raise VisionError(INTERNAL_ERROR, "检测框裁剪后必须具有正面积", {"box": list(box)})
 
     nx1 = max(0.0, min(1.0, round(x1 / image_width, 4)))
     ny1 = max(0.0, min(1.0, round(y1 / image_height, 4)))

@@ -11,6 +11,8 @@ afterEach(() => {
   apiClient.defaults.adapter = originalAdapter
   registerUnauthorizedHandler(() => {})
   useAuthStore(pinia).clearSession()
+  const appElement = document.querySelector('#app') as (Element & { __vue_app__?: { unmount: () => void } }) | null
+  appElement?.__vue_app__?.unmount()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })

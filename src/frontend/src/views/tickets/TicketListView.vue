@@ -49,8 +49,10 @@ function parseBooleanQueryParam(val: unknown): '' | 'true' | 'false' {
 
 function isTicketOverdue(ticket: FaultTicketOut): boolean {
   if (ticket.is_sla_overdue) return true
-  if (ticket.status === 'CLOSED' || ticket.status === 'CANCELLED') return false
-  return isDeadlinePast(ticket.repair_deadline_at) || isDeadlinePast(ticket.response_deadline_at)
+  const responseStates = ['PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH', 'DISPATCHED']
+  const repairStates = [...responseStates, 'IN_REPAIR', 'MANUAL_REVIEW']
+  return (responseStates.includes(ticket.status) && isDeadlinePast(ticket.response_deadline_at)) ||
+    (repairStates.includes(ticket.status) && isDeadlinePast(ticket.repair_deadline_at))
 }
 
 async function loadTickets(page = currentPage.value): Promise<void> {

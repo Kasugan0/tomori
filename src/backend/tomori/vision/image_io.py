@@ -14,7 +14,6 @@ EXIF 归一化责任在视觉侧（`docs/DESIGN.md` §5.1 / `stage1-vision-spec-
 from __future__ import annotations
 
 import io
-import warnings
 from pathlib import Path
 
 import cv2
@@ -96,64 +95,45 @@ def decode_bytes_to_bgr(raw: bytes) -> _U8:
             {"reason": "EMPTY_BUFFER", "size_bytes": 0},
         )
 
-    # 先通过 cv2.imdecode 确认可由 OpenCV 正常解码（空 buffer -> 422；损坏字节 -> 415）
-    _ = decode_imdecode_bgr(raw)
-
-    prev_max_pixels = Image.MAX_IMAGE_PIXELS
-    effective_max_pixels = (
-        min(prev_max_pixels, config.MAX_IMAGE_PIXELS)
-        if prev_max_pixels is not None
-        else config.MAX_IMAGE_PIXELS
-    )
-    Image.MAX_IMAGE_PIXELS = effective_max_pixels
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            try:
-                with Image.open(io.BytesIO(raw)) as pil_img:
-                    width, height = pil_img.size
-                    pixels = width * height
-                    if (
-                        pixels > config.MAX_IMAGE_PIXELS
-                        or max(width, height) > config.MAX_IMAGE_EDGE
-                    ):
-                        raise VisionError(
-                            IMAGE_PIXEL_LIMIT_EXCEEDED,
-                            f"图片尺寸 {width}x{height} 超出安全像素上限",
-                            {
-                                "width": width,
-                                "height": height,
-                                "pixels": pixels,
-                                "limit": config.MAX_IMAGE_PIXELS,
-                            },
-                        )
-                    upright = ImageOps.exif_transpose(pil_img)
-                    if upright is None:
-                        upright = pil_img
-                    rgb = upright.convert("RGB")
-                    array = np.asarray(rgb, dtype=np.uint8)
-            except VisionError:
-                raise
-            except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        with Image.open(io.BytesIO(raw)) as pil_img:
+            width, height = pil_img.size
+            pixels = width * height
+            if pixels > config.MAX_IMAGE_PIXELS or max(width, height) > config.MAX_IMAGE_EDGE:
                 raise VisionError(
                     IMAGE_PIXEL_LIMIT_EXCEEDED,
-                    "图片像素总量超过安全上限，疑似解压炸弹",
-                    {"width": 0, "height": 0, "pixels": 0, "limit": config.MAX_IMAGE_PIXELS},
-                ) from exc
-            except (UnidentifiedImageError, OSError) as exc:
-                raise VisionError(
-                    UNSUPPORTED_IMAGE_FORMAT,
-                    f"图片解码失败：{exc}",
+                    f"图片尺寸 {width}x{height} 超出安全像素上限",
                     {
-                        "detected_mime": None,
-                        "file_index": 0,
-                        "expected": sorted(config.ALLOWED_EXTENSIONS),
+                        "width": width,
+                        "height": height,
+                        "pixels": pixels,
+                        "limit": config.MAX_IMAGE_PIXELS,
                     },
-                ) from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = (
-            prev_max_pixels if prev_max_pixels is not None else config.MAX_IMAGE_PIXELS
-        )
+                )
+            _ = decode_imdecode_bgr(raw)
+            upright = ImageOps.exif_transpose(pil_img)
+            if upright is None:
+                upright = pil_img
+            rgb = upright.convert("RGB")
+            array = np.asarray(rgb, dtype=np.uint8)
+    except VisionError:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise VisionError(
+            IMAGE_PIXEL_LIMIT_EXCEEDED,
+            "图片像素总量超过安全上限，疑似解压炸弹",
+            {"width": 0, "height": 0, "pixels": 0, "limit": config.MAX_IMAGE_PIXELS},
+        ) from exc
+    except (UnidentifiedImageError, OSError) as exc:
+        raise VisionError(
+            UNSUPPORTED_IMAGE_FORMAT,
+            f"图片解码失败：{exc}",
+            {
+                "detected_mime": None,
+                "file_index": 0,
+                "expected": sorted(config.ALLOWED_EXTENSIONS),
+            },
+        ) from exc
 
     if array.ndim != 3 or array.shape[2] != 3:
         raise VisionError(

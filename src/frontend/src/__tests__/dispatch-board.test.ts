@@ -366,6 +366,32 @@ describe('dispatch board', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['RESPONSE', 'SLA 超时 (RESPONSE) 已超时 15 分钟'],
+    ['REPAIR', 'SLA 超时 (REPAIR) 已超时 1 小时 30 分'],
+  ])('shows the overdue duration for the %s deadline', async (stage, expected) => {
+    vi.spyOn(Date, 'now').mockReturnValue(new Date('2026-01-01T12:00:00Z').getTime())
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url === '/tickets/5') {
+        Object.assign(response.data, {
+          is_sla_overdue: true,
+          overdue_stage: stage,
+          response_deadline_at: '2026-01-01T11:45:00Z',
+          repair_deadline_at: '2026-01-01T10:30:00Z',
+        })
+      }
+      return response
+    }
+    const wrapper = await openBoard()
+    const badge = wrapper.get('[data-testid="workorder-sla-overdue-badge"]')
+    expect(badge.attributes('data-overdue-stage')).toBe(stage)
+    expect(badge.text()).toBe(expected)
+    wrapper.unmount()
+  })
+
   it('sorts the queue, selects a ticket and applies dispatch filters', async () => {
     multipleTickets = true
     const wrapper = await openBoard()
@@ -448,6 +474,7 @@ describe('dispatch board', () => {
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
       if (config.url === '/tickets/5/dispatch') {
+        calls.push({ url: config.url, method: config.method, body: JSON.parse(String(config.data)) })
         const response: AxiosResponse = { data: { error: { code: 'DISPATCH_TECHNICIAN_NOT_ELIGIBLE', message: '维修员不再可用' } }, status: 409, statusText: 'Conflict', headers: new AxiosHeaders(), config }
         throw new AxiosError('conflict', undefined, config, undefined, response)
       }
@@ -458,6 +485,7 @@ describe('dispatch board', () => {
     await flushPromises()
     await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
     await respond('确认')
+    expect(calls.filter(call => call.url === '/tickets/5/dispatch' && call.method === 'post')).toHaveLength(1)
     expect(calls.filter(call => call.url.endsWith('/dispatch-candidates'))).toHaveLength(2)
     expect(wrapper.find('[data-testid="dispatch-confirm-btn"]').exists()).toBe(true)
     wrapper.unmount()

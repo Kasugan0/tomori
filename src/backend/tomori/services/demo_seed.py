@@ -1042,10 +1042,10 @@ def _save_new_demo_media(
 
 def _repair_existing_evidence_file(
     ev: FaultEvidence,
-    validated: ValidatedMediaFile,
+    validated: ValidatedMediaFile | None,
     upload_dir: Path,
 ) -> bool:
-    """已存在文件校验 SHA256，缺失时原子补齐；绝不覆盖已存在文件。"""
+    """已存在文件校验 SHA256，缺失时仅用摘要一致的素材补齐。"""
     raw_path, _ = resolve_evidence_paths(ev.storage_path, None, upload_dir)
     if raw_path.is_file():
         actual_sha = hashlib.sha256(raw_path.read_bytes()).hexdigest()
@@ -1055,7 +1055,32 @@ def _repair_existing_evidence_file(
                 f"expected {ev.sha256}, got {actual_sha}"
             )
         return False
+    if validated is None or hashlib.sha256(validated.content).hexdigest() != ev.sha256:
+        raise RuntimeError(
+            f"Missing demo evidence cannot be repaired at {raw_path}: "
+            f"no source matches historical SHA256 {ev.sha256}"
+        )
     return _write_atomic_exclusive(raw_path, validated.content, expected_sha256=ev.sha256)
+
+
+async def _repair_ticket_evidences(
+    session: AsyncSession,
+    ticket_id: int,
+    images: Mapping[str, ValidatedMediaFile],
+    upload_dir: Path,
+) -> int:
+    validated_by_sha = {media.sha256: media for media in images.values()}
+    evidences = (
+        await session.scalars(
+            select(FaultEvidence)
+            .where(FaultEvidence.ticket_id == ticket_id)
+            .order_by(FaultEvidence.id)
+        )
+    ).all()
+    return sum(
+        _repair_existing_evidence_file(ev, validated_by_sha.get(ev.sha256), upload_dir)
+        for ev in evidences
+    )
 
 
 async def _find_active_duplicate_ticket(
@@ -1517,21 +1542,9 @@ async def seed_demo_scenarios(
                     or existing_ticket.reporter_account_id != accounts[spec.reporter_username].id
                 ):
                     raise RuntimeError(f"演示工单所属关系不匹配: {spec.ticket_no}")
-                # 已有工单严禁覆盖或重置状态；仅在对应已提交证据缺失磁盘文件时安全补齐并校验 SHA256
-                for ev_spec in spec.evidences:
-                    media = validated_images[ev_spec.filename]
-                    existing_ev = await session.scalar(
-                        select(FaultEvidence).where(
-                            FaultEvidence.ticket_id == existing_ticket.id,
-                            FaultEvidence.sha256 == media.sha256,
-                        )
-                    )
-                    if existing_ev is not None:
-                        repaired = _repair_existing_evidence_file(
-                            existing_ev, media, resolved_upload_dir
-                        )
-                        if repaired:
-                            counts["files_written"] += 1
+                counts["files_written"] += await _repair_ticket_evidences(
+                    session, existing_ticket.id, validated_images, resolved_upload_dir
+                )
                 continue
 
             point = points[spec.point_code]

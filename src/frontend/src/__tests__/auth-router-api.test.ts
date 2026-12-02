@@ -65,6 +65,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  useAuthStore(pinia).clearSession()
+  useErrorBannerStore(pinia).clear()
+  sessionStorage.clear()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   apiClient.defaults.adapter = originalAdapter

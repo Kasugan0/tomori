@@ -73,9 +73,11 @@ class VisionError(Exception):
         http_status: int | None = None,
         message_key: str | None = None,
     ) -> None:
-        resolved = http_status if http_status is not None else HTTP_STATUS_BY_CODE.get(code)
+        resolved = HTTP_STATUS_BY_CODE.get(code)
         if resolved is None:
             raise KeyError(f"未登记的错误码: {code}")
+        if http_status is not None and http_status != resolved:
+            raise ValueError(f"错误码 {code} 的 HTTP 状态必须为 {resolved}，实际为 {http_status}")
         super().__init__(message)
         self.code = code
         self.http_status = resolved
@@ -84,7 +86,7 @@ class VisionError(Exception):
         self.message_key = message_key if message_key is not None else degraded_message_key
         self.details = dict(details or {})
         if resolved == 503:
-            self.details.setdefault("fallback", dict(MANUAL_FALLBACK))
+            self.details["fallback"] = dict(MANUAL_FALLBACK)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {

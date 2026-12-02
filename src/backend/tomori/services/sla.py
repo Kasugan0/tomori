@@ -8,7 +8,7 @@
   1) 响应阶段超时标记（`is_sla_overdue=false` 幂等守卫，`DISPATCH_RESPONSE_TIMEOUT`
      通知 + `SLA_TIMEOUT_MARKED` 审计）；
   2) 修复阶段 48h 超时标记（覆盖 `PENDING_DISPATCH` / `REWORK_PENDING_DISPATCH` /
-     `DISPATCHED` / `IN_REPAIR` / `MANUAL_REVIEW`，`is_sla_overdue=false` 幂等守卫 `MUT-15`，
+     `DISPATCHED` / `IN_REPAIR` / `MANUAL_REVIEW`，允许响应超时升级为维修超时，
      `REPAIR_SLA_TIMEOUT` 通知区域 ADMIN 与在途维修员 + `SLA_TIMEOUT_MARKED` 审计）；
   3) 派工接单超 `accept_deadline_at` 防死锁回收（`state_machine.transition_dispatch` 置
      `TIMEOUT_REASSIGNED` + `state_machine.transition_ticket` 推回 `PENDING_DISPATCH`）。
@@ -141,7 +141,10 @@ async def run_sla_scan(
     request_id: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> dict[str, int]:
-    """执行三段幂等 SLA 扫描，返回三项统计计数。"""
+    """执行三段幂等 SLA 扫描；marked_overdue 统计阶段标记次数。
+
+    跳过的锁定行在后续扫描重试，持续锁竞争下不保证公平性或处理时限。
+    """
     current_time = ensure_utc(now)
     scan_request_id = request_id or uuid.uuid4()
     marked_overdue = 0
@@ -159,6 +162,7 @@ async def run_sla_scan(
         )
         .order_by(FaultTicket.id.asc())
         .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
     )
     resp_tickets = list((await session.scalars(resp_stmt)).all())
     for ticket in resp_tickets:
@@ -210,10 +214,11 @@ async def run_sla_scan(
             FaultTicket.status.in_(_REPAIR_OVERDUE_STATUSES),
             FaultTicket.repair_deadline_at.is_not(None),
             FaultTicket.repair_deadline_at < current_time,
-            FaultTicket.is_sla_overdue.is_(False),
+            (FaultTicket.is_sla_overdue.is_(False) | (FaultTicket.overdue_stage == "RESPONSE")),
         )
         .order_by(FaultTicket.id.asc())
         .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
     )
     repair_tickets = list((await session.scalars(repair_stmt)).all())
     for ticket in repair_tickets:
@@ -288,17 +293,25 @@ async def run_sla_scan(
         probe = await session.scalar(
             select(DispatchRecord.ticket_id).where(DispatchRecord.id == disp_id)
         )
-        if probe is not None:
-            disp_ticket = await session.scalar(
-                select(FaultTicket).where(FaultTicket.id == probe).with_for_update()
-            )
-        else:
-            disp_ticket = None
+        if probe is None:
+            continue
+        disp_ticket = await session.scalar(
+            select(FaultTicket)
+            .where(FaultTicket.id == probe)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if disp_ticket is None:
+            continue
         disp = await session.scalar(
-            select(DispatchRecord).where(DispatchRecord.id == disp_id).with_for_update()
+            select(DispatchRecord)
+            .where(DispatchRecord.id == disp_id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
         )
         if (
             disp is None
+            or disp.ticket_id != probe
             or disp.status != "PENDING_ACCEPT"
             or ensure_utc(disp.accept_deadline_at) >= current_time
         ):
@@ -321,7 +334,10 @@ async def run_sla_scan(
 
         if disp.rework_order_id is not None:
             rework = await session.scalar(
-                select(ReworkOrder).where(ReworkOrder.id == disp.rework_order_id).with_for_update()
+                select(ReworkOrder)
+                .where(ReworkOrder.id == disp.rework_order_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if rework is not None and rework.status == "DISPATCHED":
                 await transition_rework(

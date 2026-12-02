@@ -346,12 +346,12 @@ def test_input_stages_map_errors_without_hiding_validation(
 
     if stage == "whitelist":
         monkeypatch.setattr(
-            whitelist, "validate_bytes" if method == "bytes" else "validate_file", fail
+            whitelist, "validate_bytes" if method == "bytes" else "read_validated_file", fail
         )
     else:
         monkeypatch.setattr(
             image_io,
-            "decode_bytes_to_bgr" if method == "bytes" else "decode_to_bgr",
+            "decode_bytes_to_bgr",
             fail,
         )
     with pytest.raises(VisionError) as caught:
@@ -580,6 +580,7 @@ def test_pt_model_cache_invalidates_when_file_changes(
         def __init__(self, weights: str) -> None:
             calls.append(weights)
 
+    monkeypatch.setenv("YOLO_AUTOINSTALL", "original")
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeModel))
     first = client._get_pt_model(path)
     assert client._get_pt_model(path) is first
@@ -592,7 +593,9 @@ def test_pt_model_cache_invalidates_when_file_changes(
 def test_onnx_inference_shapes_and_invalid_argument(
     client: VisionClient,
 ) -> None:
-    image = np.zeros((20, 40, 3), dtype=np.uint8)
+    image = np.empty((20, 40, 3), dtype=np.uint8)
+    image[:, :20] = (10, 40, 200)
+    image[:, 20:] = (240, 80, 30)
     calls: list[tuple[object, object]] = []
 
     class Session:
@@ -606,7 +609,14 @@ def test_onnx_inference_shapes_and_invalid_argument(
     assert calls[0][0] == ["out"]
     inputs = calls[0][1]
     assert isinstance(inputs, dict)
-    assert inputs["in"].shape == (1, 3, 1280, 1280)
+    tensor = inputs["in"]
+    assert tensor.shape == (1, 3, 1280, 1280)
+    assert tensor.dtype == np.float32
+    assert tensor.flags.c_contiguous
+    np.testing.assert_allclose(tensor[0, :, 500, 200], np.array([200, 40, 10]) / 255)
+    np.testing.assert_allclose(tensor[0, :, 500, 1000], np.array([30, 80, 240]) / 255)
+    np.testing.assert_allclose(tensor[0, :, 100, 200], np.full(3, 114 / 255))
+    np.testing.assert_allclose(tensor[0, :, 1180, 1000], np.full(3, 114 / 255))
 
     class BadSession:
         def run(self, names: object, inputs: object) -> None:

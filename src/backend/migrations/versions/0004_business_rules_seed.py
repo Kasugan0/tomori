@@ -145,7 +145,24 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Remove initial v1 seeded business rules."""
+    """Remove initial rules only when no later versions exist."""
+    op.execute("LOCK TABLE business_rules IN EXCLUSIVE MODE")
+    op.execute(
+        """
+        DO $$ BEGIN
+            IF EXISTS (
+                SELECT 1 FROM business_rules
+                WHERE version > 1
+                  AND rule_code IN (
+                      'grading_rules', 'sla_policy', 'dispatch_scoring_weights',
+                      'rework_policy', 'ai_candidate_ttl_hours'
+                  )
+            ) THEN
+                RAISE EXCEPTION 'Cannot downgrade: later business rule versions exist';
+            END IF;
+        END $$
+        """
+    )
     op.execute(
         sa.text(
             "DELETE FROM business_rules "

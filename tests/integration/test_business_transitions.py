@@ -409,7 +409,7 @@ async def test_grading_service_rejects_malformed_inputs_with_validation_error(
         ):
             base: dict[str, Any] = {
                 "fault_type": "LAMP_OUT",
-                "road_level": "MAIN_ROAD",
+                "road_level": "MAIN",
                 "asset_importance": "NORMAL",
                 "safety_flag": True,
             }
@@ -418,6 +418,8 @@ async def test_grading_service_rejects_malformed_inputs_with_validation_error(
                 await evaluate_ticket_grading(s, **base)
             except AppError as exc:
                 assert exc.code == VALIDATION_ERROR, f"{kwargs}: got {exc.code}"
+                assert exc.details is not None
+                assert exc.details["field"] == next(iter(kwargs))
             else:
                 raise AssertionError(f"expected VALIDATION_ERROR for {kwargs}")
 

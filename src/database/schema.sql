@@ -1,15 +1,15 @@
 -- ============================================================================
 -- Tomori (#141 公共照明故障工单系统) — 数据库建表脚本（schema.sql）
 -- ----------------------------------------------------------------------------
--- 由 `migrations/`（0001_initial_schema + 0002_partial_unique_indexes +
--- 0003_circular_fk_scheme_b + 0004_business_rules_seed）经 `alembic upgrade head`
--- 后 `pg_dump --schema-only` 汇总导出；可直接 `psql -f src/database/schema.sql`
--- 重建与 Alembic 一致的完整结构（不含 `alembic_version` 版本台账，由 Alembic 自管）。
+-- 结构对应 `migrations/` 的 0001–0005（当前 head：
+-- 0005_confirmation_and_actor_integrity）；可通过
+-- `psql -f src/database/schema.sql` 重建结构。
+-- 不含 `alembic_version` 版本台账，由 Alembic 自管。
 --
 -- 规模（实测口径）：17 业务表 / 76 CHECK / 41 FOREIGN KEY / 16 UNIQUE 约束 +
 -- 43 INDEX（含 6 partial UNIQUE INDEX）/ 17 SEQUENCE。
 --
--- 数据源：docker compose `tomori-postgres`（postgres:17.12-alpine，127.0.0.1:25432）
+-- 当前 Compose 内置数据库镜像基于 postgres:17.12-bookworm；本注释不表示导出来源。
 -- 使用：psql -h 127.0.0.1 -p 25432 -U tomori -d <new_db> -f src/database/schema.sql
 -- ============================================================================
 --

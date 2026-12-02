@@ -51,11 +51,27 @@ function bytesMatchAscii(bytes: Uint8Array, offset: number, ascii: string): bool
   return true
 }
 
-function containsAsciiSequence(bytes: Uint8Array, needle: string, maxOffset?: number): boolean {
-  const limit = maxOffset !== undefined ? Math.min(bytes.length, maxOffset) : bytes.length
-  const end = limit - needle.length
-  for (let i = 0; i <= end; i += 1) {
-    if (bytesMatchAscii(bytes, i, needle)) return true
+function pngIsAnimated(bytes: Uint8Array): boolean {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  for (let offset = 8; offset + 12 <= bytes.length;) {
+    const size = view.getUint32(offset)
+    if (size > bytes.length - offset - 12) break
+    if (bytesMatchAscii(bytes, offset + 4, 'acTL')) return true
+    if (bytesMatchAscii(bytes, offset + 4, 'IDAT') || bytesMatchAscii(bytes, offset + 4, 'IEND')) break
+    offset += size + 12
+  }
+  return false
+}
+
+function webpIsAnimated(bytes: Uint8Array): boolean {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const end = Math.min(bytes.length, view.getUint32(4, true) + 8)
+  for (let offset = 12; offset + 8 <= end;) {
+    const size = view.getUint32(offset + 4, true)
+    if (size > end - offset - 8) break
+    if (bytesMatchAscii(bytes, offset, 'ANIM') || bytesMatchAscii(bytes, offset, 'ANMF')) return true
+    if (bytesMatchAscii(bytes, offset, 'VP8X') && size >= 1 && (bytes[offset + 8] & 0x02) !== 0) return true
+    offset += 8 + size + (size % 2)
   }
   return false
 }
@@ -86,30 +102,15 @@ function detectContainerFromHeader(
     bytes[6] === 0x1a &&
     bytes[7] === 0x0a
   ) {
-    const idatPos = findChunkOffset(bytes, 'IDAT')
-    const actlPos = findChunkOffset(bytes, 'acTL')
-    if (actlPos !== -1 && (idatPos === -1 || actlPos < idatPos)) {
-      return 'apng'
-    }
-    return 'png'
+    return pngIsAnimated(bytes) ? 'apng' : 'png'
   }
 
-  // WebP: RIFF....WEBP (+ animated ANIM check)
+  // WebP: RIFF....WEBP (+ animated chunk/flag check)
   if (bytes.length >= 12 && bytesMatchAscii(bytes, 0, 'RIFF') && bytesMatchAscii(bytes, 8, 'WEBP')) {
-    if (containsAsciiSequence(bytes, 'ANIM', 256)) {
-      return 'webp_animated'
-    }
-    return 'webp'
+    return webpIsAnimated(bytes) ? 'webp_animated' : 'webp'
   }
 
   return 'unknown'
-}
-
-function findChunkOffset(bytes: Uint8Array, tag: string): number {
-  for (let i = 8; i <= bytes.length - 4; i += 1) {
-    if (bytesMatchAscii(bytes, i, tag)) return i
-  }
-  return -1
 }
 
 async function readImageDimensions(file: File): Promise<{ width: number; height: number }> {
@@ -193,9 +194,9 @@ export async function validateStaticImageFiles(
       }
     }
 
-    const buf = await file.slice(0, 4096).arrayBuffer()
-    const header = new Uint8Array(buf)
-    const detected = detectContainerFromHeader(header)
+    const buf = await file.arrayBuffer()
+    const bytes = new Uint8Array(buf)
+    const detected = detectContainerFromHeader(bytes)
 
     if (detected === 'video' || mime.startsWith('video/') || VIDEO_EXTENSIONS.has(ext)) {
       return {

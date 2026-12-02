@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import ArcoVue from '@arco-design/web-vue'
+import ArcoVue, { Message } from '@arco-design/web-vue'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
 import AccessibleModal from '@/components/AccessibleModal.vue'
@@ -145,7 +145,20 @@ describe('facility asset administration', () => {
   })
 
   it('updates asset type, importance and status together with its details', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let savedAsset = { ...asset }
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.method === 'patch' && config.url === '/facility-assets/4') {
+        const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
+        savedAsset = { ...savedAsset, ...body }
+      }
+      if (config.method === 'get' && config.url === '/facility-assets') response.data.items = [savedAsset]
+      return response
+    }
     const wrapper = await openAssets()
+    const initialQueries = queries.length
     await wrapper.get('[data-testid="asset-row-4"] button').trigger('click')
     await choose(wrapper, '资产类型', '线缆', true)
     await choose(wrapper, '重要度（分级关键输入）', '重要 (HIGH)', true)
@@ -154,6 +167,12 @@ describe('facility asset administration', () => {
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
     await flushPromises()
     expect(writes[0]).toMatchObject({ method: 'patch', url: '/facility-assets/4', body: { asset_type: 'CABLE', importance: 'HIGH', status: 'FAULTY', model_spec: '型号X' } })
+    expect(queries).toHaveLength(initialQueries + 1)
+    const row = wrapper.get('[data-testid="asset-row-4"]')
+    expect(row.text()).toContain('线缆')
+    expect(row.text()).toContain('重要 (HIGH)')
+    expect(row.text()).toContain('故障中')
+    expect(row.text()).toContain('型号X')
     wrapper.unmount()
   })
 
@@ -168,21 +187,46 @@ describe('facility asset administration', () => {
   })
 
   it('validates required fields and non-negative power before creation', async () => {
+    const warning = vi.spyOn(Message, 'warning')
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let createdAsset: typeof asset | undefined
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.method === 'post' && config.url === '/facility-assets') {
+        const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
+        createdAsset = { ...asset, ...body, id: 5 }
+      }
+      if (config.method === 'get' && config.url === '/facility-assets' && createdAsset) {
+        response.data.items = [asset, createdAsset]
+        response.data.total = 2
+      }
+      return response
+    }
     const wrapper = await openAssets()
+    const initialQueries = queries.length
     await wrapper.findAll('button').find(button => button.text() === '新增资产')!.trigger('click')
     const save = wrapper.findAll('button').find(button => button.text() === '保存')!
     await save.trigger('click')
     expect(writes).toHaveLength(0)
+    expect(warning).toHaveBeenLastCalledWith('资产名称必填')
     await wrapper.get('input[placeholder="如 150W LED 灯具"]').setValue('新灯')
+    await wrapper.get('input[placeholder="如 ASSET-LED-001"]').setValue('A-5')
+    expect(field(wrapper, '所属照明点位', true).text()).toContain('P-2 · 路口灯')
     await wrapper.get('input[type="number"]').setValue('-1')
     await save.trigger('click')
     expect(writes).toHaveLength(0)
+    expect(warning).toHaveBeenLastCalledWith('额定功率须为非负数')
     await wrapper.get('input[type="number"]').setValue('120')
-    await wrapper.get('input[placeholder="如 ASSET-LED-001"]').setValue('A-5')
     await wrapper.get('input[type="date"]').setValue('2026-01-23')
     await save.trigger('click')
     await flushPromises()
     expect(writes[0]).toMatchObject({ method: 'post', url: '/facility-assets', body: { asset_code: 'A-5', lighting_point_id: 2, name: '新灯', rated_power_w: 120, installed_at: '2026-01-23' } })
+    expect(queries).toHaveLength(initialQueries + 1)
+    const row = wrapper.get('[data-testid="asset-row-5"]')
+    expect(row.text()).toContain('A-5')
+    expect(row.text()).toContain('新灯')
+    expect(row.text()).toContain('120 W')
     wrapper.unmount()
   })
 

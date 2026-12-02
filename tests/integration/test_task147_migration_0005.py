@@ -23,6 +23,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from integration.conftest import verify_disposable_database
+
 BACKEND = Path(__file__).resolve().parents[2] / "src" / "backend"
 REV4 = "0004_business_rules_seed"
 REV5 = "0005_confirmation_actor"
@@ -35,12 +37,12 @@ FKS = (
 
 def _url() -> str:
     if os.environ.get("TASK147_MIGRATION_OPT_IN") != "1":
-        pytest.skip(
-            "set TASK147_MIGRATION_OPT_IN=1 for the disposable migration database"
-        )
+        pytest.skip("set TASK147_MIGRATION_OPT_IN=1 for the disposable migration database")
     raw = os.environ.get("TASK147_MIGRATION_DATABASE_URL")
     if not raw:
         raise RuntimeError("TASK147_MIGRATION_DATABASE_URL is required")
+    if "?" in raw or "#" in raw:
+        raise ValueError("expected a clean psycopg TCP URL without query or fragment")
     url = make_url(raw)
     if url.drivername != "postgresql+psycopg" or url.query or not url.host:
         raise ValueError("expected an psycopg TCP URL without query parameters")
@@ -57,12 +59,14 @@ def _url() -> str:
 
 
 def _migrate(url: str, direction: str, revision: str) -> None:
+    verify_disposable_database(url, "TASK147_MIGRATION")
     config = Config(str(BACKEND / "alembic.ini"))
     config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
     getattr(command, direction)(config, revision)
 
 
 async def _run[T](url: str, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
+    verify_disposable_database(url, "TASK147_MIGRATION")
     engine = create_async_engine(url, poolclass=NullPool)
     try:
         async with engine.begin() as connection:
@@ -73,14 +77,10 @@ async def _run[T](url: str, operation: Callable[[AsyncConnection], Awaitable[T]]
 
 async def _ensure_empty(connection: AsyncConnection, expected_db: str | None) -> None:
     row = (
-        await connection.execute(
-            text("SELECT current_database(), inet_server_addr()::text")
-        )
+        await connection.execute(text("SELECT current_database(), inet_server_addr()::text"))
     ).one()
     if row[0] != expected_db or not row[1]:
-        raise RuntimeError(
-            "connected database or server address does not match the safety guard"
-        )
+        raise RuntimeError("connected database or server address does not match the safety guard")
     objects = (
         await connection.execute(
             text("""
@@ -236,9 +236,8 @@ async def _make_downgrade_acceptable(connection: AsyncConnection) -> None:
 
 def test_migration_0005_confirmation_repair_and_round_trip() -> None:
     url = _url()
-    asyncio.run(
-        _run(url, lambda connection: _ensure_empty(connection, make_url(url).database))
-    )
+    verify_disposable_database(url, "TASK147_MIGRATION")
+    asyncio.run(_run(url, lambda connection: _ensure_empty(connection, make_url(url).database)))
     _migrate(url, "upgrade", "0001_initial_schema")
     _migrate(url, "upgrade", REV4)
     old_revision, old_constraints = asyncio.run(_run(url, _state))
@@ -251,9 +250,7 @@ def test_migration_0005_confirmation_repair_and_round_trip() -> None:
     assert revision == REV5
     assert all("ON DELETE RESTRICT" in upgraded_constraints[fk] for fk in FKS)
     assert upgraded_constraints[CHECK] != old_constraints[CHECK]
-    with pytest.raises(
-        Exception, match="Cannot downgrade: cancelled unconfirmed tickets exist"
-    ):
+    with pytest.raises(Exception, match="Cannot downgrade: cancelled unconfirmed tickets exist"):
         _migrate(url, "downgrade", REV4)
     assert asyncio.run(_run(url, _state)) == (revision, upgraded_constraints)
     asyncio.run(_run(url, _make_downgrade_acceptable))

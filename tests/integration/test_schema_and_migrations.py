@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 import subprocess
 from collections import Counter
+from collections.abc import AsyncIterator, Sequence
+from typing import Any
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import (
     ALEMBIC_INI_PATH,
@@ -327,21 +330,68 @@ def test_alembic_check_zero_model_drift(migrated_test_db: str) -> None:
     assert "No new upgrade operations detected." in combined
 
 
+@pytest_asyncio.fixture
+async def observe_real_commit_cleanup(async_engine: AsyncEngine) -> AsyncIterator[None]:
+    async def snapshot() -> tuple[Sequence[Any], Sequence[Any], str]:
+        async with async_engine.connect() as conn:
+            roles = (
+                (
+                    await conn.execute(
+                        text("SELECT code, name, description FROM roles ORDER BY code")
+                    )
+                )
+                .tuples()
+                .all()
+            )
+            rules = (
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT rule_code, version, rule_value, description, is_active "
+                            "FROM business_rules ORDER BY rule_code, version"
+                        )
+                    )
+                )
+                .tuples()
+                .all()
+            )
+            version = (
+                await conn.execute(text("SELECT version_num FROM alembic_version"))
+            ).scalar_one()
+            return roles, rules, version
+
+    before = await snapshot()
+    assert len(before[0]) == 3
+    assert len(before[1]) == 5
+    assert before[2] == "0005_confirmation_actor"
+    yield
+    assert await snapshot() == before
+
+
+@pytest_asyncio.fixture
+async def cleanup_observed_session(
+    observe_real_commit_cleanup: None, real_commit_session: AsyncSession
+) -> AsyncSession:
+    return real_commit_session
+
+
 @pytest.mark.real_commit
 async def test_mode_b_real_commit_truncates_and_reseeds_preserving_alembic(
-    real_commit_session: AsyncSession,
+    cleanup_observed_session: AsyncSession,
 ) -> None:
-    """Verify Mode B real-commit fixture connects to `tomori_test` and keeps seeds intact."""
-    db_name = (await real_commit_session.execute(text("SELECT current_database()"))).scalar_one()
-    ver = (
-        await real_commit_session.execute(text("SELECT version_num FROM alembic_version"))
-    ).scalar_one()
-    role_cnt = (await real_commit_session.execute(text("SELECT count(*) FROM roles"))).scalar_one()
-    rule_cnt = (
-        await real_commit_session.execute(text("SELECT count(*) FROM business_rules"))
-    ).scalar_one()
+    session = cleanup_observed_session
+    await session.execute(text("UPDATE roles SET name = 'cleanup test'"))
+    await session.execute(
+        text(
+            "INSERT INTO business_rules (rule_code, version, rule_value, description, is_active) "
+            "SELECT rule_code, 2, rule_value, description, false FROM business_rules"
+        )
+    )
+    await session.commit()
 
-    assert db_name == "tomori_test"
-    assert ver == "0005_confirmation_actor"
-    assert role_cnt == 3
-    assert rule_cnt == 5
+    assert (
+        await session.execute(text("SELECT count(*) FROM roles WHERE name = 'cleanup test'"))
+    ).scalar_one() == 3
+    assert (
+        await session.execute(text("SELECT count(*) FROM business_rules WHERE version = 2"))
+    ).scalar_one() == 5

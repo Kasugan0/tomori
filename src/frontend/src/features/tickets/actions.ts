@@ -1,4 +1,4 @@
-import type { RoleCode, TicketStatus } from '@/shared/types'
+import type { RoleCode, ScopeAuthorizationOut, TicketStatus } from '@/shared/types'
 
 export type TicketAction =
   | 'confirm'
@@ -25,7 +25,7 @@ const RULES: Record<TicketAction, ActionRule> = {
   },
   regrade: {
     allow: ['ADMIN'],
-    statuses: ['PENDING_DISPATCH', 'DISPATCHED', 'IN_REPAIR', 'REWORK_PENDING_DISPATCH'],
+    statuses: ['PENDING_DISPATCH', 'DISPATCHED', 'IN_REPAIR', 'REWORK_PENDING_DISPATCH', 'PENDING_ACCEPTANCE', 'MANUAL_REVIEW'],
   },
   dispatch: { allow: ['ADMIN'], statuses: ['PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH'] },
   reassign: { allow: ['ADMIN'], statuses: ['DISPATCHED', 'IN_REPAIR'] },
@@ -39,11 +39,12 @@ const RULES: Record<TicketAction, ActionRule> = {
 export interface ActionUserContext {
   id: number
   role_code: RoleCode | null
+  scope_authorizations?: ScopeAuthorizationOut[]
 }
 
 export function can(
   action: TicketAction,
-  ticket: { status: TicketStatus; reporter_account_id?: number } | null | undefined,
+  ticket: { status: TicketStatus; reporter_account_id?: number; region_id?: number } | null | undefined,
   user: ActionUserContext | null | undefined,
 ): boolean {
   if (!ticket || !user || !user.role_code) return false
@@ -56,7 +57,14 @@ export function can(
     ticket.reporter_account_id !== undefined &&
     ticket.reporter_account_id !== user.id
   ) {
-    return false
+    if (ticket.status !== 'AI_CANDIDATE_PENDING' || ticket.region_id === undefined) return false
+    const now = Date.now()
+    return (user.scope_authorizations ?? []).some((scope) =>
+      scope.account_id === user.id && scope.region_id === ticket.region_id &&
+      scope.scope_type === 'INSPECT' && scope.is_active &&
+      Date.parse(scope.valid_from) <= now &&
+      (scope.valid_to === null || Date.parse(scope.valid_to) > now),
+    )
   }
   return true
 }

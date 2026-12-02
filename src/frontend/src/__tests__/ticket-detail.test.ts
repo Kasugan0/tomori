@@ -38,6 +38,7 @@ beforeEach(() => {
       const response: AxiosResponse = { data: { error: { code: 'SERVER_ERROR', message: '刷新失败' } }, status: 500, statusText: 'Server Error', headers: new AxiosHeaders(), config }
       throw new AxiosError('failed', undefined, config, undefined, response)
     }
+    if (url === '/health') return { data: { upload_limits: { max_file_bytes: 15 * 1024 * 1024, max_files: 10, ai_request_timeout_ms: 690000 } }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
     let data: unknown = { id: 5, ticket_no: 'T-5', title: '路灯损坏', description: '现场', status: ticketStatus, priority: 'P2', fault_type: 'LAMP_OUT', reporter_account_id: 1, lighting_point_id: 2, region_id: 1, rework_count: 0, is_sla_overdue: false, evidences: [], rework_orders: [], repair_processes: [], dispatches: [], acceptances: [], timeline: [], created_at: '2026-01-01T00:00:00Z' }
     if (url.endsWith('/evidences') && config.method === 'post') data = [{ id: 99, evidence_type: (body as FormData).get('evidence_type') }]
     if (url.endsWith('/dispatch-candidates')) data = { candidates: [{ account_id: 7, username: 'tech', full_name: '维修员', scope_authorization_id: 11, active_dispatch_count: 0, max_active_dispatch: 5, recommend_score: 0.9 }], excluded: [] }
@@ -45,7 +46,7 @@ beforeEach(() => {
     if (url.endsWith('/cancel')) { ticketStatus = 'CANCELLED'; data = { id: 5, status: ticketStatus } }
     if (url.endsWith('/review-resolve')) { ticketStatus = 'PENDING_DISPATCH'; data = { id: 5, status: ticketStatus } }
     if (url.endsWith('/acceptance')) {
-      ticketStatus = body.decision === 'APPROVED' ? 'CLOSED' : 'REWORK_PENDING_DISPATCH'
+      if (!rejectRefresh) ticketStatus = body.decision === 'APPROVED' ? 'CLOSED' : 'REWORK_PENDING_DISPATCH'
       data = { decision: body.decision, ticket: { id: 5, status: ticketStatus }, rework_order: body.decision === 'REJECTED' ? { id: 8, round_no: 1, rework_no: 'RW-1', requires_manual_review: false } : null }
     }
     return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
@@ -189,7 +190,7 @@ describe('ticket detail actions', () => {
       useAuthStore(pinia).clearSession()
       await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="恢复草稿"]')).toBeNull())
     }
-    expect(inspection.description).toBe('尚未保存的现场备注')
+    expect(inspection.description).toBe(boundary === 'session' ? '' : '尚未保存的现场备注')
     expect(inspection.draftTicket).toBeNull()
     expect(calls.some(call => call.method !== 'get')).toBe(false)
     wrapper.unmount()
@@ -387,6 +388,7 @@ describe('ticket detail actions', () => {
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
       if (config.url === '/tickets/5/evidences' && config.method === 'post') {
+        calls.push({ method: config.method, url: config.url, body: config.data })
         const response: AxiosResponse = { data: { error: { code: 'SERVICE_UNAVAILABLE', message: '上传暂不可用' } }, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config }
         throw new AxiosError('unavailable', undefined, config, undefined, response)
       }
@@ -402,7 +404,14 @@ describe('ticket detail actions', () => {
     await flushPromises()
     expect(useErrorBannerStore(pinia).banner?.code).toBe('SERVICE_UNAVAILABLE')
     expect(wrapper.text()).toContain('retry.png')
-    expect(upload.attributes('disabled')).toBeUndefined()
+    const retry = wrapper.findAll('button').find(button => button.text() === '立即上传 (1 张)')!
+    expect(retry.attributes('disabled')).toBeUndefined()
+    apiClient.defaults.adapter = next
+    await retry.trigger('click')
+    await flushPromises()
+    const uploads = calls.filter(call => call.url === '/tickets/5/evidences' && call.method === 'post')
+    expect(uploads).toHaveLength(2)
+    expect((uploads[1].body as FormData).get('files')).toMatchObject({ name: 'retry.png' })
     expect(calls.some(call => call.url === '/tickets/5/acceptance')).toBe(false)
     wrapper.unmount()
   })
@@ -497,6 +506,7 @@ describe('ticket detail actions', () => {
   })
 
   it('identifies an overdue response when repair deadline is still in the future', async () => {
+    ticketStatus = 'PENDING_DISPATCH'
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
@@ -807,10 +817,13 @@ describe('ticket detail actions', () => {
   it('asks for confirmation before approval and blocks writes if refresh fails', async () => {
     rejectRefresh = true
     const wrapper = await openTicket()
+    expect(wrapper.find('[data-testid="accept-submit-btn"]').exists()).toBe(true)
     await wrapper.get('[data-testid="accept-pass-btn"]').trigger('click')
     await wrapper.get('[data-testid="accept-submit-btn"]').trigger('click')
     await respond('确认验收通过', '确认通过')
+    expect(calls.filter(call => call.url.endsWith('/acceptance'))).toHaveLength(1)
     expect(calls.find(call => call.url.endsWith('/acceptance'))?.body).toEqual({ decision: 'APPROVED', comment: null })
+    expect(ticketStatus).toBe('PENDING_ACCEPTANCE')
     expect(wrapper.text()).toContain('刷新失败')
     expect(wrapper.find('[data-testid="accept-submit-btn"]').exists()).toBe(false)
     wrapper.unmount()

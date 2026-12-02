@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
@@ -31,7 +31,9 @@ import type {
   SafetyChecklistPayload,
 } from '@/shared/types'
 import { validateStaticImageFiles } from '@/shared/upload'
+import { useUploadLimitsStore } from '@/shared/uploadLimits'
 import { useDispatchesStore } from '@/stores/dispatches'
+import { useAuthStore } from '@/stores/auth'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 
 interface MaterialDraftRow {
@@ -44,9 +46,24 @@ interface MaterialDraftRow {
 const route = useRoute()
 const router = useRouter()
 const dispatchesStore = useDispatchesStore()
+const auth = useAuthStore()
 const bannerStore = useErrorBannerStore()
+const uploadLimits = useUploadLimitsStore()
+
+function loadUploadLimits(): void {
+  void uploadLimits.load().catch(() => {})
+}
+
+onMounted(loadUploadLimits)
+watch(() => auth.sessionGeneration, loadUploadLimits, { flush: 'post' })
 
 const dispatchId = computed<number>(() => Number(route.params.dispatchId))
+let contextVersion = 0
+let detailVersion = 0
+let fileVersion = 0
+let disposed = false
+const currentContext = () => contextVersion
+const isCurrent = (context: number) => !disposed && context === contextVersion
 
 const dispatch = ref<DispatchRecordOut | null>(null)
 const ticketDetail = ref<FaultTicketDetailOut | null>(null)
@@ -112,11 +129,12 @@ function hasMaterialRowError(row: MaterialDraftRow): string | null {
   return null
 }
 
-const hasDuplicateManualMaterialCodes = computed(() => {
+const materialCode = (row: MaterialDraftRow, index: number) => row.material_code.trim() || `MAT-${index + 1}`
+
+const hasDuplicateMaterialCodes = computed(() => {
   const seen = new Set<string>()
-  for (const row of materials.value) {
-    const code = row.material_code.trim()
-    if (!code) continue
+  for (const [index, row] of materials.value.entries()) {
+    const code = materialCode(row, index)
     if (seen.has(code)) return true
     seen.add(code)
   }
@@ -124,7 +142,7 @@ const hasDuplicateManualMaterialCodes = computed(() => {
 })
 
 const materialsValid = computed(() => {
-  if (hasDuplicateManualMaterialCodes.value) return false
+  if (hasDuplicateMaterialCodes.value) return false
   return materials.value.every((row) => hasMaterialRowError(row) === null)
 })
 
@@ -175,6 +193,9 @@ function handleModalError(error: unknown): void {
 }
 
 function resetLocalState(): void {
+  loading.value = false
+  repairPhotoUploading.value = false
+  escalateSubmitting.value = false
   dispatch.value = null
   ticketDetail.value = null
   repairProcesses.value = []
@@ -213,59 +234,65 @@ async function resolveDispatchRecord(id: number): Promise<DispatchRecordOut | nu
 }
 
 async function loadDetail(): Promise<void> {
-  if (!Number.isFinite(dispatchId.value) || dispatchId.value <= 0) {
+  const context = currentContext()
+  const request = ++detailVersion
+  const id = dispatchId.value
+  const current = () => isCurrent(context) && request === detailVersion
+  if (!Number.isFinite(id) || id <= 0) {
+    loading.value = false
     loadError.value = '无效的派工编号'
     return
   }
-
   loading.value = true
   loadError.value = null
   try {
-    const found = await resolveDispatchRecord(dispatchId.value)
+    const found = await resolveDispatchRecord(id)
+    if (!current()) return
     if (!found) {
       loadError.value = '未找到对应的派工记录'
       dispatch.value = null
       return
     }
     dispatch.value = found
-
     const [tDetail, procRes] = await Promise.all([
       getTicketDetailApi(found.ticket_id),
       listRepairProcessesApi({ ticket_id: found.ticket_id }),
     ])
+    if (!current()) return
+    dispatch.value = found
     ticketDetail.value = tDetail
     repairProcesses.value = Array.isArray(procRes) ? procRes : procRes.items
   } catch (err: unknown) {
-    loadError.value = isApiError(err) ? err.error.message || '加载维修详情失败' : '加载维修详情失败'
+    if (current()) loadError.value = isApiError(err) ? err.error.message || '加载维修详情失败' : '加载维修详情失败'
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 
-// 仅在写操作成功后调用：刷新失败不改变写入成功语义——
-// 本地态已由写响应先行更新，刷新失败仅以全局错误横幅提示。
-async function refreshAfterAction(): Promise<void> {
+async function refreshAfterAction(context: number): Promise<void> {
+  if (!isCurrent(context)) return
+  const request = ++detailVersion
+  const current = () => isCurrent(context) && request === detailVersion
+  const id = dispatchId.value
+  loading.value = false
   try {
-    const id = dispatchId.value
-    const fresh = dispatchesStore.myDispatches.find((item) => item.id === id) ?? null
-    if (fresh) {
+    const fresh = dispatchesStore.myDispatches.find((item) => item.id === id) ?? await resolveDispatchRecord(id)
+    if (!current()) return
+    const targetTicketId = fresh?.ticket_id ?? ticketDetail.value?.id
+    if (!targetTicketId) {
       dispatch.value = fresh
-    } else {
-      const resolved = await resolveDispatchRecord(id)
-      dispatch.value = resolved
+      return
     }
-
-    const targetTicketId = dispatch.value?.ticket_id ?? ticketDetail.value?.id
-    if (targetTicketId) {
-      const [tDetail, procRes] = await Promise.all([
-        getTicketDetailApi(targetTicketId),
-        listRepairProcessesApi({ ticket_id: targetTicketId }),
-      ])
-      ticketDetail.value = tDetail
-      repairProcesses.value = Array.isArray(procRes) ? procRes : procRes.items
-    }
+    const [tDetail, procRes] = await Promise.all([
+      getTicketDetailApi(targetTicketId),
+      listRepairProcessesApi({ ticket_id: targetTicketId }),
+    ])
+    if (!current()) return
+    dispatch.value = fresh
+    ticketDetail.value = tDetail
+    repairProcesses.value = Array.isArray(procRes) ? procRes : procRes.items
   } catch {
-    // 刷新失败由响应拦截器的全局横幅呈现，不再上抛覆盖写入成功态
+    // 刷新失败由全局错误横幅处理，保留写入成功状态。
   }
 }
 
@@ -317,54 +344,66 @@ watch(safetyNote, (val) => {
 })
 
 watch(
-  () => route.params.dispatchId,
+  [() => route.params.dispatchId, () => auth.sessionGeneration],
   () => {
+    contextVersion++
+    detailVersion++
+    fileVersion++
     resetLocalState()
     void loadDetail()
   },
-  { immediate: true },
+  { immediate: true, flush: 'sync' },
 )
+
+onBeforeUnmount(() => { disposed = true; contextVersion++; detailVersion++; fileVersion++ })
 
 async function handleAccept(): Promise<void> {
   const d = dispatch.value
   if (!d || d.status !== 'PENDING_ACCEPT') return
+  const context = currentContext()
   bannerStore.clear()
   actionSuccessMessage.value = null
   try {
     const res = await acceptSubmit.run((key, onReplay) =>
       dispatchesStore.accept(d.id, key, onReplay),
     )
+    if (!isCurrent(context)) return
     dispatch.value = res
-    await refreshAfterAction()
+    await refreshAfterAction(context)
+    if (!isCurrent(context)) return
     actionSuccessMessage.value = '接单成功，工单已进入维修中（IN_REPAIR）'
   } catch (err: unknown) {
-    handleIdempotentError(err, acceptSubmit)
+    if (isCurrent(context)) handleIdempotentError(err, acceptSubmit)
   }
 }
 
 async function handleReject(): Promise<void> {
   const d = dispatch.value
   if (!d || d.status !== 'PENDING_ACCEPT' || rejectReason.value.trim().length < 2) return
+  const context = currentContext()
+  const reason = rejectReason.value.trim()
   const ok = await confirmDialog(
     '拒单后本单将退回待派工池等待管理员改派，是否确认拒单？',
     '确认拒单',
     '确认拒单',
   )
-  if (!ok) return
+  if (!ok || !isCurrent(context)) return
 
   bannerStore.clear()
   actionSuccessMessage.value = null
   try {
     const res = await rejectSubmit.run((key, onReplay) =>
-      dispatchesStore.reject(d.id, rejectReason.value.trim(), key, onReplay),
+      dispatchesStore.reject(d.id, reason, key, onReplay),
     )
+    if (!isCurrent(context)) return
     dispatch.value = res
     rejectBoxVisible.value = false
     rejectReason.value = ''
-    await refreshAfterAction()
+    await refreshAfterAction(context)
+    if (!isCurrent(context)) return
     actionSuccessMessage.value = '已拒单（REJECTED），工单已退回待派工'
   } catch (err: unknown) {
-    handleIdempotentError(err, rejectSubmit)
+    if (isCurrent(context)) handleIdempotentError(err, rejectSubmit)
   }
 }
 
@@ -390,14 +429,37 @@ function removeMaterial(idx: number): void {
   materials.value = materials.value.filter((_, i) => i !== idx)
 }
 
+function checkRepairFileLimits(files: File[]): boolean {
+  const limits = uploadLimits.limits
+  if (!uploadLimits.canUpload || !limits) return false
+  if (files.length > limits.max_files) {
+    repairPhotoError.value = `最多上传 ${limits.max_files} 张照片`
+    return false
+  }
+  const oversized = files.find((file) => file.size > limits.max_file_bytes)
+  if (oversized) {
+    repairPhotoError.value = `${oversized.name} 超过单张 ${formatFileSize(limits.max_file_bytes)} 的限制`
+    return false
+  }
+  return true
+}
+
 async function onRepairFilesChange(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement | null
   const files = input?.files ? Array.from(input.files) : []
   repairPhotoError.value = null
   if (files.length === 0) return
 
+  const context = currentContext()
+  const version = ++fileVersion
   const combined = [...pendingRepairFiles.value, ...files]
+  if (!checkRepairFileLimits(combined)) {
+    if (input) input.value = ''
+    return
+  }
+  const limits = uploadLimits.limits
   const validation = await validateStaticImageFiles(combined)
+  if (!isCurrent(context) || version !== fileVersion || !uploadLimits.canUpload || limits !== uploadLimits.limits) return
   if (!validation.valid) {
     repairPhotoError.value = validation.message || '图片校验未通过'
     if (input) input.value = ''
@@ -409,37 +471,44 @@ async function onRepairFilesChange(event: Event): Promise<void> {
 }
 
 function removePendingRepairFile(idx: number): void {
+  fileVersion++
   pendingRepairFiles.value = pendingRepairFiles.value.filter((_, i) => i !== idx)
   repairPhotoError.value = null
 }
 
-async function uploadPendingRepairPhotos(): Promise<void> {
+async function uploadPendingRepairPhotos(context: number): Promise<boolean> {
   const d = dispatch.value
-  if (!d || pendingRepairFiles.value.length === 0) return
-  const validation = await validateStaticImageFiles(pendingRepairFiles.value)
-  if (!validation.valid) {
-    repairPhotoError.value = validation.message || '图片校验未通过'
-    throw new Error(validation.code || 'VALIDATION_ERROR')
-  }
+  if (!d || pendingRepairFiles.value.length === 0 || repairPhotoUploading.value) return false
+  const files = [...pendingRepairFiles.value]
+  if (!checkRepairFileLimits(files)) return false
+  const limits = uploadLimits.limits
+  const version = ++fileVersion
   repairPhotoUploading.value = true
   try {
-    await uploadTicketEvidencesApi(d.ticket_id, pendingRepairFiles.value, 'REPAIR_PHOTO')
-    pendingRepairFiles.value = []
-    if (repairFileInputRef.value) {
-      repairFileInputRef.value.value = ''
+    const validation = await validateStaticImageFiles(files)
+    if (!isCurrent(context) || version !== fileVersion || !uploadLimits.canUpload || limits !== uploadLimits.limits) return false
+    if (!validation.valid) {
+      repairPhotoError.value = validation.message || '图片校验未通过'
+      throw new Error(validation.code || 'VALIDATION_ERROR')
     }
+    await uploadTicketEvidencesApi(d.ticket_id, files, 'REPAIR_PHOTO')
+    if (!isCurrent(context) || version !== fileVersion) return false
+    pendingRepairFiles.value = []
+    if (repairFileInputRef.value) repairFileInputRef.value.value = ''
+    return true
   } finally {
-    repairPhotoUploading.value = false
+    if (isCurrent(context)) repairPhotoUploading.value = false
   }
 }
 
 async function handleManualUploadRepairPhotos(): Promise<void> {
   if (!isAccepted.value || pendingRepairFiles.value.length === 0) return
+  const context = currentContext()
   bannerStore.clear()
   try {
-    await uploadPendingRepairPhotos()
-    await refreshAfterAction()
-    actionSuccessMessage.value = '维修照片上传成功'
+    if (!await uploadPendingRepairPhotos(context)) return
+    await refreshAfterAction(context)
+    if (isCurrent(context)) actionSuccessMessage.value = '维修照片上传成功'
   } catch {
     // 校验错误或全局横幅处理
   }
@@ -448,6 +517,7 @@ async function handleManualUploadRepairPhotos(): Promise<void> {
 async function handleComplete(): Promise<void> {
   const d = dispatch.value
   if (!d || !canSubmitComplete.value || !arrivedAt.value) return
+  const context = currentContext()
   const currentArrivedAt = arrivedAt.value
 
   bannerStore.clear()
@@ -456,8 +526,9 @@ async function handleComplete(): Promise<void> {
 
   try {
     if (pendingRepairFiles.value.length > 0) {
-      await uploadPendingRepairPhotos()
+      if (!await uploadPendingRepairPhotos(context)) return
     }
+    if (!isCurrent(context) || !canSubmitComplete.value) return
 
     const res = await completeSubmit.run((key, onReplay) =>
       dispatchesStore.complete(
@@ -476,7 +547,7 @@ async function handleComplete(): Promise<void> {
           root_cause: rootCause.value.trim() || null,
           repair_summary: repairSummary.value.trim(),
           materials: materials.value.map((mat, idx) => ({
-            material_code: mat.material_code.trim() || `MAT-${idx + 1}`,
+            material_code: materialCode(mat, idx),
             material_name: mat.material_name.trim(),
             quantity: Number(mat.quantity),
             unit: mat.unit,
@@ -487,10 +558,13 @@ async function handleComplete(): Promise<void> {
       ),
     )
 
+    if (!isCurrent(context)) return
     dispatch.value = res.dispatch
-    await refreshAfterAction()
+    await refreshAfterAction(context)
+    if (!isCurrent(context)) return
     actionSuccessMessage.value = `维修完工已提交（派工状态：${res.dispatch.status}，工单状态：${res.ticket.status}）`
   } catch (err: unknown) {
+    if (!isCurrent(context)) return
     if (isApiError(err) && err.error.code === 'ELECTRICAL_SAFETY_CHECK_REQUIRED') {
       const rawMissing = err.error.details?.missing_items
       missingSafetyItems.value = Array.isArray(rawMissing) ? rawMissing.map(String) : []
@@ -508,21 +582,24 @@ function openEscalateDialog(): void {
 async function handleEscalateSubmit(): Promise<void> {
   const d = dispatch.value
   if (!d || !isAccepted.value || escalateReason.value.trim().length === 0) return
+  const context = currentContext()
 
   bannerStore.clear()
   actionSuccessMessage.value = null
   escalateSubmitting.value = true
   try {
     const res = await dispatchesStore.escalate(d.id, escalateReason.value.trim())
+    if (!isCurrent(context)) return
     dispatch.value = res
     escalateDialogVisible.value = false
     escalateReason.value = ''
-    await refreshAfterAction()
+    await refreshAfterAction(context)
+    if (!isCurrent(context)) return
     actionSuccessMessage.value = '已提交异常升级，工单已进入管理员人工复核（MANUAL_REVIEW）'
   } catch {
     // 全局错误横幅处理
   } finally {
-    escalateSubmitting.value = false
+    if (isCurrent(context)) escalateSubmitting.value = false
   }
 }
 </script>
@@ -764,8 +841,8 @@ async function handleEscalateSubmit(): Promise<void> {
                 </a-button>
               </div>
 
-              <div v-if="hasDuplicateManualMaterialCodes" class="tomori-field-error">
-                同一维修单内手工填写的耗材编码不能重复
+              <div v-if="hasDuplicateMaterialCodes" class="tomori-field-error">
+                同一维修单内的耗材编码（包括自动生成编码）不能重复
               </div>
 
               <div v-if="materials.length === 0" class="cell-sub" style="margin-top: 6px">
@@ -809,9 +886,14 @@ async function handleEscalateSubmit(): Promise<void> {
               </div>
             </div>
 
-            <!-- 维修后照片上传（1..10 张 <= 15 MiB） -->
+            <!-- 维修后照片上传 -->
             <div class="upload-box">
-              <label for="repair-photo-file-input" class="meta-label">可选上传维修完工照片（1–10 张静态 JPEG/PNG/WebP，单张 ≤ 15 MiB）</label>
+              <label for="repair-photo-file-input" class="meta-label">可选上传维修完工照片（静态 JPEG/PNG/WebP<span v-if="uploadLimits.limits">，最多 {{ uploadLimits.limits.max_files }} 张，单张 ≤ {{ formatFileSize(uploadLimits.limits.max_file_bytes) }}</span>）</label>
+              <div v-if="uploadLimits.status === 'loading' || uploadLimits.status === 'idle'" class="cell-sub">正在加载照片上传限制…</div>
+              <div v-else-if="uploadLimits.status === 'error'" class="tomori-field-error">
+                照片上传限制加载失败，请重试
+                <a-button @click="loadUploadLimits">重试</a-button>
+              </div>
               <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px">
                 <input
                   id="repair-photo-file-input"
@@ -819,14 +901,14 @@ async function handleEscalateSubmit(): Promise<void> {
                   type="file"
                   multiple
                   accept="image/jpeg,image/png,image/webp"
-                  :disabled="!isAccepted"
+                  :disabled="!isAccepted || repairPhotoUploading || !uploadLimits.canUpload"
                   @change="onRepairFilesChange"
                 />
                 <a-button
                   v-if="pendingRepairFiles.length > 0"
                   
                   
-                  :disabled="!isAccepted || repairPhotoUploading"
+                  :disabled="!isAccepted || repairPhotoUploading || !uploadLimits.canUpload"
                   @click="handleManualUploadRepairPhotos"
                 >
                   {{ repairPhotoUploading ? '上传中...' : `上传维修照片 (${pendingRepairFiles.length} 张)` }}
@@ -840,7 +922,7 @@ async function handleEscalateSubmit(): Promise<void> {
                     
                     
                     style="padding: 2px 8px; font-size: 12px"
-                    :disabled="!isAccepted"
+                    :disabled="!isAccepted || repairPhotoUploading"
                     @click="removePendingRepairFile(idx)"
                   >
                     移除

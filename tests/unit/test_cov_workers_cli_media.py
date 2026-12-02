@@ -157,11 +157,13 @@ def test_cli_reports_command_failure_without_swallowing_exit(
 
     monkeypatch.setattr(cli, "_cmd_init_db", broken)
     assert cli.main(["init-db"]) == 1
-    assert "migration failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "migration failed" not in caplog.text
     monkeypatch.setattr("sys.argv", ["tomori", "init-db"])
     with pytest.raises(SystemExit) as caught:
         cli.main()
     assert caught.value.code == 1
+    assert "migration failed" not in caplog.text
 
 
 def test_notification_dispatcher_supports_only_configured_channel() -> None:
@@ -301,19 +303,21 @@ def test_invalid_image_dimensions_rejected(width: int, height: int) -> None:
     assert caught.value.details == {"file_index": 2, "width": width, "height": height}
 
 
-@pytest.mark.parametrize("width,height", [(11, 10), (12001, 1), (1, 12001)])
-def test_oversize_dimensions_rejected(width: int, height: int) -> None:
+@pytest.mark.parametrize(
+    "width,height,max_pixels", [(11, 10, 100), (12001, 1, 12001), (1, 12001, 12001)]
+)
+def test_oversize_dimensions_rejected(width: int, height: int, max_pixels: int) -> None:
     from tomori.services.media import _check_dimensions
 
     with pytest.raises(AppError) as caught:
-        _check_dimensions(width, height, max_pixels=100, file_index=1)
+        _check_dimensions(width, height, max_pixels=max_pixels, file_index=1)
     assert caught.value.code == "IMAGE_PIXEL_LIMIT_EXCEEDED"
     assert caught.value.details == {
         "file_index": 1,
         "width": width,
         "height": height,
         "pixels": width * height,
-        "max_pixels": 100,
+        "max_pixels": max_pixels,
     }
 
 

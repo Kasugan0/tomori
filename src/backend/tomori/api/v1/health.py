@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.db.session import get_session
 from tomori.services.exceptions import SERVICE_UNAVAILABLE, AppError
+from tomori.settings import MAX_FILES_PER_REQUEST, get_settings
 
 router = APIRouter(tags=["health"])
 
@@ -47,17 +48,22 @@ async def health_check(
         vision_status = {
             "ready": probe.ready,
             "mode": probe.mode,
-            "detail": probe.detail,
+            "detail": probe.detail if probe.ready else "视觉推理暂不可用",
         }
-    except Exception as exc:
+    except Exception:
         vision_status = {
             "ready": False,
             "mode": None,
-            "detail": f"vision unavailable: {type(exc).__name__}",
+            "detail": "视觉推理暂不可用",
         }
 
     return {
         "status": "ok",
         "database": "ok",
         "vision": vision_status,
+        "upload_limits": {
+            "max_file_bytes": get_settings().max_upload_size_bytes,
+            "max_files": MAX_FILES_PER_REQUEST,
+            "ai_request_timeout_ms": 690_000,
+        },
     }

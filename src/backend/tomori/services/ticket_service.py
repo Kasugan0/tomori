@@ -83,6 +83,7 @@ from tomori.services.state_machine import (
     list_region_admin_ids,
     transition_ticket,
 )
+from tomori.settings import MAX_FILES_PER_REQUEST
 
 __all__ = [
     "analyze_ai_candidates_flow",
@@ -111,9 +112,7 @@ _FAULT_TYPES_WITH_TICKET: frozenset[str] = frozenset(
     {"LAMP_OUT", "FIXTURE_DAMAGED", "OCCLUDED", "OTHER"}
 )
 
-# 终态工单不可复活（docs/DESIGN.md §2.1 Machine A 唯二终态）；按 docs/API.md §2.3 契约，
-# 非终态各 `evidence_type`（INSPECTION_PHOTO / ANNOTATED_PHOTO / REPAIR_PHOTO / ACCEPTANCE_PHOTO）
-# 的补传窗口保留不变，仅终态统一拒绝。
+# 终态工单不可复活；证据上传的角色和阶段权限由 API 层校验。
 _TERMINAL_TICKET_STATUSES: frozenset[str] = frozenset({"CLOSED", "CANCELLED"})
 
 _EVIDENCE_TYPES: frozenset[str] = frozenset(
@@ -344,7 +343,7 @@ def _validate_media_batch(
     同批次内内容完全相同的图片会被显式拒绝：`uq_fault_evidences_sha256_per_ticket`
     不允许同一工单重复挂同一张图，静默丢弃会让「每张图一行证据」变成不可验证的承诺。
     """
-    validate_upload_count(len(raw_files), min_count=min_count, max_count=10)
+    validate_upload_count(len(raw_files), min_count=min_count, max_count=MAX_FILES_PER_REQUEST)
     validated: list[ValidatedMediaFile] = []
     seen: set[str] = set()
     for idx, (raw, filename, content_type) in enumerate(raw_files):
@@ -575,7 +574,29 @@ async def analyze_ai_candidates_flow(
     """执行 12 步静态巡查识别：零候选留证不建票，否则建 `AI_CANDIDATE_PENDING` 草稿单。"""
     now = ensure_utc()
 
-    # 1. 区域/点位解析 + INSPECT 授权
+    # 显式资产先反解点位，避免以首个授权区域代替现场位置。
+    asset: FacilityAsset | None = None
+    if facility_asset_id is not None:
+        asset = await session.scalar(
+            select(FacilityAsset).where(FacilityAsset.id == facility_asset_id)
+        )
+        if asset is None:
+            raise AppError(RESOURCE_NOT_FOUND, "设施资产不存在")
+        asset_point = await session.scalar(
+            select(LightingPoint).where(LightingPoint.id == asset.lighting_point_id)
+        )
+        if asset_point is None:
+            raise AppError(RESOURCE_NOT_FOUND, "设施资产关联点位不存在")
+        await has_inspect_scope_fn(asset_point.region_id)
+        if lighting_point_id is None:
+            lighting_point_id = asset_point.id
+        elif lighting_point_id != asset_point.id:
+            raise AppError(
+                VALIDATION_ERROR,
+                "设施资产不属于指定照明点位",
+                {"facility_asset_id": facility_asset_id, "lighting_point_id": lighting_point_id},
+            )
+
     target_region_id, point = await _resolve_target_region(
         session,
         lighting_point_id=lighting_point_id,
@@ -583,37 +604,6 @@ async def analyze_ai_candidates_flow(
         actor=actor,
         has_inspect_scope_fn=has_inspect_scope_fn,
     )
-
-    # 可选设施资产：与人工建单同构校验（存在 → 属目标点位；未给点位时以显式资产反解点位，
-    # 仍须落在已授权目标区域内——不自动猜测点位资产）
-    if facility_asset_id is not None:
-        asset = await session.scalar(
-            select(FacilityAsset).where(FacilityAsset.id == facility_asset_id)
-        )
-        if asset is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "设施资产不存在",
-                {"resource_type": "FACILITY_ASSET", "resource_id": facility_asset_id},
-            )
-        if point is not None:
-            if asset.lighting_point_id != point.id:
-                raise AppError(
-                    VALIDATION_ERROR,
-                    "设施资产不属于指定照明点位",
-                    {"facility_asset_id": asset.id, "lighting_point_id": point.id},
-                )
-        else:
-            asset_point = await session.scalar(
-                select(LightingPoint).where(LightingPoint.id == asset.lighting_point_id)
-            )
-            if asset_point is None or asset_point.region_id != target_region_id:
-                raise AppError(
-                    VALIDATION_ERROR,
-                    "设施资产不属于目标运维区域",
-                    {"facility_asset_id": asset.id, "region_id": target_region_id},
-                )
-            point = asset_point
 
     # 2–7. 数量 + 4 层白名单 + EXIF 归一化（全部通过才进入写盘）
     validated = _validate_media_batch(raw_files, min_count=1, max_upload_bytes=max_upload_bytes)
@@ -665,26 +655,21 @@ async def analyze_ai_candidates_flow(
                 actor_account_id=actor.id,
                 actor_username=actor.username,
                 actor_role_code=actor_role_code,
-                snapshot={"zero_candidate": True, "evidence_count": len(evidences)},
+                snapshot={
+                    "zero_candidate": True,
+                    "evidence_count": len(evidences),
+                    "target_region_id": target_region_id,
+                },
             )
             return None, evidences, [audit]
 
         # 11. 至少一个故障候选：定位点位 → 查重 → 建草稿单 → 逐图建证据
         if point is None:
-            point = await session.scalar(
-                select(LightingPoint)
-                .where(
-                    LightingPoint.region_id == target_region_id,
-                    LightingPoint.status == "IN_SERVICE",
-                )
-                .order_by(LightingPoint.id.asc())
+            raise AppError(
+                VALIDATION_ERROR,
+                "存在故障候选，请显式指定照明点位或设施资产",
+                {"field": "lighting_point_id", "region_id": target_region_id},
             )
-            if point is None:
-                raise AppError(
-                    VALIDATION_ERROR,
-                    "当前区域没有在役照明点位，请显式传入 lighting_point_id",
-                    {"region_id": target_region_id},
-                )
 
         point = await session.scalar(
             select(LightingPoint)
@@ -699,6 +684,15 @@ async def analyze_ai_candidates_flow(
                 {"region_id": target_region_id},
             )
         await has_inspect_scope_fn(point.region_id)
+        if facility_asset_id is not None:
+            asset = await session.scalar(
+                select(FacilityAsset)
+                .where(FacilityAsset.id == facility_asset_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if asset is None or asset.lighting_point_id != point.id:
+                raise AppError(VALIDATION_ERROR, "设施资产关联点位已变更，请重新提交")
 
         fault_type = str(primary["candidate_fault_type"])
         max_confidence = Decimal(str(round(float(primary.get("fused_confidence") or 0.0), 3)))
@@ -1073,6 +1067,15 @@ async def confirm_ticket_flow(
             },
         )
 
+    if payload.priority_override is not None and not (
+        payload.manual_note and payload.manual_note.strip()
+    ):
+        raise AppError(
+            VALIDATION_ERROR,
+            "指定 priority_override 时必须填写 manual_note",
+            {"field": "manual_note"},
+        )
+
     evidences = (
         await session.scalars(select(FaultEvidence).where(FaultEvidence.ticket_id == ticket.id))
     ).all()
@@ -1170,13 +1173,16 @@ async def confirm_ticket_flow(
     )
     snapshot: dict[str, Any] = dict(grade.snapshot_json)
     priority = grade.priority
+    override_reason = (
+        payload.manual_note.strip()
+        if payload.priority_override is not None and payload.manual_note
+        else None
+    )
     if payload.priority_override is not None and payload.priority_override != priority:
         priority = payload.priority_override
         snapshot["manual_override"] = True
         snapshot["priority"] = priority
-        snapshot["override_reason"] = (
-            payload.manual_note.strip() if payload.manual_note else "priority_override"
-        )
+        snapshot["override_reason"] = override_reason
 
     response_deadline_at, repair_deadline_at = await get_ticket_deadlines(session, confirmed_at=ts)
     admin_ids = await list_region_admin_ids(session, ticket.region_id)
@@ -1196,6 +1202,8 @@ async def confirm_ticket_flow(
         snapshot_extra={
             "priority": priority,
             "manual_override": bool(snapshot.get("manual_override")),
+            "priority_override": payload.priority_override,
+            "override_reason": override_reason,
             "candidate_decisions": [
                 entry.model_dump(mode="json") for entry in payload.candidate_decisions
             ],

@@ -77,6 +77,28 @@ def _write_data_yaml(output_dir: Path, *, names: dict[int, str]) -> Path:
 
 def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
     """执行多源异构数据 ETL、归一化、去重合并、防泄漏分层切分与落盘."""
+    output_root = cfg.output_dir.resolve()
+    names: set[str] = set()
+    for spec in cfg.sources:
+        source_root = spec.root_dir.resolve()
+        if source_root.is_relative_to(output_root) or output_root.is_relative_to(source_root):
+            raise ValueError(f"输入与输出目录重叠: {source_root}, {output_root}")
+        if (
+            not spec.name
+            or "\x00" in spec.name
+            or spec.name in {".", ".."}
+            or "/" in spec.name
+            or "\\" in spec.name
+            or Path(spec.name).name != spec.name
+        ):
+            raise ValueError(f"非法来源名: {spec.name!r}")
+        if spec.name in names:
+            raise ValueError(f"来源名重复: {spec.name!r}")
+        names.add(spec.name)
+        for path in spec.root_dir.rglob("*"):
+            if path.is_symlink() and path.resolve().is_relative_to(output_root):
+                raise ValueError(f"来源路径指向输出目录: {path}")
+
     all_samples: list[_ImageSample] = []
     stats_by_source: dict[str, SourceStats] = {}
     sample_seq = 0
@@ -262,6 +284,11 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
         st.unique_video_ids = len(seen_videos)
         st.unique_rf_stems = len(seen_rf_stems)
 
+    for sample in all_samples:
+        for input_path in (sample.image_path, sample.label_path):
+            if input_path is not None and input_path.resolve().is_relative_to(output_root):
+                raise ValueError(f"来源路径指向输出目录: {input_path}")
+
     # 先做精确 SHA256 去重与 Roboflow `.rf.` 同源识别（含 preaugmented 标记）
     after_exact = _dedupe_exact_and_rf(
         all_samples,
@@ -278,6 +305,7 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
     # merged_v6 清洗管线：夜滤（`mean_v` > `clean_day_mean_v_max` 且全 `on` 才剔帧）+
     # `occluded` 自证重标（`best.pt` 判 `on` `conf>=0.65` → 改 `3`→`0`，其余删框）；
     # `damaged` 全保留（`D-30` 按「设施损坏」语义）；全部基于现有数据、零人工标注
+    pre_clean_count = len(kept_samples)
     kept_samples, clean_stats = _clean_samples(kept_samples, cfg=cfg)
     out_names = _out_names(
         cfg
@@ -298,17 +326,15 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
     )
 
     # 切分后硬校验：video_id / rf_orig_stem / phash_cluster / content_sha256 跨分片交集必须严格为 0
-    split_videos: dict[str, set[str]] = defaultdict(set)
-    split_rf: dict[str, set[str]] = defaultdict(set)
+    split_videos: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    split_rf: dict[str, set[tuple[str, str]]] = defaultdict(set)
     split_clusters: dict[str, set[int]] = defaultdict(set)
     split_shas: dict[str, set[str]] = defaultdict(set)
     val_test_preaug = 0
 
     for s in kept_samples:
-        if s.video_id is not None:
-            split_videos[s.split].add(f"{s.source_name}::{s.video_id}")
-        if s.rf_orig_stem is not None:
-            split_rf[s.split].add(f"{s.source_name}::{s.rf_orig_stem}")
+        split_videos[s.split].update(s.lineage_video_keys)
+        split_rf[s.split].update(s.lineage_rf_keys)
         split_clusters[s.split].add(s.phash_cluster)
         split_shas[s.split].add(s.content_sha256)
         if cfg.forbid_preaug_in_val_test and s.split in {"val", "test"} and s.is_preaugmented:
@@ -380,6 +406,12 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
         raise RuntimeError(
             f"输出目录存在嵌套子目录，拒绝自动清理以免误删或残留旧数据: {nested_dirs}"
         )
+    for sample in kept_samples:
+        for sub, suffix in (("images", sample.image_path.suffix.lower()), ("labels", ".txt")):
+            destination = out_dir / sub / sample.split / f"{sample.sample_id}{suffix}"
+            if not destination.resolve().is_relative_to(output_root):
+                raise ValueError(f"样本输出路径超出输出根: {destination}")
+
     for split_dir in split_dirs:
         if split_dir.is_dir():
             for stale in split_dir.iterdir():
@@ -458,6 +490,10 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
                 str(cfg.clean_occluded_model) if cfg.clean_occluded_model else None
             ),
             "clean_drop_occluded": cfg.clean_drop_occluded,
+            "clean_damaged_lamp_model": (
+                str(cfg.clean_damaged_lamp_model) if cfg.clean_damaged_lamp_model else None
+            ),
+            "allow_small_groups": cfg.allow_small_groups,
         },
         "etl_funnel_totals": {
             "raw_images_found": sum(st.raw_images_found for st in stats_by_source.values()),
@@ -492,6 +528,13 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
             "deduped_rf_siblings": sum(st.deduped_rf_siblings for st in stats_by_source.values()),
             "deduped_phash": sum(st.deduped_phash for st in stats_by_source.values()),
             "kept_images": len(kept_samples),
+        },
+        "etl_stages": {
+            "accepted_before_deduplication": len(all_samples),
+            "after_exact_and_rf_deduplication": len(after_exact),
+            "before_cleaning": pre_clean_count,
+            "after_cleaning": len(kept_samples),
+            "kept_boxes_total_stage": "annotation_parsing_before_deduplication_and_cleaning",
         },
         "sources": [
             {
@@ -681,7 +724,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("hardlink", "copy", "symlink"),
         default="hardlink",
     )
-    parser.add_argument("--allow-small-groups", action="store_true")
+    parser.add_argument(
+        "--allow-small-groups",
+        action="store_true",
+        help="跳过分组数量预检；最终切分仍须满足所有硬约束",
+    )
     # merged_v6 清洗开关（`task-161` 实测依据；默认全关保持 merged_v5 兼容）
     parser.add_argument(
         "--clean-day-mean-v-max",

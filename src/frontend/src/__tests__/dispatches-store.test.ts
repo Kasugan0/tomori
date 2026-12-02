@@ -45,11 +45,14 @@ describe('dispatches store', () => {
   })
 
   it('sends reject, escalate and complete payloads and refreshes each successful write', async () => {
-    const calls: Array<{ url: string, body: unknown }> = []
+    const calls: Array<{ method: string | undefined, url: string, body?: unknown, params?: unknown }> = []
     apiClient.defaults.adapter = async config => {
       const url = config.url ?? ''
-      if (config.method === 'get') return { data: { items: [{ id: 3, status: 'ACCEPTED' }], total: 1, page: 1, page_size: 100 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
-      calls.push({ url, body: JSON.parse(String(config.data)) })
+      if (config.method === 'get') {
+        calls.push({ method: config.method, url, params: config.params })
+        return { data: { items: [{ id: 3, status: 'ACCEPTED' }], total: 1, page: 1, page_size: 100 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      }
+      calls.push({ method: config.method, url, body: JSON.parse(String(config.data)) })
       const dispatch = { id: 3, status: url.endsWith('/complete') ? 'COMPLETED' : 'ACCEPTED' }
       return { data: url.endsWith('/complete') ? { dispatch, ticket: { id: 1 }, repair_process_id: 4, material_usage_ids: [] } : dispatch, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
     }
@@ -59,9 +62,12 @@ describe('dispatches store', () => {
     const payload: CompleteRepairPayload = { electrical_safety_checked: true, safety_checklist: { power_isolated: true, voltage_verified_zero: true, insulation_intact: true, grounding_connected: true, ppe_worn: true }, safety_note: '已核对', arrived_at: '2026-01-01T00:00:00Z', repair_summary: '已修复', materials: [] }
     const result = await store.complete(3, payload, 'key-abcdef')
     expect(calls).toEqual([
-      { url: '/dispatches/3/reject', body: { reject_reason: '无法处理' } },
-      { url: '/dispatches/3/escalate', body: { escalate_reason: '需支援' } },
-      { url: '/dispatches/3/complete', body: payload },
+      { method: 'post', url: '/dispatches/3/reject', body: { reject_reason: '无法处理' } },
+      { method: 'get', url: '/dispatches', params: { page: 1, page_size: 100 } },
+      { method: 'post', url: '/dispatches/3/escalate', body: { escalate_reason: '需支援' } },
+      { method: 'get', url: '/dispatches', params: { page: 1, page_size: 100 } },
+      { method: 'post', url: '/dispatches/3/complete', body: payload },
+      { method: 'get', url: '/dispatches', params: { page: 1, page_size: 100 } },
     ])
     expect(result.dispatch.status).toBe('COMPLETED')
   })

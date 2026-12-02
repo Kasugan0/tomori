@@ -14,7 +14,12 @@ beforeEach(() => {
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
   vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
 })
-afterEach(() => { useAuthStore(pinia).clearSession(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(async () => {
+  useAuthStore(pinia).clearSession()
+  await router.replace('/login')
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
 function dialogButton(dialog: Element, label: string): HTMLButtonElement {
   const button = Array.from(dialog.querySelectorAll('button')).find(item => item.textContent?.trim() === label)
@@ -48,6 +53,24 @@ describe('confirmAction with the real modal', () => {
     await vi.waitFor(() => expect(settled).toBe(true))
     await expect(result).resolves.toBe(expected)
     expect(document.querySelector('[role="dialog"][aria-label="确认操作"]')).toBeNull()
+  })
+
+  it('returns focus to the invoking element after cancellation', async () => {
+    const trigger = document.createElement('button')
+    document.body.appendChild(trigger)
+    try {
+      trigger.focus()
+      expect(document.activeElement).toBe(trigger)
+      const result = confirmAction({ title: '回焦确认', content: '是否继续？' })
+      await flushPromises()
+      const dialog = document.querySelector('[role="dialog"][aria-label="回焦确认"]')!
+      await vi.waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true))
+      dialogButton(dialog, '取消').click()
+      await expect(result).resolves.toBe(false)
+      await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
+    } finally {
+      trigger.remove()
+    }
   })
 
   it('rejects and removes the host when focus trap activation fails', async () => {

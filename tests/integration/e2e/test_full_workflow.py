@@ -76,8 +76,7 @@ def test_full_workflow_report_dispatch_repair_accept_close(
 
     with page.expect_response(
         lambda r: (
-            re.search(r"/api/v1/tickets/\d+/dispatch$", r.url) is not None
-            and r.request.method == "POST"
+            r.url.endswith(f"/api/v1/tickets/{ticket_id}/dispatch") and r.request.method == "POST"
         )
     ) as dispatch_info:
         page.get_by_test_id("dispatch-confirm-btn").click()
@@ -136,8 +135,7 @@ def test_full_workflow_report_dispatch_repair_accept_close(
     _file_input(page).set_input_files(str(e2e_upload_files["repair_photo"]))
     with page.expect_response(
         lambda r: (
-            re.search(r"/api/v1/tickets/\d+/evidences$", r.url) is not None
-            and r.request.method == "POST"
+            r.url.endswith(f"/api/v1/tickets/{ticket_id}/evidences") and r.request.method == "POST"
         )
     ) as repair_upload_info:
         page.get_by_role("button", name=re.compile(r"^上传维修照片")).click()
@@ -172,8 +170,7 @@ def test_full_workflow_report_dispatch_repair_accept_close(
     _file_input(page).set_input_files(str(e2e_upload_files["acceptance_photo"]))
     with page.expect_response(
         lambda r: (
-            re.search(r"/api/v1/tickets/\d+/evidences$", r.url) is not None
-            and r.request.method == "POST"
+            r.url.endswith(f"/api/v1/tickets/{ticket_id}/evidences") and r.request.method == "POST"
         )
     ) as accept_upload_info:
         page.get_by_role("button", name=re.compile(r"^立即上传")).click()

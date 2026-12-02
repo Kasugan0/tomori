@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onUnmounted, ref, watch } from 'vue'
 import { fetchAuthenticatedMediaBlobUrl, fetchAuthenticatedUrlBlobUrl } from '@/shared/api'
+import { useAuthStore } from '@/stores/auth'
+import { pinia } from '@/stores/pinia'
 
 const props = withDefaults(
   defineProps<{
@@ -19,14 +21,16 @@ const props = withDefaults(
   },
 )
 
+const auth = useAuthStore(pinia)
 const objectUrl = ref<string | null>(null)
 const loadFailed = ref(false)
 const loading = ref(false)
+let ownedUrl: string | null = null
+let generation = 0
 
 function revoke(): void {
-  if (objectUrl.value && objectUrl.value.startsWith('blob:')) {
-    URL.revokeObjectURL(objectUrl.value)
-  }
+  if (ownedUrl) URL.revokeObjectURL(ownedUrl)
+  ownedUrl = null
   objectUrl.value = null
 }
 
@@ -36,8 +40,10 @@ function handleImageError(): void {
 }
 
 async function loadImage(): Promise<void> {
+  const request = ++generation
   revoke()
   loadFailed.value = false
+  loading.value = false
 
   if (!props.evidenceId && !props.src) return
 
@@ -48,27 +54,32 @@ async function loadImage(): Promise<void> {
 
   loading.value = true
   try {
-    if (props.evidenceId !== undefined) {
-      objectUrl.value = await fetchAuthenticatedMediaBlobUrl(props.evidenceId, props.variant)
-    } else if (props.src) {
-      objectUrl.value = await fetchAuthenticatedUrlBlobUrl(props.src)
+    const url = props.evidenceId !== undefined
+      ? await fetchAuthenticatedMediaBlobUrl(props.evidenceId, props.variant)
+      : await fetchAuthenticatedUrlBlobUrl(props.src!)
+    if (request !== generation) {
+      URL.revokeObjectURL(url)
+      return
     }
+    ownedUrl = url
+    objectUrl.value = url
   } catch {
-    loadFailed.value = true
+    if (request === generation) loadFailed.value = true
   } finally {
-    loading.value = false
+    if (request === generation) loading.value = false
   }
 }
 
 watch(
-  () => [props.evidenceId, props.variant, props.src],
+  () => [props.evidenceId, props.variant, props.src, auth.sessionGeneration, auth.token],
   () => {
     void loadImage()
   },
-  { immediate: true },
+  { immediate: true, flush: 'sync' },
 )
 
 onUnmounted(() => {
+  generation += 1
   revoke()
 })
 </script>

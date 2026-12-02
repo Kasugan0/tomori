@@ -34,6 +34,7 @@ beforeEach(() => {
     if (url.endsWith('/escalate')) status = 'ESCALATED'
     const dispatch = { id: 3, ticket_id: 5, status, region_id: 1, ticket_no: 'T-5', accept_deadline_at: '2099-01-01T00:00:00Z', repair_deadline_at: '2099-01-01T00:00:00Z', dispatched_at: '2026-01-01T00:00:00Z' }
     let response: unknown = dispatch
+    if (url === '/health') response = { upload_limits: { max_files: 10, max_file_bytes: 15 * 1024 * 1024, ai_request_timeout_ms: 30000 } }
     if (url === '/dispatches') response = { items: [dispatch], total: 1, page: 1, page_size: 100 }
     if (url === '/tickets/5') response = { id: 5, ticket_no: 'T-5', evidences: [], status: 'IN_REPAIR' }
     if (url === '/repair-processes') response = { items: [], total: 0, page: 1, page_size: 100 }
@@ -445,8 +446,25 @@ describe('repair detail workflow', () => {
     await overall.get('input').setValue(true)
     for (const label of allInputs.slice(1)) expect((label.get('input').element as HTMLInputElement).checked).toBe(false)
     expect(complete.attributes('disabled')).toBeDefined()
-    await checkAll(wrapper)
+    for (const id of safetyIds) await wrapper.get(`[data-testid="repair-safety-item-${id}"] input`).setValue(true)
+    const safetyNote = wrapper.get('[data-testid="repair-safety-note-input"]')
+    const repairNote = wrapper.get('[data-testid="repair-process-note-input"]')
+    await safetyNote.setValue('断电验电完成')
+    await repairNote.setValue('更换驱动')
+    expect(complete.attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="repair-arrival-checkin-btn"]').trigger('click')
     expect(complete.attributes('disabled')).toBeUndefined()
+    await overall.get('input').setValue(false)
+    expect(complete.attributes('disabled')).toBeDefined()
+    await overall.get('input').setValue(true)
+    expect(complete.attributes('disabled')).toBeUndefined()
+    for (const field of [safetyNote, repairNote]) {
+      const value = (field.element as HTMLTextAreaElement).value
+      await field.setValue('  ')
+      expect(complete.attributes('disabled')).toBeDefined()
+      await field.setValue(value)
+      expect(complete.attributes('disabled')).toBeUndefined()
+    }
     for (const id of safetyIds) {
       const label = wrapper.get(`[data-testid="repair-safety-item-${id}"]`)
       const checkbox = label.get('input')
@@ -486,10 +504,10 @@ describe('repair detail workflow', () => {
     wrapper.unmount()
   })
 
-  it('shows an error for an invalid dispatch ID without sending requests', async () => {
+  it('shows an error for an invalid dispatch ID without requesting dispatch data', async () => {
     const wrapper = await openDetail('invalid')
     expect(wrapper.text()).toContain('无效的派工编号')
-    expect(calls).toHaveLength(0)
+    expect(calls.map(({ method, url }) => ({ method, url }))).toEqual([{ method: 'get', url: '/health' }])
     wrapper.unmount()
   })
 })

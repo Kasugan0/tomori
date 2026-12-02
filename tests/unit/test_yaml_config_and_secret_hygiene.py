@@ -77,15 +77,10 @@ def test_env_file_none_skips_implicit_yaml(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_settings_environment: None
 ) -> None:
     del clean_settings_environment
-    write_yaml(
-        tmp_path, "application.example.yml", {"TOMORI_PG_USER": "should-not-load"}
-    )
+    write_yaml(tmp_path, "application.example.yml", {"TOMORI_PG_USER": "should-not-load"})
     monkeypatch.setenv("TOMORI_CONFIG_DIR", str(tmp_path))
     assert Settings(_env_file=None).tomori_pg_user != "should-not-load"
-    assert (
-        Settings(_env_file=None, tomori_config_dir=tmp_path).tomori_pg_user
-        == "should-not-load"
-    )
+    assert Settings(_env_file=None, tomori_config_dir=tmp_path).tomori_pg_user == "should-not-load"
 
 
 @pytest.mark.parametrize("model", [Settings, PostgresSettings])
@@ -108,9 +103,7 @@ def test_malformed_yaml_exception_hides_sensitive_text(
     assert marker not in message
     assert marker not in str(error.value.__cause__)
     assert marker not in str(error.value.__context__)
-    assert marker not in "".join(
-        traceback.format_exception(error.type, error.value, error.tb)
-    )
+    assert marker not in "".join(traceback.format_exception(error.type, error.value, error.tb))
 
 
 def test_production_isolation_does_not_read_any_yaml(
@@ -177,12 +170,8 @@ def test_default_settings_loads_public_example_in_isolation(
     monkeypatch.delenv("JWT_SECRET_KEY")
     source = ROOT / "config/application.example.yml"
     example = yaml.safe_load(source.read_text(encoding="utf-8"))
-    (tmp_path / source.name).write_text(
-        source.read_text(encoding="utf-8"), encoding="utf-8"
-    )
-    monkeypatch.setattr(
-        settings_module, "_resolve_default_config_dir", lambda: tmp_path
-    )
+    (tmp_path / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(settings_module, "_resolve_default_config_dir", lambda: tmp_path)
     monkeypatch.setitem(Settings.model_config, "env_file", tmp_path / "absent.env")
     settings = Settings()
     assert settings.jwt_secret_key == example["JWT_SECRET_KEY"]
@@ -204,9 +193,7 @@ def test_database_url_special_characters_round_trip(
     del clean_settings_environment
     user = "fixture user+@/"
     password = "fixture password+@/" + secrets.token_urlsafe(24)
-    settings = Settings(
-        _env_file=None, tomori_pg_user=user, tomori_pg_password=password
-    )
+    settings = Settings(_env_file=None, tomori_pg_user=user, tomori_pg_password=password)
     for dsn in (
         settings.database_url,
         settings.test_database_url,
@@ -321,9 +308,7 @@ def test_production_rejects_example_password_inside_database_url(
     del clean_settings_environment
     password = secrets.token_urlsafe(36)
     write_yaml(tmp_path, "application.example.yml", {"TOMORI_PG_PASSWORD": password})
-    monkeypatch.setenv(
-        "DATABASE_URL", f"postgresql+psycopg://user:{password}@db/database"
-    )
+    monkeypatch.setenv("DATABASE_URL", f"postgresql+psycopg://user:{password}@db/database")
     with pytest.raises((ValidationError, ValueError)) as error:
         model(
             _env_file=None,
@@ -358,9 +343,7 @@ def test_production_accepts_independent_secrets(
         },
     )
     assert (
-        Settings(
-            _env_file=None, tomori_config_dir=tmp_path, app_env="production"
-        ).app_env
+        Settings(_env_file=None, tomori_config_dir=tmp_path, app_env="production").app_env
         == "production"
     )
 
@@ -437,19 +420,20 @@ def test_production_rejects_missing_database_credentials(
         )
 
 
+@pytest.mark.parametrize("field", ["test_database_url", "e2e_database_url"])
 def test_production_does_not_exempt_test_database_url(
-    monkeypatch: pytest.MonkeyPatch, clean_settings_environment: None
+    clean_settings_environment: None, field: str
 ) -> None:
     del clean_settings_environment
     weak_dsn = "postgresql://user:weak@localhost/tomori_test"
-    monkeypatch.setenv("TEST_DATABASE_URL", weak_dsn)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match=field):
         Settings(
             _env_file=None,
             app_env="production",
             jwt_secret_key=secrets.token_urlsafe(48),
-            database_url=weak_dsn,
-            test_database_url=weak_dsn,
+            database_url=f"postgresql://user:{secrets.token_urlsafe(36)}@localhost/main_db",
+            test_database_url=weak_dsn if field == "test_database_url" else "",
+            e2e_database_url=weak_dsn if field == "e2e_database_url" else "",
         )
 
 
@@ -537,9 +521,7 @@ def test_database_entrypoint_priority_and_production_guard(tmp_path: Path) -> No
     )
     recorder.chmod(0o755)
     health = fake_bin / "pg_isready"
-    health.write_text(
-        '#!/bin/sh\n[ "$1" = "-U" ] && [ "$3" = "-d" ]\n', encoding="utf-8"
-    )
+    health.write_text('#!/bin/sh\n[ "$1" = "-U" ] && [ "$3" = "-d" ]\n', encoding="utf-8")
     health.chmod(0o755)
     example, local, env_secret = (secrets.token_urlsafe(20) for _ in range(3))
     local = " punctuation:#+'\\\" " + local
@@ -608,9 +590,7 @@ def test_database_entrypoint_priority_and_production_guard(tmp_path: Path) -> No
         assert result.returncode != 0
         assert env_secret.encode() not in result.stderr
     for key in ("DATABASE_URL", "TEST_DATABASE_URL", "E2E_DATABASE_URL"):
-        mismatch = dict(
-            env, **{key: "postgresql+psycopg://other:other@elsewhere/other"}
-        )
+        mismatch = dict(env, **{key: "postgresql+psycopg://other:other@elsewhere/other"})
         result = subprocess.run(
             [sys.executable, str(ENTRYPOINT)],
             env=mismatch,

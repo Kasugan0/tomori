@@ -58,8 +58,11 @@ const form = ref({
   description: '',
 })
 
+let loadSequence = 0
+
 async function load(targetPage = page.value): Promise<void> {
   page.value = targetPage
+  const sequence = ++loadSequence
   loading.value = true
   try {
     const res = await listFacilityAssetsApi({
@@ -69,12 +72,13 @@ async function load(targetPage = page.value): Promise<void> {
       page: page.value,
       page_size: pageSize.value,
     })
+    if (sequence !== loadSequence) return
     assets.value = res.items
     total.value = res.total
   } catch {
     // 全局错误横幅已处理
   } finally {
-    loading.value = false
+    if (sequence === loadSequence) loading.value = false
   }
 }
 

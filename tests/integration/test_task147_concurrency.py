@@ -68,9 +68,7 @@ async def test_same_rule_code_concurrent_publish(
     async with AsyncSession(async_engine) as session:
         before = list(
             (
-                await session.scalars(
-                    select(BusinessRule).where(BusinessRule.rule_code == code)
-                )
+                await session.scalars(select(BusinessRule).where(BusinessRule.rule_code == code))
             ).all()
         )
         previous_max = max((row.version for row in before), default=0)
@@ -95,9 +93,7 @@ async def test_same_rule_code_concurrent_publish(
     async with AsyncSession(async_engine) as session:
         rows = list(
             (
-                await session.scalars(
-                    select(BusinessRule).where(BusinessRule.rule_code == code)
-                )
+                await session.scalars(select(BusinessRule).where(BusinessRule.rule_code == code))
             ).all()
         )
         assert len(rows) == len(before) + 2
@@ -179,29 +175,18 @@ async def test_distinct_points_concurrent_ticket_numbers(
         tickets = list(
             (
                 await session.scalars(
-                    select(FaultTicket).where(
-                        FaultTicket.id.in_([b["id"] for b in bodies])
-                    )
+                    select(FaultTicket).where(FaultTicket.id.in_([b["id"] for b in bodies]))
                 )
             ).all()
         )
-        assert {
-            (ticket.id, ticket.ticket_no, ticket.lighting_point_id)
-            for ticket in tickets
-        } == {
-            (body["id"], body["ticket_no"], body["lighting_point_id"])
-            for body in bodies
+        assert {(ticket.id, ticket.ticket_no, ticket.lighting_point_id) for ticket in tickets} == {
+            (body["id"], body["ticket_no"], body["lighting_point_id"]) for body in bodies
         }
         audits = list(
             (
-                await session.scalars(
-                    select(AuditLog).where(AuditLog.idempotency_key.in_(keys))
-                )
+                await session.scalars(select(AuditLog).where(AuditLog.idempotency_key.in_(keys)))
             ).all()
         )
-        assert {
-            (audit.idempotency_key, audit.ticket_id, audit.action) for audit in audits
-        } == {
-            (key, body["id"], "TICKET_CREATED")
-            for key, body in zip(keys, bodies, strict=True)
+        assert {(audit.idempotency_key, audit.ticket_id, audit.action) for audit in audits} == {
+            (key, body["id"], "TICKET_CREATED") for key, body in zip(keys, bodies, strict=True)
         }

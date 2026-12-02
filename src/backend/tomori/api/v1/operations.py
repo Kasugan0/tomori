@@ -7,12 +7,14 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import JSONResponse
+from pydantic import AwareDatetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.api.deps import (
     CurrentPrincipal,
     RequestContext,
+    audit_forbidden_attempt,
     ensure_region_scope,
     get_current_principal,
     get_request_context,
@@ -377,6 +379,7 @@ async def mark_notification_read(
     notification_id: int,
     principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
+    ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> NotificationTaskOut:
     task = await session.scalar(
         select(NotificationTask).where(NotificationTask.id == notification_id)
@@ -388,6 +391,16 @@ async def mark_notification_read(
             {"resource_type": "NOTIFICATION", "resource_id": notification_id},
         )
     if task.recipient_account_id != principal.account.id and principal.role_code != "ADMIN":
+        await audit_forbidden_attempt(
+            ctx,
+            account=principal.account,
+            role_code=principal.role_code,
+            error_code=FORBIDDEN_ROLE,
+            resource_type="NOTIFICATION",
+            resource_id=task.id,
+            ticket_id=task.related_ticket_id,
+            reason="cannot read another account's notification",
+        )
         raise AppError(FORBIDDEN_ROLE, "无权操作他人通知")
 
     if not task.is_read:
@@ -437,6 +450,7 @@ async def retry_dead_letter_notification(
     notification_id: int,
     principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
+    ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> NotificationTaskOut:
     task = await session.scalar(
         select(NotificationTask).where(NotificationTask.id == notification_id).with_for_update()
@@ -465,6 +479,15 @@ async def retry_dead_letter_notification(
         to_status="PENDING",
         actor_account_id=principal.account.id,
         action="NOTIFICATION_RETRIED",
+        audit_meta={
+            "request_id": ctx.request_id,
+            "method": ctx.method,
+            "path": ctx.path,
+            "client_ip": ctx.client_ip,
+            "user_agent": ctx.user_agent,
+            "actor_username": principal.account.username,
+            "actor_role_code": principal.role_code,
+        },
         persist_audit=True,
     )
     await session.commit()
@@ -482,6 +505,7 @@ async def acknowledge_dead_letter_notification(
     notification_id: int,
     principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
+    ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> NotificationTaskOut:
     task = await session.scalar(
         select(NotificationTask).where(NotificationTask.id == notification_id).with_for_update()
@@ -492,12 +516,31 @@ async def acknowledge_dead_letter_notification(
             "通知任务不存在",
             {"resource_type": "NOTIFICATION", "resource_id": notification_id},
         )
+    if task.status != "DEAD_LETTER":
+        raise AppError(
+            INVALID_STATE_TRANSITION,
+            f"仅 DEAD_LETTER 通知任务可确认，当前为 {task.status}",
+            {
+                "entity": "notification_tasks",
+                "from_status": task.status,
+                "to_status": "SENT",
+            },
+        )
     await transition_notification(
         session,
         task,
         to_status="SENT",
         actor_account_id=principal.account.id,
         action="NOTIFICATION_ACKNOWLEDGED",
+        audit_meta={
+            "request_id": ctx.request_id,
+            "method": ctx.method,
+            "path": ctx.path,
+            "client_ip": ctx.client_ip,
+            "user_agent": ctx.user_agent,
+            "actor_username": principal.account.username,
+            "actor_role_code": principal.role_code,
+        },
         persist_audit=True,
     )
     await session.commit()
@@ -517,8 +560,8 @@ async def list_audit_logs(
     resource_type: str | None = Query(default=None),
     resource_id: str | None = Query(default=None),
     ticket_id: int | None = Query(default=None, gt=0),
-    created_from: datetime | None = Query(default=None),
-    created_to: datetime | None = Query(default=None),
+    created_from: AwareDatetime | None = Query(default=None),
+    created_to: AwareDatetime | None = Query(default=None),
     response_status: int | None = Query(default=None, ge=100, le=599),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),

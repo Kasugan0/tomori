@@ -52,3 +52,14 @@ def test_inspection_rejects_bad_image_and_recovers_without_request(
     )
     expect(error).to_have_count(0)
     expect(page.get_by_test_id("inspection-ai-analyze-btn")).to_be_enabled()
+    with page.expect_response(
+        lambda response: (
+            response.request.method == "POST"
+            and response.url.endswith("/api/v1/tickets/ai-candidates")
+        ),
+        timeout=30_000,
+    ) as analyzed:
+        page.get_by_test_id("inspection-ai-analyze-btn").click()
+    assert analyzed.value.status in {200, 201}, analyzed.value.text()
+    assert len(requests) == 1
+    expect(page.get_by_test_id("inspection-candidates-list")).to_be_visible(timeout=20_000)

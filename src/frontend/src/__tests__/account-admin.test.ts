@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import ArcoVue from '@arco-design/web-vue'
+import ArcoVue, { Message } from '@arco-design/web-vue'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
 import AccountAdminView from '@/views/admin/AccountAdminView.vue'
@@ -216,15 +216,34 @@ describe('account administration', () => {
   })
 
   it('updates another account contact details and dispatch capacity', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let saved = { ...technician }
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.method === 'patch' && config.url === '/accounts/2') {
+        const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
+        saved = { ...saved, ...body }
+        response.data = saved
+      }
+      if (config.method === 'get' && config.url === '/accounts') response.data.items = [account, saved]
+      return response
+    }
     const wrapper = await openAccounts()
+    const initialQueries = queries.length
     await wrapper.get('[data-testid="account-row-2"]').findAll('button')[0].trigger('click')
+    await field(wrapper, '姓名', true).get('input').setValue('维修员更新')
     await wrapper.get('input[placeholder="如 EMP-001"]').setValue('EMP-123')
     await wrapper.findAll('label').find(label => label.text().includes('手机号'))!.get('input').setValue('13900000000')
     await wrapper.get('input[type="email"]').setValue('tech@example.com')
     await wrapper.get('input[type="number"]').setValue('5')
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
     await flushPromises()
-    expect(writes[0]).toMatchObject({ method: 'patch', url: '/accounts/2', body: { employee_no: 'EMP-123', phone: '13900000000', email: 'tech@example.com', max_active_dispatch: 5 } })
+    expect(writes[0]).toMatchObject({ method: 'patch', url: '/accounts/2', body: { full_name: '维修员更新', employee_no: 'EMP-123', phone: '13900000000', email: 'tech@example.com', max_active_dispatch: 5 } })
+    expect(queries).toHaveLength(initialQueries + 1)
+    expect(wrapper.get('[data-testid="account-row-2"]').text()).toContain('维修员更新')
+    expect(wrapper.get('[data-testid="account-row-2"]').text()).toContain('EMP-123')
+    expect(wrapper.get('[data-testid="account-row-2"]').text()).toContain('5')
     wrapper.unmount()
   })
 
@@ -267,15 +286,18 @@ describe('account administration', () => {
   })
 
   it('validates required fields, username and password before creating an account', async () => {
+    const warning = vi.spyOn(Message, 'warning')
     const wrapper = await openAccounts()
     await wrapper.findAll('button').find(button => button.text() === '新建账号')!.trigger('click')
     const save = wrapper.findAll('button').find(button => button.text() === '保存')!
     await save.trigger('click')
     expect(writes).toHaveLength(0)
     await wrapper.get('.dialog-grid > label:nth-child(3) input').setValue('新维修员')
+    await wrapper.get('input[placeholder="至少 8 位"]').setValue('valid-secret-123')
     await wrapper.get('input[placeholder="小写字母/数字开头，3–64位"]').setValue('INVALID')
     await save.trigger('click')
     expect(writes).toHaveLength(0)
+    expect(warning).toHaveBeenLastCalledWith('用户名须 3–64 位小写字母/数字开头，可含 _ . -')
     await wrapper.get('input[placeholder="小写字母/数字开头，3–64位"]').setValue('tech-1')
     await wrapper.get('input[type="password"]').setValue('short')
     await save.trigger('click')

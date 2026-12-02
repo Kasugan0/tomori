@@ -22,10 +22,26 @@ beforeEach(() => {
   useAuthStore(pinia).roleCode = 'INSPECTOR'
   useInspectionStore(pinia).reset()
   useInspectionStore(pinia).lightingPointId = null
+  useInspectionStore(pinia).regionId = null
+  useInspectionStore(pinia).facilityAssetId = null
+  useInspectionStore(pinia).sceneLightingHint = 'auto'
   useMetadataStore(pinia).points = []
   useMetadataStore(pinia).assets = []
 })
-afterEach(() => { useAuthStore(pinia).clearSession(); useInspectionStore(pinia).reset(); apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => {
+  useAuthStore(pinia).clearSession()
+  const store = useInspectionStore(pinia)
+  store.reset()
+  store.lightingPointId = null
+  store.regionId = null
+  store.facilityAssetId = null
+  store.sceneLightingHint = 'auto'
+  useMetadataStore(pinia).points = []
+  useMetadataStore(pinia).assets = []
+  apiClient.defaults.adapter = originalAdapter
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
 async function choosePoint(wrapper: ReturnType<typeof mount>, text: string) {
   await wrapper.get('[data-testid="inspection-pole-select"]').trigger('click')
@@ -52,7 +68,9 @@ describe('inspection with actual Arco controls', () => {
     apiClient.defaults.adapter = async config => {
       const url = config.url ?? ''
       calls.push(url)
-      const data = url === '/lighting-points' ? { items: [{ id: 2, point_code: 'P-2', name: '路口灯', region_id: 1 }], total: 1, page: 1, page_size: 100 } : { items: [], total: 0, page: 1, page_size: 100 }
+      const data = url === '/health'
+        ? { upload_limits: { max_files: 10, max_file_bytes: 15 * 1024 * 1024, ai_request_timeout_ms: 30000 } }
+        : url === '/lighting-points' ? { items: [{ id: 2, point_code: 'P-2', name: '路口灯', region_id: 1 }], total: 1, page: 1, page_size: 100 } : { items: [], total: 0, page: 1, page_size: 100 }
       return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
     }
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/inspection/new', component: InspectionReportView }] })
@@ -63,7 +81,7 @@ describe('inspection with actual Arco controls', () => {
     await flushPromises()
     await choosePoint(wrapper, 'P-2')
     const input = wrapper.get('[data-testid="inspection-photo-input"]')
-    expect(input.attributes('aria-label')).toContain('上传巡查图片')
+    expect(input.attributes('aria-label')).toBe('上传巡查静态图片')
     expect(input.attributes('disabled')).toBeUndefined()
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['not an image'], 'bad.mp4', { type: 'video/mp4' })] })
     await input.trigger('change')
@@ -80,6 +98,7 @@ describe('inspection with actual Arco controls', () => {
       const url = config.url ?? ''
       calls.push(url)
       let data: unknown = { id: 5, ticket_no: 'T-5' }
+      if (url === '/health') data = { upload_limits: { max_files: 10, max_file_bytes: 15 * 1024 * 1024, ai_request_timeout_ms: 30000 } }
       if (url === '/lighting-points') data = { items: [{ id: 2, point_code: 'P-2', name: '路口灯', region_id: 1 }, { id: 3, point_code: 'P-3', name: '桥头灯', region_id: 1 }], total: 2, page: 1, page_size: 100 }
       if (url === '/facility-assets') data = { items: [], total: 0, page: 1, page_size: 100 }
       if (url === '/tickets/ai-candidates') data = { ticket: { id: 5, ticket_no: 'T-5', lighting_point_id: 2, facility_asset_id: null, title: '疑似灭灯', fault_type: 'LAMP_OUT', description: null }, evidences: [{ id: 10, ai_result_json: { image_width: 100, image_height: 100, image_quality: { quality_grade: 'pass', scene_lighting: 'night', warnings: [] }, candidates: [{ candidate_id: 'c1', is_fault_candidate: true, candidate_fault_type: 'LAMP_OUT', raw_class: 'lamp_out', fused_confidence: 0.9, bbox_norm: [0.1, 0.2, 0.5, 0.8], opencv_roi_metrics: { fusion_status: 'consistent' }, suggested_severity_hint: 'none', diagnostic_summary: '疑似灭灯' }] } }] }

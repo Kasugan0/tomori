@@ -28,9 +28,7 @@ async def _points(
     return points["SL-ZZ-JS-0001"], points["SL-ZZ-ZD-0001"]
 
 
-async def _ticket(
-    client: AsyncClient, headers: dict[str, str], point_id: int
-) -> Response:
+async def _ticket(client: AsyncClient, headers: dict[str, str], point_id: int) -> Response:
     return await client.post(
         "/api/v1/tickets",
         headers={**headers, "Idempotency-Key": new_idem_key("region-race")},
@@ -95,9 +93,7 @@ async def _race(
                     )
                     await asyncio.sleep(0.02)
         release.set()
-        return await asyncio.wait_for(
-            asyncio.gather(first_task, second_task), timeout=15
-        )
+        return await asyncio.wait_for(asyncio.gather(first_task, second_task), timeout=15)
     finally:
         release.set()
         tasks = [task for task in (first_task, second_task) if task is not None]
@@ -107,9 +103,7 @@ async def _race(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _assert_state(
-    engine: AsyncEngine, point_id: int, region_id: int, ticket_id: int
-) -> None:
+async def _assert_state(engine: AsyncEngine, point_id: int, region_id: int, ticket_id: int) -> None:
     async with AsyncSession(engine) as session:
         point = await session.get(LightingPoint, point_id)
         tickets = (
@@ -144,9 +138,7 @@ async def test_migration_locks_first_then_rechecks_inspector_scope(
     assert denied.json()["error"]["code"] == "FORBIDDEN_REGION_SCOPE"
     created = await _ticket(api_client, admin, point["id"])
     assert created.status_code == 201, created.text
-    await _assert_state(
-        async_engine, point["id"], outside["region_id"], created.json()["id"]
-    )
+    await _assert_state(async_engine, point["id"], outside["region_id"], created.json()["id"])
 
 
 async def test_ticket_locks_first_then_migration_rechecks_active_tickets(
@@ -168,6 +160,4 @@ async def test_ticket_locks_first_then_migration_rechecks_active_tickets(
     assert created.status_code == 201, created.text
     assert rejected.status_code == 422, rejected.text
     assert rejected.json()["error"]["code"] == "POINT_HAS_ACTIVE_TICKET"
-    await _assert_state(
-        async_engine, point["id"], point["region_id"], created.json()["id"]
-    )
+    await _assert_state(async_engine, point["id"], point["region_id"], created.json()["id"])

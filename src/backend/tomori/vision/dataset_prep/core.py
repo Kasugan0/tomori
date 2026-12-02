@@ -220,6 +220,30 @@ class _ImageSample:
     phash_cluster: int = -1
     content_sha256: str = ""
     split: str = ""
+    _lineage_video_keys: set[tuple[str, str]] = field(default_factory=set)
+    _lineage_rf_keys: set[tuple[str, str]] = field(default_factory=set)
+    _lineage_phashes: set[int] = field(default_factory=set)
+
+    @property
+    def lineage_video_keys(self) -> set[tuple[str, str]]:
+        own = {(self.source_name, self.video_id)} if self.video_id is not None else set()
+        return self._lineage_video_keys | own
+
+    @property
+    def lineage_rf_keys(self) -> set[tuple[str, str]]:
+        own = {(self.source_name, self.rf_orig_stem)} if self.rf_orig_stem is not None else set()
+        return self._lineage_rf_keys | own
+
+    @property
+    def lineage_phashes(self) -> set[int]:
+        return self._lineage_phashes | {self.phash64}
+
+    def merge_lineage(self, other: _ImageSample) -> None:
+        self._lineage_video_keys.update(other.lineage_video_keys)
+        self._lineage_rf_keys.update(other.lineage_rf_keys)
+        self._lineage_phashes.update(other.lineage_phashes)
+        self.is_preaugmented |= other.is_preaugmented
+        self.val_test_eligible &= other.val_test_eligible
 
 
 @dataclass
@@ -1018,6 +1042,9 @@ def _dedupe_exact_and_rf(
     if not samples:
         return []
 
+    rf_counts: Counter[tuple[str, str]] = Counter(
+        key for sample in samples for key in sample.lineage_rf_keys
+    )
     # 先按文件 SHA256 精确去重（保留优先级最高的代表样本）
     sha_groups: dict[str, list[int]] = defaultdict(list)
     for idx, s in enumerate(samples):
@@ -1026,34 +1053,41 @@ def _dedupe_exact_and_rf(
     after_sha: list[_ImageSample] = []
     for sha in sorted(sha_groups):
         idxs = sorted(sha_groups[sha], key=lambda i: _sample_rank_key(samples[i]))
-        after_sha.append(samples[idxs[0]])
+        representative = samples[idxs[0]]
+        after_sha.append(representative)
         for dup_i in idxs[1:]:
+            representative.merge_lineage(samples[dup_i])
             stats_by_source[samples[dup_i].source_name].deduped_sha256 += 1
 
     # 统计同一 (source_name, rf_orig_stem) 出现次数：>1 说明存在 Roboflow 多副本增广簇
-    rf_counts: Counter[tuple[str, str]] = Counter()
     for s in after_sha:
-        if s.rf_orig_stem is not None:
-            rf_counts[(s.source_name, s.rf_orig_stem)] += 1
-    for s in after_sha:
-        if s.rf_orig_stem is not None and rf_counts[(s.source_name, s.rf_orig_stem)] > 1:
+        if any(rf_counts[key] > 1 for key in s.lineage_rf_keys):
             s.is_preaugmented = True
             s.val_test_eligible = False
 
     if not dedupe_rf_siblings:
         return after_sha
 
-    rf_buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
-    kept: list[_ImageSample] = []
+    rf_uf = _UnionFind(len(after_sha))
+    first_by_rf: dict[tuple[str, str], int] = {}
     for idx, s in enumerate(after_sha):
-        if s.rf_orig_stem is None:
-            kept.append(s)
-        else:
-            rf_buckets[(s.source_name, s.rf_orig_stem)].append(idx)
-    for key in sorted(rf_buckets):
-        idxs = sorted(rf_buckets[key], key=lambda i: _sample_rank_key(after_sha[i]))
-        kept.append(after_sha[idxs[0]])
+        for key in sorted(s.lineage_rf_keys):
+            prev = first_by_rf.get(key)
+            if prev is not None:
+                rf_uf.union(prev, idx)
+            else:
+                first_by_rf[key] = idx
+
+    rf_components: dict[int, list[int]] = defaultdict(list)
+    for idx in range(len(after_sha)):
+        rf_components[rf_uf.find(idx)].append(idx)
+    kept: list[_ImageSample] = []
+    for root in sorted(rf_components):
+        idxs = sorted(rf_components[root], key=lambda i: _sample_rank_key(after_sha[i]))
+        representative = after_sha[idxs[0]]
+        kept.append(representative)
         for dup_i in idxs[1:]:
+            representative.merge_lineage(after_sha[dup_i])
             stats_by_source[after_sha[dup_i].source_name].deduped_rf_siblings += 1
     return kept
 
@@ -1071,23 +1105,21 @@ def _cluster_and_dedupe_phash(
 
     np: Any = __import__("numpy")
     n = len(samples)
-    hashes = np.array([s.phash64 for s in samples], dtype=np.uint64)
     uf = _UnionFind(n)
-
     exact_buckets: dict[int, int] = {}
-    unique_indices: list[int] = []
     for idx, s in enumerate(samples):
-        first = exact_buckets.get(s.phash64)
-        if first is not None:
-            uf.union(first, idx)
-        else:
-            exact_buckets[s.phash64] = idx
-            unique_indices.append(idx)
+        for value in sorted(s.lineage_phashes):
+            first = exact_buckets.get(value)
+            if first is not None:
+                uf.union(first, idx)
+            else:
+                exact_buckets[value] = idx
+    unique_hashes = list(exact_buckets)
+    hashes = np.array(unique_hashes, dtype=np.uint64)
 
-    if phash_threshold > 0 and len(unique_indices) > 1:
-        u_idx_arr = np.array(unique_indices, dtype=np.int64)
-        u_hashes = hashes[u_idx_arr]
-        m = len(unique_indices)
+    if phash_threshold > 0 and len(unique_hashes) > 1:
+        u_hashes = hashes
+        m = len(unique_hashes)
         chunk_size = 512
         for start in range(0, m, chunk_size):
             end = min(m, start + chunk_size)
@@ -1097,7 +1129,7 @@ def _cluster_and_dedupe_phash(
             for r_off, c_idx in zip(rows.tolist(), cols.tolist(), strict=True):
                 u_i = start + r_off
                 if c_idx > u_i:
-                    uf.union(int(u_idx_arr[u_i]), int(u_idx_arr[c_idx]))
+                    uf.union(exact_buckets[unique_hashes[u_i]], exact_buckets[unique_hashes[c_idx]])
 
     clusters: dict[int, list[int]] = defaultdict(list)
     for idx in range(n):
@@ -1106,15 +1138,46 @@ def _cluster_and_dedupe_phash(
         clusters[root].append(idx)
 
     if not dedupe:
-        return samples
+        return _propagate_lineage(samples)
 
     kept: list[_ImageSample] = []
     for root in sorted(clusters):
         member_indices = sorted(clusters[root], key=lambda i: _sample_rank_key(samples[i]))
-        kept.append(samples[member_indices[0]])
+        representative = samples[member_indices[0]]
+        kept.append(representative)
         for dup_idx in member_indices[1:]:
+            representative.merge_lineage(samples[dup_idx])
             stats_by_source[samples[dup_idx].source_name].deduped_phash += 1
-    return kept
+    return _propagate_lineage(kept)
+
+
+def _propagate_lineage(samples: list[_ImageSample]) -> list[_ImageSample]:
+    uf = _UnionFind(len(samples))
+    seen: dict[tuple[Any, ...], int] = {}
+    for idx, sample in enumerate(samples):
+        keys: set[tuple[Any, ...]] = {
+            *(("video", *key) for key in sample.lineage_video_keys),
+            *(("rf", *key) for key in sample.lineage_rf_keys),
+        }
+        if sample.phash_cluster >= 0:
+            keys.add(("phash", sample.phash_cluster))
+        if sample.content_sha256:
+            keys.add(("sha", sample.content_sha256))
+        for key in keys:
+            if key in seen:
+                uf.union(seen[key], idx)
+            else:
+                seen[key] = idx
+    components: dict[int, list[_ImageSample]] = defaultdict(list)
+    for idx, sample in enumerate(samples):
+        components[uf.find(idx)].append(sample)
+    for members in components.values():
+        representative = members[0]
+        for sample in members[1:]:
+            representative.merge_lineage(sample)
+        for sample in members[1:]:
+            sample.merge_lineage(representative)
+    return samples
 
 
 def _deterministic_hash(seed: int, key: str) -> str:
@@ -1186,7 +1249,9 @@ def _clean_samples(
         return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
 
     kept: list[_ImageSample] = []
+    keep_emptied = {spec.name: spec.keep_emptied_by_drop for spec in cfg.sources}
     for s in samples:
+        had_boxes = bool(s.boxes)
         # 夜间过滤：`mean_v` 超过阈值的帧整帧剔除（`off`/`on` 白天混入为污染根因）
         img = cv2.imread(str(s.image_path))
         if img is None:
@@ -1195,7 +1260,11 @@ def _clean_samples(
             # 夜滤：仅删「`mean_v` 超阈值 **且** 全为 `on` 框」的帧——白天亮招牌误标的 `on` 该删，
             # 但白天含 `off`/`damaged`/`occluded` 的帧是合法样本（灭灯外观/损坏/遮挡不因白天失效）
             v = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[:, :, 2].astype(float)
-            if float(v.mean()) > cfg.clean_day_mean_v_max and all(cid == 0 for cid, *_ in s.boxes):
+            if (
+                s.boxes
+                and float(v.mean()) > cfg.clean_day_mean_v_max
+                and all(cid == 0 for cid, *_ in s.boxes)
+            ):
                 stats["day_dropped_images"] += 1
                 stats["day_dropped_by_source"][s.source_name] += 1
                 for cid, *_ in s.boxes:
@@ -1272,7 +1341,7 @@ def _clean_samples(
         if dropped_lamp_boxes > 0:
             stats["damaged_dropped_nonlamp_images"] += 1
 
-        if new_boxes:
+        if new_boxes or not had_boxes or keep_emptied[s.source_name]:
             s.boxes = new_boxes
             kept.append(s)
         else:

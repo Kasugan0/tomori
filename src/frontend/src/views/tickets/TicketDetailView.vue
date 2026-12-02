@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
@@ -47,12 +47,26 @@ import { useAuthStore } from '@/stores/auth'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 import { useTicketsStore } from '@/stores/tickets'
 import { useInspectionStore } from '@/stores/inspection'
+import { useUploadLimitsStore } from '@/shared/uploadLimits'
+import { pinia } from '@/stores/pinia'
 
 const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
 const ticketsStore = useTicketsStore()
 const bannerStore = useErrorBannerStore()
+const uploadLimits = useUploadLimitsStore(pinia)
+function loadUploadLimits(): void { void uploadLimits.load().catch(() => {}) }
+onMounted(loadUploadLimits)
+watch(() => authStore.token, (token) => { if (token) loadUploadLimits() })
+
+function uploadLimitError(files: File[]): string | null {
+  const limits = uploadLimits.limits
+  if (!uploadLimits.canUpload || !limits) return '无法获取上传限制，请重试后上传'
+  if (files.length > limits.max_files) return `最多选择 ${limits.max_files} 张图片`
+  if (files.some((file) => file.size > limits.max_file_bytes)) return `单张图片不能超过 ${formatFileSize(limits.max_file_bytes)}`
+  return null
+}
 
 const ticketId = computed<number>(() => Number(route.params.ticketId))
 let viewGeneration = 0
@@ -69,7 +83,7 @@ const ticket = computed<FaultTicketDetailOut | null>(() => {
 
 const currentUser = computed(() =>
   authStore.account
-    ? { id: authStore.account.id, role_code: authStore.roleCode }
+    ? { id: authStore.account.id, role_code: authStore.roleCode, scope_authorizations: authStore.scopeAuthorizations }
     : null,
 )
 
@@ -91,15 +105,17 @@ const isSlaOverdue = computed(() => {
   const t = ticket.value
   if (!t) return false
   if (t.is_sla_overdue) return true
-  if (t.status === 'CLOSED' || t.status === 'CANCELLED') return false
-  return isDeadlinePast(t.repair_deadline_at) || isDeadlinePast(t.response_deadline_at)
+  const responseStates = ['PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH', 'DISPATCHED']
+  const repairStates = [...responseStates, 'IN_REPAIR', 'MANUAL_REVIEW']
+  return (responseStates.includes(t.status) && isDeadlinePast(t.response_deadline_at)) ||
+    (repairStates.includes(t.status) && isDeadlinePast(t.repair_deadline_at))
 })
 
 const overdueStage = computed<'RESPONSE' | 'REPAIR'>(() => {
   const t = ticket.value
   if (!t) return 'REPAIR'
   if (t.overdue_stage) return t.overdue_stage
-  if (isDeadlinePast(t.response_deadline_at) && !isDeadlinePast(t.repair_deadline_at)) {
+  if (['PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH', 'DISPATCHED'].includes(t.status) && isDeadlinePast(t.response_deadline_at) && !isDeadlinePast(t.repair_deadline_at)) {
     return 'RESPONSE'
   }
   return 'REPAIR'
@@ -183,7 +199,7 @@ const isSpecialClose = computed(() => resolveResolution.value === 'SPECIAL_CLOSE
 
 const canSubmitResolve = computed(() => {
   if (!canReviewResolve.value) return false
-  if (resolveSubmit.isSubmitting.value || urgeEvidenceUploading.value) return false
+  if (resolveSubmit.isSubmitting.value || urgeEvidenceUploading.value || (pendingUrgeFiles.value.length > 0 && !uploadLimits.canUpload)) return false
   if (resolveResolution.value === null) return false
   const trimmed = resolveReason.value.trim()
   if (trimmed.length === 0) return false
@@ -204,7 +220,12 @@ watch(resolveResolution, (val) => {
   }
 })
 
+let urgeFileSelectionSeq = 0
+let acceptFileSelectionSeq = 0
+let loadDetailSeq = 0
+
 function clearUrgeFields(): void {
+  urgeFileSelectionSeq++
   resolveUrgedAt.value = ''
   resolveUrgedUnit.value = ''
   pendingUrgeFiles.value = []
@@ -220,8 +241,15 @@ async function onUrgeFilesChange(event: Event): Promise<void> {
   urgeEvidenceError.value = null
   if (files.length === 0) return
 
+  const expectedTicketId = ticketId.value
+  const generation = viewGeneration
+  const session = authStore.sessionGeneration
+  const selectionSeq = ++urgeFileSelectionSeq
   const combined = [...pendingUrgeFiles.value, ...files]
+  const limitError = uploadLimitError(combined)
+  if (limitError) { urgeEvidenceError.value = limitError; if (input) input.value = ''; return }
   const validation = await validateStaticImageFiles(combined)
+  if (!isSameContext(generation, expectedTicketId) || session !== authStore.sessionGeneration || selectionSeq !== urgeFileSelectionSeq) return
   if (!validation.valid) {
     urgeEvidenceError.value = validation.message || '图片校验未通过'
     if (input) input.value = ''
@@ -233,6 +261,7 @@ async function onUrgeFilesChange(event: Event): Promise<void> {
 }
 
 function removePendingUrgeFile(idx: number): void {
+  urgeFileSelectionSeq++
   pendingUrgeFiles.value = pendingUrgeFiles.value.filter((_, i) => i !== idx)
   urgeEvidenceError.value = null
 }
@@ -242,29 +271,32 @@ async function uploadPendingUrgeEvidences(): Promise<number[]> {
   if (!t || pendingUrgeFiles.value.length === 0) return []
   const expectedTicketId = t.id
   const generation = viewGeneration
-  const validation = await validateStaticImageFiles(pendingUrgeFiles.value)
-  if (!isSameContext(generation, expectedTicketId)) throw new Error('STALE_TICKET_CONTEXT')
-  if (!validation.valid) {
-    urgeEvidenceError.value = validation.message || '图片校验未通过'
-    throw new Error(validation.code || 'VALIDATION_ERROR')
-  }
+  const selection = urgeFileSelectionSeq
+  const files = [...pendingUrgeFiles.value]
+  const current = () => isSameContext(generation, expectedTicketId) && selection === urgeFileSelectionSeq
   urgeEvidenceUploading.value = true
   try {
+    const validation = await validateStaticImageFiles(files)
+    if (!current()) throw new Error('STALE_TICKET_CONTEXT')
+    if (!validation.valid) {
+      urgeEvidenceError.value = validation.message || '图片校验未通过'
+      throw new Error(validation.code || 'VALIDATION_ERROR')
+    }
     const uploaded = await ticketsStore.uploadEvidence(
       expectedTicketId,
-      pendingUrgeFiles.value,
+      files,
       'ACCEPTANCE_PHOTO',
       'urge',
     )
     const ids = uploaded.map((ev) => ev.id)
-    if (!isSameContext(generation, expectedTicketId)) throw new Error('STALE_TICKET_CONTEXT')
+    if (!current()) throw new Error('STALE_TICKET_CONTEXT')
     pendingUrgeFiles.value = []
     if (urgeFileInputRef.value) {
       urgeFileInputRef.value.value = ''
     }
     return ids
   } finally {
-    urgeEvidenceUploading.value = false
+    if (isSameContext(generation, expectedTicketId)) urgeEvidenceUploading.value = false
   }
 }
 
@@ -281,7 +313,7 @@ const acceptFileInputRef = ref<HTMLInputElement | null>(null)
 
 const canSubmitAcceptance = computed(() => {
   if (!canAcceptTicket.value) return false
-  if (acceptSubmit.isSubmitting.value || acceptPhotoUploading.value) return false
+  if (acceptSubmit.isSubmitting.value || acceptPhotoUploading.value || (pendingAcceptFiles.value.length > 0 && !uploadLimits.canUpload)) return false
   if (acceptDecision.value === null) return false
   if (acceptDecision.value === 'REJECTED' && acceptComment.value.trim().length === 0) return false
   return true
@@ -332,6 +364,8 @@ function syncDraftFromTicket(detail: FaultTicketOut): void {
 }
 
 function resetTransientForms(): void {
+  acceptFileSelectionSeq++
+  loadDetailSeq++
   draftUnavailableVisible.value = false
   loadError.value = null
   actionSuccessMessage.value = null
@@ -361,6 +395,8 @@ function resetTransientForms(): void {
   lastReworkCreated.value = null
   pendingAcceptFiles.value = []
   acceptPhotoError.value = null
+  acceptPhotoUploading.value = false
+  urgeEvidenceUploading.value = false
   acceptSubmit.resetKey()
 }
 
@@ -369,11 +405,18 @@ async function loadDetail(): Promise<void> {
     loadError.value = '无效的工单编号'
     return
   }
+  const generation = viewGeneration
+  const expectedTicketId = ticketId.value
+  const session = authStore.sessionGeneration
+  const request = ++loadDetailSeq
+  const isCurrent = () => request === loadDetailSeq && session === authStore.sessionGeneration && isSameContext(generation, expectedTicketId)
   loadError.value = null
   try {
-    const detail = await ticketsStore.fetchDetail(ticketId.value)
+    const detail = await ticketsStore.fetchDetail(expectedTicketId)
+    if (!isCurrent()) return
     syncDraftFromTicket(detail)
   } catch (err: unknown) {
+    if (!isCurrent()) return
     if (isApiError(err)) {
       loadError.value = err.error.message || '加载工单详情失败'
     } else {
@@ -391,6 +434,9 @@ watch(cancelReason, () => {
 })
 watch([regradePriority, regradeReason], () => {
   if (!regradeSubmit.isSubmitting.value) regradeSubmit.resetKey()
+})
+watch([dispatchCandidateId, dispatchRemark], () => {
+  if (!dispatchSubmit.isSubmitting.value) dispatchSubmit.resetKey()
 })
 watch([reassignCandidateId, reassignReason, reassignEscalate], () => {
   if (!reassignSubmit.isSubmitting.value) reassignSubmit.resetKey()
@@ -703,8 +749,15 @@ async function onAcceptanceFilesChange(event: Event): Promise<void> {
   acceptPhotoError.value = null
   if (files.length === 0) return
 
+  const expectedTicketId = ticketId.value
+  const generation = viewGeneration
+  const session = authStore.sessionGeneration
+  const selectionSeq = ++acceptFileSelectionSeq
   const combined = [...pendingAcceptFiles.value, ...files]
+  const limitError = uploadLimitError(combined)
+  if (limitError) { acceptPhotoError.value = limitError; if (input) input.value = ''; return }
   const validation = await validateStaticImageFiles(combined)
+  if (!isSameContext(generation, expectedTicketId) || session !== authStore.sessionGeneration || selectionSeq !== acceptFileSelectionSeq) return
   if (!validation.valid) {
     acceptPhotoError.value = validation.message || '图片校验未通过'
     if (input) input.value = ''
@@ -716,6 +769,7 @@ async function onAcceptanceFilesChange(event: Event): Promise<void> {
 }
 
 function removePendingAcceptFile(idx: number): void {
+  acceptFileSelectionSeq++
   pendingAcceptFiles.value = pendingAcceptFiles.value.filter((_, i) => i !== idx)
   acceptPhotoError.value = null
 }
@@ -725,29 +779,32 @@ async function uploadPendingAcceptPhotos(): Promise<number[]> {
   if (!t || pendingAcceptFiles.value.length === 0) return []
   const expectedTicketId = t.id
   const generation = viewGeneration
-  const validation = await validateStaticImageFiles(pendingAcceptFiles.value)
-  if (!isSameContext(generation, expectedTicketId)) throw new Error('STALE_TICKET_CONTEXT')
-  if (!validation.valid) {
-    acceptPhotoError.value = validation.message || '图片校验未通过'
-    throw new Error(validation.code || 'VALIDATION_ERROR')
-  }
+  const selection = acceptFileSelectionSeq
+  const files = [...pendingAcceptFiles.value]
+  const current = () => isSameContext(generation, expectedTicketId) && selection === acceptFileSelectionSeq
   acceptPhotoUploading.value = true
   try {
+    const validation = await validateStaticImageFiles(files)
+    if (!current()) throw new Error('STALE_TICKET_CONTEXT')
+    if (!validation.valid) {
+      acceptPhotoError.value = validation.message || '图片校验未通过'
+      throw new Error(validation.code || 'VALIDATION_ERROR')
+    }
     const uploaded = await ticketsStore.uploadEvidence(
       expectedTicketId,
-      pendingAcceptFiles.value,
+      files,
       'ACCEPTANCE_PHOTO',
       'acceptance',
     )
     const ids = uploaded.map((ev) => ev.id)
-    if (!isSameContext(generation, expectedTicketId)) throw new Error('STALE_TICKET_CONTEXT')
+    if (!current()) throw new Error('STALE_TICKET_CONTEXT')
     pendingAcceptFiles.value = []
     if (acceptFileInputRef.value) {
       acceptFileInputRef.value.value = ''
     }
     return ids
   } finally {
-    acceptPhotoUploading.value = false
+    if (isSameContext(generation, expectedTicketId)) acceptPhotoUploading.value = false
   }
 }
 
@@ -827,6 +884,10 @@ async function handleSubmitAcceptance(): Promise<void> {
 
 <template>
   <div class="ticket-detail-page workflow-page">
+    <a-alert v-if="uploadLimits.status === 'error'" type="warning" :closable="false" show-icon>
+      无法获取图片上传限制，请重试后上传。
+      <a-button @click="loadUploadLimits">重试</a-button>
+    </a-alert>
     <a-alert v-if="detailStale && !ticketsStore.writingTicketIds.includes(ticketId)" type="warning" :closable="false" show-icon>
       操作已成功，但工单详情刷新失败；下方历史记录和关联数据可能不是最新。请重新加载详情后再操作。
       <a-button   @click="loadDetail">重新加载详情</a-button>
@@ -1106,7 +1167,7 @@ async function handleSubmitAcceptance(): Promise<void> {
 
               <!-- 可选 1..10 张验收附图上传 -->
               <div class="upload-box">
-                <label for="accept-photo-file-input" class="filter-label">可选上传验收照片（1–10 张静态 JPEG/PNG/WebP，单张 ≤ 15 MiB）</label>
+                <label for="accept-photo-file-input" class="filter-label">可选上传验收照片（{{ uploadLimits.limits ? `最多 ${uploadLimits.limits.max_files} 张，单张不超过 ${formatFileSize(uploadLimits.limits.max_file_bytes)}` : '正在获取上传限制' }}）</label>
                 <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px">
                   <input
                     id="accept-photo-file-input"
@@ -1114,13 +1175,14 @@ async function handleSubmitAcceptance(): Promise<void> {
                     type="file"
                     multiple
                     accept="image/jpeg,image/png,image/webp"
+                    :disabled="!uploadLimits.canUpload || ticketWriteBlocked"
                     @change="onAcceptanceFilesChange"
                   />
                   <a-button
                     v-if="pendingAcceptFiles.length > 0"
                     
                     
-                    :disabled="acceptPhotoUploading || ticketWriteBlocked"
+                    :disabled="acceptPhotoUploading || ticketWriteBlocked || !uploadLimits.canUpload"
                     @click="handleManualUploadAcceptPhotos"
                   >
                     {{ acceptPhotoUploading ? '上传中...' : `立即上传 (${pendingAcceptFiles.length} 张)` }}
@@ -1262,7 +1324,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <label class="form-field"><span class="filter-label">受督促单位（必填，不超过 128 字）</span><a-input v-model="resolveUrgedUnit" :input-attrs="{ maxlength: 128, 'data-testid': 'escalation-urged-unit-input' }" :disabled="!canReviewResolve" placeholder="填写受督促单位名称" /></label>
 
                 <div class="form-field">
-                  <label for="urge-evidence-file-input" class="filter-label">督促凭证附件（必填，至少 1 张静态图片，≤15 MiB/张）</label>
+                  <label for="urge-evidence-file-input" class="filter-label">督促凭证附件（必填，{{ uploadLimits.limits ? `最多 ${uploadLimits.limits.max_files} 张，单张不超过 ${formatFileSize(uploadLimits.limits.max_file_bytes)}` : '正在获取上传限制' }}）</label>
                   <input
                     id="urge-evidence-file-input"
                     ref="urgeFileInputRef"
@@ -1270,7 +1332,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                     multiple
                     accept="image/jpeg,image/png,image/webp"
                     data-testid="escalation-urge-evidence-input"
-                    :disabled="!canReviewResolve || urgeEvidenceUploading"
+                    :disabled="!canReviewResolve || urgeEvidenceUploading || !uploadLimits.canUpload"
                     @change="onUrgeFilesChange"
                   />
                   <ul v-if="pendingUrgeFiles.length > 0" class="pending-file-list">
@@ -1332,7 +1394,7 @@ async function handleSubmitAcceptance(): Promise<void> {
               </a-button>
             </div>
             <div class="cell-sub" style="margin-top: 6px">
-              仅 AI_CANDIDATE_PENDING / PENDING_DISPATCH 状态（且巡查员仅可撤销本人报障）允许撤销；REWORK_PENDING_DISPATCH 不可撤销，需由管理员走人工复核裁决。
+              仅 AI_CANDIDATE_PENDING / PENDING_DISPATCH 状态允许撤销；巡查员可撤销本人报障，或撤销本区域已获有效巡查授权的 AI 草稿。返修待派工需由管理员走人工复核裁决。
             </div>
             <label class="form-field" style="margin-top: 10px"><span class="filter-label">撤销误报原因（必填）</span><a-textarea ref="cancelReasonInputRef" v-model="cancelReason" :textarea-attrs="{ 'data-testid': 'workorder-cancel-reason-input' }" :disabled="!canCancelTicket" placeholder="请填写撤销误报原因（必填）" /></label>
             <div class="form-actions-row">

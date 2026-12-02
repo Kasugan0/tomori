@@ -15,9 +15,9 @@ from tomori.vision.dataset_prep import DatasetPrepConfig, DatasetSourceSpec, pre
 from unit.test_vision_etl_and_eda import _seed_minimal_source
 
 _SPECS = [
-    ("train", "sample_0", "0 0.500000 0.500000 0.200000 0.300000\n"),
-    ("val", "sample_1", "1 0.25 0.25 0.20 0.20\n"),
-    ("test", "sample_2", "2 0.70 0.70 0.20 0.20\n"),
+    (split, f"sample_{class_id}_{index}", f"{class_id} 0.5 0.5 0.2 0.3\n")
+    for class_id in range(3)
+    for index, split in enumerate(("train", "val", "test"))
 ]
 _NAMES = {0: "streetlight_on", 1: "streetlight_off", 2: "streetlight_damaged"}
 
@@ -35,7 +35,10 @@ def _split_dirs(out: Path) -> list[Path]:
     return [out / sub / split for split in ("train", "val", "test") for sub in ("images", "labels")]
 
 
-@pytest.mark.parametrize("nested_sub", ["labels/test", "images/val", "labels/val", "images/test"])
+@pytest.mark.parametrize(
+    "nested_sub",
+    ["images/train", "labels/train", "images/val", "labels/val", "images/test", "labels/test"],
+)
 @pytest.mark.parametrize("nested_kind", ["empty_dir", "dir_symlink"])
 def test_nested_dir_in_split_fails_before_any_cleanup(
     tmp_path: Path, nested_sub: str, nested_kind: str
@@ -58,8 +61,9 @@ def test_nested_dir_in_split_fails_before_any_cleanup(
         nested.parent.mkdir(parents=True, exist_ok=True)
         nested.symlink_to(real_dir, target_is_directory=True)
 
-    with pytest.raises(RuntimeError, match="拒绝自动清理|嵌套子目录"):
+    with pytest.raises(RuntimeError, match="输出目录存在嵌套子目录，拒绝自动清理") as exc_info:
         prepare_dataset(_cfg(src, out))
+    assert str(nested) in str(exc_info.value)
 
     # 全六个 split 旧文件全部保留，且嵌套物本身未被触碰
     for p in stale_paths:
@@ -82,12 +86,12 @@ def test_flat_stale_files_cleaned_and_regenerated(tmp_path: Path) -> None:
         p.write_text("old", encoding="utf-8")
 
     res = prepare_dataset(_cfg(src, out))
-    assert res.total_kept_images == 3
+    assert res.total_kept_images == len(_SPECS)
     for p in stale_paths:
         assert not p.exists()
     assert (out / "prep_manifest.json").is_file()
     manifest = json.loads((out / "prep_manifest.json").read_text(encoding="utf-8"))
-    assert sum(split["images"] for split in manifest["splits"].values()) == 3
+    assert sum(split["images"] for split in manifest["splits"].values()) == len(_SPECS)
 
 
 @pytest.mark.parametrize("link_target", ["images", "labels", "images/train", "labels/test"])
@@ -107,8 +111,9 @@ def test_split_root_symlink_fails_and_preserves_external_target(
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(external, target_is_directory=True)
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="输出路径存在符号链接或非预期类型") as exc_info:
         prepare_dataset(_cfg(src, out))
+    assert str(link) in str(exc_info.value)
 
     assert link.is_symlink()
     assert (external / "sentinel" / "inner.txt").read_text(encoding="utf-8") == "sentinel"
@@ -128,8 +133,9 @@ def test_output_file_symlink_fails_and_preserves_external_file(tmp_path: Path, e
     link = out / entry
     link.symlink_to(external_file)
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="输出路径存在符号链接或非预期类型") as exc_info:
         prepare_dataset(_cfg(src, out))
+    assert str(link) in str(exc_info.value)
 
     assert link.is_symlink()
     assert external_file.read_text(encoding="utf-8") == "do-not-touch"
@@ -150,8 +156,9 @@ def test_regular_file_in_later_split_blocks_without_partial_cleanup(tmp_path: Pa
     blocker_dir.rmdir()
     blocker_dir.write_text("i am a file", encoding="utf-8")
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="输出路径存在符号链接或非预期类型") as exc_info:
         prepare_dataset(_cfg(src, out))
+    assert str(blocker_dir) in str(exc_info.value)
 
     for p in stale_paths[:-1]:
         assert p.read_text(encoding="utf-8") == "keep me"
@@ -175,8 +182,9 @@ def test_output_file_hardlink_fails_and_preserves_external_file(tmp_path: Path, 
         sentinel.parent.mkdir(parents=True, exist_ok=True)
         sentinel.write_text("preserve-split", encoding="utf-8")
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="输出元数据存在多个硬链接，拒绝覆盖") as exc_info:
         prepare_dataset(_cfg(src, out))
+    assert str(link) in str(exc_info.value)
 
     assert link.samefile(external_file)
     assert external_file.read_text(encoding="utf-8") == "hardlinked-sentinel"
@@ -195,7 +203,7 @@ def test_existing_plain_metadata_files_are_replaced(tmp_path: Path) -> None:
     (out / "prep_manifest.json").write_text("stale-manifest", encoding="utf-8")
 
     res = prepare_dataset(_cfg(src, out))
-    assert res.total_kept_images == 3
+    assert res.total_kept_images == len(_SPECS)
     data_yaml = (out / "data.yaml").read_text(encoding="utf-8")
     parsed_yaml = yaml.safe_load(data_yaml)
     assert parsed_yaml["names"] == {**_NAMES, 3: "streetlight_occluded"}

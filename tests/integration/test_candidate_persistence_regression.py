@@ -8,7 +8,7 @@ FR-13: 巡查员逐条确认/修改/剔除 AI 候选（改判 FLICKERING/ELECTRI
 - timeline 审计：`TICKET_CONFIRMED` 的 `business_snapshot_json.candidate_decisions`
   逐条落库（evidence_id/candidate_id/decision/fault_type/manual_note），详情时间线可读；
 - 完整性守卫：重复 / 遗漏 / 跨票 / 未知候选 / 全剔除 -> 422 且草稿原子不变；
-- 旧草稿无候选（`ai_result_json` 为 SQL NULL 或仅含非故障候选）不得被确认；
+- 旧草稿为空候选或只确认无故障类型的参考候选时不得被确认；
 - 同名跨图：不同证据各自产出 `cand-001`，决策键必须是 `(evidence_id, candidate_id)`；
 - `modified` 决策的 fault_type 依据（`FLICKERING`/`ELECTRIC_HAZARD` 强制 manual_note，
   最终类型落入视觉禁产类型时 report_source 翻转为 MANUAL_INSPECT）；
@@ -27,6 +27,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+import pytest
 from httpx import AsyncClient, Response
 from PIL import Image, ImageDraw
 from sqlalchemy import func, null, select, text
@@ -169,10 +170,19 @@ async def _assert_draft_untouched(engine: AsyncEngine, ticket_id: int) -> None:
     assert ticket.confirmed_by_inspector is False
     assert ticket.confirmed_by_inspector_id is None
     assert ticket.confirmed_at is None
+    assert ticket.response_deadline_at is None
     assert ticket.repair_deadline_at is None
     actions = {row.action for row in await _audit_rows(engine, ticket_id)}
     assert "TICKET_CONFIRMED" not in actions
     assert "TICKET_GRADED" not in actions
+    async with AsyncSession(engine) as session:
+        notifications = await session.scalar(
+            select(func.count(NotificationTask.id)).where(
+                NotificationTask.related_ticket_id == ticket_id,
+                NotificationTask.event_type == "TICKET_CONFIRMED",
+            )
+        )
+    assert notifications == 0
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -422,6 +432,7 @@ async def test_missing_or_phantom_decision_rejected_atomically(
     err = r_missing.json()["error"]
     assert err["code"] == "VALIDATION_ERROR"
     assert err["details"]["field"] == "candidate_decisions"
+    await _assert_draft_untouched(async_engine, draft["id"])
 
     # 幻影键：全部真候选 + 一个不存在于任何证据的 candidate_id -> 键集不匹配
     r_phantom = await _confirm(
@@ -439,6 +450,7 @@ async def test_missing_or_phantom_decision_rejected_atomically(
         },
     )
     assert r_phantom.status_code == 422
+    assert r_phantom.json()["error"]["code"] == "VALIDATION_ERROR"
     assert r_phantom.json()["error"]["details"]["field"] == "candidate_decisions"
     await _assert_draft_untouched(async_engine, draft["id"])
 
@@ -582,6 +594,7 @@ async def test_same_candidate_id_across_images_keyed_by_evidence(
         },
     )
     assert r_partial.status_code == 422
+    assert r_partial.json()["error"]["code"] == "VALIDATION_ERROR"
     assert r_partial.json()["error"]["details"]["field"] == "candidate_decisions"
     await _assert_draft_untouched(async_engine, draft["id"])
 
@@ -647,6 +660,14 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     )
     assert r_no_type.status_code == 422
     assert r_no_type.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert r_no_type.json()["error"]["details"]["errors"] == [
+        {
+            "loc": ["body", "candidate_decisions", "0"],
+            "msg": "Value error, 修改候选时必须填写 fault_type",
+            "type": "value_error",
+        }
+    ]
+    await _assert_draft_untouched(async_engine, draft["id"])
 
     # schema 守卫：modified->FLICKERING 缺 manual_note
     r_no_note = await _confirm(
@@ -661,11 +682,19 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     )
     assert r_no_note.status_code == 422
     assert r_no_note.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert r_no_note.json()["error"]["details"]["errors"] == [
+        {
+            "loc": ["body", "candidate_decisions", "0"],
+            "msg": "Value error, 改判为 FLICKERING 或 ELECTRIC_HAZARD 时必须填写 manual_note",
+            "type": "value_error",
+        }
+    ]
+    await _assert_draft_untouched(async_engine, draft["id"])
 
     # schema 守卫：非 modified 决策不得携带 fault_type / manual_note
     for bad_decision in (
         _decision(ev_id, cand_id, "confirmed", fault_type="OCCLUDED"),
-        _decision(ev_id, cand_id, "rejected", manual_note="x"),
+        _decision(ev_id, cand_id, "confirmed", manual_note="x"),
     ):
         r_bad = await _confirm(
             api_client,
@@ -679,6 +708,14 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
         )
         assert r_bad.status_code == 422
         assert r_bad.json()["error"]["code"] == "VALIDATION_ERROR"
+        assert r_bad.json()["error"]["details"]["errors"] == [
+            {
+                "loc": ["body", "candidate_decisions", "0"],
+                "msg": "Value error, 仅 modified 候选可携带 fault_type 或 manual_note",
+                "type": "value_error",
+            }
+        ]
+        await _assert_draft_untouched(async_engine, draft["id"])
 
     # modified 依据取代 AI 原类型：retained={OTHER}，提交 OCCLUDED -> 422
     r_wrong_type = await _confirm(
@@ -692,6 +729,7 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
         },
     )
     assert r_wrong_type.status_code == 422
+    assert r_wrong_type.json()["error"]["code"] == "VALIDATION_ERROR"
     assert r_wrong_type.json()["error"]["details"]["field"] == "fault_type"
     await _assert_draft_untouched(async_engine, draft["id"])
 
@@ -978,6 +1016,7 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
 
     # T1：未提交插入占住 (point, OTHER) 活跃唯一位，独占期间不提交
     holder = AsyncSession(async_engine, expire_on_commit=False)
+    confirm_task: asyncio.Task[Response] | None = None
     try:
         insp = await holder.scalar(select(Account).where(Account.username == "inspector1"))
         point = await holder.scalar(select(LightingPoint).where(LightingPoint.id == pt_id))
@@ -998,6 +1037,8 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
             )
         )
         await holder.flush()  # 唯一位已占，仍不可见
+        holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        assert holder_pid is not None
 
         # T2：confirm modified->OTHER —— 预查看不见 T1，flush 时被索引阻塞
         key = new_idem_key("conf-race")
@@ -1022,8 +1063,10 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
                 text(
                     "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a"
                     " ON a.pid = l.pid WHERE NOT l.granted"
+                    " AND :holder_pid = ANY(pg_blocking_pids(a.pid))"
                     " AND a.query LIKE '%UPDATE fault_tickets%'"
-                )
+                ),
+                {"holder_pid": holder_pid},
             )
             if blocked:
                 break
@@ -1032,6 +1075,10 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
         r = await asyncio.wait_for(confirm_task, timeout=30)
     finally:
         await holder.close()
+        if confirm_task is not None:
+            if not confirm_task.done():
+                confirm_task.cancel()
+            await asyncio.gather(confirm_task, return_exceptions=True)
 
     assert r.status_code == 409, r.text
     assert r.json()["error"]["code"] == "DUPLICATE_ACTIVE_TICKET"
@@ -1052,11 +1099,13 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
 # ──────────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("reference_only", [False, True], ids=["null", "reference"])
 async def test_legacy_draft_without_fault_candidates_cannot_confirm(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
+    reference_only: bool,
 ) -> None:
-    """直插一张无故障候选的旧草稿（NULL 与全非故障候选两种遗留形态）-> 422。"""
+    """分别验证空候选和仅参考候选的旧草稿。"""
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
@@ -1162,10 +1211,25 @@ async def test_legacy_draft_without_fault_candidates_cannot_confirm(
                 uploaded_by_account_id=insp.id,
             )
         )
+        await s.flush()
+        evidences = list(
+            (
+                await s.scalars(select(FaultEvidence).where(FaultEvidence.ticket_id == legacy.id))
+            ).all()
+        )
+        selected = next(
+            e
+            for e in evidences
+            if e.storage_path.endswith("ev_nonfault.png" if reference_only else "ev_null.png")
+        )
+        for evidence in evidences:
+            if evidence.id != selected.id:
+                await s.delete(evidence)
+        evidence_id = selected.id
         await s.commit()
         legacy_id = legacy.id
 
-    # 决策键集为空：无论提交什么都命中 `not candidates` -> 422
+    # 参考候选使用真实决策键，空候选场景则验证服务层守卫。
     r = await _confirm(
         api_client,
         {**insp_hdr, "Idempotency-Key": new_idem_key("conf-legacy")},
@@ -1174,12 +1238,12 @@ async def test_legacy_draft_without_fault_candidates_cannot_confirm(
             "fault_type": "OCCLUDED",
             "safety_flag": False,
             "candidate_decisions": [
-                _decision(1, "cand-001", "confirmed"),
+                _decision(evidence_id, "cand-001", "confirmed"),
             ],
         },
     )
     assert r.status_code == 422
     err = r.json()["error"]
     assert err["code"] == "VALIDATION_ERROR"
-    assert err["details"]["field"] == "candidate_decisions"
+    assert err["details"]["field"] == ("fault_type" if reference_only else "candidate_decisions")
     await _assert_draft_untouched(async_engine, legacy_id)

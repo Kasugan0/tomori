@@ -374,7 +374,7 @@ async def test_ai_candidates_step10_zero_fault_d30_orphan_and_step11_draft_ticke
         files=[("files", ("supp.jpg", supp_jpg, "image/jpeg"))],
         headers=insp_hdr,
     )
-    assert r_up.status_code in {200, 201}, r_up.text
+    assert r_up.status_code == 201, r_up.text
     up_items = r_up.json()
     assert len(up_items) == 1
     assert up_items[0]["ticket_id"] == draft["id"]

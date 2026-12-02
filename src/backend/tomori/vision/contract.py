@@ -53,7 +53,7 @@ FORBIDDEN_FAULT_TYPES: frozenset[str] = frozenset({"FLICKERING", "ELECTRIC_HAZAR
 
 
 class ImageQualityOut(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     quality_grade: QualityGrade
     laplacian_var: float
@@ -65,7 +65,7 @@ class ImageQualityOut(BaseModel):
 
 
 class OpencvRoiMetricsOut(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     roi_v_mean: float
     roi_v_p95: float
@@ -77,7 +77,7 @@ class OpencvRoiMetricsOut(BaseModel):
 
 
 class FaultCandidate(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     candidate_id: str
     raw_class: RawClass
@@ -86,8 +86,8 @@ class FaultCandidate(BaseModel):
     is_fault_candidate: bool
     bbox_norm: tuple[float, float, float, float]
     bbox_px: tuple[int, int, int, int]
-    yolo_confidence: float
-    fused_confidence: float
+    yolo_confidence: float = Field(ge=0, le=1)
+    fused_confidence: float = Field(ge=0, le=1)
     suggested_severity_hint: SeverityHint
     opencv_roi_metrics: OpencvRoiMetricsOut
     diagnostic_summary: str
@@ -122,30 +122,32 @@ class FaultCandidate(BaseModel):
 class FaultCandidateResult(BaseModel):
     """单图完整分析载荷。`fault_evidences` 一图一行，此对象即 `ai_result_json`。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     analysis_id: str
     inference_mode: InferenceMode
     ai_is_baseline_mode: bool
     model_version: str
-    image_width: int
-    image_height: int
+    image_width: int = Field(gt=0)
+    image_height: int = Field(gt=0)
     original_image_url: str
     annotated_image_url: str | None
     image_quality: ImageQualityOut
     primary_fault_type_suggestion: FaultType | None
-    max_fused_confidence: float
+    max_fused_confidence: float = Field(ge=0, le=1)
     candidates: list[FaultCandidate]
     requires_inspector_confirmation: Literal[True] = True
     replaces_electrical_safety_check: Literal[False] = False
-    disclaimer: str = DISCLAIMER
+    disclaimer: str = Field(default=DISCLAIMER, min_length=1, pattern=r"\S")
 
     @model_validator(mode="after")
     def _soft_red_lines(self) -> FaultCandidateResult:
+        if self.inference_mode == "baseline_pretrained_opencv" and not self.ai_is_baseline_mode:
+            raise ValueError("inference_mode 为基线模式时 ai_is_baseline_mode 必须为 True")
+        if self.inference_mode != "baseline_pretrained_opencv" and self.ai_is_baseline_mode:
+            raise ValueError("ai_is_baseline_mode 必须与 inference_mode 一致")
         # 1) 基线模式必须自证，且置信度不得突破 DB CHECK 的 0.65 封顶
         if self.inference_mode == "baseline_pretrained_opencv":
-            if not self.ai_is_baseline_mode:
-                raise ValueError("inference_mode 为基线模式时 ai_is_baseline_mode 必须为 True")
             if self.max_fused_confidence > config.BASELINE_CONFIDENCE_CAP:
                 raise ValueError(
                     f"基线模式 max_fused_confidence {self.max_fused_confidence} "

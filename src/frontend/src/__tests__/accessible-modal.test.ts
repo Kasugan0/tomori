@@ -34,9 +34,22 @@ describe('accessible modal with real Arco components', () => {
     expect(dialog?.getAttribute('aria-modal')).toBe('true')
     await vi.waitFor(() => expect(dialog?.contains(document.activeElement)).toBe(true))
     const first = wrapper.get('#first').element as HTMLButtonElement
+    const last = wrapper.get('#last').element as HTMLButtonElement
+    dialog!.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, [tabindex]').forEach(element => {
+      if (element !== first && element !== last) element.tabIndex = -1
+    })
     first.focus()
-    first.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(first)
+    const backwards = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
+    first.dispatchEvent(backwards)
+    expect(backwards.defaultPrevented).toBe(true)
     expect(dialog?.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toBe(last)
+    const forwards = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    last.dispatchEvent(forwards)
+    expect(forwards.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(first)
+    expect(document.activeElement).not.toBe(trigger.element)
     await wrapper.setData({ visible: false })
     await flushPromises()
     await vi.waitFor(() => expect(document.activeElement).toBe(trigger.element))

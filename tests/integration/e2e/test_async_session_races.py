@@ -20,7 +20,7 @@ async def test_old_session_response_does_not_affect_new_login(
     held = asyncio.Event()
     release = asyncio.Event()
     delivered = asyncio.Event()
-    hits: list[str] = []
+    hits: list[tuple[str, str]] = []
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         try:
@@ -37,8 +37,16 @@ async def test_old_session_response_does_not_affect_new_login(
                 [a_user, a_secret],
             )
 
+            token_a = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            assert token_a
+
             async def intercept(route: Route) -> None:
-                hits.append(route.request.headers.get("authorization", ""))
+                hits.append(
+                    (
+                        route.request.method,
+                        route.request.headers.get("authorization", ""),
+                    )
+                )
                 held.set()
                 await release.wait()
                 await route.fulfill(
@@ -54,10 +62,11 @@ async def test_old_session_response_does_not_affect_new_login(
             await page.evaluate("""async () => {
               const {apiClient} = await import('/src/shared/api.ts');
               window.oldSessionResult = apiClient.get('/tickets?race_session=1')
-                .then(() => 'resolved', () => 'rejected');
+                .then(() => ({status: 'resolved'}),
+                      error => ({status: 'rejected', message: error.message}));
             }""")
             await asyncio.wait_for(held.wait(), 10)
-            assert len(hits) == 1 and hits[0].startswith("Bearer ") and not delivered.is_set()
+            assert hits == [("GET", f"Bearer {token_a}")] and not delivered.is_set()
             await page.evaluate(
                 """async ([user, secret]) => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
@@ -70,10 +79,13 @@ async def test_old_session_response_does_not_affect_new_login(
                 [b_user, b_secret],
             )
             token_b = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
-            assert token_b and hits[0] != f"Bearer {token_b}"
+            assert token_b and token_a != token_b
             release.set()
             await asyncio.wait_for(delivered.wait(), 10)
-            assert await page.evaluate("window.oldSessionResult") == "rejected"
+            assert await page.evaluate("window.oldSessionResult") == {
+                "status": "rejected",
+                "message": "STALE_SESSION",
+            }
             state = await page.evaluate("""async () => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
@@ -88,7 +100,7 @@ async def test_old_session_response_does_not_affect_new_login(
 
 async def test_concurrent_logins_preserve_newer_account(frontend_url: str) -> None:
     held, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    hits: list[int] = []
+    hits: list[tuple[str, str, int]] = []
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         try:
@@ -100,7 +112,15 @@ async def test_concurrent_logins_preserve_newer_account(frontend_url: str) -> No
                     await route.continue_()
                     return
                 response = await route.fetch()
-                hits.append(response.status)
+                payload = route.request.post_data_json
+                assert isinstance(payload, dict)
+                hits.append(
+                    (
+                        route.request.method,
+                        payload["username"],
+                        response.status,
+                    )
+                )
                 held.set()
                 await release.wait()
                 await route.fulfill(response=response)
@@ -112,12 +132,14 @@ async def test_concurrent_logins_preserve_newer_account(frontend_url: str) -> No
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
               window.oldLogin = useAuthStore(pinia).login(user, secret)
-                .then(() => 'resolved', () => 'rejected');
+                .then(() => ({status: 'resolved'}),
+                      error => ({status: 'rejected', message: error.message}));
             }""",
                 list(DEMO_CREDENTIALS["inspector1"]),
             )
             await asyncio.wait_for(held.wait(), 10)
-            assert hits == [200] and not delivered.is_set()
+            assert hits == [("POST", DEMO_CREDENTIALS["inspector1"][0], 200)]
+            assert not delivered.is_set()
             await page.evaluate(
                 """async ([user, secret]) => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
@@ -131,7 +153,10 @@ async def test_concurrent_logins_preserve_newer_account(frontend_url: str) -> No
             assert token_b
             release.set()
             await asyncio.wait_for(delivered.wait(), 10)
-            assert await page.evaluate("window.oldLogin") == "rejected"
+            assert await page.evaluate("window.oldLogin") == {
+                "status": "rejected",
+                "message": "STALE_SESSION",
+            }
             state = await page.evaluate("""async () => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
@@ -151,7 +176,7 @@ async def test_old_logout_response_cannot_clear_new_login(frontend_url: str) -> 
     held = asyncio.Event()
     release = asyncio.Event()
     delivered = asyncio.Event()
-    hits: list[int] = []
+    hits: list[tuple[str, str, int]] = []
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         try:
@@ -166,9 +191,18 @@ async def test_old_logout_response_cannot_clear_new_login(frontend_url: str) -> 
                 list(DEMO_CREDENTIALS["inspector1"]),
             )
 
+            token_a = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            assert token_a
+
             async def intercept(route: Route) -> None:
                 response = await route.fetch()
-                hits.append(response.status)
+                hits.append(
+                    (
+                        route.request.method,
+                        route.request.headers.get("authorization", ""),
+                        response.status,
+                    )
+                )
                 held.set()
                 await release.wait()
                 await route.fulfill(response=response)
@@ -179,10 +213,12 @@ async def test_old_logout_response_cannot_clear_new_login(frontend_url: str) -> 
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
               window.oldLogout = useAuthStore(pinia).logout()
-                .then(() => 'resolved', () => 'rejected');
+                .then(() => ({status: 'resolved'}),
+                      error => ({status: 'rejected', message: error.message}));
             }""")
             await asyncio.wait_for(held.wait(), 10)
-            assert hits == [200] and not delivered.is_set()
+            assert hits == [("POST", f"Bearer {token_a}", 200)]
+            assert not delivered.is_set()
             await page.evaluate(
                 """async ([user, secret]) => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
@@ -197,7 +233,10 @@ async def test_old_logout_response_cannot_clear_new_login(frontend_url: str) -> 
             assert token_b
             release.set()
             await asyncio.wait_for(delivered.wait(), 10)
-            await page.evaluate("window.oldLogout")
+            assert await page.evaluate("window.oldLogout") == {
+                "status": "rejected",
+                "message": "STALE_SESSION",
+            }
             state = await page.evaluate("""async () => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {pinia} = await import('/src/stores/pinia.ts');

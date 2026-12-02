@@ -257,6 +257,14 @@ class TicketConfirmIn(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = None
 
+    @model_validator(mode="after")
+    def _validate_override_reason(self) -> TicketConfirmIn:
+        if self.priority_override is not None and not (
+            self.manual_note and self.manual_note.strip()
+        ):
+            raise ValueError("指定 priority_override 时必须填写 manual_note")
+        return self
+
 
 class TicketCancelIn(BaseModel):
     """撤销工单请求体（POST /tickets/{id}/cancel）。"""

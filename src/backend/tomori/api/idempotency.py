@@ -29,13 +29,18 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from tomori.api.access import check_evidence_read_access, check_ticket_read_access
+from tomori.api.deps import CurrentPrincipal, RequestContext
 from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
+from tomori.models.fault_evidence import FaultEvidence
+from tomori.models.fault_ticket import FaultTicket
 from tomori.services.exceptions import (
     IDEMPOTENCY_KEY_INVALID,
     IDEMPOTENCY_KEY_REQUIRED,
     IDEMPOTENCY_PAYLOAD_MISMATCH,
     IDEMPOTENCY_REQUEST_IN_PROGRESS,
+    RESOURCE_NOT_FOUND,
     AppError,
 )
 
@@ -149,6 +154,39 @@ def _check_or_replay(
     )
 
 
+async def _authorize_replay(
+    session: AsyncSession,
+    existing: AuditLog,
+    *,
+    principal: CurrentPrincipal,
+    ctx: RequestContext,
+) -> None:
+    """Use the current GET permissions before returning a cached response."""
+    if existing.ticket_id is not None:
+        ticket = await session.scalar(
+            select(FaultTicket).where(FaultTicket.id == existing.ticket_id)
+        )
+        if ticket is None:
+            raise AppError(RESOURCE_NOT_FOUND, "重放关联的工单不存在")
+        await check_ticket_read_access(session, ctx=ctx, principal=principal, ticket=ticket)
+        return
+
+    body = existing.response_body_json
+    evidences = body.get("evidences") if isinstance(body, dict) else None
+    if not isinstance(evidences, list) or not evidences:
+        raise AppError(RESOURCE_NOT_FOUND, "无法确认重放响应关联的证据")
+    for item in evidences:
+        evidence_id = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(evidence_id, int) or isinstance(evidence_id, bool) or evidence_id <= 0:
+            raise AppError(RESOURCE_NOT_FOUND, "无法确认重放响应关联的证据")
+        evidence = await session.scalar(
+            select(FaultEvidence).where(FaultEvidence.id == evidence_id)
+        )
+        if evidence is None:
+            raise AppError(RESOURCE_NOT_FOUND, "重放关联的证据不存在")
+        await check_evidence_read_access(session, ctx=ctx, principal=principal, evidence=evidence)
+
+
 async def run_idempotent(
     session: AsyncSession,
     *,
@@ -172,6 +210,14 @@ async def run_idempotent(
     key = validate_idempotency_key(idempotency_key)
     norm_method = method.upper()
     norm_path = path[:256]
+    principal = CurrentPrincipal(account=actor, role_code=actor_role_code)
+    ctx = RequestContext(
+        request_id=request_id,
+        method=norm_method,
+        path=norm_path,
+        client_ip=client_ip,
+        user_agent=user_agent,
+    )
 
     try:
         # 1) 第一次无锁快速只读查询（热重放命中免争锁）
@@ -183,6 +229,7 @@ async def run_idempotent(
             idempotency_key=key,
         )
         if existing is not None:
+            await _authorize_replay(session, existing, principal=principal, ctx=ctx)
             resp = _check_or_replay(existing, current_hash=payload_hash, request_id=request_id)
             await session.commit()
             return resp
@@ -219,6 +266,7 @@ async def run_idempotent(
             idempotency_key=key,
         )
         if existing_after_lock is not None:
+            await _authorize_replay(session, existing_after_lock, principal=principal, ctx=ctx)
             resp = _check_or_replay(
                 existing_after_lock, current_hash=payload_hash, request_id=request_id
             )

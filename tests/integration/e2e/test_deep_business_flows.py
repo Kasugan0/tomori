@@ -64,9 +64,10 @@ def _run_async(coro: Any) -> Any:
     th = threading.Thread(target=_t, daemon=True)
     th.start()
     th.join(90)
+    assert not th.is_alive(), "async worker did not finish within 90 seconds"
     if "error" in box:
         raise box["error"]
-    return box.get("result")
+    return box["result"]
 
 
 def _api_post_idem(
@@ -890,26 +891,35 @@ def test_special_close_upload_failure_blocks_resolve(
     resolve_posted: list[str] = []
 
     def _watch_resolve(request: Any) -> None:
-        if request.url.endswith(f"/tickets/{tid}/review-resolve"):
+        if request.method == "POST" and request.url.endswith(f"/tickets/{tid}/review-resolve"):
             resolve_posted.append(request.url)
 
     page.on("request", _watch_resolve)
 
-    # 注入上传失败（真实请求路径，不发裁决）
+    before = api_get(backend, admin_t, f"/api/v1/tickets/{tid}").json()
+
     def _fail_upload(route: Any) -> None:
         route.fulfill(
-            status=500, content_type="application/json", body='{"error":{"code":"INJECTED"}}'
+            status=500,
+            content_type="application/json",
+            body='{"error":{"code":"INJECTED","message":"注入的上传失败"}}',
         )
 
     def upload_pred(url: Any) -> bool:
         return bool(url.endswith(f"/tickets/{tid}/evidences"))
 
     page.route(upload_pred, _fail_upload)
-    page.get_by_test_id("escalation-resolve-btn").click()
-    confirm_message_box(page, "确认裁决")
-    page.wait_for_timeout(800)  # 有界窗口证明无裁决请求流出
+    with page.expect_response(
+        lambda r: upload_pred(r.url) and r.request.method == "POST" and r.status == 500
+    ):
+        page.get_by_test_id("escalation-resolve-btn").click()
+        confirm_message_box(page, "确认裁决")
+    expect(page.get_by_test_id("error-banner-message")).to_contain_text("注入的上传失败")
     assert resolve_posted == []
-    assert page.locator(".pending-file-item").count() == 1  # 失败后待传文件保留
+    assert page.locator(".pending-file-item").count() == 1
+    after = api_get(backend, admin_t, f"/api/v1/tickets/{tid}").json()
+    assert after["status"] == before["status"] == "MANUAL_REVIEW"
+    assert after["evidences"] == before["evidences"]
 
     # 恢复网络后重试：仅一次成功上传、一次裁决
     page.unroute(upload_pred, handler=_fail_upload)

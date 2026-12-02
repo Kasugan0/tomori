@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from playwright.sync_api import Page
+from playwright.sync_api import Page, expect
 
 from integration.e2e.conftest import api_get, api_login, create_lighting_point, login
 from integration.e2e.test_deep_business_flows import (
@@ -66,9 +66,13 @@ def test_cancel_success_followed_by_detail_get_failure(
     assert page.get_by_text("工单已撤销", exact=False).is_visible()
     assert page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).is_visible()
     page.unroute(pattern, handler=fail_get)
-    with page.expect_response(lambda r: r.url.endswith(f"/tickets/{tid}") and r.status == 200):
+    with page.expect_response(
+        lambda r: (
+            r.url.endswith(f"/tickets/{tid}") and r.request.method == "GET" and r.status == 200
+        )
+    ):
         page.get_by_role("button", name="重新加载详情").click()
-    assert page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).count() == 0
+    expect(page.get_by_text("操作已成功，但工单详情刷新失败", exact=False)).to_have_count(0)
     assert len(posts) == 1
 
 
@@ -126,7 +130,11 @@ def test_acceptance_success_followed_by_detail_get_failure(
     assert page.get_by_text("已驳回返修", exact=False).is_visible()
     assert page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).is_visible()
     page.unroute(f"**/api/v1/tickets/{tid}", handler=fail_get)
-    with page.expect_response(lambda r: r.url.endswith(f"/tickets/{tid}") and r.status == 200):
+    with page.expect_response(
+        lambda r: (
+            r.url.endswith(f"/tickets/{tid}") and r.request.method == "GET" and r.status == 200
+        )
+    ):
         page.get_by_role("button", name="重新加载详情").click()
-    assert page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).count() == 0
+    expect(page.get_by_text("操作已成功，但工单详情刷新失败", exact=False)).to_have_count(0)
     assert len(posts) == 1

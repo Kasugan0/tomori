@@ -6,6 +6,7 @@ and no training pipeline execution.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -72,6 +73,13 @@ def _write_solid_pattern_img(
         img.save(path, format=fmt)
 
 
+def _write_noise_img(path: Path, seed_key: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    seed = int.from_bytes(hashlib.sha256(seed_key.encode()).digest()[:8], "big")
+    pixels = np.random.default_rng(seed).integers(0, 256, (256, 256, 3), dtype=np.uint8)
+    Image.fromarray(pixels).save(path, format="JPEG", quality=90)
+
+
 def _seed_minimal_source(
     root: Path,
     *,
@@ -84,12 +92,11 @@ def _seed_minimal_source(
         "names:\n" + "\n".join(f"  {k}: {v}" for k, v in yaml_names.items()) + "\n",
         encoding="utf-8",
     )
-    patterns = ("bars", "checker", "diag", "cross")
-    for idx, (split_sub, stem, yolo_lines) in enumerate(specs):
+    for split_sub, stem, yolo_lines in specs:
         img_path = root / split_sub / "images" / f"{stem}.jpg"
         lbl_path = root / split_sub / "labels" / f"{stem}.txt"
         lbl_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_solid_pattern_img(img_path, width=256, height=256, pattern=patterns[idx % 4])
+        _write_noise_img(img_path, stem)
         lbl_path.write_text(yolo_lines, encoding="utf-8")
 
 
@@ -102,8 +109,8 @@ def test_polygon_to_bbox_5col_vs_polygon_precision(tmp_path: Path) -> None:
             "sample_0",
             "0 0.500000 0.500000 0.200000 0.300000\n3 0.10 0.20 0.40 0.25 0.35 0.70 0.12 0.65\n",
         ),
-        ("val", "sample_1", "1 0.25 0.25 0.20 0.20\n"),
-        ("test", "sample_2", "2 0.70 0.70 0.20 0.20\n"),
+        ("val", "sample_1", "0 0.25 0.25 0.20 0.20\n3 0.70 0.70 0.20 0.20\n"),
+        ("test", "sample_2", "0 0.25 0.25 0.20 0.20\n3 0.70 0.70 0.20 0.20\n"),
     ]
     _seed_minimal_source(
         src,
@@ -128,7 +135,7 @@ def test_polygon_to_bbox_5col_vs_polygon_precision(tmp_path: Path) -> None:
     assert res.total_kept_images == 3
     manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
     fmt_counts = manifest["sources"][0]["format_box_counts"]
-    assert fmt_counts["yolo_bbox"] == 3
+    assert fmt_counts["yolo_bbox"] == 5
     assert fmt_counts["yolo_polygon"] == 1
 
     lbl_hits = list((out / "labels").rglob("*_sample_0.txt"))
@@ -155,7 +162,9 @@ def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_pa
 
     def _make_exif6_marker_jpg(dest: Path, *, bg_rgb: tuple[int, int, int]) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        raw_img = Image.new("RGB", (200, 100), bg_rgb)
+        rng = np.random.default_rng(sum(bg_rgb))
+        pixels = rng.integers(0, 30, (100, 200, 3), dtype=np.uint8)
+        raw_img = Image.fromarray(pixels)
         d = ImageDraw.Draw(raw_img)
         d.rectangle((150, 10, 190, 30), fill=(255, 240, 200))
         exif = raw_img.getexif()
@@ -164,12 +173,8 @@ def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_pa
 
     coco_root = tmp_path / "coco_exif"
     _make_exif6_marker_jpg(coco_root / "images" / "rot_coco.jpg", bg_rgb=(5, 5, 10))
-    _write_solid_pattern_img(
-        coco_root / "images" / "plain_a.jpg", width=160, height=160, pattern="bars"
-    )
-    _write_solid_pattern_img(
-        coco_root / "images" / "plain_b.jpg", width=160, height=160, pattern="checker"
-    )
+    _write_noise_img(coco_root / "images" / "plain_a.jpg", "plain_a")
+    _write_noise_img(coco_root / "images" / "plain_b.jpg", "plain_b")
     (coco_root / "_annotations.coco.json").write_text(
         json.dumps(
             {
@@ -204,6 +209,11 @@ def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_pa
         encoding="utf-8",
     )
 
+    voc_xml = (voc_root / "Annotations" / "rot_voc.xml").read_text(encoding="utf-8")
+    for idx in range(2):
+        _write_noise_img(voc_root / "images" / f"extra_voc_{idx}.jpg", f"extra_voc_{idx}")
+        (voc_root / "Annotations" / f"extra_voc_{idx}.xml").write_text(voc_xml, encoding="utf-8")
+
     out = tmp_path / "out_exif"
     res = prepare_dataset(
         DatasetPrepConfig(
@@ -216,7 +226,7 @@ def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_pa
             allow_small_groups=True,
         )
     )
-    assert res.total_kept_images == 4
+    assert res.total_kept_images == 6
 
     for sample_tag, expected_cls in (("rot_coco", 2), ("rot_voc", 3)):
         img_hits = list((out / "images").rglob(f"*{sample_tag}.jpg"))
@@ -267,17 +277,13 @@ def test_drop_unmapped_clip_01_degenerate_2px_and_video_n1_rejection(tmp_path: P
     (src / "train" / "images").mkdir(parents=True, exist_ok=True)
     (src / "train" / "labels").mkdir(parents=True, exist_ok=True)
     (src / "train" / "images" / "bad_stream.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
-    _write_solid_pattern_img(
-        src / "train" / "images" / "clip_ok.jpg", width=200, height=200, pattern="bars"
-    )
+    _write_noise_img(src / "train" / "images" / "clip_ok.jpg", "clip_ok")
     (src / "train" / "labels" / "clip_ok.txt").write_text(
         "0 -0.05 0.10 0.30 0.40\n0 0.50 0.50 0.005 0.20\n1 0.50 0.50 0.20 0.50\n",
         encoding="utf-8",
     )
-    for idx, pat in enumerate(("checker", "diag"), start=1):
-        _write_solid_pattern_img(
-            src / "train" / "images" / f"extra_{idx}.jpg", width=200, height=200, pattern=pat
-        )
+    for idx in range(1, 3):
+        _write_noise_img(src / "train" / "images" / f"extra_{idx}.jpg", f"extra_{idx}")
         (src / "train" / "labels" / f"extra_{idx}.txt").write_text(
             "0 0.50 0.50 0.20 0.20\n", encoding="utf-8"
         )
@@ -350,6 +356,13 @@ def test_rf_prefix_collision_stem_false_merge_vs_phash_and_sha256(tmp_path: Path
         c1 = te_img / "200_jpg.rf.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.jpg"
         _write_solid_pattern_img(c1, width=256, height=256, pattern="cross")
         (te_lbl / f"{c1.stem}.txt").write_text("0 0.6 0.6 0.2 0.2\n", encoding="utf-8")
+        for idx in range(3):
+            rng = np.random.default_rng(idx + 100)
+            img = Image.fromarray(rng.integers(0, 256, (256, 256, 3), dtype=np.uint8))
+            img.save(tr_img / f"support_{idx}.jpg")
+            (tr_lbl / f"support_{idx}.txt").write_text(
+                "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n", encoding="utf-8"
+            )
 
     trap_src = tmp_path / "d7_trap"
     _build_d7_trap(trap_src)
@@ -369,7 +382,7 @@ def test_rf_prefix_collision_stem_false_merge_vs_phash_and_sha256(tmp_path: Path
     st_stem = m_stem["sources"][0]
     assert st_stem["deduped_rf_siblings"] == 1
     assert st_stem["deduped_sha256"] == 1
-    assert res_stem.total_kept_images == 3
+    assert res_stem.total_kept_images == 6
 
     # Mode 2: `rf_cluster_mode="phash"` preserves BOTH `100` patterns while SHA256 catches Pair B
     out_phash = tmp_path / "out_phash"
@@ -386,7 +399,7 @@ def test_rf_prefix_collision_stem_false_merge_vs_phash_and_sha256(tmp_path: Path
     st_phash = m_phash["sources"][0]
     assert st_phash["deduped_rf_siblings"] == 0
     assert st_phash["deduped_sha256"] == 1
-    assert res_phash.total_kept_images == 4
+    assert res_phash.total_kept_images == 7
 
 
 def test_stratified_group_split_all_13_leakage_checks_zero_and_no_preaug_in_val_test(
@@ -402,21 +415,14 @@ def test_stratified_group_split_all_13_leakage_checks_zero_and_no_preaug_in_val_
     (clean_src / "data.yaml").write_text(names_yaml, encoding="utf-8")
 
     csv_rows = ["relative_path,file_name,video_id"]
-    patterns = ("bars", "checker", "diag", "cross")
-
-    for vid_idx in range(4):
-        cls_id = vid_idx
+    for vid_idx in range(12):
+        cls_id = vid_idx % 4
         for frame_idx in range(2):
             fname = f"v{vid_idx}_f{frame_idx}.jpg"
             img_p = clean_src / "images" / fname
             lbl_p = clean_src / "labels" / f"v{vid_idx}_f{frame_idx}.txt"
             lbl_p.parent.mkdir(parents=True, exist_ok=True)
-            _write_solid_pattern_img(
-                img_p,
-                width=200 + vid_idx * 4 + frame_idx,
-                height=200,
-                pattern=patterns[vid_idx % 4],
-            )
+            _write_noise_img(img_p, fname)
             lbl_p.write_text(f"{cls_id} 0.5 0.5 0.2 0.2\n", encoding="utf-8")
             csv_rows.append(f"images/{fname},{fname},VID_{vid_idx}")
     (clean_src / "metadata.csv").write_text("\n".join(csv_rows) + "\n", encoding="utf-8-sig")
@@ -432,7 +438,7 @@ def test_stratified_group_split_all_13_leakage_checks_zero_and_no_preaug_in_val_
     ):
         rf_p = preaug_src / "train" / "images" / f"preaug_lamp_jpg.rf.{tag}.jpg"
         rf_l = preaug_src / "train" / "labels" / f"preaug_lamp_jpg.rf.{tag}.txt"
-        _write_solid_pattern_img(rf_p, width=240 + idx * 4, height=240, pattern="circle")
+        _write_noise_img(rf_p, f"preaug_{idx}")
         rf_l.write_text("2 0.3 0.3 0.2 0.2\n", encoding="utf-8")
 
     out = tmp_path / "out_split"
@@ -611,6 +617,8 @@ def test_lexicographic_split_mutation_kills_broken_objective(tmp_path: Path) -> 
         _img(fn)
         _lbl(fn, "3 0.5 0.5 0.2 0.2\n")
         csv_rows.append(f"images/{fn},{fn},vidP,{i}")
+    _img("oc_train.jpg")
+    _lbl("oc_train.jpg", "3 0.5 0.5 0.2 0.2\n")
     for i in range(60):
         fn = f"mx_{i:03d}.jpg"
         _img(fn)
@@ -733,6 +741,13 @@ def test_clean_drop_occluded_produces_nc3_names_and_drops_cid3_boxes(tmp_path: P
         ("train", "s2", "2 0.5 0.5 0.2 0.3\n3 0.5 0.5 0.1 0.1\n"),
         ("val", "s3", "0 0.5 0.5 0.2 0.2\n"),
         ("test", "s4", "1 0.5 0.5 0.2 0.2\n"),
+        (
+            "train",
+            "support_a",
+            "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n3 0.5 0.5 0.2 0.2\n",
+        ),
+        ("val", "support_b", "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n"),
+        ("test", "support_c", "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n"),
     ]
     _seed_minimal_source(
         src,
@@ -779,8 +794,8 @@ def test_clean_drop_occluded_produces_nc3_names_and_drops_cid3_boxes(tmp_path: P
         assert "streetlight_occluded" not in img_counts
         assert "streetlight_occluded" not in box_counts
 
-    # 4) clean_stats.occluded_deleted == 2（两个 cid==3 框被删）
-    assert manifest["clean_stats"]["occluded_deleted"] == 2
+    # 4) 三个 cid==3 框被删
+    assert manifest["clean_stats"]["occluded_deleted"] == 3
 
     # 5) 输出 labels 中不存在 cid==3 行
     for lbl in (out / "labels").rglob("*.txt"):
@@ -853,6 +868,10 @@ def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(tmp_path: Path, monkeypat
         ("train", "s1", "2 0.5 0.5 0.2 0.2\n"),
         # s2：damaged GT 在（0.1,0.1,0.1x0.1），灯具框 0.9,0.9,0.2x0.2 不重叠 → 剔除
         ("train", "s2", "2 0.1 0.1 0.1 0.1\n1 0.5 0.5 0.1 0.1\n"),
+        *[
+            ("train", f"support_{i}", "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n")
+            for i in range(3)
+        ],
     ]
     _seed_minimal_source(
         src,
@@ -860,7 +879,7 @@ def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(tmp_path: Path, monkeypat
         yaml_names={0: "streetlight_on", 1: "streetlight_off", 2: "streetlight_damaged"},
     )
 
-    # 伪 ultralytics：`YOLO` 返回按 stem 分发检测框的伪模型；`s0`/`s2` 无灯具框 → 删
+    # 伪 ultralytics：s0 无检测框，s2 的检测框与 GT 不重叠
     import types
 
     fake_mod = types.ModuleType("ultralytics")
@@ -868,6 +887,8 @@ def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(tmp_path: Path, monkeypat
     fake_mod.YOLO = lambda _p: _FakeLampModel(  # type: ignore[attr-defined]  # noqa: E731
         {
             "s1": [[0.5, 0.5, 0.3, 0.3]],  # 中心灯具框覆盖 s1 damaged
+            "s2": [[0.9, 0.9, 0.2, 0.2]],
+            **{f"support_{i}": [[0.5, 0.5, 0.3, 0.3]] for i in range(3)},
         }
     )
     monkeypatch.setitem(sys.modules, "ultralytics", fake_mod)
@@ -888,7 +909,7 @@ def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(tmp_path: Path, monkeypat
 
     # `s0`/`s2` damaged GT 无灯具重叠 → 删；`s1` damaged GT 有灯具重叠 → 保留
     assert cstats["damaged_dropped_nonlamp_boxes"] == 2
-    assert cstats["damaged_kept_lamp_overlap"] == 1
+    assert cstats["damaged_kept_lamp_overlap"] == 4
     assert cstats["damaged_dropped_nonlamp_images"] == 2
 
     # 输出 labels：s0/s2 无 cid==2 行；s1 有 cid==2 行
@@ -951,6 +972,8 @@ def test_clean_occluded_model_relabels_on(tmp_path: Path, monkeypatch: Any) -> N
         ("train", "s1", "3 0.5 0.5 0.2 0.2\n"),
         # s2：仅 `cid==3` 框 —— `cls==0` 框 (0.95,0.95,0.05,0.05) `IoU<0.1` → 删框、空帧丢
         ("train", "s2", "3 0.1 0.1 0.1 0.1\n"),
+        ("train", "support_a", "0 0.5 0.5 0.2 0.2\n"),
+        ("train", "support_b", "0 0.5 0.5 0.2 0.2\n"),
     ]
     _seed_minimal_source(
         src,
@@ -997,7 +1020,7 @@ def test_clean_occluded_model_relabels_on(tmp_path: Path, monkeypatch: Any) -> N
     assert cstats["occluded_relabeled_on"] == 1
     assert cstats["occluded_deleted"] == 2
     assert cstats["empty_frames_dropped"] == 2
-    assert res.total_kept_images == 1
+    assert res.total_kept_images == 3
 
     # 3) 输出 labels：s0/s2 无文件（整帧丢）；s1 有 `0 ` 行且无 `3 ` 行；全局零 `3 ` 行
     out_labels = {p.stem: p for p in (out / "labels").rglob("*.txt")}

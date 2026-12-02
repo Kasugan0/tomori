@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import {
@@ -48,41 +48,74 @@ const totalDeadLetters = ref(0)
 const deadPage = ref(1)
 const deadPageSize = 30
 
-const loading = ref(false)
+const mineLoading = ref(false)
+const deadLoading = ref(false)
+const loading = computed(() => mineLoading.value || deadLoading.value)
 const actingId = ref<number | null>(null)
 
+let mineSequence = 0
+let deadSequence = 0
+
 async function loadMine(targetPage = minePage.value): Promise<void> {
+  const sequence = ++mineSequence
+  mineLoading.value = true
   minePage.value = targetPage
-  const mineRes = await listNotificationsApi({
+  const params = {
     is_read: filterRead.value === 'unread' ? false : filterRead.value === 'read' ? true : undefined,
     event_type: filterEventType.value.trim() || undefined,
-    page: minePage.value,
+    page: targetPage,
     page_size: minePageSize,
-  })
-  items.value = mineRes.items
-  totalMine.value = mineRes.total
+  }
+  try {
+    while (true) {
+      const mineRes = await listNotificationsApi(params)
+      if (sequence !== mineSequence) return
+      const lastPage = Math.max(1, Math.ceil(mineRes.total / minePageSize))
+      if (params.page > lastPage) {
+        params.page = lastPage
+        minePage.value = lastPage
+        continue
+      }
+      items.value = mineRes.items
+      totalMine.value = mineRes.total
+      return
+    }
+  } catch {
+    // 全局错误横幅已处理
+  } finally {
+    if (sequence === mineSequence) mineLoading.value = false
+  }
 }
 
 async function loadDeadLetters(targetPage = deadPage.value): Promise<void> {
   if (authStore.roleCode !== 'ADMIN') return
+  const sequence = ++deadSequence
+  deadLoading.value = true
   deadPage.value = targetPage
-  const dlRes = await listDeadLetterNotificationsApi({
-    page: deadPage.value,
-    page_size: deadPageSize,
-  })
-  deadLetters.value = dlRes.items
-  totalDeadLetters.value = dlRes.total
-}
-
-async function load(): Promise<void> {
-  loading.value = true
+  const params = { page: targetPage, page_size: deadPageSize }
   try {
-    await Promise.all([loadMine(minePage.value), loadDeadLetters(deadPage.value)])
+    while (true) {
+      const dlRes = await listDeadLetterNotificationsApi(params)
+      if (sequence !== deadSequence) return
+      const lastPage = Math.max(1, Math.ceil(dlRes.total / deadPageSize))
+      if (params.page > lastPage) {
+        params.page = lastPage
+        deadPage.value = lastPage
+        continue
+      }
+      deadLetters.value = dlRes.items
+      totalDeadLetters.value = dlRes.total
+      return
+    }
   } catch {
     // 全局错误横幅已处理
   } finally {
-    loading.value = false
+    if (sequence === deadSequence) deadLoading.value = false
   }
+}
+
+async function load(): Promise<void> {
+  await Promise.all([loadMine(minePage.value), loadDeadLetters(deadPage.value)])
 }
 
 async function markRead(item: NotificationTaskOut): Promise<void> {

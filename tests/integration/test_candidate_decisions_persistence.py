@@ -187,6 +187,7 @@ async def test_decision_validation_guards_and_no_dirty_write(
     r_cross = await _attempt(
         [
             base_dec,
+            keep_dec,
             {
                 "evidence_id": ev_foreign["id"],
                 "candidate_id": cand_foreign["candidate_id"],

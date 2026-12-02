@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
@@ -20,7 +20,8 @@ import type {
   LightingPointOut,
   SceneLightingHint,
 } from '@/shared/types'
-import { MAX_UPLOAD_FILES, validateStaticImageFiles } from '@/shared/upload'
+import { MAX_UPLOAD_FILES, MAX_UPLOAD_SIZE_BYTES, validateStaticImageFiles } from '@/shared/upload'
+import { useUploadLimitsStore } from '@/shared/uploadLimits'
 import { useAuthStore } from '@/stores/auth'
 import { useInspectionStore, type FlattenedCandidateItem } from '@/stores/inspection'
 import { useMetadataStore } from '@/stores/metadata'
@@ -46,9 +47,14 @@ const router = useRouter()
 const authStore = useAuthStore()
 const store = useInspectionStore()
 const metadataStore = useMetadataStore()
+const uploadLimits = useUploadLimitsStore()
+const effectiveLimits = computed(() => uploadLimits.limits && ({
+  maxFiles: Math.min(MAX_UPLOAD_FILES, uploadLimits.limits.max_files),
+  maxBytes: Math.min(MAX_UPLOAD_SIZE_BYTES, uploadLimits.limits.max_file_bytes),
+}))
 
-const analyzeSubmit = useIdempotentSubmit()
-const ticketSubmit = useIdempotentSubmit()
+const analyzeSubmit = shallowRef(useIdempotentSubmit())
+const ticketSubmit = shallowRef(useIdempotentSubmit())
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const activeEvidenceIndex = ref(0)
@@ -57,13 +63,81 @@ const submitting = ref(false)
 const submittedSuccess = ref(false)
 const assetSyncInProgress = ref(false)
 let assetRequest = 0
-onBeforeUnmount(() => { assetRequest++ })
+let fileRequest = 0
+let pointRequest = 0
+let contextRevision = 0
+let pointRevision = 0
+let viewActive = true
+const previousPointId = ref<number | null>(store.lightingPointId)
+
+function captureContext() {
+  const session = authStore.sessionGeneration
+  return () => viewActive && session === authStore.sessionGeneration
+}
+
+onBeforeUnmount(() => {
+  viewActive = false
+  assetRequest++
+  fileRequest++
+  pointRequest++
+})
 
 // Edit candidate dialog state
 const editDialogVisible = ref(false)
 const editingItem = ref<FlattenedCandidateItem | null>(null)
 const editFaultType = ref<FaultType>('LAMP_OUT')
 const editNote = ref('')
+
+watch(() => authStore.sessionGeneration, () => {
+  assetRequest++
+  fileRequest++
+  pointRequest++
+  contextRevision++
+  pointRevision++
+  previousPointId.value = store.lightingPointId
+  editDialogVisible.value = false
+  editingItem.value = null
+  editNote.value = ''
+  activeEvidenceIndex.value = 0
+  showAnnotatedImage.value = false
+  submitting.value = false
+  submittedSuccess.value = false
+  assetSyncInProgress.value = false
+  if (fileInputRef.value) fileInputRef.value.value = ''
+  analyzeSubmit.value = useIdempotentSubmit()
+  ticketSubmit.value = useIdempotentSubmit()
+  const isCurrent = captureContext()
+  void nextTick().then(() => {
+    if (isCurrent() && authStore.isAuthenticated) void loadUploadLimits()
+  })
+}, { flush: 'sync' })
+
+async function loadUploadLimits(): Promise<void> {
+  try {
+    await uploadLimits.load()
+  } catch {
+    // The shared store exposes the current session's error state to the view.
+  }
+}
+
+watch(() => uploadLimits.status, () => { fileRequest++ }, { flush: 'sync' })
+
+watch(() => store.lightingPointId, (pointId) => {
+  previousPointId.value = pointId
+  pointRevision++
+  fileRequest++
+  editDialogVisible.value = false
+  editingItem.value = null
+  submitting.value = false
+  submittedSuccess.value = false
+  ticketSubmit.value = useIdempotentSubmit()
+}, { flush: 'sync' })
+watch(() => [
+  store.lightingPointId, store.facilityAssetId, store.faultType, store.title,
+  store.description, store.manualNote, store.safetyFlag, store.manualMode,
+  store.files, store.evidences, store.draftTicket, store.selectedMainFaultType,
+  JSON.stringify(store.decisions),
+], () => { contextRevision++ }, { flush: 'sync' })
 
 const authorizedInspectRegionIds = computed<Set<number>>(() => {
   const scopes = authStore.scopeAuthorizations.filter(
@@ -183,15 +257,17 @@ const canAnalyze = computed<boolean>(
   () =>
     Boolean(store.lightingPointId) &&
     store.files.length >= 1 &&
-    store.files.length <= MAX_UPLOAD_FILES &&
+    uploadLimits.canUpload &&
+    Boolean(effectiveLimits.value && store.files.length <= effectiveLimits.value.maxFiles && store.files.every(file => file.size <= effectiveLimits.value!.maxBytes)) &&
     !store.photoError &&
     !store.analyzeInProgress &&
-    !analyzeSubmit.isSubmitting.value,
+    !analyzeSubmit.value.isSubmitting.value,
 )
 
 const canSubmit = computed<boolean>(() => {
-  if (submitting.value || ticketSubmit.isSubmitting.value || assetSyncInProgress.value) return false
+  if (submitting.value || ticketSubmit.value.isSubmitting.value || assetSyncInProgress.value) return false
   if (!store.lightingPointId) return false
+  if (store.files.length && (!uploadLimits.canUpload || !effectiveLimits.value || store.files.length > effectiveLimits.value.maxFiles || store.files.some(file => file.size > effectiveLimits.value!.maxBytes))) return false
   if (store.hasQualityFail) return false
   if (requiresManualNote.value && store.manualNote.trim().length === 0) return false
   if (store.manualMode) return !(store.draftTicket && store.referenceCandidates.some((item) => item.decision !== 'pending'))
@@ -202,6 +278,8 @@ const canSubmit = computed<boolean>(() => {
 
 const submitGateHint = computed<string>(() => {
   if (!store.lightingPointId) return '请先选择照明点位'
+  if (store.files.length && (!uploadLimits.canUpload || !effectiveLimits.value)) return '请先获取图片上传限制'
+  if (store.files.length && effectiveLimits.value && (store.files.length > effectiveLimits.value.maxFiles || store.files.some(file => file.size > effectiveLimits.value!.maxBytes))) return `图片最多 ${effectiveLimits.value.maxFiles} 张，单张不超过 ${formatFileSize(effectiveLimits.value.maxBytes)}，请重新选择`
   if (store.hasQualityFail) return '存在图像质量不合格（fail）的巡查照片，请重新上传后再提交'
   if (store.manualMode && store.draftTicket && store.referenceCandidates.some((item) => item.decision !== 'pending')) {
     return '已有参考候选处置，请切回 AI 草稿提交以保存，或重新分析后人工报障'
@@ -239,7 +317,7 @@ function syncRegionFromPoint(): void {
 watch(
   () => [store.lightingPointId, store.regionId, store.facilityAssetId, store.sceneLightingHint, store.files],
   () => {
-    analyzeSubmit.resetKey()
+    analyzeSubmit.value.resetKey()
   },
 )
 
@@ -258,14 +336,17 @@ watch(
     JSON.stringify(store.decisions),
   ],
   () => {
-    ticketSubmit.resetKey()
+    ticketSubmit.value.resetKey()
   },
   { flush: 'sync' },
 )
 
 onMounted(async () => {
+  if (!uploadLimits.canUpload) void loadUploadLimits()
+  const isCurrent = captureContext()
+  const point = pointRevision
   await Promise.all([metadataStore.loadPoints(), metadataStore.loadAssets()])
-  syncRegionFromPoint()
+  if (isCurrent() && point === pointRevision) syncRegionFromPoint()
 })
 
 onBeforeRouteLeave(async () => {
@@ -279,29 +360,45 @@ onBeforeRouteLeave(async () => {
     store.description.trim().length > 0 ||
     store.manualNote.trim().length > 0
   if (!hasUnsaved) return true
-  return confirmAction({ title: '离开确认', content: '当前有未提交的巡查图片或候选处置记录，确定离开本页吗？', okText: '离开', cancelText: '留下' })
+  const isCurrent = captureContext()
+  const revision = contextRevision
+  const confirmed = await confirmAction({ title: '离开确认', content: '当前有未提交的巡查图片或候选处置记录，确定离开本页吗？', okText: '离开', cancelText: '留下' })
+  return confirmed && isCurrent() && revision === contextRevision
 })
 
 // AI 分析草稿与候选处置绑定分析时的点位（Lead 裁决方案 b）：
 // 换点必须显式作废草稿；取消则还原旧点位。
-const previousPointId = ref<number | null>(store.lightingPointId)
-
 async function handlePointChange(pointId: number | string | null | undefined): Promise<void> {
   const numericId = typeof pointId === 'number' ? pointId : null
-  if (store.hasAnalyzed && numericId !== previousPointId.value) {
+  const request = ++pointRequest
+  const isCurrent = captureContext()
+  const prev = previousPointId.value
+  const draftId = store.draftTicket?.id ?? null
+  const point = pointRevision
+  const revision = contextRevision
+  if (store.hasAnalyzed && numericId !== prev) {
     let confirmed = false
     try {
       confirmed = await confirmAction({ title: '更换点位确认', content: 'AI 分析草稿与候选处置记录绑定原点位；更换点位将清除本页分析结果，原草稿仍然存在。新点位需重新分析。确认更换？', okText: '清除本页结果并更换', cancelText: '取消' })
     } catch (error) {
+      if (!isCurrent() || request !== pointRequest) return
       console.error('更换点位确认失败', error)
       Message.error('确认弹窗打开失败，请重试')
     }
+    if (!isCurrent() || request !== pointRequest || point !== pointRevision || revision !== contextRevision || (store.draftTicket?.id ?? null) !== draftId) return
     if (!confirmed) {
-      store.lightingPointId = previousPointId.value
+      store.lightingPointId = prev
       syncRegionFromPoint()
       return
     }
+    assetRequest++
+    fileRequest++
+    assetSyncInProgress.value = false
     store.discardAnalysis()
+  } else if (numericId !== prev) {
+    assetRequest++
+    fileRequest++
+    assetSyncInProgress.value = false
   }
   store.lightingPointId = numericId
   store.facilityAssetId = null
@@ -338,11 +435,22 @@ async function handleAssetChange(assetId: number | string | null | undefined): P
 
 async function handleFileChange(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
+  const limits = effectiveLimits.value
+  if (!uploadLimits.canUpload || !limits) return
   const rawList = input.files ? Array.from(input.files) : []
+  const request = ++fileRequest
+  const isCurrent = captureContext()
+  const point = pointRevision
   store.clearPhotoError()
-  analyzeSubmit.resetKey()
+  analyzeSubmit.value.resetKey()
 
-  const check = await validateStaticImageFiles(rawList)
+  const limitError = rawList.length > limits.maxFiles
+    ? { code: 'TOO_MANY_FILES', message: `最多上传 ${limits.maxFiles} 张图片` }
+    : rawList.some(file => file.size > limits.maxBytes)
+      ? { code: 'IMAGE_SIZE_EXCEEDED', message: `单张图片不能超过 ${formatFileSize(limits.maxBytes)}` }
+      : null
+  const check = limitError ? { valid: false, ...limitError } : await validateStaticImageFiles(rawList)
+  if (!isCurrent() || request !== fileRequest || point !== pointRevision || !uploadLimits.canUpload || limits.maxFiles !== effectiveLimits.value?.maxFiles || limits.maxBytes !== effectiveLimits.value?.maxBytes) return
   if (!check.valid) {
     store.setPhotoError(check.code ?? 'UNSUPPORTED_IMAGE_FORMAT', check.message || '图片校验未通过')
     store.setFiles([])
@@ -355,28 +463,31 @@ async function handleFileChange(event: Event): Promise<void> {
 }
 
 function removeSelectedFile(idx: number): void {
+  fileRequest++
   store.removeFile(idx)
   store.clearPhotoError()
   if (fileInputRef.value) {
     fileInputRef.value.value = ''
   }
-  analyzeSubmit.resetKey()
-  ticketSubmit.resetKey()
+  analyzeSubmit.value.resetKey()
+  ticketSubmit.value.resetKey()
 }
 
 async function handleAnalyze(): Promise<void> {
   if (!canAnalyze.value) return
+  const isCurrent = captureContext()
+  const submitter = analyzeSubmit.value
   try {
     activeEvidenceIndex.value = 0
     showAnnotatedImage.value = false
-    await analyzeSubmit.run((key, markReplayed) => store.analyze(key, markReplayed))
+    await submitter.run((key, markReplayed) => store.analyze(key, markReplayed))
   } catch (err: unknown) {
     if (
-      isApiError(err) &&
+      isCurrent() && isApiError(err) &&
       (err.error.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH' ||
         err.error.code === 'IDEMPOTENCY_KEY_INVALID')
     ) {
-      analyzeSubmit.resetKey()
+      submitter.resetKey()
     }
   }
 }
@@ -491,12 +602,20 @@ function saveEditCandidate(): void {
 
 async function rejectCandidate(item: FlattenedCandidateItem): Promise<void> {
   if (store.hasQualityFail) return
+  const isCurrent = captureContext()
+  const revision = contextRevision
   const confirmed = await confirmAction({ title: '剔除候选确认', content: `确认剔除候选 #${item.flatIndex + 1}（${getCandidateDisplayTitle(item)}，置信度 ${formatConfidence(item.candidate.fused_confidence)}）？`, okText: '确认剔除', cancelText: '取消' })
-  if (confirmed) store.decideCandidate(item.evidenceId, item.candidate.candidate_id, 'rejected')
+  if (confirmed && isCurrent() && revision === contextRevision && !store.hasQualityFail) {
+    store.decideCandidate(item.evidenceId, item.candidate.candidate_id, 'rejected')
+  }
 }
 
 async function handleSubmit(): Promise<void> {
   if (!canSubmit.value) return
+  const isCurrent = captureContext()
+  const revision = contextRevision
+  const point = pointRevision
+  const submitter = ticketSubmit.value
   const confirmedCount = store.faultCandidates.filter((c) => c.decision === 'confirmed').length
   const modifiedCount = store.faultCandidates.filter((c) => c.decision === 'modified').length
   const rejectedCount = store.faultCandidates.filter((c) => c.decision === 'rejected').length
@@ -512,16 +631,17 @@ async function handleSubmit(): Promise<void> {
       : `将提交 1 个故障点位（${pointDisplay}，附 ${photoCount} 张静态图），处置故障候选 ${store.faultCandidates.length} 条（确认 ${confirmedCount} / 修改 ${modifiedCount} / 剔除 ${rejectedCount}）。确认提交并进入待派工？`,
     okText: '确认提交', cancelText: '再核对一下',
   })
-  if (!confirmed) return
+  if (!confirmed || !isCurrent() || revision !== contextRevision || !canSubmit.value) return
 
   submitting.value = true
   try {
-    const created = await ticketSubmit.run((key, markReplayed) =>
+    const created = await submitter.run((key, markReplayed) =>
       store.submitConfirmedOrManual(key, markReplayed),
     )
+    if (!isCurrent() || point !== pointRevision || revision !== contextRevision) return
     submittedSuccess.value = true
     Message.success(
-      ticketSubmit.lastReplayed.value
+      submitter.lastReplayed.value
         ? `工单 ${created.ticket_no} 已存在（幂等重放）`
         : `工单 ${created.ticket_no} 已提交`,
     )
@@ -529,15 +649,15 @@ async function handleSubmit(): Promise<void> {
     await router.push(`/tickets/${created.id}`)
   } catch (err: unknown) {
     if (
-      isApiError(err) &&
+      isCurrent() && point === pointRevision && isApiError(err) &&
       (err.error.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH' ||
         err.error.code === 'DUPLICATE_ACTIVE_TICKET' ||
         err.error.code === 'IDEMPOTENCY_KEY_INVALID')
     ) {
-      ticketSubmit.resetKey()
+      submitter.resetKey()
     }
   } finally {
-    submitting.value = false
+    if (isCurrent() && point === pointRevision) submitting.value = false
   }
 }
 </script>
@@ -596,7 +716,11 @@ async function handleSubmit(): Promise<void> {
 
     <!-- Step 2 & 3: Static Photo Batch Upload (1..10, <= 15 MiB) & AI Analyze -->
     <a-card class="inspection-section">
-      <div class="section-head"><span class="step-index">02</span><div><h2 class="section-heading">上传巡查图片并分析</h2><p>可选择 1–10 张静态图片，单张不超过 15 MiB。</p></div></div>
+      <div class="section-head"><span class="step-index">02</span><div><h2 class="section-heading">上传巡查图片并分析</h2><p v-if="uploadLimits.canUpload && effectiveLimits">可选择 1–{{ effectiveLimits.maxFiles }} 张静态图片，单张不超过 {{ formatFileSize(effectiveLimits.maxBytes) }}。</p><p v-else-if="uploadLimits.status !== 'error'">正在获取图片上传限制。</p></div></div>
+      <div v-if="uploadLimits.status === 'error'" role="alert">
+        上传限制获取失败，请重试。
+        <a-button data-testid="inspection-upload-limits-retry" @click="loadUploadLimits">重试</a-button>
+      </div>
       <p v-if="!store.lightingPointId" class="hint-text" style="margin-top: 0">
         未选择照明点位时上传控件已禁用，请先选择照明点位。
       </p>
@@ -607,10 +731,10 @@ async function handleSubmit(): Promise<void> {
           type="file"
           multiple
           accept="image/jpeg,image/png,image/webp"
-          aria-label="上传巡查图片（1–10 张静态 JPEG/PNG/WebP，单张不超过 15 MiB）"
+          aria-label="上传巡查静态图片"
           class="photo-file-input"
           data-testid="inspection-photo-input"
-          :disabled="!store.lightingPointId"
+          :disabled="!store.lightingPointId || !uploadLimits.canUpload"
           @change="handleFileChange"
         />
 
@@ -621,7 +745,7 @@ async function handleSubmit(): Promise<void> {
           :disabled="!canAnalyze"
           @click="handleAnalyze"
         >
-          {{ store.analyzeInProgress ? '分析中...' : `开始智能分析（已选 ${store.files.length}/10 张）` }}
+          {{ store.analyzeInProgress ? '分析中...' : effectiveLimits ? `开始智能分析（已选 ${store.files.length}/${effectiveLimits.maxFiles} 张）` : '开始智能分析' }}
         </a-button>
 
         <span data-testid="inspection-ai-status" class="hint-text">
@@ -635,7 +759,7 @@ async function handleSubmit(): Promise<void> {
             已完成 {{ store.evidences.length }} 张图分析：故障候选 {{ store.faultCandidates.length }} 条，参照框 {{ store.referenceCandidates.length }} 条
           </template>
           <template v-else>
-            仅支持静态 JPEG / PNG / WebP（≤ 15 MiB，≤ 40 MP），严禁视频或实时流
+            仅支持静态 JPEG / PNG / WebP（≤ 40 MP），严禁视频或实时流
           </template>
         </span>
       </div>

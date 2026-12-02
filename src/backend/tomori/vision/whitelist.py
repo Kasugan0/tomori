@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import io
-import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -146,20 +145,10 @@ def _check_container(head: bytes) -> str:
 
 def _check_frames_and_pixels(source: Path | IO[bytes]) -> tuple[int, int]:
     """用 Pillow 只读头部：拦多帧动图（415 UNSUPPORTED_IMAGE_FORMAT）与像素超限（422）。"""
-    prev_max_pixels = Image.MAX_IMAGE_PIXELS
-    effective_max_pixels = (
-        min(prev_max_pixels, config.MAX_IMAGE_PIXELS)
-        if prev_max_pixels is not None
-        else config.MAX_IMAGE_PIXELS
-    )
-    Image.MAX_IMAGE_PIXELS = effective_max_pixels
     try:
-        with warnings.catch_warnings():
-            # Pillow 在 1× MAX_IMAGE_PIXELS 发 Warning、2× 抛 Error；我们统一当错误处理
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(source) as probe:
-                n_frames = int(getattr(probe, "n_frames", 1))
-                width, height = probe.size
+        with Image.open(source) as probe:
+            n_frames = int(getattr(probe, "n_frames", 1))
+            width, height = probe.size
     except Image.DecompressionBombError as exc:
         raise VisionError(
             IMAGE_PIXEL_LIMIT_EXCEEDED,
@@ -184,11 +173,6 @@ def _check_frames_and_pixels(source: Path | IO[bytes]) -> tuple[int, int]:
             f"图片解码头信息失败：{exc}",
             {"detected_mime": None, "file_index": 0, "expected": sorted(config.ALLOWED_EXTENSIONS)},
         ) from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = (
-            prev_max_pixels if prev_max_pixels is not None else config.MAX_IMAGE_PIXELS
-        )
-
     if n_frames != 1:
         # 二次裁决（docs/API.md §3.5）：动图归格式问题 UNSUPPORTED_IMAGE_FORMAT，不污染流红线统计
         raise VisionError(
@@ -236,8 +220,10 @@ def validate_bytes(
     )
 
 
-def validate_file(path: Path, *, max_bytes: int | None = None) -> ValidatedImage:
-    """对磁盘静态图执行四层白名单校验（严格按 `docs/API.md` §5.1 优先级）。"""
+def read_validated_file(
+    path: Path, *, max_bytes: int | None = None
+) -> tuple[bytes, ValidatedImage]:
+    """读取有限字节并校验，返回供解码使用的同一份内容。"""
     if not path.is_file():
         _check_reject_stream_url_input(str(path))
         raise VisionError(
@@ -245,19 +231,12 @@ def validate_file(path: Path, *, max_bytes: int | None = None) -> ValidatedImage
             f"路径不是可读文件：{path}",
             {"detected_mime": None, "file_index": 0, "expected": sorted(config.ALLOWED_EXTENSIONS)},
         )
-    size_bytes = path.stat().st_size
-    _check_size(size_bytes, max_bytes if max_bytes is not None else config.MAX_UPLOAD_BYTES)
-    _check_reject_stream_url_input(str(path))
-    _check_extension(path)
+    limit = max_bytes if max_bytes is not None else config.MAX_UPLOAD_BYTES
     with path.open("rb") as fh:
-        head = fh.read(16)
-    detected_format = _check_container(head)
-    width, height = _check_frames_and_pixels(path)
-    return ValidatedImage(
-        source_name=path.name,
-        detected_format=detected_format,
-        detected_mime=_MIME_BY_FORMAT[detected_format],
-        size_bytes=size_bytes,
-        width=width,
-        height=height,
-    )
+        raw = fh.read(limit + 1)
+    return raw, validate_bytes(raw, filename=str(path), max_bytes=limit)
+
+
+def validate_file(path: Path, *, max_bytes: int | None = None) -> ValidatedImage:
+    """对磁盘静态图执行四层白名单校验。"""
+    return read_validated_file(path, max_bytes=max_bytes)[1]

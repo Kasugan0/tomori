@@ -18,9 +18,7 @@ async def test_first_rule_publications_share_code_lock(
     headers = await auth_headers_for(api_client, "admin")
     code = "ai_candidate_ttl_hours"
     async with AsyncSession(async_engine) as session, session.begin():
-        await session.execute(
-            delete(BusinessRule).where(BusinessRule.rule_code == code)
-        )
+        await session.execute(delete(BusinessRule).where(BusinessRule.rule_code == code))
     responses = await _concurrent_posts_behind_lock(
         async_engine,
         f"tomori:business-rule:{code}",
@@ -37,9 +35,7 @@ async def test_first_rule_publications_share_code_lock(
     assert {r.json()["version"] for r in responses} == {1, 2}
     async with AsyncSession(async_engine) as session:
         rows = (
-            await session.scalars(
-                select(BusinessRule).where(BusinessRule.rule_code == code)
-            )
+            await session.scalars(select(BusinessRule).where(BusinessRule.rule_code == code))
         ).all()
         assert len(rows) == 2
         assert [row.version for row in rows if row.is_active] == [2]
@@ -94,9 +90,7 @@ async def test_rule_publish_and_reactivation_serialize(
     assert responses[0].json()["version"] == prior_version + 2
     async with AsyncSession(async_engine) as session:
         rows = (
-            await session.scalars(
-                select(BusinessRule).where(BusinessRule.rule_code == code)
-            )
+            await session.scalars(select(BusinessRule).where(BusinessRule.rule_code == code))
         ).all()
         assert len({r.version for r in rows}) == len(rows)
         active = [row for row in rows if row.is_active]
@@ -105,9 +99,7 @@ async def test_rule_publish_and_reactivation_serialize(
             await session.scalars(
                 select(AuditLog.action).where(
                     AuditLog.resource_id.in_([old_id, responses[0].json()["id"]]),
-                    AuditLog.action.in_(
-                        ["BUSINESS_RULE_CREATED", "BUSINESS_RULE_UPDATED"]
-                    ),
+                    AuditLog.action.in_(["BUSINESS_RULE_CREATED", "BUSINESS_RULE_UPDATED"]),
                 )
             )
         ).all()

@@ -355,9 +355,11 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
     ]
 
 
-@pytest.mark.parametrize("number", ["FT-DEMO-0005", "FT-DEMO-0011"])
+@pytest.mark.parametrize(
+    ("number", "expected_status"), [("FT-DEMO-0005", "CLOSED"), ("FT-DEMO-0011", "CANCELLED")]
+)
 def test_terminal_seed_tickets_reject_cancel_without_state_change(
-    page: Page, frontend_url: str, backend_server: str, number: str
+    page: Page, frontend_url: str, backend_server: str, number: str, expected_status: str
 ) -> None:
     _seed_rich()
     token = api_login(backend_server, "admin")
@@ -366,7 +368,7 @@ def test_terminal_seed_tickets_reject_cancel_without_state_change(
     matching = [row for row in response.json()["items"] if row["ticket_no"] == number]
     assert len(matching) == 1
     original = matching[0]
-    assert original["status"] in {"CLOSED", "CANCELLED"}
+    assert original["status"] == expected_status
     login(page, frontend_url, "admin")
     page.goto(f"{frontend_url}/tickets/{original['id']}")
     expect(page.get_by_test_id("workorder-detail-no")).to_have_text(number, timeout=30_000)

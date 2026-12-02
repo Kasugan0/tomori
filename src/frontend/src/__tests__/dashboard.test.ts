@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ArcoVue from '@arco-design/web-vue'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { AxiosHeaders } from 'axios'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import DashboardView from '@/views/admin/DashboardView.vue'
@@ -8,16 +8,17 @@ import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
 
 const originalAdapter = apiClient.defaults.adapter
+enableAutoUnmount(afterEach)
 beforeEach(() => vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true })))
 afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.unstubAllGlobals() })
 
 describe('administrator dashboard', () => {
   it('runs an SLA scan, reloads metrics and opens a recent ticket', async () => {
-    let scans = 0
+    const scanMethods: Array<string | undefined> = []
     let ticketRequests = 0
     apiClient.defaults.adapter = async config => {
       if (config.url === '/sla/scan') {
-        scans++
+        scanMethods.push(config.method)
         return { data: { marked_overdue: 2, timeout_reassigned: 1, notifications_created: 3 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
       }
       if (config.url === '/tickets') ticketRequests++
@@ -35,7 +36,7 @@ describe('administrator dashboard', () => {
     expect(wrapper.text()).toContain('已超时')
     await wrapper.get('[data-testid="sla-scan-trigger-btn"]').trigger('click')
     await flushPromises()
-    expect(scans).toBe(1)
+    expect(scanMethods).toEqual(['post'])
     expect(ticketRequests).toBe(14)
     expect(wrapper.text()).toContain('标记超时 2 条')
     await wrapper.get('.scan-alert [aria-label="Close"]').trigger('click')
@@ -43,7 +44,7 @@ describe('administrator dashboard', () => {
     expect(wrapper.find('.scan-alert').exists()).toBe(false)
     await wrapper.get('[data-testid="sla-scan-trigger-btn"]').trigger('click')
     await flushPromises()
-    expect(scans).toBe(2)
+    expect(scanMethods).toEqual(['post', 'post'])
     expect(wrapper.text()).toContain('标记超时 2 条')
     await wrapper.get('a[href="/tickets/5"]').trigger('click')
     await flushPromises()

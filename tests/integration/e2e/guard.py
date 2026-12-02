@@ -16,16 +16,16 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import os
 import socket
 import sys
+import time
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
-
-import psycopg
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 for _path_entry in (str(REPO_ROOT / "src" / "backend"), str(REPO_ROOT / "tests")):
@@ -33,24 +33,6 @@ for _path_entry in (str(REPO_ROOT / "src" / "backend"), str(REPO_ROOT / "tests")
         sys.path.insert(0, _path_entry)
 DEFAULT_LOCK_DIR = REPO_ROOT / ".team" / "runtime" / "e2e.lock"
 
-
-def default_e2e_database_url() -> str:
-    """Build the isolated test URL from the public example configuration."""
-    import yaml
-    from sqlalchemy.engine import URL
-
-    values = yaml.safe_load((REPO_ROOT / "config/application.example.yml").read_text())
-    return URL.create(
-        "postgresql+psycopg",
-        username=str(values["TOMORI_PG_USER"]),
-        password=str(values["TOMORI_PG_PASSWORD"]),
-        host="127.0.0.1",
-        port=25432,
-        database="tomori_test",
-    ).render_as_string(hide_password=False)
-
-
-DEFAULT_E2E_DATABASE_URL = default_e2e_database_url()
 
 E2E_BACKEND_PORT = 18142
 E2E_FRONTEND_PORT = 15174
@@ -66,38 +48,53 @@ E2E_PORTS: tuple[tuple[int, str], ...] = (
 
 
 @contextlib.contextmanager
-def interprocess_file_lock(lock_path: Path) -> Iterator[None]:
-    """Cross-platform exclusive file lock (`fcntl.flock` on POSIX, `msvcrt` on Windows)."""
+def interprocess_file_lock(lock_path: Path, *, timeout: float = 60.0) -> Iterator[None]:
+    """Acquire the cross-platform exclusive lock within a bounded time."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
-        import msvcrt
+    with lock_path.open("a+b") as handle:
+        if sys.platform == "win32":
+            import msvcrt
 
-        with lock_path.open("a+b") as handle:
-            handle.seek(0)
+            handle.seek(0, os.SEEK_END)
             if handle.tell() == 0:
                 handle.write(b"\0")
                 handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
+
+            def acquire() -> None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+            def release() -> None:
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
+        else:
+            import fcntl
 
-        with lock_path.open("w", encoding="utf-8") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
+            def acquire() -> None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release() -> None:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for integration database lock") from None
+                time.sleep(min(0.1, remaining))
+        try:
+            yield
+        finally:
+            release()
 
-def is_port_listening(
-    port: int, *, host: str = "127.0.0.1", timeout: float = 0.5
-) -> bool:
+
+def is_port_listening(port: int, *, host: str = "127.0.0.1", timeout: float = 0.5) -> bool:
     """Return True if a TCP listener accepts connections on `port` (IPv4 or IPv6 loopback)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock4:
         sock4.settimeout(timeout)
@@ -123,49 +120,29 @@ def find_listening_ports(
     return [(port, label) for port, label in ports if is_port_listening(port)]
 
 
-def _to_psycopg_conninfo(raw_url: str) -> str:
-    if raw_url.startswith("postgresql+psycopg://"):
-        return "postgresql://" + raw_url.removeprefix("postgresql+psycopg://")
-    if raw_url.startswith("postgresql+"):
-        _, rest = raw_url.split("://", 1)
-        return f"postgresql://{rest}"
-    return raw_url
-
-
 def resolve_e2e_database_url(explicit_url: str | None = None) -> str:
-    """Resolve and validate the isolated `tomori_test` PostgreSQL URL."""
-    for path_entry in (str(REPO_ROOT / "src" / "backend"), str(REPO_ROOT / "tests")):
-        if path_entry not in sys.path:
-            sys.path.insert(0, path_entry)
-    from integration.conftest import validate_test_database_url
-
-    raw = (
-        explicit_url
-        or os.environ.get("E2E_DATABASE_URL")
-        or os.environ.get("TEST_DATABASE_URL")
-        or DEFAULT_E2E_DATABASE_URL
-    )
-    return validate_test_database_url(raw)
+    """Require an explicitly configured E2E target."""
+    raw = explicit_url if explicit_url is not None else os.environ.get("E2E_DATABASE_URL")
+    if not raw:
+        raise RuntimeError("E2E_DATABASE_URL must be explicitly configured")
+    return raw
 
 
-def verify_tomori_test_db(
-    raw_url: str | None = None,
-    *,
-    connect_timeout: int = 5,
-) -> tuple[str, str]:
-    """Connect to `tomori_test` via `psycopg` and execute a live verification query."""
-    validated_url = resolve_e2e_database_url(raw_url)
-    conninfo = _to_psycopg_conninfo(validated_url)
-    with (
-        psycopg.connect(conninfo, connect_timeout=connect_timeout) as conn,
-        conn.cursor() as cur,
-    ):
-        cur.execute("SELECT current_database(), current_user")
-        row = cur.fetchone()
-    if row is None or str(row[0]) != "tomori_test":
-        actual = None if row is None else row[0]
-        raise RuntimeError(f"Expected connected database 'tomori_test', got {actual!r}")
-    return str(row[0]), str(row[1])
+def verify_tomori_test_db(raw_url: str | None = None) -> tuple[str, str]:
+    """Verify the configured target using the shared disposable database guard."""
+    from sqlalchemy.engine import make_url
+
+    from integration.conftest import verify_disposable_database
+
+    raw = resolve_e2e_database_url(raw_url)
+    verify_disposable_database(raw, "E2E")
+    parsed = make_url(raw)
+    if parsed.drivername != "postgresql+psycopg":
+        raise RuntimeError("E2E_DATABASE_URL requires the psycopg SQLAlchemy driver")
+    return str(parsed.database), str(parsed.username)
+
+
+verify_e2e_database = verify_tomori_test_db
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -282,11 +259,8 @@ def claim_e2e(
 
         try:
             db_name, db_user = verify_tomori_test_db(db_url)
-        except Exception as exc:  # noqa: BLE001 — guard CLI reports any DB failure as exit 1
-            _emit(
-                stream,
-                f"[e2e-guard] ERROR: PostgreSQL tomori_test check failed: {exc}",
-            )
+        except Exception:  # noqa: BLE001 — guard CLI reports any DB failure as exit 1
+            _emit(stream, "[e2e-guard] ERROR: PostgreSQL tomori_test check failed")
             _cleanup_lock_dir(lock_dir)
             return 1
     except BaseException:
@@ -371,8 +345,7 @@ def status_e2e(
         held_pid = meta.get("pid")
         alive_str = (
             str(_pid_is_alive(held_pid))
-            if isinstance(held_pid, int)
-            and meta.get("hostname") == socket.gethostname()
+            if isinstance(held_pid, int) and meta.get("hostname") == socket.gethostname()
             else "unknown"
         )
         _emit(
@@ -392,8 +365,8 @@ def status_e2e(
         db_name, db_user = verify_tomori_test_db(db_url)
         _emit(stream, f"[e2e-guard] db: READY (database={db_name}, user={db_user})")
         return 0
-    except Exception as exc:  # noqa: BLE001 — status command reports DB error cleanly
-        _emit(stream, f"[e2e-guard] db: UNREACHABLE ({exc})")
+    except Exception:  # noqa: BLE001 — status command reports DB error cleanly
+        _emit(stream, "[e2e-guard] db: UNREACHABLE")
         return 1
 
 
@@ -409,19 +382,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show E2E lock metadata, 4-port status, and tomori_test readiness",
     )
 
-    claim_p = sub.add_parser(
-        "claim", help="Verify 4 E2E ports + tomori_test and acquire e2e.lock"
-    )
+    claim_p = sub.add_parser("claim", help="Verify 4 E2E ports + tomori_test and acquire e2e.lock")
     claim_p.add_argument("--owner", default=None, help="Lease owner identifier")
     claim_p.add_argument("--lock-dir", type=Path, default=DEFAULT_LOCK_DIR)
 
-    rel_p = sub.add_parser(
-        "release", help="Verify 4 E2E ports stopped and release e2e.lock"
-    )
+    rel_p = sub.add_parser("release", help="Verify 4 E2E ports stopped and release e2e.lock")
     rel_p.add_argument("--owner", default=None, help="Expected lease owner identifier")
-    rel_p.add_argument(
-        "--force", action="store_true", help="Skip owner and port checks"
-    )
+    rel_p.add_argument("--force", action="store_true", help="Skip owner and port checks")
     rel_p.add_argument("--lock-dir", type=Path, default=DEFAULT_LOCK_DIR)
 
     return parser
@@ -434,9 +401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "claim":
         return claim_e2e(owner=args.owner, lock_dir=args.lock_dir)
     if args.command == "release":
-        return release_e2e(
-            owner=args.owner, force=bool(args.force), lock_dir=args.lock_dir
-        )
+        return release_e2e(owner=args.owner, force=bool(args.force), lock_dir=args.lock_dir)
     return 2  # pragma: no cover
 
 
