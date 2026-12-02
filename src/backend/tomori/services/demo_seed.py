@@ -63,7 +63,11 @@ from tomori.services.state_machine import (
     create_ticket_record,
     list_region_admin_ids,
 )
-from tomori.services.ticket_service import _is_active_duplicate_violation, cancel_ticket_flow
+from tomori.services.ticket_service import (
+    _is_active_duplicate_violation,
+    _lock_upload_files,
+    cancel_ticket_flow,
+)
 from tomori.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -1367,6 +1371,7 @@ async def seed_demo_scenarios(
     from tomori.services.auth import _record_demo_entity, _require_demo_entity
 
     effective_profile = normalize_demo_profile(profile)
+    await _lock_upload_files(session)
     ticket_specs = get_demo_ticket_specs(effective_profile)
     settings = get_settings()
     resolved_upload_dir = (upload_dir or settings.upload_dir).resolve()

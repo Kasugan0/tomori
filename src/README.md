@@ -24,7 +24,7 @@ src/
 │       ├── services/         # 核心业务领域服务、集中状态机引擎、分级、SLA、媒体校验、演示播种与异常定义
 │       ├── models/           # SQLAlchemy 2.0 ORM 数据模型定义
 │       ├── schemas/          # Pydantic 请求与响应契约（auth / common / dispatch / master_data / operations / ticket）
-│       ├── workers/          # 异步后台循环（notifier 通知投递、sla_scanner SLA 扫描与 AI 候选超期回收）
+│       ├── workers/          # 异步后台循环（notifier 通知投递、sla_scanner SLA 扫描、AI 候选超期回收与孤儿文件对账）
 │       ├── db/               # ORM Base、异步会话工厂与自定义数据库类型辅助
 │       └── vision/           # 进程内视觉模块（__getattr__ 延迟导出；含 dataset_prep 子包）
 ├── frontend/                 # Vue 3 + TypeScript + Vite + Arco Design Vue 单页应用（tomori-web）

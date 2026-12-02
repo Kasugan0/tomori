@@ -468,7 +468,9 @@ async def create_manual_ticket(
 
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
         pt_region_id = await tx.scalar(
-            select(LightingPoint.region_id).where(LightingPoint.id == payload.lighting_point_id)
+            select(LightingPoint.region_id)
+            .where(LightingPoint.id == payload.lighting_point_id)
+            .with_for_update()
         )
         if pt_region_id is None:
             raise AppError(
@@ -957,7 +959,9 @@ async def upload_ticket_evidences(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> list[FaultEvidenceOut]:
-    ticket = await session.scalar(select(FaultTicket).where(FaultTicket.id == ticket_id))
+    ticket = await session.scalar(
+        select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
+    )
     if ticket is None:
         raise AppError(
             RESOURCE_NOT_FOUND,

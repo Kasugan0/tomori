@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from tomori.db.session import get_async_sessionmaker
@@ -139,6 +140,16 @@ async def cleanup_orphan_uploads_once(
     if not root.is_dir():
         return 0
 
+    paths = sorted(root.rglob("*"))
+    isolation = await session.scalar(text("SHOW transaction_isolation"))
+    if isolation != "read committed":
+        raise RuntimeError("Orphan cleanup requires READ COMMITTED isolation")
+    acquired = await session.scalar(
+        text("SELECT pg_try_advisory_xact_lock(hashtextextended('tomori:upload-files', 0))")
+    )
+    if not acquired:
+        return 0
+
     current_time = ensure_utc(now)
     cutoff = current_time - timedelta(hours=min_age_hours)
 
@@ -170,7 +181,7 @@ async def cleanup_orphan_uploads_once(
                 known_keys.add(norm.removeprefix(root_prefix))
 
     deleted = 0
-    for path in sorted(root.rglob("*")):
+    for path in paths:
         if deleted >= batch_size:
             break
         if path.is_symlink() or not path.is_file():
@@ -179,6 +190,14 @@ async def cleanup_orphan_uploads_once(
             resolved = path.resolve()
             rel_posix = resolved.relative_to(root).as_posix()
         except (OSError, ValueError):
+            continue
+
+        uuid_pattern = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+        if not (
+            re.fullmatch(rf"\d{{4}}/\d{{2}}/{uuid_pattern}\.(?:jpg|jpeg|png|webp)", rel_posix)
+            or re.fullmatch(rf"vision/{uuid_pattern}_annotated\.jpg", rel_posix)
+            or re.fullmatch(r"demo/[0-9a-f]{64}\.(?:jpg|jpeg|png|webp)", rel_posix)
+        ):
             continue
 
         if (

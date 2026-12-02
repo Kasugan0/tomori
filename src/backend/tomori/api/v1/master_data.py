@@ -10,7 +10,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query, Response, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -125,6 +125,36 @@ async def list_regions(
 
 
 # 2. POST /regions
+async def _validate_region_parent(
+    session: AsyncSession, parent_id: int | None, *, region_id: int | None = None
+) -> None:
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended('tomori:region-tree', 0))")
+    )
+    seen: set[int] = set()
+    current = parent_id
+    while current is not None:
+        if current == region_id or current in seen:
+            raise AppError(
+                VALIDATION_ERROR,
+                "父级区域形成循环",
+                {"field": "parent_region_id"},
+            )
+        seen.add(current)
+        parent = await session.scalar(
+            select(MaintenanceRegion)
+            .where(MaintenanceRegion.id == current)
+            .execution_options(populate_existing=True)
+        )
+        if parent is None:
+            raise AppError(
+                RESOURCE_NOT_FOUND,
+                "父级区域不存在",
+                {"resource_type": "REGION", "resource_id": current},
+            )
+        current = parent.parent_region_id
+
+
 @router.post(
     "/regions",
     response_model=MaintenanceRegionOut,
@@ -138,16 +168,7 @@ async def create_region(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> MaintenanceRegionOut:
-    if payload.parent_region_id is not None:
-        parent = await session.scalar(
-            select(MaintenanceRegion).where(MaintenanceRegion.id == payload.parent_region_id)
-        )
-        if parent is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "父级区域不存在",
-                {"resource_type": "REGION", "resource_id": payload.parent_region_id},
-            )
+    await _validate_region_parent(session, payload.parent_region_id)
 
     region = MaintenanceRegion(
         region_code=payload.region_code,
@@ -198,8 +219,12 @@ async def update_region(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> MaintenanceRegionOut:
+    if "parent_region_id" in payload.model_fields_set:
+        await _validate_region_parent(session, payload.parent_region_id, region_id=region_id)
     region = await session.scalar(
-        select(MaintenanceRegion).where(MaintenanceRegion.id == region_id)
+        select(MaintenanceRegion)
+        .where(MaintenanceRegion.id == region_id)
+        .execution_options(populate_existing=True)
     )
     if region is None:
         raise AppError(
@@ -208,20 +233,6 @@ async def update_region(
             {"resource_type": "REGION", "resource_id": region_id},
         )
     if "parent_region_id" in payload.model_fields_set:
-        if payload.parent_region_id == region_id:
-            raise AppError(
-                VALIDATION_ERROR, "禁止将区域自身设为父区域", {"field": "parent_region_id"}
-            )
-        if payload.parent_region_id is not None:
-            parent = await session.scalar(
-                select(MaintenanceRegion).where(MaintenanceRegion.id == payload.parent_region_id)
-            )
-            if parent is None:
-                raise AppError(
-                    RESOURCE_NOT_FOUND,
-                    "父级区域不存在",
-                    {"resource_type": "REGION", "resource_id": payload.parent_region_id},
-                )
         region.parent_region_id = payload.parent_region_id
     if payload.name is not None:
         region.name = payload.name
@@ -390,7 +401,9 @@ async def update_lighting_point(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> LightingPointOut:
-    pt = await session.scalar(select(LightingPoint).where(LightingPoint.id == point_id))
+    pt = await session.scalar(
+        select(LightingPoint).where(LightingPoint.id == point_id).with_for_update()
+    )
     if pt is None:
         raise AppError(
             RESOURCE_NOT_FOUND,
@@ -672,6 +685,13 @@ async def list_business_rules(
 
 
 # 11. POST /business-rules
+async def _lock_business_rule_code(session: AsyncSession, rule_code: str) -> None:
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"),
+        {"lock_name": f"tomori:business-rule:{rule_code}"},
+    )
+
+
 @router.post(
     "/business-rules",
     response_model=BusinessRuleOut,
@@ -686,8 +706,9 @@ async def create_business_rule(
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> BusinessRuleOut:
     rule_value = validate_rule_payload(payload.rule_code, payload.rule_value)
+    await _lock_business_rule_code(session, payload.rule_code)
 
-    # 行锁该 rule_code 历史版本，避免并发发布算出相同 version 或撞 uq_business_rules_code_active
+    # 规则代码级锁覆盖尚无历史行的首次发布。
     existing_rows = (
         await session.scalars(
             select(BusinessRule)
@@ -748,6 +769,16 @@ async def patch_business_rule(
             {"rule_id": rule_id},
         )
 
+    rule_code = await session.scalar(
+        select(BusinessRule.rule_code).where(BusinessRule.id == rule_id)
+    )
+    if rule_code is None:
+        raise AppError(
+            RESOURCE_NOT_FOUND,
+            "业务规则版本不存在",
+            {"resource_type": "BUSINESS_RULE", "resource_id": rule_id},
+        )
+    await _lock_business_rule_code(session, rule_code)
     rule = await session.scalar(
         select(BusinessRule).where(BusinessRule.id == rule_id).with_for_update()
     )

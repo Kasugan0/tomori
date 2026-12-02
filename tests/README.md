@@ -86,7 +86,11 @@ pnpm --dir src/frontend test:cov
 
 覆盖率配置必须显式传入 `--cov-config=src/backend/pyproject.toml`：后端设置 `branch = true`、`concurrency = ["greenlet"]`、全包综合门槛 90%；确保已安装项目依赖中的 `greenlet`，否则覆盖采集会失败。前端 V8 覆盖 `src/**/*.{ts,vue}`（排除声明及测试文件），行、语句、函数、分支门槛各 90%。阈值是配置要求，不代表当前工作树已达标；上述覆盖命令排除 E2E，下列迁移守卫未提供隔离容器配置时会跳过。
 
-可选迁移守卫回归测试：`tests/integration/test_migration_table_guard_regression.py` 不使用 `tomori_test`，仅在显式提供独立临时 PostgreSQL 容器的 `MIGRATION_GUARD_DSN`、`MIGRATION_GUARD_CONTAINER_ID`、`MIGRATION_GUARD_TOKEN`（且端口非 `25432`）时执行；未设置时自动 `skip`。
+可选显式隔离回归测试（默认自动 `skip`）：
+
+- `tests/integration/test_migration_table_guard_regression.py` 不使用 `tomori_test`，仅在显式提供独立临时 PostgreSQL 容器的 `MIGRATION_GUARD_DSN`、`MIGRATION_GUARD_CONTAINER_ID`、`MIGRATION_GUARD_TOKEN`（且端口非 `25432`）时执行；未设置时自动 `skip`。
+- `tests/integration/test_task147_seed_sql.py` 仅在设置 `TASK147_SEED_DSN`（`127.0.0.1`、端口非 `25432`、库名匹配 `task147_seed_<32 位小写十六进制>`）时执行；未设置时自动 `skip`。
+- `tests/integration/test_task147_migration_0005.py` 仅在设置 `TASK147_MIGRATION_OPT_IN=1` 与 `TASK147_MIGRATION_DATABASE_URL`（`postgresql+psycopg`、回环 IP、库名匹配 `task147_migration_<UUID4 32 位小写十六进制>`）时执行；未设置时自动 `skip`。
 
 ### 4.2 完整 E2E 测试（`tests/integration/e2e/run_split.py`）
 
@@ -129,7 +133,7 @@ uv run --no-sync --project src/backend python tests/integration/e2e/guard.py rel
 - **`--collect-only` 只验证用例发现，不代表通过**：`pytest --collect-only` 仅检查模块导入和参数化展开，不会运行断言、数据库迁移或浏览器交互。
 - **被跳过的用例不计作通过**：
   - 直接执行 `uv run --project src/backend pytest -c src/backend/pyproject.toml --rootdir=. tests -q`（未显式传入 `tests/integration/e2e` 路径且未设置 `TOMORI_E2E=1`）时，`tests/integration/e2e/conftest.py` 的 `pytest_collection_modifyitems` 会将全部 E2E 用例标记为 `skip`（该钩子依据命令行参数和 `TOMORI_E2E=1` 判断，并不直接检查 `.team/runtime/e2e.lock`）。
-  - 执行 `uv run --project src/backend pytest -c src/backend/pyproject.toml --rootdir=. tests/integration -q` 时，未配置独立临时容器环境变量的 `test_migration_table_guard_regression.py` 会被标记为 `skip`。
+  - 执行 `uv run --project src/backend pytest -c src/backend/pyproject.toml --rootdir=. tests/integration -q` 时，未配置各自隔离环境变量的 `test_migration_table_guard_regression.py`、`test_task147_seed_sql.py` 与 `test_task147_migration_0005.py` 会被标记为 `skip`。
 - **Marker 现状**：`pyproject.toml` 注册了 `real_commit`、`vision_weights`、`e2e` 三个 marker，但当前测试代码中仅 `real_commit` 有 1 处标注；`vision_weights` 与 `e2e` 均无用例标注。不要用 `-m e2e` 或 `-m vision_weights` 替代目录路径（只会收集 0 项并以退出码 `5` 退出）。
 - **有效通过标准**：同时核对进程退出码为 `0` 以及实际 `passed` / `skipped` / `failed` 计数；对于 `tests/integration/e2e/run_split.py`，还应确认 `<log-dir>/exit-codes.json` 中 `sync` 与 `async` 两组的 `claim`、`pytest`、`release` 均为 `0`。
 

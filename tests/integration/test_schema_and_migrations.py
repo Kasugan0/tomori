@@ -152,7 +152,7 @@ async def test_76_check_constraints_and_per_table_breakdown(db_session: AsyncSes
 
 
 async def test_41_foreign_keys_and_confdeltype_distribution(db_session: AsyncSession) -> None:
-    """Verify 41 FKs, exact `confdeltype` distribution `{r:24, n:9, c:7, a:1}`, and Scheme B FKs."""
+    """Verify 41 FKs, exact `confdeltype` distribution `{r:26, n:7, c:7, a:1}`, and Scheme B FKs."""
     rows = (
         await db_session.execute(
             text(
@@ -172,7 +172,7 @@ async def test_41_foreign_keys_and_confdeltype_distribution(db_session: AsyncSes
     dist = Counter(str(deltype) for _, deltype in rows)
 
     assert len(rows) == 41
-    assert dict(dist) == {"r": 24, "n": 9, "c": 7, "a": 1}
+    assert dict(dist) == {"r": 26, "n": 7, "c": 7, "a": 1}
 
     # Scheme B bidirectional circular FKs + forward delayed FK
     assert {
@@ -342,6 +342,6 @@ async def test_mode_b_real_commit_truncates_and_reseeds_preserving_alembic(
     ).scalar_one()
 
     assert db_name == "tomori_test"
-    assert ver == "0004_business_rules_seed"
+    assert ver == "0005_confirmation_actor"
     assert role_cnt == 3
     assert rule_cnt == 5

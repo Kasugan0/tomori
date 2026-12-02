@@ -18,6 +18,32 @@
 
 BEGIN;
 
+-- 插入前仅向上校准序列；无并发写入是前提。nextval/setval 不随事务回滚。
+DO $$
+DECLARE
+    table_name text;
+    sequence_name text;
+    max_id bigint;
+    sequence_value bigint;
+    sequence_called boolean;
+BEGIN
+    FOREACH table_name IN ARRAY ARRAY[
+        'roles', 'maintenance_regions', 'accounts', 'account_roles',
+        'scope_authorizations', 'business_rules', 'lighting_points',
+        'facility_assets', 'fault_tickets'
+    ] LOOP
+        sequence_name := pg_get_serial_sequence(table_name, 'id');
+        EXECUTE format('SELECT max(id) FROM %I', table_name) INTO max_id;
+        EXECUTE format('SELECT last_value, is_called FROM %s', sequence_name)
+            INTO sequence_value, sequence_called;
+        IF max_id > sequence_value OR (max_id = sequence_value AND NOT sequence_called) THEN
+            PERFORM setval(sequence_name::regclass, max_id, true);
+        END IF;
+    END LOOP;
+END
+$$;
+
+
 -- 1. roles（角色编码与迁移 0001 一致，名称与描述独立维护）
 INSERT INTO roles (code, name, description) VALUES
   ('ADMIN',      '系统运维管理员', '全域配置/工单与派单管理'),
@@ -51,14 +77,27 @@ INSERT INTO account_roles (account_id, role_id) VALUES
   ((SELECT id FROM accounts WHERE username='tech2'),     (SELECT id FROM roles WHERE code='TECHNICIAN'))
 ON CONFLICT DO NOTHING;
 
--- 5. scope_authorizations（6 条：与 seed_demo_data() 一致）
-INSERT INTO scope_authorizations (account_id, region_id, scope_type, is_active, granted_by_account_id, remark) VALUES
-  ((SELECT id FROM accounts WHERE username='inspector1'), (SELECT id FROM maintenance_regions WHERE region_code='ZZ-JS-01'), 'INSPECT', true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap'),
-  ((SELECT id FROM accounts WHERE username='tech1'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-JS-01'), 'REPAIR',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap'),
-  ((SELECT id FROM accounts WHERE username='tech2'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-JS-01'), 'REPAIR',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap'),
-  ((SELECT id FROM accounts WHERE username='tech2'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-ZD-01'), 'REPAIR',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap'),
-  ((SELECT id FROM accounts WHERE username='admin'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-JS-01'), 'MANAGE',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap'),
-  ((SELECT id FROM accounts WHERE username='admin'),      (SELECT id FROM maintenance_regions WHERE region_code='ZZ-ZD-01'), 'MANAGE',  true, (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap')
+-- 5. scope_authorizations：保留所有同键历史行，重播不恢复撤销或过期授权。
+WITH wanted(username, region_code, scope_type) AS (
+  VALUES
+    ('inspector1', 'ZZ-JS-01', 'INSPECT'),
+    ('tech1', 'ZZ-JS-01', 'REPAIR'),
+    ('tech2', 'ZZ-JS-01', 'REPAIR'),
+    ('tech2', 'ZZ-ZD-01', 'REPAIR'),
+    ('admin', 'ZZ-JS-01', 'MANAGE'),
+    ('admin', 'ZZ-ZD-01', 'MANAGE')
+)
+INSERT INTO scope_authorizations
+  (account_id, region_id, scope_type, is_active, granted_by_account_id, remark)
+SELECT a.id, r.id, w.scope_type, true,
+       (SELECT id FROM accounts WHERE username='admin'), 'Initial demo bootstrap'
+FROM wanted w
+JOIN accounts a ON a.username = w.username
+JOIN maintenance_regions r ON r.region_code = w.region_code
+WHERE NOT EXISTS (
+  SELECT 1 FROM scope_authorizations s
+  WHERE s.account_id = a.id AND s.region_id = r.id AND s.scope_type = w.scope_type
+)
 ON CONFLICT (account_id, region_id, scope_type) WHERE is_active = true DO NOTHING;
 
 -- 6. business_rules（与迁移 0004 _SEED_RULES 完全相同 JSONB，version=1, is_active=true）
@@ -134,28 +173,3 @@ VALUES
 ON CONFLICT (ticket_no) DO NOTHING;
 
 COMMIT;
-
--- 仅向上校准序列；无并发写入是前提，此操作不对并发取号提供串行锁。
-DO $$
-DECLARE
-    table_name text;
-    sequence_name text;
-    max_id bigint;
-    sequence_value bigint;
-    sequence_called boolean;
-BEGIN
-    FOREACH table_name IN ARRAY ARRAY[
-        'roles', 'maintenance_regions', 'accounts', 'account_roles',
-        'scope_authorizations', 'business_rules', 'lighting_points',
-        'facility_assets', 'fault_tickets'
-    ] LOOP
-        sequence_name := pg_get_serial_sequence(table_name, 'id');
-        EXECUTE format('SELECT max(id) FROM %I', table_name) INTO max_id;
-        EXECUTE format('SELECT last_value, is_called FROM %s', sequence_name)
-            INTO sequence_value, sequence_called;
-        IF max_id > sequence_value OR (max_id = sequence_value AND NOT sequence_called) THEN
-            PERFORM setval(sequence_name::regclass, max_id, true);
-        END IF;
-    END LOOP;
-END
-$$;

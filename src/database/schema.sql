@@ -438,7 +438,7 @@ CREATE TABLE public.fault_tickets (
     CONSTRAINT ck_fault_tickets_counters_non_negative CHECK (((rework_count >= 0) AND (dispatch_reject_count >= 0))),
     CONSTRAINT ck_fault_tickets_fault_type_enum CHECK (((fault_type)::text = ANY ((ARRAY['LAMP_OUT'::character varying, 'FIXTURE_DAMAGED'::character varying, 'OCCLUDED'::character varying, 'ELECTRIC_HAZARD'::character varying, 'FLICKERING'::character varying, 'OTHER'::character varying])::text[]))),
     CONSTRAINT ck_fault_tickets_grading_score_range CHECK (((grading_score IS NULL) OR ((grading_score >= (0)::numeric) AND (grading_score <= (100)::numeric)))),
-    CONSTRAINT ck_fault_tickets_inspector_confirmation_serialized CHECK ((((confirmed_by_inspector = false) AND (confirmed_by_inspector_id IS NULL) AND (confirmed_at IS NULL) AND ((status)::text = 'AI_CANDIDATE_PENDING'::text)) OR ((confirmed_by_inspector = true) AND (confirmed_by_inspector_id IS NOT NULL) AND (confirmed_at IS NOT NULL) AND ((status)::text <> 'AI_CANDIDATE_PENDING'::text)))),
+    CONSTRAINT ck_fault_tickets_inspector_confirmation_serialized CHECK ((((confirmed_by_inspector = false) AND (confirmed_by_inspector_id IS NULL) AND (confirmed_at IS NULL) AND status IN ('AI_CANDIDATE_PENDING', 'CANCELLED')) OR ((confirmed_by_inspector = true) AND (confirmed_by_inspector_id IS NOT NULL) AND (confirmed_at IS NOT NULL) AND ((status)::text <> 'AI_CANDIDATE_PENDING'::text)))),
     CONSTRAINT ck_fault_tickets_manual_review_reason_required CHECK ((((status)::text <> 'MANUAL_REVIEW'::text) OR (manual_review_reason IS NOT NULL))),
     CONSTRAINT ck_fault_tickets_overdue_consistent CHECK ((((is_sla_overdue = true) AND (overdue_stage IS NOT NULL) AND (overdue_marked_at IS NOT NULL)) OR ((is_sla_overdue = false) AND (overdue_stage IS NULL) AND (overdue_marked_at IS NULL)))),
     CONSTRAINT ck_fault_tickets_overdue_stage_enum CHECK (((overdue_stage IS NULL) OR ((overdue_stage)::text = ANY ((ARRAY['RESPONSE'::character varying, 'REPAIR'::character varying])::text[])))),
@@ -1648,7 +1648,7 @@ ALTER TABLE ONLY public.fault_evidences
 --
 
 ALTER TABLE ONLY public.fault_tickets
-    ADD CONSTRAINT fk_fault_tickets_cancelled_by_account_id_accounts FOREIGN KEY (cancelled_by_account_id) REFERENCES public.accounts(id) ON DELETE SET NULL;
+    ADD CONSTRAINT fk_fault_tickets_cancelled_by_account_id_accounts FOREIGN KEY (cancelled_by_account_id) REFERENCES public.accounts(id) ON DELETE RESTRICT;
 
 
 --
@@ -1784,7 +1784,7 @@ ALTER TABLE ONLY public.repair_processes
 --
 
 ALTER TABLE ONLY public.rework_orders
-    ADD CONSTRAINT fk_rework_orders_manual_review_decided_by_account_id_accounts FOREIGN KEY (manual_review_decided_by_account_id) REFERENCES public.accounts(id) ON DELETE SET NULL;
+    ADD CONSTRAINT fk_rework_orders_manual_review_decided_by_account_id_accounts FOREIGN KEY (manual_review_decided_by_account_id) REFERENCES public.accounts(id) ON DELETE RESTRICT;
 
 
 --

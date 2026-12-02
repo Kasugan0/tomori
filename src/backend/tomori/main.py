@@ -112,7 +112,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     tasks: list[asyncio.Task[None]] = []
 
     if settings.app_env != "test":
-        tasks.append(asyncio.create_task(sla_scanner_loop(stop_event), name="sla-scanner"))
+        tasks.append(
+            asyncio.create_task(
+                sla_scanner_loop(stop_event, include_orphan_cleanup=True), name="sla-scanner"
+            )
+        )
         tasks.append(asyncio.create_task(notifier_loop(stop_event), name="notifier"))
         logger.info("Background workers started: %s", [t.get_name() for t in tasks])
 

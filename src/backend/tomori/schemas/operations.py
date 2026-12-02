@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from ipaddress import IPv4Address, IPv4Interface, IPv6Address, IPv6Interface
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -28,7 +28,14 @@ class AcceptanceSubmitIn(BaseModel):
 
     decision: AcceptanceDecision
     comment: str | None = Field(default=None, max_length=512)
-    evidence_ids: list[int] = Field(default_factory=list)
+    evidence_ids: list[Annotated[int, Field(gt=0, strict=True)]] = Field(default_factory=list)
+
+    @field_validator("evidence_ids")
+    @classmethod
+    def _validate_evidence_ids(cls, value: list[int]) -> list[int]:
+        if len(value) != len(set(value)):
+            raise ValueError("evidence_ids 不得重复")
+        return value
 
     @model_validator(mode="after")
     def _validate_reject_comment(self) -> AcceptanceSubmitIn:

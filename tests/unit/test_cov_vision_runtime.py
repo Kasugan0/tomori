@@ -791,6 +791,7 @@ def test_tensor_like_conversion_detaches_moves_to_cpu_and_materializes() -> None
 def test_resolve_settings_fallback_and_application_override(
     client: VisionClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    monkeypatch.delenv("UPLOAD_DIR", raising=False)
     monkeypatch.setattr(config, "load_settings", lambda: client.settings)
     monkeypatch.setitem(sys.modules, "tomori.settings", SimpleNamespace(get_settings=lambda: None))
     assert vision_client._resolve_settings() is client.settings

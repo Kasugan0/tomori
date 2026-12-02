@@ -70,7 +70,7 @@ class LightingPointCreateIn(BaseModel):
     longitude: Decimal = Field(ge=Decimal("-180"), le=Decimal("180"))
     latitude: Decimal = Field(ge=Decimal("-90"), le=Decimal("90"))
     install_height_m: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("999.99"))
-    lamp_count: int = Field(default=1, ge=1)
+    lamp_count: int = Field(default=1, ge=1, le=32767)
     power_supply_type: PowerSupplyType = "GRID"
     description: str | None = Field(default=None, max_length=512)
 
@@ -85,7 +85,7 @@ class LightingPointUpdateIn(BaseModel):
     longitude: Decimal | None = Field(default=None, ge=Decimal("-180"), le=Decimal("180"))
     latitude: Decimal | None = Field(default=None, ge=Decimal("-90"), le=Decimal("90"))
     install_height_m: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("999.99"))
-    lamp_count: int | None = Field(default=None, ge=1)
+    lamp_count: int | None = Field(default=None, ge=1, le=32767)
     power_supply_type: PowerSupplyType | None = None
     status: LightingPointStatus | None = None
     description: str | None = Field(default=None, max_length=512)
@@ -119,7 +119,9 @@ class FacilityAssetCreateIn(BaseModel):
     asset_type: AssetType
     name: str = Field(min_length=1, max_length=128)
     model_spec: str | None = Field(default=None, max_length=128)
-    rated_power_w: Decimal | None = Field(default=None, ge=Decimal("0"))
+    rated_power_w: Decimal | None = Field(
+        default=None, ge=Decimal("0"), max_digits=8, decimal_places=2
+    )
     importance: AssetImportance = "NORMAL"
     installed_at: date | None = None
     description: str | None = Field(default=None, max_length=512)
@@ -131,7 +133,9 @@ class FacilityAssetUpdateIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     asset_type: AssetType | None = None
     model_spec: str | None = Field(default=None, max_length=128)
-    rated_power_w: Decimal | None = Field(default=None, ge=Decimal("0"))
+    rated_power_w: Decimal | None = Field(
+        default=None, ge=Decimal("0"), max_digits=8, decimal_places=2
+    )
     importance: AssetImportance | None = None
     status: AssetStatus | None = None
     description: str | None = Field(default=None, max_length=512)

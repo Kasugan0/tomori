@@ -100,7 +100,7 @@ class FaultTicket(Base):
     cancel_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
     cancelled_by_account_id: Mapped[int | None] = mapped_column(
         BigInteger,
-        ForeignKey("accounts.id", ondelete="SET NULL"),
+        ForeignKey("accounts.id", ondelete="RESTRICT"),
         nullable=True,
     )
     cancelled_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
@@ -157,7 +157,7 @@ class FaultTicket(Base):
             "confirmed_by_inspector = false "
             "AND confirmed_by_inspector_id IS NULL "
             "AND confirmed_at IS NULL "
-            "AND status = 'AI_CANDIDATE_PENDING'"
+            "AND status IN ('AI_CANDIDATE_PENDING', 'CANCELLED')"
             ") OR ("
             "confirmed_by_inspector = true "
             "AND confirmed_by_inspector_id IS NOT NULL "

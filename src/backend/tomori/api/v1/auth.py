@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Final
 
 from fastapi import APIRouter, Depends, Query, Response, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -648,15 +648,25 @@ async def create_scope_authorization(
             {"resource_type": "REGION", "resource_id": payload.region_id},
         )
 
-    # 先停用既有同人同区同类型活跃授权，保留因果链不物理删除
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"),
+        {
+            "lock_name": (
+                f"tomori:scope:{payload.account_id}:{payload.region_id}:{payload.scope_type}"
+            )
+        },
+    )
+    # 锁后重新读取同键活跃授权，保留因果链不物理删除。
     old_active = (
         await session.scalars(
-            select(ScopeAuthorization).where(
+            select(ScopeAuthorization)
+            .where(
                 ScopeAuthorization.account_id == payload.account_id,
                 ScopeAuthorization.region_id == payload.region_id,
                 ScopeAuthorization.scope_type == payload.scope_type,
                 ScopeAuthorization.is_active.is_(True),
             )
+            .execution_options(populate_existing=True)
         )
     ).all()
     for prev in old_active:

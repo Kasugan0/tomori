@@ -54,7 +54,7 @@ class ReworkOrder(Base):
     )
     manual_review_decided_by_account_id: Mapped[int | None] = mapped_column(
         BigInteger,
-        ForeignKey("accounts.id", ondelete="SET NULL"),
+        ForeignKey("accounts.id", ondelete="RESTRICT"),
         nullable=True,
     )
     manual_review_decided_at: Mapped[datetime | None] = mapped_column(

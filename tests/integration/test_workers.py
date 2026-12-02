@@ -551,18 +551,20 @@ async def test_cleanup_orphan_uploads_once_preserves_db_and_recent_files(
     (upload_root / "2026" / "11").mkdir(parents=True, exist_ok=True)
     (upload_root / "vision").mkdir(parents=True, exist_ok=True)
 
-    orphan_old = upload_root / "2026" / "11" / "orphan_old.jpg"
-    orphan_fresh = upload_root / "2026" / "11" / "orphan_fresh.jpg"
-    tracked_old = upload_root / "2026" / "11" / "tracked_old.jpg"
+    orphan_old = upload_root / "2026" / "11" / f"{uuid.uuid4()}.jpg"
+    orphan_fresh = upload_root / "2026" / "11" / f"{uuid.uuid4()}.jpg"
+    tracked_old = upload_root / "2026" / "11" / f"{uuid.uuid4()}.jpg"
+    unmanaged_old = upload_root / "2026" / "11" / "orphan_old.jpg"
     analysis_id = uuid.UUID("11111111-2222-3333-4444-555555555555")
     annotated_old = upload_root / "vision" / f"{analysis_id}_annotated.jpg"
 
-    for fp in (orphan_old, orphan_fresh, tracked_old, annotated_old):
+    for fp in (orphan_old, orphan_fresh, tracked_old, annotated_old, unmanaged_old):
         fp.write_bytes(b"synthetic-image-bytes")
 
     old_ts = (t_now - timedelta(hours=25)).timestamp()
     fresh_ts = (t_now - timedelta(hours=23)).timestamp()
     os.utime(orphan_old, (old_ts, old_ts))
+    os.utime(unmanaged_old, (old_ts, old_ts))
     os.utime(tracked_old, (old_ts, old_ts))
     os.utime(annotated_old, (old_ts, old_ts))
     os.utime(orphan_fresh, (fresh_ts, fresh_ts))
@@ -574,7 +576,7 @@ async def test_cleanup_orphan_uploads_once_preserves_db_and_recent_files(
             analysis_id=analysis_id,
             evidence_type="INSPECTION_PHOTO",
             media_mime="image/jpeg",
-            storage_path="2026/11/tracked_old.jpg",
+            storage_path=f"2026/11/{tracked_old.name}",
             file_size_bytes=21,
             sha256="a" * 64,
             image_width=100,
@@ -593,6 +595,7 @@ async def test_cleanup_orphan_uploads_once_preserves_db_and_recent_files(
 
     assert deleted == 1
     assert not orphan_old.exists()
+    assert unmanaged_old.exists()
     assert orphan_fresh.exists()
     assert tracked_old.exists()
     assert annotated_old.exists()

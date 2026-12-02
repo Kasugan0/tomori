@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 from tomori.schemas.common import AccountStatus, ORMModel, RoleCode, ScopeType
 
@@ -44,17 +44,15 @@ class ScopeAuthorizationCreateIn(BaseModel):
     account_id: int = Field(gt=0)
     region_id: int = Field(gt=0)
     scope_type: ScopeType
-    valid_from: datetime | None = None
-    valid_to: datetime | None = None
+    valid_from: AwareDatetime | None = None
+    valid_to: AwareDatetime | None = None
     remark: str | None = Field(default=None, max_length=256)
 
     @model_validator(mode="after")
     def _validate_valid_window(self) -> ScopeAuthorizationCreateIn:
-        if (
-            self.valid_from is not None
-            and self.valid_to is not None
-            and self.valid_to <= self.valid_from
-        ):
+        if self.valid_from is None:
+            self.valid_from = datetime.now(UTC)
+        if self.valid_to is not None and self.valid_to <= self.valid_from:
             raise ValueError("valid_to 必须晚于 valid_from")
         return self
 

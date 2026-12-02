@@ -746,10 +746,11 @@ async def transition_ticket(
 
     ts = ensure_utc(now)
 
-    # 守住 ck_fault_tickets_inspector_confirmation_serialized：
-    # 只要 status <> 'AI_CANDIDATE_PENDING'（含 A3 确认与 A4 撤销 / 系统 TTL 过期），
-    # confirmed 三字段必须全非空且为 True。
-    if from_status == "AI_CANDIDATE_PENDING" and not ticket.confirmed_by_inspector:
+    if (
+        from_status == "AI_CANDIDATE_PENDING"
+        and to_status != "CANCELLED"
+        and not ticket.confirmed_by_inspector
+    ):
         fallback_confirmer = (
             confirmed_by_inspector_id
             if confirmed_by_inspector_id is not None

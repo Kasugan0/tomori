@@ -79,14 +79,15 @@ def _run_integrity_assertions() -> None:
             f"['fk_dispatch_records_rework_order_id_rework_orders'], got {forward_fks}"
         )
 
-    # Assertion 1: fault_tickets.region_id matches lighting_points.region_id
+    # Closed/cancelled tickets retain their historical region after a point moves.
     bad_region_rows = conn.execute(
         sa.text(
             """
             SELECT t.id, t.region_id, p.region_id
             FROM fault_tickets t
             JOIN lighting_points p ON p.id = t.lighting_point_id
-            WHERE t.region_id <> p.region_id
+            WHERE t.status NOT IN ('CLOSED', 'CANCELLED')
+              AND t.region_id <> p.region_id
             """
         )
     ).fetchall()

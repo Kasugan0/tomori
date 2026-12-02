@@ -149,6 +149,29 @@ async def submit_acceptance(
             },
         )
 
+    if payload.evidence_ids:
+        evidence_ids = payload.evidence_ids
+        if any(type(evidence_id) is not int or evidence_id <= 0 for evidence_id in evidence_ids):
+            raise AppError(VALIDATION_ERROR, "evidence_ids 必须为正整数", {"field": "evidence_ids"})
+        if len(evidence_ids) != len(set(evidence_ids)):
+            raise AppError(VALIDATION_ERROR, "evidence_ids 不得重复", {"field": "evidence_ids"})
+        matching_ids = set(
+            await session.scalars(
+                select(FaultEvidence.id)
+                .where(
+                    FaultEvidence.id.in_(evidence_ids),
+                    FaultEvidence.ticket_id == target_ticket.id,
+                )
+                .with_for_update(read=True)
+            )
+        )
+        if matching_ids != set(evidence_ids):
+            raise AppError(
+                VALIDATION_ERROR,
+                "验收证据不存在或不属于当前工单",
+                {"field": "evidence_ids"},
+            )
+
     accepted_rp_ids = select(AcceptanceRecord.repair_process_id).where(
         AcceptanceRecord.ticket_id == target_ticket.id
     )

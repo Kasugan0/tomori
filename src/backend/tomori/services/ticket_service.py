@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import null, select
+from sqlalchemy import null, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -130,9 +130,13 @@ async def next_ticket_no(session: AsyncSession, *, now: datetime | None = None) 
     """生成 `FT-YYYYMMDD-NNNN`（上海时区日期 + 当日已用最大序号 + 1）。
 
     以「当日最大序号」而非 `count()` 递推：撤销或删除过的单号不会被重复占用。
-    并发撞号最终由 `uq_fault_tickets_ticket_no` 兜底暴露，而非静默复用。
+    同一天的编号分配使用事务级咨询锁串行化。
     """
     day_str = ensure_utc(now).astimezone(_SHANGHAI_TZ).strftime("%Y%m%d")
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"),
+        {"lock_name": f"tomori:ticket-number:{day_str}"},
+    )
     prefix = f"FT-{day_str}-"
     used: set[int] = set()
     rows = await session.scalars(
@@ -360,6 +364,12 @@ def _validate_media_batch(
         seen.add(media.sha256)
         validated.append(media)
     return validated
+
+
+async def _lock_upload_files(session: AsyncSession) -> None:
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock_shared(hashtextextended('tomori:upload-files', 0))")
+    )
 
 
 def _save_batch(
@@ -609,6 +619,7 @@ async def analyze_ai_candidates_flow(
     validated = _validate_media_batch(raw_files, min_count=1, max_upload_bytes=max_upload_bytes)
 
     # 8–9. 落盘 + 逐图视觉推理（D2：任一步失败删除全部已写文件）
+    await _lock_upload_files(session)
     saved_paths: list[Path] = []
     try:
         rel_paths = _save_batch(validated, upload_dir=upload_dir, now=now, saved_paths=saved_paths)
@@ -674,6 +685,20 @@ async def analyze_ai_candidates_flow(
                     "当前区域没有在役照明点位，请显式传入 lighting_point_id",
                     {"region_id": target_region_id},
                 )
+
+        point = await session.scalar(
+            select(LightingPoint)
+            .where(LightingPoint.id == point.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if point is None or point.region_id != target_region_id:
+            raise AppError(
+                VALIDATION_ERROR,
+                "点位所属区域已变更，请重新提交",
+                {"region_id": target_region_id},
+            )
+        await has_inspect_scope_fn(point.region_id)
 
         fault_type = str(primary["candidate_fault_type"])
         max_confidence = Decimal(str(round(float(primary.get("fused_confidence") or 0.0), 3)))
@@ -773,7 +798,12 @@ async def create_manual_ticket_flow(
     本函数绝不导入 `tomori.vision`（D1），视觉不可用时仍返回 `201`。
     """
     ts = ensure_utc(now)
-    point = await session.scalar(select(LightingPoint).where(LightingPoint.id == lighting_point_id))
+    point = await session.scalar(
+        select(LightingPoint)
+        .where(LightingPoint.id == lighting_point_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if point is None:
         raise AppError(
             RESOURCE_NOT_FOUND,
@@ -818,6 +848,7 @@ async def create_manual_ticket_flow(
     response_deadline_at, repair_deadline_at = await get_ticket_deadlines(session, confirmed_at=ts)
     admin_ids = await list_region_admin_ids(session, point.region_id)
 
+    await _lock_upload_files(session)
     saved_paths: list[Path] = []
     try:
         try:
@@ -969,6 +1000,13 @@ async def patch_ticket_draft_flow(
             },
         )
 
+    if payload.fault_type is not None and payload.fault_type != ticket.fault_type:
+        existing = await _find_active_duplicate_ticket(
+            session, lighting_point_id=ticket.lighting_point_id, fault_type=payload.fault_type
+        )
+        if existing is not None:
+            raise _duplicate_error(existing)
+
     if payload.title is not None:
         ticket.title = payload.title
     if "description" in payload.model_fields_set:
@@ -989,10 +1027,25 @@ async def patch_ticket_draft_flow(
 
     if payload.fault_type is not None and payload.fault_type != ticket.fault_type:
         _require_manual_note(payload.fault_type, payload.manual_note)
-        ticket.fault_type = payload.fault_type
-        if ticket.report_source == "AI_CANDIDATE" and payload.fault_type in _MANUAL_NOTE_TYPES:
-            # ck_fault_tickets_ai_source_excludes_unsupported_types：改判后必须脱离 AI 来源。
-            ticket.report_source = "MANUAL_INSPECT"
+        point_id = ticket.lighting_point_id
+        try:
+            async with session.begin_nested():
+                ticket.fault_type = payload.fault_type
+                if (
+                    ticket.report_source == "AI_CANDIDATE"
+                    and payload.fault_type in _MANUAL_NOTE_TYPES
+                ):
+                    ticket.report_source = "MANUAL_INSPECT"
+                await session.flush()
+        except IntegrityError as exc:
+            if not _is_active_duplicate_violation(exc):
+                raise
+            existing = await _find_active_duplicate_ticket(
+                session, lighting_point_id=point_id, fault_type=payload.fault_type
+            )
+            if existing is None:
+                raise
+            raise _duplicate_error(existing) from exc
 
     await session.flush()
     return ticket
@@ -1213,6 +1266,21 @@ async def cancel_ticket_flow(
                 {"ticket_id": ticket.id, "required_scope": "INSPECT"},
             )
 
+    active_rework_id = await session.scalar(
+        select(ReworkOrder.id)
+        .where(
+            ReworkOrder.ticket_id == ticket.id,
+            ReworkOrder.status.notin_(("PASSED", "CLOSED_BY_REVIEW", "CANCELLED")),
+        )
+        .with_for_update()
+    )
+    if active_rework_id is not None:
+        raise AppError(
+            INVALID_STATE_TRANSITION,
+            "存在活跃返修单，不能普通撤销；请继续改派，进入人工复核后按复核流程处理",
+            {"ticket_id": ticket.id, "rework_order_id": active_rework_id},
+        )
+
     admin_ids = await list_region_admin_ids(session, ticket.region_id)
     audit = await transition_ticket(
         session,
@@ -1338,6 +1406,7 @@ async def upload_ticket_evidences_flow(
             {"reason": "DUPLICATE_EVIDENCE", "sha256": duplicated[0]},
         )
 
+    await _lock_upload_files(session)
     saved_paths: list[Path] = []
     try:
         created = _persist_evidences(
