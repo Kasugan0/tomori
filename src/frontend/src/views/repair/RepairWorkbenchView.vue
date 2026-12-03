@@ -59,11 +59,16 @@ function getEffectiveDeadlineMs(d: DispatchRecordOut): number {
   return Number.isNaN(ms) ? Number.MAX_SAFE_INTEGER : ms
 }
 
+function isAcceptOverdue(d: DispatchRecordOut): boolean {
+  return d.status === 'PENDING_ACCEPT' && isDeadlinePast(d.accept_deadline_at)
+}
+
+function isRepairOverdue(d: DispatchRecordOut): boolean {
+  return (d.status === 'PENDING_ACCEPT' || d.status === 'ACCEPTED') && isDeadlinePast(d.repair_deadline_at)
+}
+
 function isDispatchOverdue(d: DispatchRecordOut): boolean {
-  if (d.status !== 'PENDING_ACCEPT' && d.status !== 'ACCEPTED') return false
-  if (isDeadlinePast(d.repair_deadline_at)) return true
-  if (d.status === 'PENDING_ACCEPT' && isDeadlinePast(d.accept_deadline_at)) return true
-  return false
+  return isAcceptOverdue(d) || isRepairOverdue(d)
 }
 
 const filteredDispatches = computed<DispatchRecordOut[]>(() => {
@@ -167,11 +172,16 @@ onMounted(() => {
         </div>
 
         <div class="dispatch-deadlines">
-          <div>接单截止：{{ formatDateTime(d.accept_deadline_at) }}</div>
-          <div :class="{ 'overdue-text': isDeadlinePast(d.repair_deadline_at) && (d.status === 'PENDING_ACCEPT' || d.status === 'ACCEPTED') }">
+          <div :class="{ 'overdue-text': isAcceptOverdue(d) }">
+            接单截止：{{ formatDateTime(d.accept_deadline_at) }}
+            <span v-if="isAcceptOverdue(d)" style="margin-left: 6px">
+              {{ formatOverdueDuration(d.accept_deadline_at) }}
+            </span>
+          </div>
+          <div :class="{ 'overdue-text': isRepairOverdue(d) }">
             维修截止：{{ formatRepairDeadline(d.repair_deadline_at, d.ticket_status) }}
             <span
-              v-if="isDispatchOverdue(d) && d.repair_deadline_at"
+              v-if="isRepairOverdue(d)"
               style="margin-left: 6px"
             >
               {{ formatOverdueDuration(d.repair_deadline_at) }}

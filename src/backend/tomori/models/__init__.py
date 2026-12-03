@@ -1,7 +1,7 @@
-"""17 张业务表 ORM 汇总（SQLAlchemy 2.0 声明式，物理建表拓扑序 1..17）。
+"""ORM 模型汇总。
 
 任何 consumer（`migrations/env.py`、服务层、测试）只应 `import tomori.models`，
-以确保 `Base.metadata` 收齐全部 17 张表、76 CHECK、41 外键列、22 UNIQUE、37 普通索引。
+以确保 `Base.metadata` 收齐全部表。
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from tomori.models.lighting_point import LightingPoint
 from tomori.models.maintenance_region import MaintenanceRegion
 from tomori.models.material_usage import MaterialUsage
 from tomori.models.notification_task import NotificationTask
+from tomori.models.operation_fence import OperationEpoch, TicketOperationFence
 from tomori.models.repair_process import RepairProcess
 from tomori.models.rework_order import ReworkOrder
 from tomori.models.role import Role
@@ -59,4 +60,6 @@ __all__ = [
     "AuditLog",
     # 17. 通知任务（⑥）
     "NotificationTask",
+    "OperationEpoch",
+    "TicketOperationFence",
 ]

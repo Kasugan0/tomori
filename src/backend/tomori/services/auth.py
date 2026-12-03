@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
@@ -36,6 +37,12 @@ from tomori.services.exceptions import (
     TOKEN_INVALID,
     AppError,
 )
+from tomori.services.media_journal import join_task
+from tomori.services.request_identity import (
+    audit_snapshot_with_raw_request_id,
+    canonical_audit_request_id,
+)
+from tomori.services.scope_locks import ScopeLocks
 from tomori.settings import Settings, get_settings
 
 _PASSWORD_HASHER = PasswordHash.recommended()
@@ -200,15 +207,10 @@ async def record_audit_independently(
     user_agent: str | None = None,
 ) -> None:
     """使用独立短事务写入审计记录，保证外层业务事务回滚或抛出 401/403 时审计不丢失。"""
-    try:
-        req_uuid = uuid.UUID(request_id)
-    except ValueError:
-        req_uuid = uuid.uuid4()
-
     factory = get_async_sessionmaker()
     async with factory() as audit_session, audit_session.begin():
         row = AuditLog(
-            request_id=req_uuid,
+            request_id=canonical_audit_request_id(request_id),
             actor_account_id=actor_account_id,
             actor_username=actor_username,
             actor_role_code=actor_role_code,
@@ -223,7 +225,9 @@ async def record_audit_independently(
             idempotency_key=None,
             response_status=response_status,
             error_code=error_code,
-            business_snapshot_json=business_snapshot_json,
+            business_snapshot_json=audit_snapshot_with_raw_request_id(
+                business_snapshot_json, request_id
+            ),
             response_body_json=None,
             client_ip=client_ip,
             user_agent=user_agent[:256] if user_agent else None,
@@ -314,6 +318,7 @@ async def _ensure_demo_scope(
     account: Account,
     region: MaintenanceRegion,
     scope_type: str,
+    scope_locks: ScopeLocks,
     valid_from: datetime,
     now: datetime,
     admin_id: int,
@@ -321,38 +326,39 @@ async def _ensure_demo_scope(
     new_account_ids: set[int],
     new_region_ids: set[int],
 ) -> tuple[ScopeAuthorization, bool]:
-    existing = list(
-        (
-            await session.scalars(
-                select(ScopeAuthorization).where(
-                    ScopeAuthorization.account_id == account.id,
-                    ScopeAuthorization.region_id == region.id,
-                    ScopeAuthorization.scope_type == scope_type,
-                )
+    if account.id not in new_account_ids and region.id not in new_region_ids:
+        key = (account.id, region.id, scope_type)
+        scope_locks.require(key, "exclusive")
+        active = await scope_locks.valid_scope(key)
+        label = f"{account.username}/{region.region_code}/{scope_type}"
+        if active is not None:
+            if ensure_utc(active.valid_from) > now or (
+                active.valid_to is not None and ensure_utc(active.valid_to) <= now
+            ):
+                raise RuntimeError(f"演示授权不在有效期内: {label}")
+            return active, False
+        was_granted = await session.scalar(
+            select(ScopeAuthorization.is_active)
+            .where(
+                ScopeAuthorization.account_id == account.id,
+                ScopeAuthorization.region_id == region.id,
+                ScopeAuthorization.scope_type == scope_type,
             )
-        ).all()
-    )
-    active = next((scope for scope in existing if scope.is_active), None)
-    if active is not None:
-        if ensure_utc(active.valid_from) > now or (
-            active.valid_to is not None and ensure_utc(active.valid_to) <= now
-        ):
-            raise RuntimeError(
-                f"演示授权不在有效期内: {account.username}/{region.region_code}/{scope_type}"
-            )
-        return active, False
-    if existing:
-        raise RuntimeError(f"演示授权已撤销: {account.username}/{region.region_code}/{scope_type}")
+            .order_by(ScopeAuthorization.is_active.desc())
+            .limit(1)
+        )
+        if was_granted is True:
+            raise RuntimeError(f"演示授权不在有效期内: {label}")
+        if was_granted is False:
+            raise RuntimeError(f"演示授权已撤销: {label}")
+        raise RuntimeError(f"演示授权缺失，拒绝自动补权: {label}")
     if not await _is_demo_entity(
         session, "ACCOUNT", account.id, account.username
     ) or not await _is_demo_entity(session, "MAINTENANCE_REGION", region.id, region.region_code):
         raise RuntimeError(
             f"演示实体来源无法确认，拒绝授权: {account.username}/{region.region_code}"
         )
-    if account.id not in new_account_ids and region.id not in new_region_ids:
-        raise RuntimeError(
-            f"演示授权缺失，拒绝自动补权: {account.username}/{region.region_code}/{scope_type}"
-        )
+    # At least one endpoint was inserted here and remains invisible to other transactions.
     scope = ScopeAuthorization(
         account_id=account.id,
         region_id=region.id,
@@ -410,7 +416,7 @@ async def seed_demo_data(
 ) -> dict[str, int]:
     """幂等写入本地演示/E2E 初始化账号、角色、区域、授权、照明点位与设施资产。
 
-    - 在当前 PostgreSQL 事务内获取固定 key 的事务级咨询锁 `pg_advisory_xact_lock`，消除并发竞态。
+    - 在同一 PostgreSQL 事务中串行化种子任务，并按账号、容量、范围的顺序加锁。
     - 账号和区域必须具有应用层来源标记，无标记的历史实体不会被自动认领。
       仅为本次新建账号授予角色；仅为本次至少一端新建的账号/区域补授权；撤销或过期授权会拒绝继续。
     - 账号密码均由 pwdlib[argon2] 加密存储。
@@ -418,15 +424,109 @@ async def seed_demo_data(
       默认遵循 `settings.seed_demo_profile` 即 `rich`）；`APP_ENV=test` 默认保持空工单基线，
       也可由 `include_scenarios=True` 或显式 `profile="basic"|"rich"` 开启。
     """
+    from tomori.services.demo_seed import normalize_demo_profile
+
     settings = get_settings()
     demo_passwords = resolve_demo_role_passwords(settings=settings)
-
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(:lock_key)"),
-        {"lock_key": _DEMO_SEED_ADVISORY_LOCK_KEY},
+    should_seed_scenarios = include_scenarios is True or (
+        include_scenarios is None
+        and (profile is not None or settings.app_env.strip().lower() not in {"test", "production"})
     )
+    effective_profile = (
+        normalize_demo_profile(profile if profile is not None else settings.seed_demo_profile)
+        if should_seed_scenarios
+        else None
+    )
+    if session.in_nested_transaction():
+        raise RuntimeError("演示种子需要外层事务")
+
+    try:
+        timeout_row = await session.execute(
+            text(
+                "SELECT current_setting('lock_timeout'), setting FROM pg_settings "
+                "WHERE name = 'lock_timeout'"
+            )
+        )
+        previous_timeout, timeout_ms = timeout_row.one()
+        should_cap_timeout = int(timeout_ms) == 0 or int(timeout_ms) > 5000
+        if should_cap_timeout:
+            await session.execute(text("SET LOCAL lock_timeout = '5s'"))
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_key)"),
+            {"lock_key": _DEMO_SEED_ADVISORY_LOCK_KEY},
+        )
+        counts = await _seed_demo_data_in_transaction(
+            session,
+            demo_passwords=demo_passwords,
+            profile=effective_profile,
+            upload_dir=upload_dir,
+            demo_assets_dir=demo_assets_dir,
+            now=now,
+        )
+        if should_cap_timeout:
+            await session.execute(
+                text("SELECT set_config('lock_timeout', :previous_timeout, true)"),
+                {"previous_timeout": previous_timeout},
+            )
+        return counts
+    except BaseException as error:
+        if session.in_transaction():
+            try:
+                await join_task(asyncio.create_task(session.rollback()))
+            except BaseException as rollback_error:
+                raise error from rollback_error
+        raise
+
+
+async def _seed_demo_data_in_transaction(
+    session: AsyncSession,
+    *,
+    demo_passwords: dict[_DemoRoleCode, str],
+    profile: Literal["basic", "rich"] | None,
+    upload_dir: Path | None,
+    demo_assets_dir: Path | None,
+    now: datetime | None,
+) -> dict[str, int]:
+    from tomori.services.demo_seed import _lock_demo_manifest, seed_demo_scenarios
+
     base_now = ensure_utc(now or datetime.now(UTC))
     scope_valid_from = base_now - timedelta(days=30)
+    demo_accounts: Sequence[tuple[str, str, str, _DemoRoleCode, list[str]]] = (
+        ("admin", demo_passwords["ADMIN"], "系统运维管理员", "ADMIN", []),
+        ("inspector1", demo_passwords["INSPECTOR"], "巡查员李明", "INSPECTOR", []),
+        (
+            "tech1",
+            demo_passwords["TECHNICIAN"],
+            "维修员张伟",
+            "TECHNICIAN",
+            ["LAMP_OUT", "FIXTURE_DAMAGED", "ELECTRIC_HAZARD"],
+        ),
+        (
+            "tech2",
+            demo_passwords["TECHNICIAN"],
+            "维修员王强",
+            "TECHNICIAN",
+            ["OCCLUDED", "FLICKERING", "LAMP_OUT"],
+        ),
+    )
+
+    scope_specs: tuple[tuple[str, str, str], ...] = (
+        ("inspector1", "ZZ-JS-01", "INSPECT"),
+        ("tech1", "ZZ-JS-01", "REPAIR"),
+        ("tech2", "ZZ-JS-01", "REPAIR"),
+        ("tech2", "ZZ-ZD-01", "REPAIR"),
+        ("admin", "ZZ-JS-01", "MANAGE"),
+        ("admin", "ZZ-ZD-01", "MANAGE"),
+    )
+    hq_code, jinshui_code, zhengdong_code = "ZZ-HQ-01", "ZZ-JS-01", "ZZ-ZD-01"
+    with session.no_autoflush:
+        accounts_by_name, regions_by_code, scope_locks = await _lock_demo_manifest(
+            session,
+            usernames={username for username, *_ in demo_accounts},
+            region_codes={hq_code, jinshui_code, zhengdong_code},
+            scope_specs=scope_specs,
+            profile=profile,
+        )
     roles = {r.code: r for r in (await session.scalars(select(Role))).all()}
     created_counts = {
         "regions": 0,
@@ -447,12 +547,10 @@ async def seed_demo_data(
     new_region_ids: set[int] = set()
 
     # 1. 运维区域
-    hq = await session.scalar(
-        select(MaintenanceRegion).where(MaintenanceRegion.region_code == "ZZ-HQ-01")
-    )
+    hq = regions_by_code.get(hq_code)
     if hq is None:
         hq = MaintenanceRegion(
-            region_code="ZZ-HQ-01",
+            region_code=hq_code,
             name="郑州市城市照明运维中心",
             level=1,
             description="市级总管辖区",
@@ -467,12 +565,10 @@ async def seed_demo_data(
         session, "MAINTENANCE_REGION", hq.id, hq.region_code, active=hq.is_active
     )
 
-    jinshui = await session.scalar(
-        select(MaintenanceRegion).where(MaintenanceRegion.region_code == "ZZ-JS-01")
-    )
+    jinshui = regions_by_code.get(jinshui_code)
     if jinshui is None:
         jinshui = MaintenanceRegion(
-            region_code="ZZ-JS-01",
+            region_code=jinshui_code,
             name="金水区主干道路段",
             parent_region_id=hq.id,
             level=2,
@@ -488,12 +584,10 @@ async def seed_demo_data(
         session, "MAINTENANCE_REGION", jinshui.id, jinshui.region_code, active=jinshui.is_active
     )
 
-    zhengdong = await session.scalar(
-        select(MaintenanceRegion).where(MaintenanceRegion.region_code == "ZZ-ZD-01")
-    )
+    zhengdong = regions_by_code.get(zhengdong_code)
     if zhengdong is None:
         zhengdong = MaintenanceRegion(
-            region_code="ZZ-ZD-01",
+            region_code=zhengdong_code,
             name="郑东新区维护片区",
             parent_region_id=hq.id,
             level=2,
@@ -514,28 +608,8 @@ async def seed_demo_data(
     )
 
     # 2. 初始三角色演示账号（口令从运行时配置读取，源码零明文硬编码）
-    demo_accounts: Sequence[tuple[str, str, str, _DemoRoleCode, list[str]]] = (
-        ("admin", demo_passwords["ADMIN"], "系统运维管理员", "ADMIN", []),
-        ("inspector1", demo_passwords["INSPECTOR"], "巡查员李明", "INSPECTOR", []),
-        (
-            "tech1",
-            demo_passwords["TECHNICIAN"],
-            "维修员张伟",
-            "TECHNICIAN",
-            ["LAMP_OUT", "FIXTURE_DAMAGED", "ELECTRIC_HAZARD"],
-        ),
-        (
-            "tech2",
-            demo_passwords["TECHNICIAN"],
-            "维修员王强",
-            "TECHNICIAN",
-            ["OCCLUDED", "FLICKERING", "LAMP_OUT"],
-        ),
-    )
-
-    accounts_by_name: dict[str, Account] = {}
     for uname, raw_secret, full_name, role_code, skills in demo_accounts:
-        acc = await session.scalar(select(Account).where(Account.username == uname))
+        acc = accounts_by_name.get(uname)
         if acc is None:
             acc = Account(
                 username=uname,
@@ -557,7 +631,9 @@ async def seed_demo_data(
         if role_code not in roles:
             raise RuntimeError(f"演示角色不存在: {role_code}")
         existing_account_role = await session.scalar(
-            select(AccountRole).where(AccountRole.account_id == acc.id)
+            select(AccountRole)
+            .where(AccountRole.account_id == acc.id)
+            .execution_options(populate_existing=True)
         )
         if existing_account_role is None:
             if acc.id not in new_account_ids:
@@ -575,19 +651,7 @@ async def seed_demo_data(
 
     # 3. 区域范围授权
     admin_acc = accounts_by_name["admin"]
-    regions_by_code: dict[str, MaintenanceRegion] = {
-        "ZZ-HQ-01": hq,
-        "ZZ-JS-01": jinshui,
-        "ZZ-ZD-01": zhengdong,
-    }
-    scope_specs: tuple[tuple[str, str, str], ...] = (
-        ("inspector1", "ZZ-JS-01", "INSPECT"),
-        ("tech1", "ZZ-JS-01", "REPAIR"),
-        ("tech2", "ZZ-JS-01", "REPAIR"),
-        ("tech2", "ZZ-ZD-01", "REPAIR"),
-        ("admin", "ZZ-JS-01", "MANAGE"),
-        ("admin", "ZZ-ZD-01", "MANAGE"),
-    )
+    regions_by_code.update({hq_code: hq, jinshui_code: jinshui, zhengdong_code: zhengdong})
     scopes_by_key: dict[tuple[str, str, str], ScopeAuthorization] = {}
     for uname, rcode, stype in scope_specs:
         existing_scope, created = await _ensure_demo_scope(
@@ -595,6 +659,7 @@ async def seed_demo_data(
             account=accounts_by_name[uname],
             region=regions_by_code[rcode],
             scope_type=stype,
+            scope_locks=scope_locks,
             valid_from=scope_valid_from,
             now=base_now,
             admin_id=admin_acc.id,
@@ -692,19 +757,7 @@ async def seed_demo_data(
 
     await session.flush()
 
-    if include_scenarios is False:
-        should_seed_scenarios = False
-    elif include_scenarios is True or profile is not None:
-        should_seed_scenarios = True
-    else:
-        should_seed_scenarios = settings.app_env.strip().lower() not in {"test", "production"}
-
-    if should_seed_scenarios:
-        from tomori.services.demo_seed import normalize_demo_profile, seed_demo_scenarios
-
-        effective_profile = normalize_demo_profile(
-            profile if profile is not None else settings.seed_demo_profile
-        )
+    if profile is not None:
         scenario_counts = await seed_demo_scenarios(
             session,
             regions=regions_by_code,
@@ -715,7 +768,8 @@ async def seed_demo_data(
             new_region_ids=new_region_ids,
             points=points_by_code,
             assets=assets_by_code,
-            profile=effective_profile,
+            profile=profile,
+            scope_locks=scope_locks,
             upload_dir=upload_dir,
             demo_assets_dir=demo_assets_dir,
             now=base_now,

@@ -1,7 +1,9 @@
 """Real API and PostgreSQL regressions for authorization of idempotent replays."""
 
+import asyncio
 from typing import cast
 
+import pytest
 from httpx import AsyncClient, Response
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -11,10 +13,13 @@ from integration.conftest import (
     login_user,
     make_night_normal_lit_png,
     new_idem_key,
+    ticket_operation_headers,
 )
+from tomori.api import idempotency
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
+from tomori.services.request_identity import canonical_audit_request_id
 
 
 async def _point(client: AsyncClient, admin: dict[str, str]) -> int:
@@ -83,6 +88,104 @@ async def test_manual_ticket_replay_checks_current_scope(
     assert await _counts(async_engine, key) == before
 
 
+async def test_manual_ticket_second_lookup_rechecks_revoked_scope(
+    api_client: AsyncClient,
+    async_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    login = await login_user(api_client, "inspector1")
+    key = new_idem_key("replay-second-lookup")
+    headers = {"Authorization": f"Bearer {login['access_token']}", "Idempotency-Key": key}
+    path = "/api/v1/tickets"
+    payload = {
+        "lighting_point_id": await _point(api_client, admin),
+        "fault_type": "LAMP_OUT",
+        "title": "second lookup scope regression",
+        "safety_flag": False,
+    }
+    tickets_before, evidences_before, audits_before = await _counts(async_engine, key)
+    assert audits_before == 0
+
+    first_lookup_done, resume = asyncio.Event(), asyncio.Event()
+    timeout = 15
+    loser: asyncio.Task[Response] | None = None
+    loser_lookup_ticket_ids: list[int | None] = []
+    real_lookup = idempotency._find_completed_2xx_record
+
+    async def observe_lookup(
+        session: AsyncSession,
+        *,
+        actor_account_id: int,
+        method: str,
+        path: str,
+        idempotency_key: str,
+    ) -> AuditLog | None:
+        row = await real_lookup(
+            session,
+            actor_account_id=actor_account_id,
+            method=method,
+            path=path,
+            idempotency_key=idempotency_key,
+        )
+        if asyncio.current_task() is loser:
+            loser_lookup_ticket_ids.append(row.ticket_id if row is not None else None)
+            if len(loser_lookup_ticket_ids) == 1:
+                first_lookup_done.set()
+                await asyncio.wait_for(resume.wait(), timeout)
+        return row
+
+    monkeypatch.setattr(idempotency, "_find_completed_2xx_record", observe_lookup)
+    loser = asyncio.create_task(api_client.post(path, json=payload, headers=headers))
+    try:
+        await asyncio.wait_for(first_lookup_done.wait(), timeout)
+        assert loser_lookup_ticket_ids == [None]
+
+        winner = await asyncio.wait_for(
+            api_client.post(path, json=payload, headers=headers), timeout
+        )
+        assert winner.status_code == 201, winner.text
+        assert winner.headers.get("x-idempotent-replay") is None
+        ticket_id = winner.json()["id"]
+        after_winner = (tickets_before + 1, evidences_before, 1)
+        assert await _counts(async_engine, key) == after_winner
+
+        hot = await asyncio.wait_for(api_client.post(path, json=payload, headers=headers), timeout)
+        assert hot.status_code == 201, hot.text
+        assert hot.headers.get("x-idempotent-replay") == "true"
+        assert hot.json() == winner.json()
+        assert await _counts(async_engine, key) == after_winner
+
+        await asyncio.wait_for(_revoke_scopes(api_client, admin, login["account"]["id"]), timeout)
+        assert loser_lookup_ticket_ids == [None]
+        resume.set()
+        denied = await asyncio.wait_for(loser, timeout)
+    finally:
+        resume.set()
+        if not loser.done():
+            loser.cancel()
+        await asyncio.gather(loser, return_exceptions=True)
+
+    assert loser_lookup_ticket_ids == [None, ticket_id]
+    assert denied.status_code == 403, denied.text
+    assert denied.headers.get("x-idempotent-replay") is None
+    assert denied.headers.get("location") is None
+    error_body = denied.json()
+    assert set(error_body) == {"error"}
+    assert error_body["error"]["code"] == "FORBIDDEN_REGION_SCOPE"
+    assert await _counts(async_engine, key) == after_winner
+
+    async with AsyncSession(async_engine) as session:
+        loser_success = await session.scalar(
+            select(AuditLog.id).where(
+                AuditLog.request_id == canonical_audit_request_id(denied.headers["x-request-id"]),
+                AuditLog.response_status >= 200,
+                AuditLog.response_status < 300,
+            )
+        )
+        assert loser_success is None
+
+
 async def test_historical_technician_replay_matches_ticket_get(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
@@ -114,7 +217,7 @@ async def test_historical_technician_replay_matches_ticket_get(
             "technician_account_id": candidate["account_id"],
             "scope_authorization_id": candidate["scope_authorization_id"],
         },
-        headers={**admin, "Idempotency-Key": new_idem_key("historical-dispatch")},
+        headers=await ticket_operation_headers(api_client, admin, ticket_id, "dispatch"),
     )
     assert dispatched.status_code == 201, dispatched.text
     key = new_idem_key("historical-reject")

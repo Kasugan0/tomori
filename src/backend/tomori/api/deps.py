@@ -52,6 +52,7 @@ class CurrentPrincipal:
 
     account: Account
     role_code: str
+    authenticated_token_version: int
 
 
 def get_request_context(request: Request) -> RequestContext:
@@ -134,7 +135,9 @@ async def get_current_principal(
         )
         raise AppError(ACCOUNT_DISABLED, "当前账号已停用或锁定")
 
-    return CurrentPrincipal(account=account, role_code=role_code)
+    return CurrentPrincipal(
+        account=account, role_code=role_code, authenticated_token_version=token_tv
+    )
 
 
 def require_roles(*allowed_roles: str) -> Callable[..., CurrentPrincipal]:

@@ -23,6 +23,7 @@ from integration.conftest import (
     make_night_normal_lit_png,
     make_occluded_fault_png,
     new_idem_key,
+    ticket_operation_headers,
 )
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
@@ -106,10 +107,11 @@ async def test_facility_asset_pass_through_grades_confirmed_ticket_p2(
     draft = r.json()["ticket"]
     assert draft["facility_asset_id"] == asset_id
 
+    ticket_id = int(draft["id"])
     r_conf = await api_client.post(
-        f"/api/v1/tickets/{draft['id']}/confirm",
+        f"/api/v1/tickets/{ticket_id}/confirm",
         json=build_confirm_payload(r.json()["evidences"]),
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("far-conf")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, ticket_id, "confirm"),
     )
     assert r_conf.status_code == 200, r_conf.text
     # JS-0001 MAIN 路段 + HIGH 资产 -> R2 -> P2（确认时读取 importance）
@@ -183,7 +185,10 @@ async def test_facility_asset_validation_guards(
         point_id=pt2,
         asset_id=None,
     )
-    assert r_none.status_code in (200, 201), r_none.text
+    assert r_none.status_code == 201, r_none.text
+    ticket_none = r_none.json()["ticket"]
+    assert ticket_none is not None
+    assert ticket_none["id"]
 
 
 async def test_asset_reverse_lookup_zero_candidate(api_client: AsyncClient) -> None:

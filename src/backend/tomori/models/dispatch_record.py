@@ -6,8 +6,10 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Numeric,
     String,
@@ -25,7 +27,7 @@ class DispatchRecord(Base):
 
     __tablename__ = "dispatch_records"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement="ignore_fk")
     ticket_id: Mapped[int] = mapped_column(
         BigInteger,
         ForeignKey("fault_tickets.id", ondelete="RESTRICT"),
@@ -74,6 +76,10 @@ class DispatchRecord(Base):
     rejected_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
     reject_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    completed_repair_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    completion_marker: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
     escalated_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
     escalate_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
@@ -84,6 +90,38 @@ class DispatchRecord(Base):
     )
 
     __table_args__ = (
+        ForeignKeyConstraint(
+            [
+                "completed_repair_id",
+                "id",
+                "ticket_id",
+                "technician_account_id",
+                "completion_marker",
+            ],
+            [
+                "repair_processes.id",
+                "repair_processes.dispatch_record_id",
+                "repair_processes.ticket_id",
+                "repair_processes.technician_account_id",
+                "repair_processes.electrical_safety_checked",
+            ],
+            name="fk_dispatch_records_completed_repair_identity",
+            onupdate="NO ACTION",
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="DEFERRED",
+            use_alter=True,
+        ),
+        CheckConstraint("completion_marker IS TRUE", name="completion_marker_true"),
+        CheckConstraint(
+            "(status = 'COMPLETED') = (completed_repair_id IS NOT NULL)",
+            name="completed_repair_required",
+        ),
+        Index(
+            "ix_dispatch_records_completed_repair_id",
+            "completed_repair_id",
+            postgresql_where=text("completed_repair_id IS NOT NULL"),
+        ),
         CheckConstraint(
             "status IN ('PENDING_ACCEPT','ACCEPTED','REJECTED','TIMEOUT_REASSIGNED',"
             "'COMPLETED','ESCALATED','CANCELLED')",

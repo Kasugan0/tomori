@@ -13,7 +13,7 @@ let failUpdate = false
 let rejectHeight = false
 let writes: Array<{ method: string | undefined, url: string | undefined, body: unknown }>
 let queries: Array<Record<string, unknown>>
-const point = { id: 2, point_code: 'P-2', name: '路口灯', road_name: '东路', region_id: 1, road_level: 'BRANCH', longitude: 114.3, latitude: 30.5, install_height_m: 8, lamp_count: 1, power_supply_type: 'GRID', status: 'IN_SERVICE', description: null, created_at: '2026-01-01' }
+const point = { id: 2, point_code: 'P-2', pole_number: 'G-2' as string | null, name: '路口灯', road_name: '东路', region_id: 1, road_level: 'BRANCH', longitude: 114.3, latitude: 30.5, install_height_m: 8, lamp_count: 1, power_supply_type: 'GRID', status: 'IN_SERVICE', description: null, created_at: '2026-01-01' }
 enableAutoUnmount(afterEach)
 beforeEach(() => {
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
@@ -191,14 +191,43 @@ describe('lighting point administration', () => {
     wrapper.unmount()
   })
 
+  it('shows, edits and clears the pole number', async () => {
+    const wrapper = await openPoints()
+    expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('G-2')
+    await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
+    const input = field(wrapper, '杆号（可选）', true).get('input')
+    expect((input.element as HTMLInputElement).value).toBe('G-2')
+    await input.setValue('  G-3  ')
+    await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+    await flushPromises()
+    expect(writes.at(-1)).toMatchObject({ body: { pole_number: 'G-3' } })
+    expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('G-3')
+    await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
+    await field(wrapper, '杆号（可选）', true).get('input').setValue('   ')
+    await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+    await flushPromises()
+    expect(writes.at(-1)).toMatchObject({ body: { pole_number: null } })
+    expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('—')
+    wrapper.unmount()
+  })
+
+  it('rejects a pole number longer than 64 characters', async () => {
+    const wrapper = await openPoints()
+    await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
+    await field(wrapper, '杆号（可选）', true).get('input').setValue('杆'.repeat(65))
+    await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+    expect(writes).toEqual([])
+    wrapper.unmount()
+  })
+
   it('searches by a trimmed keyword and resets the query', async () => {
     const wrapper = await openPoints()
-    await wrapper.get('input[placeholder="点位编码 / 名称 / 道路"]').setValue(' 东路 ')
+    await wrapper.get('input[placeholder="点位编码 / 杆号 / 名称 / 道路"]').setValue(' G-2 ')
     await choose(wrapper, '区域范围', '东区')
     await choose(wrapper, '点位状态', '暂停')
     await wrapper.findAll('button').find(button => button.text() === '查询')!.trigger('click')
     await flushPromises()
-    expect(queries.at(-1)).toMatchObject({ keyword: '东路', region_id: 1, status: 'SUSPENDED', page: 1 })
+    expect(queries.at(-1)).toMatchObject({ keyword: 'G-2', region_id: 1, status: 'SUSPENDED', page: 1 })
     for (const name of ['区域范围', '点位状态']) await field(wrapper, name).get('.arco-select-view-clear-btn').trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '查询')!.trigger('click')
     await flushPromises()
@@ -268,11 +297,12 @@ describe('lighting point administration', () => {
     await wrapper.get('input[placeholder="如 SL-WH-HGY-00187"]').setValue('P-3')
     await wrapper.get('input[placeholder="如 雄楚大道 K3+250 左侧第 7 杆"]').setValue('新灯杆')
     await wrapper.get('input[placeholder="如 雄楚大道"]').setValue('东路')
+    await field(wrapper, '杆号（可选）', true).get('input').setValue(' 新杆号 ')
     await wrapper.get('input[type="number"][step="0.1"]').setValue('9.5')
     const priorQueries = queries.length
     await save.trigger('click')
     await flushPromises()
-    expect(writes[0]).toMatchObject({ method: 'post', url: '/lighting-points', body: { point_code: 'P-3', name: '新灯杆', region_id: 1, install_height_m: 9.5 } })
+    expect(writes[0]).toMatchObject({ method: 'post', url: '/lighting-points', body: { point_code: 'P-3', pole_number: '新杆号', name: '新灯杆', region_id: 1, install_height_m: 9.5 } })
     expect(queries).toHaveLength(priorQueries + 1)
     expect(wrapper.get('[data-testid="point-row-P-3"]').text()).toContain('新灯杆')
     expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('路口灯')

@@ -11,6 +11,7 @@ from integration.conftest import (
     make_night_normal_lit_png,
     make_occluded_fault_png,
     new_idem_key,
+    ticket_operation_headers,
 )
 from integration.test_candidate_persistence_regression import (
     _audit_rows,
@@ -42,9 +43,12 @@ async def test_optional_reference_actions(
     decisions = [_decision(fault_id, fault["candidate_id"], "confirmed")]
     if reference_action is not None:
         decisions.append(_decision(ref_id, ref["candidate_id"], reference_action))
+    confirm_headers = await ticket_operation_headers(
+        api_client, inspector, body["ticket"]["id"], "confirm"
+    )
     result = await _confirm(
         api_client,
-        {**inspector, "Idempotency-Key": new_idem_key("ref-conf")},
+        confirm_headers,
         body["ticket"]["id"],
         {"fault_type": fault["candidate_fault_type"], "candidate_decisions": decisions},
     )
@@ -77,11 +81,14 @@ async def test_reference_modification_can_replace_rejected_fault(
     ref_id, ref = next((e, c) for e, c in candidates if not c["is_fault_candidate"])
     reject = _decision(fault_id, fault["candidate_id"], "rejected")
     reference = _decision(ref_id, ref["candidate_id"], "confirmed")
+    confirm_headers = await ticket_operation_headers(
+        api_client, inspector, body["ticket"]["id"], "confirm"
+    )
 
     async def attempt(decisions: list[dict[str, Any]]) -> Response:
         return await _confirm(
             api_client,
-            {**inspector, "Idempotency-Key": new_idem_key("ref-conf")},
+            confirm_headers,
             body["ticket"]["id"],
             {"fault_type": "LAMP_OUT", "candidate_decisions": decisions},
         )

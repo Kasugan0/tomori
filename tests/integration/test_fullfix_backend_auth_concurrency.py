@@ -40,6 +40,7 @@ async def _wait_blocked(
 ) -> None:
     async with AsyncSession(engine) as observer, asyncio.timeout(15):
         while True:
+            await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
             blocked = set(
                 (
                     await observer.scalars(

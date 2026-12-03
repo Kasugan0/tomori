@@ -15,11 +15,13 @@ import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -230,6 +232,95 @@ async def _verify_upgrade_and_add_ticket(connection: AsyncConnection) -> None:
     )
 
 
+async def _verify_constraints(connection: AsyncConnection) -> None:
+    statements = (
+        "confirmed_by_inspector_id = 1",
+        "confirmed_at = now()",
+        "status = 'PENDING_DISPATCH'",
+        "confirmed_by_inspector = true, confirmed_at = now()",
+        "confirmed_by_inspector = true, confirmed_by_inspector_id = 1",
+        "confirmed_by_inspector = true, confirmed_by_inspector_id = 1, confirmed_at = now()",
+    )
+    for assignment in statements:
+        with pytest.raises(IntegrityError) as error:
+            async with connection.begin_nested():
+                await connection.execute(
+                    text(f"UPDATE fault_tickets SET {assignment} WHERE id = 1")
+                )
+        assert isinstance(error.value.orig, psycopg.Error)
+        assert error.value.orig.diag.constraint_name == CHECK
+
+    await connection.execute(
+        text("""
+        INSERT INTO accounts (id, username, password_hash, full_name)
+        VALUES (2, 'task147_cancel_actor', 'unused', 'Cancel actor'),
+               (3, 'task147_review_actor', 'unused', 'Review actor')
+        """)
+    )
+    await connection.execute(
+        text("UPDATE fault_tickets SET cancelled_by_account_id = 2 WHERE id = 2")
+    )
+    await connection.execute(
+        text("""
+        INSERT INTO scope_authorizations (id, account_id, region_id, scope_type)
+        VALUES (1, 1, 1, 'REPAIR')
+        """)
+    )
+    await connection.execute(
+        text("""
+        INSERT INTO dispatch_records
+            (id, ticket_id, region_id, technician_account_id, scope_authorization_id,
+             dispatched_by_account_id, dispatch_mode, accept_deadline_at)
+        VALUES (1, 2, 1, 1, 1, 1, 'MANUAL', now())
+        """)
+    )
+    await connection.execute(
+        text("""
+        INSERT INTO repair_processes
+            (id, dispatch_record_id, ticket_id, technician_account_id, arrived_at,
+             safety_checklist_json, safety_note, repair_summary)
+        VALUES (1, 1, 2, 1, now(), '{}'::jsonb, 'test', 'test')
+        """)
+    )
+    await connection.execute(
+        text("""
+        INSERT INTO acceptance_records
+            (id, ticket_id, repair_process_id, inspector_account_id, decision)
+        VALUES (1, 2, 1, 1, 'APPROVED')
+        """)
+    )
+    await connection.execute(
+        text("""
+        INSERT INTO rework_orders
+            (id, rework_no, ticket_id, source_acceptance_id, round_no, region_id,
+             status, reject_reason, requires_manual_review, manual_review_decided_by_account_id,
+             manual_review_decided_at, manual_review_decision)
+        VALUES (1, 'task147-rework', 2, 1, 1, 1, 'CLOSED_BY_REVIEW', 'test',
+                true, 3, now(), 'SPECIAL_CLOSE')
+        """)
+    )
+    for actor, constraint in ((2, FKS[0]), (3, FKS[1])):
+        with pytest.raises(IntegrityError) as error:
+            async with connection.begin_nested():
+                await connection.execute(text("DELETE FROM accounts WHERE id = :id"), {"id": actor})
+        assert isinstance(error.value.orig, psycopg.Error)
+        assert error.value.orig.diag.constraint_name == constraint
+        result = await connection.execute(
+            text("SELECT id FROM accounts WHERE id = :id"), {"id": actor}
+        )
+        assert result.scalar_one() == actor
+
+
+async def _repair_audits(connection: AsyncConnection) -> list[tuple[object, ...]]:
+    rows = await connection.execute(
+        text("""
+        SELECT id, ticket_id, business_snapshot_json FROM audit_logs
+        WHERE action = 'CONFIRMATION_FACT_CORRECTED' ORDER BY id
+        """)
+    )
+    return [tuple(row) for row in rows]
+
+
 async def _make_downgrade_acceptable(connection: AsyncConnection) -> None:
     await connection.execute(text("DELETE FROM fault_tickets WHERE id = 4"))
 
@@ -246,6 +337,9 @@ def test_migration_0005_confirmation_repair_and_round_trip() -> None:
     asyncio.run(_run(url, _seed))
     _migrate(url, "upgrade", REV5)
     asyncio.run(_run(url, _verify_upgrade_and_add_ticket))
+    asyncio.run(_run(url, _verify_constraints))
+    repair_audits = asyncio.run(_run(url, _repair_audits))
+    assert len(repair_audits) == 1 and repair_audits[0][1] == 1
     revision, upgraded_constraints = asyncio.run(_run(url, _state))
     assert revision == REV5
     assert all("ON DELETE RESTRICT" in upgraded_constraints[fk] for fk in FKS)
@@ -258,3 +352,4 @@ def test_migration_0005_confirmation_repair_and_round_trip() -> None:
     assert asyncio.run(_run(url, _state)) == (REV4, old_constraints)
     _migrate(url, "upgrade", REV5)
     assert asyncio.run(_run(url, _state)) == (REV5, upgraded_constraints)
+    assert asyncio.run(_run(url, _repair_audits)) == repair_audits

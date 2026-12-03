@@ -9,6 +9,9 @@ import signal
 import socket
 import subprocess
 import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TextIO, cast
@@ -525,6 +528,84 @@ def test_process_timeout_escalates_and_reaps(monkeypatch: pytest.MonkeyPatch) ->
     ]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+def test_process_timeout_terminates_real_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grandchild = tmp_path / "grandchild.py"
+    grandchild.write_text(
+        """import os, signal, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+def terminate(signum, frame):
+    (root / 'terminated').write_text(str(signum))
+    sys.exit(0)
+signal.signal(signal.SIGTERM, terminate)
+(root / 'ready').write_text(str(os.getpgrp()))
+time.sleep(15)
+""",
+        encoding="utf-8",
+    )
+    child = tmp_path / "child.py"
+    child.write_text(
+        """import signal, subprocess, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+proc = subprocess.Popen([sys.executable, str(root / 'grandchild.py'), str(root)])
+def terminate(signum, frame):
+    status = proc.wait(timeout=5)
+    (root / 'reaped').write_text(str(status))
+    sys.exit(0)
+signal.signal(signal.SIGTERM, terminate)
+(root / 'child-ready').touch()
+time.sleep(15)
+""",
+        encoding="utf-8",
+    )
+    processes: list[subprocess.Popen[Any]] = []
+    popen = subprocess.Popen
+
+    def capture_process(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        proc = popen(*args, **kwargs)
+        processes.append(proc)
+        deadline = time.monotonic() + 10
+        try:
+            while not all((tmp_path / name).exists() for name in ("ready", "child-ready")):
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("process group did not become ready")
+                time.sleep(0.01)
+        except BaseException:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+            raise
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", capture_process)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_split.run_process(
+                [sys.executable, str(child), str(tmp_path)],
+                timeout=1,
+                cwd=tmp_path,
+                env={},
+                stdin=subprocess.DEVNULL,
+            )
+    finally:
+        if processes and processes[0].poll() is None:
+            os.killpg(processes[0].pid, signal.SIGKILL)
+            processes[0].wait(timeout=5)
+
+    assert len(processes) == 1
+    proc = processes[0]
+    assert int((tmp_path / "ready").read_text(encoding="utf-8")) == proc.pid
+    assert (tmp_path / "terminated").read_text(encoding="utf-8") == str(signal.SIGTERM)
+    assert (tmp_path / "reaped").read_text(encoding="utf-8") == "0"
+    assert proc.returncode == 0
+    with pytest.raises(ChildProcessError):
+        os.waitpid(proc.pid, os.WNOHANG)
+
+
 def test_e2e_cli_helpers_enforce_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     from integration.e2e import conftest as e2e_conftest
 
@@ -543,7 +624,45 @@ def test_e2e_cli_helpers_enforce_timeout(monkeypatch: pytest.MonkeyPatch) -> Non
     assert seen_timeouts == [run_split.CLI_TIMEOUT, run_split.CLI_TIMEOUT]
 
 
+def test_e2e_reset_seeds_epoch_after_truncate_in_same_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlalchemy
+    from integration.conftest import _OPERATION_EPOCH_SEED_SQL
+    from integration.e2e import conftest as fixtures
+    from sqlalchemy.sql.elements import TextClause
+
+    events: list[str] = []
+
+    def execute(statement: TextClause, _parameters: dict[str, str] | None = None) -> None:
+        events.append(statement.text)
+
+    @contextmanager
+    def begin() -> Iterator[SimpleNamespace]:
+        events.append("begin")
+        yield SimpleNamespace(execute=execute)
+        events.append("end")
+
+    engine = SimpleNamespace(begin=begin, dispose=lambda: events.append("dispose"))
+    monkeypatch.setattr(sqlalchemy, "create_engine", lambda *_args, **_kwargs: engine)
+    monkeypatch.setattr(fixtures, "verify_tomori_test_db", lambda _url: ("db", "user"))
+    monkeypatch.setattr(fixtures, "_ordered_business_table_names", lambda: ("operation_epoch",))
+    monkeypatch.setattr(fixtures, "_DEFAULT_ROLES", ())
+    monkeypatch.setattr(fixtures, "_default_business_rule_seeds", lambda: ())
+
+    fixtures._reset_and_reseed_rules()
+
+    assert events == [
+        "begin",
+        'TRUNCATE TABLE "operation_epoch" RESTART IDENTITY CASCADE',
+        _OPERATION_EPOCH_SEED_SQL,
+        "end",
+        "dispose",
+    ]
+
+
 def test_e2e_operations_guard_before_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlalchemy
     from integration.e2e import conftest as fixtures
 
     calls: list[str] = []
@@ -555,6 +674,9 @@ def test_e2e_operations_guard_before_side_effects(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(fixtures, "E2E_DATABASE_URL", "explicit-url")
     monkeypatch.setattr(fixtures, "SYNC_DATABASE_URL", "explicit-url")
     monkeypatch.setattr(fixtures, "verify_tomori_test_db", reject)
+    monkeypatch.setattr(
+        sqlalchemy, "create_engine", lambda *_args, **_kwargs: pytest.fail("created engine")
+    )
     monkeypatch.setattr(run_split, "run_process", lambda *a, **kw: pytest.fail("spawned"))
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("spawned"))
     for operation in (

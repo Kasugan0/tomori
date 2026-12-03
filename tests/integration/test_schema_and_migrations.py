@@ -7,6 +7,7 @@ import subprocess
 from collections import Counter
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -20,7 +21,7 @@ from integration.conftest import (
     validate_test_database_url,
 )
 
-EXPECTED_17_BUSINESS_TABLES: frozenset[str] = frozenset(
+EXPECTED_19_BUSINESS_TABLES: frozenset[str] = frozenset(
     {
         "maintenance_regions",
         "roles",
@@ -39,6 +40,8 @@ EXPECTED_17_BUSINESS_TABLES: frozenset[str] = frozenset(
         "acceptance_records",
         "audit_logs",
         "notification_tasks",
+        "operation_epoch",
+        "ticket_operation_fences",
     }
 )
 
@@ -55,11 +58,13 @@ EXPECTED_CHECK_BY_TABLE: dict[str, int] = {
     "facility_assets": 4,
     "fault_tickets": 14,
     "fault_evidences": 8,
-    "dispatch_records": 7,
+    "dispatch_records": 9,
     "repair_processes": 4,
     "material_usages": 3,
     "acceptance_records": 3,
     "rework_orders": 5,
+    "operation_epoch": 1,
+    "ticket_operation_fences": 1,
 }
 
 EXPECTED_PARTIAL_UNIQUE_INDEXES: frozenset[str] = frozenset(
@@ -83,6 +88,7 @@ EXPECTED_PARTIAL_PLAIN_INDEXES: frozenset[str] = frozenset(
         "ix_fault_tickets_sla_scan",
         "ix_fault_tickets_manual_review",
         "ix_dispatch_records_technician_active",
+        "ix_dispatch_records_completed_repair_id",
         "ix_audit_logs_ticket_id",
         "ix_notification_tasks_pending_due",
         "ix_notification_tasks_recipient_unread",
@@ -107,8 +113,8 @@ async def test_connected_to_isolated_tomori_test_pg17(db_session: AsyncSession) 
     assert str(server_version).startswith("17.")
 
 
-async def test_17_business_tables_and_alembic_version(db_session: AsyncSession) -> None:
-    """Verify exact 17 business tables plus `alembic_version`."""
+async def test_19_business_tables_and_alembic_version(db_session: AsyncSession) -> None:
+    """Verify exact 19 business tables plus `alembic_version`."""
     rows = (
         await db_session.execute(
             text(
@@ -124,12 +130,26 @@ async def test_17_business_tables_and_alembic_version(db_session: AsyncSession) 
     all_tables = set(rows)
     assert "alembic_version" in all_tables
     business_tables = all_tables - {"alembic_version"}
-    assert len(business_tables) == 17
-    assert business_tables == EXPECTED_17_BUSINESS_TABLES
+    assert len(business_tables) == 19
+    assert business_tables == EXPECTED_19_BUSINESS_TABLES
+
+    epoch_id = (
+        await db_session.execute(
+            text("""
+                SELECT data_type, is_nullable, column_default, is_identity
+                FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'operation_epoch'
+                  AND column_name = 'id'
+            """)
+        )
+    ).one()
+    assert epoch_id == ("smallint", "NO", None, "NO")
 
 
-async def test_76_check_constraints_and_per_table_breakdown(db_session: AsyncSession) -> None:
-    """Verify total 76 CHECK constraints and exact per-table counts across 17 tables."""
+async def test_80_check_constraints_and_per_table_breakdown(
+    db_session: AsyncSession,
+) -> None:
+    """Verify 80 CHECK constraints and exact per-table counts across 19 tables."""
     rows = (
         await db_session.execute(
             text(
@@ -147,15 +167,46 @@ async def test_76_check_constraints_and_per_table_breakdown(db_session: AsyncSes
         )
     ).all()
     actual_counts = {table: int(cnt) for table, cnt in rows}
-    for tbl in EXPECTED_17_BUSINESS_TABLES:
+    for tbl in EXPECTED_19_BUSINESS_TABLES:
         actual_counts.setdefault(tbl, 0)
 
-    assert sum(actual_counts.values()) == 76
+    assert sum(actual_counts.values()) == 80
     assert actual_counts == EXPECTED_CHECK_BY_TABLE
 
 
-async def test_41_foreign_keys_and_confdeltype_distribution(db_session: AsyncSession) -> None:
-    """Verify 41 FKs, exact `confdeltype` distribution `{r:26, n:7, c:7, a:1}`, and Scheme B FKs."""
+async def test_scope_authorization_constraint_semantics(
+    db_session: AsyncSession,
+) -> None:
+    constraint = await db_session.scalar(
+        text("""
+            SELECT pg_get_constraintdef(con.oid)
+            FROM pg_constraint con
+            JOIN pg_class tbl ON tbl.oid = con.conrelid
+            JOIN pg_namespace n ON n.oid = tbl.relnamespace
+            WHERE n.nspname = 'public' AND tbl.relname = 'scope_authorizations'
+              AND con.conname = 'ck_scope_authorizations_valid_window'
+        """)
+    )
+    assert constraint == "CHECK (((valid_to IS NULL) OR (valid_to > valid_from)))"
+    definition = await db_session.scalar(
+        text("""
+            SELECT pg_get_indexdef(idx.oid)
+            FROM pg_class idx JOIN pg_namespace n ON n.oid = idx.relnamespace
+            WHERE n.nspname = 'public'
+              AND idx.relname = 'uq_scope_authorizations_account_region_type'
+        """)
+    )
+    assert definition == (
+        "CREATE UNIQUE INDEX uq_scope_authorizations_account_region_type "
+        "ON public.scope_authorizations USING btree (account_id, region_id, scope_type) "
+        "WHERE (is_active = true)"
+    )
+
+
+async def test_42_foreign_keys_and_confdeltype_distribution(
+    db_session: AsyncSession,
+) -> None:
+    """Verify 42 FKs, their exact delete-action distribution, and named circular FKs."""
     rows = (
         await db_session.execute(
             text(
@@ -174,19 +225,19 @@ async def test_41_foreign_keys_and_confdeltype_distribution(db_session: AsyncSes
     fk_names = {str(name) for name, _ in rows}
     dist = Counter(str(deltype) for _, deltype in rows)
 
-    assert len(rows) == 41
-    assert dict(dist) == {"r": 26, "n": 7, "c": 7, "a": 1}
+    assert len(rows) == 42
+    assert dict(dist) == {"r": 26, "n": 7, "c": 7, "a": 2}
 
-    # Scheme B bidirectional circular FKs + forward delayed FK
     assert {
         "fk_acceptance_records_rework_order_id_rework_orders",
         "fk_rework_orders_source_acceptance_id_acceptance_records",
         "fk_dispatch_records_rework_order_id_rework_orders",
+        "fk_dispatch_records_completed_repair_identity",
     }.issubset(fk_names)
 
 
-async def test_22_unique_and_37_plain_indexes(db_session: AsyncSession) -> None:
-    """Verify 22 non-PK UNIQUE (16 full + 6 partial) and 37 plain indexes (25 full + 12 partial)."""
+async def test_23_unique_and_38_plain_indexes(db_session: AsyncSession) -> None:
+    """Verify 19 PK, 23 non-PK unique (17 full + 6 partial), and 38 plain indexes."""
     rows = (
         await db_session.execute(
             text(
@@ -211,19 +262,21 @@ async def test_22_unique_and_37_plain_indexes(db_session: AsyncSession) -> None:
     non_pk_uniques = [r for r in rows if r[1] and not r[2]]
     plains = [r for r in rows if not r[1]]
 
-    assert len(pks) == 17
-    assert len(non_pk_uniques) == 22
-    assert sum(1 for r in non_pk_uniques if not r[3]) == 16
+    assert len(pks) == 19
+    assert len(non_pk_uniques) == 23
+    assert sum(1 for r in non_pk_uniques if not r[3]) == 17
     partial_unique_names = {str(r[0]) for r in non_pk_uniques if r[3]}
     assert partial_unique_names == EXPECTED_PARTIAL_UNIQUE_INDEXES
 
-    assert len(plains) == 37
+    assert len(plains) == 38
     assert sum(1 for r in plains if not r[3]) == 25
     partial_plain_names = {str(r[0]) for r in plains if r[3]}
     assert partial_plain_names == EXPECTED_PARTIAL_PLAIN_INDEXES
 
 
-async def test_54_timestamptz_zero_timestamp_without_tz(db_session: AsyncSession) -> None:
+async def test_54_timestamptz_zero_timestamp_without_tz(
+    db_session: AsyncSession,
+) -> None:
     """MUT-14 defense: all 54 timestamp columns use `timestamptz`, 0 `timestamp without tz`."""
     rows = (
         await db_session.execute(
@@ -332,7 +385,7 @@ def test_alembic_check_zero_model_drift(migrated_test_db: str) -> None:
 
 @pytest_asyncio.fixture
 async def observe_real_commit_cleanup(async_engine: AsyncEngine) -> AsyncIterator[None]:
-    async def snapshot() -> tuple[Sequence[Any], Sequence[Any], str]:
+    async def snapshot() -> tuple[Sequence[Any], Sequence[Any], str, UUID]:
         async with async_engine.connect() as conn:
             roles = (
                 (
@@ -358,14 +411,21 @@ async def observe_real_commit_cleanup(async_engine: AsyncEngine) -> AsyncIterato
             version = (
                 await conn.execute(text("SELECT version_num FROM alembic_version"))
             ).scalar_one()
-            return roles, rules, version
+            epoch_id, epoch = (
+                await conn.execute(text("SELECT id, epoch::text FROM operation_epoch"))
+            ).one()
+            assert epoch_id == 1
+            assert await conn.scalar(text("SELECT count(*) FROM ticket_operation_fences")) == 0
+            return roles, rules, version, UUID(epoch)
 
-    before = await snapshot()
-    assert len(before[0]) == 3
-    assert len(before[1]) == 5
-    assert before[2] == "0005_confirmation_actor"
+    roles, rules, version, epoch = await snapshot()
+    assert len(roles) == 3
+    assert len(rules) == 5
+    assert version == "0011_ticket_operation_fences"
     yield
-    assert await snapshot() == before
+    restored_roles, restored_rules, restored_version, restored_epoch = await snapshot()
+    assert (restored_roles, restored_rules, restored_version) == (roles, rules, version)
+    assert restored_epoch != epoch
 
 
 @pytest_asyncio.fixture
@@ -377,7 +437,7 @@ async def cleanup_observed_session(
 
 @pytest.mark.real_commit
 async def test_mode_b_real_commit_truncates_and_reseeds_preserving_alembic(
-    cleanup_observed_session: AsyncSession,
+    cleanup_observed_session: AsyncSession, async_engine: AsyncEngine
 ) -> None:
     session = cleanup_observed_session
     await session.execute(text("UPDATE roles SET name = 'cleanup test'"))
@@ -387,11 +447,18 @@ async def test_mode_b_real_commit_truncates_and_reseeds_preserving_alembic(
             "SELECT rule_code, 2, rule_value, description, false FROM business_rules"
         )
     )
+    await session.execute(
+        text(
+            "INSERT INTO ticket_operation_fences (epoch, owner_account_id, ticket_id, generation) "
+            "SELECT epoch, 1, 1, 7 FROM operation_epoch WHERE id = 1"
+        )
+    )
     await session.commit()
 
-    assert (
-        await session.execute(text("SELECT count(*) FROM roles WHERE name = 'cleanup test'"))
-    ).scalar_one() == 3
-    assert (
-        await session.execute(text("SELECT count(*) FROM business_rules WHERE version = 2"))
-    ).scalar_one() == 5
+    async with async_engine.connect() as conn:
+        roles = await conn.scalar(text("SELECT count(*) FROM roles WHERE name = 'cleanup test'"))
+        rules = await conn.scalar(text("SELECT count(*) FROM business_rules WHERE version = 2"))
+        fence = (
+            await conn.execute(text("SELECT generation FROM ticket_operation_fences"))
+        ).scalar_one()
+        assert (roles, rules, fence) == (3, 5, 7)

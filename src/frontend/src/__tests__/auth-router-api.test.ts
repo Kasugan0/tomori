@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Message } from '@arco-design/web-vue'
+import { flushPromises } from '@vue/test-utils'
 import { AxiosError, AxiosHeaders, type AxiosAdapter, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { apiClient, fetchAuthenticatedUrlBlobUrl, registerUnauthorizedHandler } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
@@ -16,7 +17,13 @@ type Pending = {
 }
 
 const pending: Pending[] = []
-const originalAdapter = apiClient.defaults.adapter
+const disposeUnauthorizedHandlers: Array<() => void> = []
+let originalAdapter: typeof apiClient.defaults.adapter
+let savedAuth: ReturnType<typeof useAuthStore>['$state']
+let savedBanner: ReturnType<typeof useErrorBannerStore>['$state']
+let savedStorage: Array<[string, string]>
+let savedPath: string
+let savedTitle: string
 const adapter: AxiosAdapter = (config) => new Promise((resolve, reject) => {
   pending.push({ config, resolve, reject })
 })
@@ -55,23 +62,42 @@ async function login(role: RoleCode, token = 'token'): Promise<void> {
 }
 
 beforeEach(() => {
+  originalAdapter = apiClient.defaults.adapter
+  savedAuth = { ...useAuthStore(pinia).$state }
+  savedBanner = { ...useErrorBannerStore(pinia).$state }
+  savedStorage = Array.from({ length: sessionStorage.length }, (_, index) => {
+    const key = sessionStorage.key(index)!
+    return [key, sessionStorage.getItem(key)!] as [string, string]
+  })
+  savedPath = router.currentRoute.value.fullPath
+  savedTitle = document.title
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   pending.length = 0
   sessionStorage.clear()
   useAuthStore(pinia).clearSession()
   useErrorBannerStore(pinia).clear()
   apiClient.defaults.adapter = adapter
-  registerUnauthorizedHandler(() => {})
+  disposeUnauthorizedHandlers.push(registerUnauthorizedHandler(() => {}))
 })
 
-afterEach(() => {
-  useAuthStore(pinia).clearSession()
-  useErrorBannerStore(pinia).clear()
-  sessionStorage.clear()
-  vi.restoreAllMocks()
-  vi.unstubAllGlobals()
-  apiClient.defaults.adapter = originalAdapter
-  registerUnauthorizedHandler(() => {})
+afterEach(async () => {
+  try {
+    const auth = useAuthStore(pinia)
+    Object.assign(auth.$state, savedAuth)
+    if (auth.isAuthenticated) auth.meLoaded = true
+    await router.replace(savedPath)
+    await flushPromises()
+  } finally {
+    Object.assign(useAuthStore(pinia).$state, savedAuth)
+    Object.assign(useErrorBannerStore(pinia).$state, savedBanner)
+    sessionStorage.clear()
+    savedStorage.forEach(([key, value]) => sessionStorage.setItem(key, value))
+    document.title = savedTitle
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    apiClient.defaults.adapter = originalAdapter
+    disposeUnauthorizedHandlers.splice(0).reverse().forEach(dispose => dispose())
+  }
 })
 
 describe('auth session races', () => {
@@ -189,6 +215,7 @@ describe('router guards', () => {
   })
 
   it('routes an authenticated role to its home and denies a different role', async () => {
+    await router.push('/login?setup=1')
     await login('TECHNICIAN')
     await router.push('/login')
     expect(router.currentRoute.value.path).toBe('/repairs')
@@ -251,7 +278,7 @@ describe('API response handling', () => {
     const auth = useAuthStore(pinia)
     auth.token = 'current-session'
     const handler = vi.fn()
-    registerUnauthorizedHandler(handler)
+    disposeUnauthorizedHandlers.push(registerUnauthorizedHandler(handler))
     const operation = apiClient.get('/tickets', { metaFlags: { skipAuthRedirect: true } })
     const rejected = expect(operation).rejects.toMatchObject({ httpStatus: 401 })
     reply(await nextRequest('/tickets'), { error: { code: 'TOKEN_INVALID', message: '登录过期' } }, 401)
@@ -346,7 +373,7 @@ describe('API response handling', () => {
   it('clears the session and invokes the registered handler on a current 401', async () => {
     await login('ADMIN')
     const handler = vi.fn()
-    registerUnauthorizedHandler(handler)
+    disposeUnauthorizedHandlers.push(registerUnauthorizedHandler(handler))
     const operation = apiClient.get('/tickets')
     const rejected = expect(operation).rejects.toMatchObject({ httpStatus: 401, error: { code: 'TOKEN_INVALID' } })
     const request = await nextRequest('/tickets')
@@ -366,7 +393,7 @@ describe('API response handling', () => {
     const request = await nextRequest('/tickets')
     await login('TECHNICIAN', 'new')
     const handler = vi.fn()
-    registerUnauthorizedHandler(handler)
+    disposeUnauthorizedHandlers.push(registerUnauthorizedHandler(handler))
     reply(request, {}, status)
     await rejected
     expect(useAuthStore(pinia).token).toBe('new')

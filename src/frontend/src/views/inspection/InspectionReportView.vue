@@ -5,7 +5,10 @@ import { Message } from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
 import { confirmAction } from '@/shared/confirm'
 import AuthImage from '@/components/AuthImage.vue'
+import TicketOperationRecovery from '@/components/TicketOperationRecovery.vue'
+import { useTicketActions } from '@/features/tickets/actions'
 import { patchTicketApi } from '@/api/tickets'
+import type { TicketOperationKind } from '@/api/ticketOperation'
 import { isApiError } from '@/shared/api'
 import {
   FAULT_TYPE_LABELS,
@@ -17,6 +20,7 @@ import { useIdempotentSubmit } from '@/shared/idempotency'
 import type {
   FaultCandidateResultOut,
   FaultType,
+  FaultTicketOut,
   LightingPointOut,
   SceneLightingHint,
 } from '@/shared/types'
@@ -25,6 +29,7 @@ import { useUploadLimitsStore } from '@/shared/uploadLimits'
 import { useAuthStore } from '@/stores/auth'
 import { useInspectionStore, type FlattenedCandidateItem } from '@/stores/inspection'
 import { useMetadataStore } from '@/stores/metadata'
+import { useTicketsStore } from '@/stores/tickets'
 
 const DISCLAIMER_TEXT =
   'AI 仅生成静态巡查照片故障候选，必须经巡查员人工确认后方可生成工单；严禁替代现场断电与电气安全检查，且不连接任何远程灯控设备。'
@@ -45,7 +50,43 @@ const FAULT_TYPE_OPTIONS: ReadonlyArray<{ value: FaultType; label: string }> = (
 
 const router = useRouter()
 const authStore = useAuthStore()
+const allowsTicketAction = useTicketActions(authStore)
 const store = useInspectionStore()
+const ticketsStore = useTicketsStore()
+const confirmIntent = computed(() => {
+  const ticketId = store.draftTicket?.id
+  const intent = ticketId == null ? undefined : ticketsStore.ticketIntents[ticketId]
+  return intent?.kind === 'confirm' && intent.sessionGeneration === authStore.sessionGeneration ? intent : null
+})
+const pendingConfirmIds = computed(() => Object.values(ticketsStore.recoverableOperations)
+  .filter((operation) => operation.kind === 'confirm' && operation.owner === String(authStore.account?.id))
+  .map((operation) => Number(operation.ticket)))
+type RecoveryNotice = (typeof ticketsStore.operationNotices)[number]
+const seenConfirmIds = ref<number[]>([])
+watch(() => authStore.sessionGeneration, () => { seenConfirmIds.value = [] }, { flush: 'sync' })
+watch(pendingConfirmIds, (ids) => {
+  seenConfirmIds.value = [...new Set([...seenConfirmIds.value, ...ids])]
+}, { immediate: true, flush: 'sync' })
+const recoveryTicketIds = computed(() => {
+  const ids = new Set([...pendingConfirmIds.value, ...seenConfirmIds.value])
+  const draftId = store.draftTicket?.id
+  if (draftId != null && (ticketsStore.recoverableOperations[draftId] || ticketsStore.operationNotices[draftId])) ids.add(draftId)
+  return [...ids].filter((id) => {
+    const pending = ticketsStore.recoverableOperations[id]
+    return pending ? id === draftId || pending.kind === 'confirm' : Boolean(ticketsStore.operationNotices[id])
+  })
+})
+const draftLocked = computed(() => {
+  const id = store.draftTicket?.id
+  return id != null && Boolean(ticketsStore.ticketIntents[id] || ticketsStore.recoverableOperations[id] ||
+    ticketsStore.staleTicketIds.includes(id) || ticketsStore.writingTicketIds.includes(id) ||
+    ticketsStore.checkingOperationIds.includes(id))
+})
+const draftActionsLocked = computed(() => draftLocked.value || ticketsStore.operationStorageError)
+const staleDraftId = computed(() => {
+  const id = store.draftTicket?.id
+  return id != null && ticketsStore.staleTicketIds.includes(id) ? id : null
+})
 const metadataStore = useMetadataStore()
 const uploadLimits = useUploadLimitsStore()
 const effectiveLimits = computed(() => uploadLimits.limits && ({
@@ -87,6 +128,10 @@ const editDialogVisible = ref(false)
 const editingItem = ref<FlattenedCandidateItem | null>(null)
 const editFaultType = ref<FaultType>('LAMP_OUT')
 const editNote = ref('')
+
+watch(draftActionsLocked, (locked) => {
+  if (locked) editDialogVisible.value = false
+})
 
 watch(() => authStore.sessionGeneration, () => {
   assetRequest++
@@ -255,6 +300,7 @@ const requiresManualNote = computed<boolean>(() =>
 
 const canAnalyze = computed<boolean>(
   () =>
+    !draftActionsLocked.value &&
     Boolean(store.lightingPointId) &&
     store.files.length >= 1 &&
     uploadLimits.canUpload &&
@@ -265,13 +311,13 @@ const canAnalyze = computed<boolean>(
 )
 
 const canSubmit = computed<boolean>(() => {
-  if (submitting.value || ticketSubmit.value.isSubmitting.value || assetSyncInProgress.value) return false
+  if (draftActionsLocked.value || submitting.value || ticketSubmit.value.isSubmitting.value || assetSyncInProgress.value) return false
   if (!store.lightingPointId) return false
   if (store.files.length && (!uploadLimits.canUpload || !effectiveLimits.value || store.files.length > effectiveLimits.value.maxFiles || store.files.some(file => file.size > effectiveLimits.value!.maxBytes))) return false
   if (store.hasQualityFail) return false
   if (requiresManualNote.value && store.manualNote.trim().length === 0) return false
   if (store.manualMode) return !(store.draftTicket && store.referenceCandidates.some((item) => item.decision !== 'pending'))
-  if (!store.draftTicket) return false
+  if (!allowsTicketAction('confirm', store.draftTicket)) return false
   return store.allFaultCandidatesDisposed && store.selectedMainFaultType !== null &&
     store.retainedFaultTypes.includes(store.selectedMainFaultType)
 })
@@ -290,6 +336,7 @@ const submitGateHint = computed<string>(() => {
   if (!store.manualMode) {
     if (!store.hasAnalyzed) return '请先完成 AI 智能分析（或切换手动填报模式）'
     if (!store.draftTicket) return '本次识别未生成故障单，如现场确有异常请切换手动填报模式'
+    if (!allowsTicketAction('confirm', store.draftTicket)) return '确认草稿需要该工单区域的有效巡查授权'
     if (store.allFaultCandidatesRejected && store.retainedFaultTypes.length === 0) {
       return '已剔除全部故障候选，请重新分析、人工报障，或将参考候选改判为故障'
     }
@@ -369,6 +416,7 @@ onBeforeRouteLeave(async () => {
 // AI 分析草稿与候选处置绑定分析时的点位（Lead 裁决方案 b）：
 // 换点必须显式作废草稿；取消则还原旧点位。
 async function handlePointChange(pointId: number | string | null | undefined): Promise<void> {
+  if (draftActionsLocked.value) return
   const numericId = typeof pointId === 'number' ? pointId : null
   const request = ++pointRequest
   const isCurrent = captureContext()
@@ -385,7 +433,7 @@ async function handlePointChange(pointId: number | string | null | undefined): P
       console.error('更换点位确认失败', error)
       Message.error('确认弹窗打开失败，请重试')
     }
-    if (!isCurrent() || request !== pointRequest || point !== pointRevision || revision !== contextRevision || (store.draftTicket?.id ?? null) !== draftId) return
+    if (draftActionsLocked.value || !isCurrent() || request !== pointRequest || point !== pointRevision || revision !== contextRevision || (store.draftTicket?.id ?? null) !== draftId) return
     if (!confirmed) {
       store.lightingPointId = prev
       syncRegionFromPoint()
@@ -409,6 +457,7 @@ async function handlePointChange(pointId: number | string | null | undefined): P
 // 设施资产是草稿绑定字段而非视觉输入：草稿已生成时变更须 PATCH 同步草稿，
 // 失败还原选择；未分析/人工模式仅更新本页选择，不自动猜测。
 async function handleAssetChange(assetId: number | string | null | undefined): Promise<void> {
+  if (draftActionsLocked.value) return
   const numericId = typeof assetId === 'number' ? assetId : null
   const request = ++assetRequest
   const draft = store.draftTicket
@@ -436,7 +485,7 @@ async function handleAssetChange(assetId: number | string | null | undefined): P
 async function handleFileChange(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const limits = effectiveLimits.value
-  if (!uploadLimits.canUpload || !limits) return
+  if (draftActionsLocked.value || !uploadLimits.canUpload || !limits) return
   const rawList = input.files ? Array.from(input.files) : []
   const request = ++fileRequest
   const isCurrent = captureContext()
@@ -450,7 +499,7 @@ async function handleFileChange(event: Event): Promise<void> {
       ? { code: 'IMAGE_SIZE_EXCEEDED', message: `单张图片不能超过 ${formatFileSize(limits.maxBytes)}` }
       : null
   const check = limitError ? { valid: false, ...limitError } : await validateStaticImageFiles(rawList)
-  if (!isCurrent() || request !== fileRequest || point !== pointRevision || !uploadLimits.canUpload || limits.maxFiles !== effectiveLimits.value?.maxFiles || limits.maxBytes !== effectiveLimits.value?.maxBytes) return
+  if (draftActionsLocked.value || !isCurrent() || request !== fileRequest || point !== pointRevision || !uploadLimits.canUpload || limits.maxFiles !== effectiveLimits.value?.maxFiles || limits.maxBytes !== effectiveLimits.value?.maxBytes) return
   if (!check.valid) {
     store.setPhotoError(check.code ?? 'UNSUPPORTED_IMAGE_FORMAT', check.message || '图片校验未通过')
     store.setFiles([])
@@ -463,6 +512,7 @@ async function handleFileChange(event: Event): Promise<void> {
 }
 
 function removeSelectedFile(idx: number): void {
+  if (draftActionsLocked.value) return
   fileRequest++
   store.removeFile(idx)
   store.clearPhotoError()
@@ -564,12 +614,12 @@ function getBboxBorderClass(item: FlattenedCandidateItem): string {
 }
 
 function confirmCandidate(item: FlattenedCandidateItem): void {
-  if (!item.candidate.is_fault_candidate || store.hasQualityFail) return
+  if (draftActionsLocked.value || !item.candidate.is_fault_candidate || store.hasQualityFail) return
   store.decideCandidate(item.evidenceId, item.candidate.candidate_id, 'confirmed')
 }
 
 function openEditCandidate(item: FlattenedCandidateItem): void {
-  if (store.hasQualityFail) return
+  if (draftActionsLocked.value || store.hasQualityFail) return
   editingItem.value = item
   editFaultType.value = item.editedFaultType ?? item.candidate.candidate_fault_type ?? 'OTHER'
   editNote.value = item.editedNote ?? ''
@@ -578,7 +628,7 @@ function openEditCandidate(item: FlattenedCandidateItem): void {
 
 function handleModalError(error: unknown): void { console.error('打开改判弹窗失败', error); Message.error('弹窗打开失败，请重试') }
 function saveEditCandidate(): void {
-  if (!editingItem.value) return
+  if (draftActionsLocked.value || !editingItem.value) return
   const trimmedNote = editNote.value.trim()
   if (MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(editFaultType.value) && !trimmedNote) {
     Message.warning('此候选改判为闪烁或电气安全隐患时必须填写改判说明')
@@ -601,20 +651,90 @@ function saveEditCandidate(): void {
 }
 
 async function rejectCandidate(item: FlattenedCandidateItem): Promise<void> {
-  if (store.hasQualityFail) return
+  if (draftActionsLocked.value || store.hasQualityFail) return
   const isCurrent = captureContext()
   const revision = contextRevision
   const confirmed = await confirmAction({ title: '剔除候选确认', content: `确认剔除候选 #${item.flatIndex + 1}（${getCandidateDisplayTitle(item)}，置信度 ${formatConfidence(item.candidate.fused_confidence)}）？`, okText: '确认剔除', cancelText: '取消' })
-  if (confirmed && isCurrent() && revision === contextRevision && !store.hasQualityFail) {
+  if (confirmed && isCurrent() && revision === contextRevision && !store.hasQualityFail && !draftActionsLocked.value) {
     store.decideCandidate(item.evidenceId, item.candidate.candidate_id, 'rejected')
   }
 }
 
+async function retryConfirm(): Promise<void> {
+  const intent = confirmIntent.value
+  if (!intent || intent.phase !== 'unknown' || ticketsStore.operationStorageError ||
+    ticketsStore.checkingOperationIds.includes(intent.ticketId)) return
+  const { ticketId } = intent
+  const isCurrent = captureContext()
+  try {
+    const result = await ticketsStore.retryTicketIntent(ticketId)
+    if (!isCurrent()) return
+    if (!result || !('ticket_no' in result)) throw new Error('INVALID_CONFIRM_RESULT')
+    if (store.draftTicket?.id !== ticketId) {
+      Message.success(`工单 ${result.ticket_no} 已提交`)
+      return
+    }
+    submittedSuccess.value = true
+    Message.success(`工单 ${result.ticket_no} 已提交`)
+    store.reset()
+    await router.push(`/tickets/${result.id}`)
+  } catch (error: unknown) {
+    if (isCurrent()) reconcileFencedDraft(ticketId, error)
+    if (isCurrent() && submittedSuccess.value) Message.error('工单已提交，但页面跳转失败')
+    else if (isCurrent() && ticketsStore.ticketIntents[ticketId]?.phase === 'unknown' && !ticketsStore.operationStorageError) {
+      Message.error('确认结果仍未确定，请稍后重试原请求')
+    }
+  }
+}
+
+function reconcileDraft(ticket: FaultTicketOut): void {
+  if (store.draftTicket?.id !== ticket.id) return
+  if (ticket.status !== 'AI_CANDIDATE_PENDING') {
+    store.reset()
+    return
+  }
+  store.draftTicket = ticket
+  store.facilityAssetId = ticket.facility_asset_id ?? null
+}
+
+function handleRecoveryResolved(ticketId: number, status: RecoveryNotice, kind: TicketOperationKind): void {
+  if (store.draftTicket?.id !== ticketId || ticketsStore.recoverableOperations[ticketId]) return
+  if (ticketsStore.operationNotices[ticketId] !== status) return
+  if (kind === 'confirm' && status === 'COMMITTED') {
+    store.reset()
+    return
+  }
+  const detail = ticketsStore.detail
+  if (detail?.id === ticketId && staleDraftId.value === null) reconcileDraft(detail)
+}
+
+function reconcileFencedDraft(ticketId: number, error: unknown): void {
+  if (!isApiError(error)) return
+  const status = ticketsStore.operationNotices[ticketId]
+  if ((error.error.code === 'OPERATION_FENCED' && status === 'FENCED_RESULT_UNKNOWN') ||
+    (error.error.code === 'OPERATION_OLD_EPOCH' && status === 'OLD_EPOCH_RESULT_UNKNOWN')) {
+    handleRecoveryResolved(ticketId, status, 'confirm')
+  }
+}
+
+async function refreshDraft(): Promise<void> {
+  const ticketId = staleDraftId.value
+  if (ticketId === null || ticketsStore.loadingDetail || ticketsStore.checkingOperationIds.includes(ticketId)) return
+  const isCurrent = captureContext()
+  try {
+    const detail = await ticketsStore.fetchDetail(ticketId)
+    if (isCurrent()) reconcileDraft(detail)
+  } catch {
+    if (isCurrent()) Message.error('无法刷新工单详情，请稍后重试')
+  }
+}
+
 async function handleSubmit(): Promise<void> {
-  if (!canSubmit.value) return
+  if (!canSubmit.value || (!store.manualMode && !allowsTicketAction('confirm', store.draftTicket, Date.now()))) return
   const isCurrent = captureContext()
   const revision = contextRevision
   const point = pointRevision
+  const draftId = store.draftTicket?.id
   const submitter = ticketSubmit.value
   const confirmedCount = store.faultCandidates.filter((c) => c.decision === 'confirmed').length
   const modifiedCount = store.faultCandidates.filter((c) => c.decision === 'modified').length
@@ -632,6 +752,7 @@ async function handleSubmit(): Promise<void> {
     okText: '确认提交', cancelText: '再核对一下',
   })
   if (!confirmed || !isCurrent() || revision !== contextRevision || !canSubmit.value) return
+  if (!store.manualMode && !allowsTicketAction('confirm', store.draftTicket, Date.now())) return
 
   submitting.value = true
   try {
@@ -648,6 +769,7 @@ async function handleSubmit(): Promise<void> {
     store.reset()
     await router.push(`/tickets/${created.id}`)
   } catch (err: unknown) {
+    if (isCurrent() && draftId != null) reconcileFencedDraft(draftId, err)
     if (
       isCurrent() && point === pointRevision && isApiError(err) &&
       (err.error.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH' ||
@@ -671,6 +793,7 @@ async function handleSubmit(): Promise<void> {
           
           
           data-testid="inspection-manual-mode-toggle"
+          :disabled="draftActionsLocked"
           @click="store.manualMode = !store.manualMode"
         >
           {{ store.manualMode ? '切回 AI 候选确认模式' : '切换人工填报模式' }}
@@ -678,13 +801,46 @@ async function handleSubmit(): Promise<void> {
       </div>
     </div>
 
-    <div class="workflow-overview" aria-label="巡查报障流程">
+    <a-alert v-if="ticketsStore.operationStorageError" type="error" class="inspection-section">
+      无法读取或更新待核对的工单操作，已暂停巡查写入。请检查浏览器的会话存储设置。
+    </a-alert>
+    <TicketOperationRecovery
+      v-for="ticketId in recoveryTicketIds"
+      :key="ticketId"
+      :ticket-id="ticketId"
+      class="inspection-section"
+      @resolved="handleRecoveryResolved"
+    />
+    <a-alert v-if="staleDraftId !== null" type="warning" class="inspection-section">
+      继续操作前，请刷新工单 #{{ staleDraftId }} 的详情。
+      <a-button size="small" :loading="ticketsStore.loadingDetail" :disabled="ticketsStore.checkingOperationIds.includes(staleDraftId)" @click="refreshDraft">刷新工单详情</a-button>
+    </a-alert>
+    <div
+      v-if="confirmIntent"
+      data-testid="inspection-confirm-unknown"
+      class="notice-box notice-box--info inspection-section"
+      role="status"
+    >
+      <p v-if="confirmIntent.phase === 'unknown'">上次确认请求的结果尚未确定，可查询结果或重试原请求。</p>
+      <p v-else>确认请求正在处理，请稍候。</p>
+      <p>工单 #{{ confirmIntent.ticketId }} 的原请求内容：</p>
+      <pre data-testid="inspection-confirm-payload">{{ JSON.stringify(confirmIntent.payload, null, 2) }}</pre>
+      <a-button
+        data-testid="inspection-confirm-retry"
+        type="primary"
+        :disabled="confirmIntent.phase !== 'unknown' || ticketsStore.operationStorageError || ticketsStore.checkingOperationIds.includes(confirmIntent.ticketId)"
+        @click="retryConfirm"
+      >
+        重试原确认请求
+      </a-button>
+    </div>
+    <div v-if="!draftActionsLocked" class="workflow-overview" aria-label="巡查报障流程">
       <div><span>01</span><strong>选择点位</strong></div><div><span>02</span><strong>上传与分析</strong></div><div><span>03</span><strong>逐条复核</strong></div><div><span>04</span><strong>填写并提交</strong></div>
       <p>{{ store.manualMode ? '当前：人工填报模式' : '当前：AI 候选确认模式' }}</p>
     </div>
 
     <!-- Step 1: Point Selection -->
-    <a-card class="inspection-section">
+    <a-card v-if="!draftActionsLocked" class="inspection-section">
       <div class="section-head"><span class="step-index">01</span><div><h2 class="section-heading">选择照明点位</h2><p>确认故障位置，并按需要关联设施资产。</p></div></div>
       <div class="form-grid">
         <label>
@@ -715,7 +871,7 @@ async function handleSubmit(): Promise<void> {
     </a-card>
 
     <!-- Step 2 & 3: Static Photo Batch Upload (1..10, <= 15 MiB) & AI Analyze -->
-    <a-card class="inspection-section">
+    <a-card v-if="!draftActionsLocked" class="inspection-section">
       <div class="section-head"><span class="step-index">02</span><div><h2 class="section-heading">上传巡查图片并分析</h2><p v-if="uploadLimits.canUpload && effectiveLimits">可选择 1–{{ effectiveLimits.maxFiles }} 张静态图片，单张不超过 {{ formatFileSize(effectiveLimits.maxBytes) }}。</p><p v-else-if="uploadLimits.status !== 'error'">正在获取图片上传限制。</p></div></div>
       <div v-if="uploadLimits.status === 'error'" role="alert">
         上传限制获取失败，请重试。
@@ -810,7 +966,7 @@ async function handleSubmit(): Promise<void> {
     </a-card>
 
     <!-- Step 4: Disclaimers + Multi-image Overlay + Candidate Cards -->
-    <a-card class="inspection-section">
+    <a-card v-if="!draftActionsLocked" class="inspection-section">
       <div class="section-head"><span class="step-index">03</span><div><h2 class="section-heading">核对影像与候选</h2><p>查看图片标记，对故障候选逐条确认、修改或剔除。</p></div></div>
 
       <!-- Always-visible non-collapsible AI safety disclaimers -->
@@ -1020,7 +1176,7 @@ async function handleSubmit(): Promise<void> {
     </a-card>
 
     <!-- Step 5: Fault Form & Hard-Gated Submit -->
-    <a-card class="inspection-section">
+    <a-card v-if="!draftActionsLocked" class="inspection-section">
       <div class="section-head"><span class="step-index">04</span><div><h2 class="section-heading">填写故障详情并提交</h2><p>记录现场情况与人工判断依据，核对后提交工单。</p></div></div>
       <div class="form-grid">
         <label>
@@ -1038,10 +1194,12 @@ async function handleSubmit(): Promise<void> {
       </label>
 
       <div v-if="requiresManualNote" style="margin-top: 12px">
-        <label><div class="field-label" style="color: var(--tomori-danger)">
-          人工判定依据（闪烁 / 电气安全隐患必填）
-        </div>
-        <a-textarea v-model="store.manualNote" :textarea-attrs="{ 'data-testid': 'inspection-manual-note-input' }" placeholder="请填写人工判定依据（闪烁/电气隐患必填）" /></label>
+        <label>
+          <div class="field-label" style="color: var(--tomori-danger)">
+            人工判定依据（闪烁 / 电气安全隐患必填）
+          </div>
+          <a-textarea v-model="store.manualNote" :textarea-attrs="{ 'data-testid': 'inspection-manual-note-input' }" placeholder="请填写人工判定依据（闪烁/电气隐患必填）" />
+        </label>
         <div v-if="store.manualNote.trim().length === 0" class="tomori-field-error">
           AI 严禁自动判定闪烁或电气安全隐患，请先填写现场人工判定依据
         </div>
@@ -1069,25 +1227,27 @@ async function handleSubmit(): Promise<void> {
 
     <!-- Edit candidate modal -->
     <AccessibleModal v-model:visible="editDialogVisible" title="修改 AI 候选判定" width="min(92vw, 420px)" :render-to-body="false" @error="handleModalError">
-      <template #default="{ popupContainer }"><div style="display: flex; flex-direction: column; gap: 12px">
-        <label>
-          <div class="field-label">改判故障类型</div>
-          <a-select v-model="editFaultType" :popup-container="popupContainer">
-            <a-option v-for="opt in FAULT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option>
-          </a-select>
-          <div
-            v-if="MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(editFaultType)"
-            class="hint-text"
-            style="margin-top: 4px; color: var(--tomori-warning)"
-          >
-            改判为闪烁或电气隐患时必须在下方填写该候选的人工判定依据
-          </div>
-        </label>
-        <label>
-          <div class="field-label">改判说明（可选）</div>
-          <a-textarea v-model="editNote" :textarea-attrs="{ maxlength: 512 }" placeholder="可填写修改理由或现场人工依据" />
-        </label>
-      </div></template>
+      <template #default="{ popupContainer }">
+        <div style="display: flex; flex-direction: column; gap: 12px">
+          <label>
+            <div class="field-label">改判故障类型</div>
+            <a-select v-model="editFaultType" :popup-container="popupContainer">
+              <a-option v-for="opt in FAULT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option>
+            </a-select>
+            <div
+              v-if="MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(editFaultType)"
+              class="hint-text"
+              style="margin-top: 4px; color: var(--tomori-warning)"
+            >
+              改判为闪烁或电气隐患时必须在下方填写该候选的人工判定依据
+            </div>
+          </label>
+          <label>
+            <div class="field-label">改判说明（可选）</div>
+            <a-textarea v-model="editNote" :textarea-attrs="{ maxlength: 512 }" placeholder="可填写修改理由或现场人工依据" />
+          </label>
+        </div>
+      </template>
       <template #footer>
         <a-button @click="editDialogVisible = false">取消</a-button>
         <a-button type="primary" @click="saveEditCandidate">保存改判</a-button>
@@ -1101,6 +1261,7 @@ async function handleSubmit(): Promise<void> {
   min-width: 0;
 }
 .inspection-section { margin-bottom: 16px; }
+.notice-box pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .page-sub { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
 .workflow-overview { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding: 16px 20px; margin: 0 0 16px; background: var(--tomori-surface); border: 1px solid var(--tomori-border); border-radius: 6px; }

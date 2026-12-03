@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from playwright.sync_api import Page
 
+from integration.conftest import build_ticket_operation_headers
 from integration.e2e.conftest import (
     _localhost_client,
     api_get,
@@ -153,15 +154,30 @@ def test_technician_sees_only_repair_workbench_no_dispatch_board(
         tid = int(r_ticket.json()["id"])
         cands = api_get(backend_server, admin_token, f"/api/v1/tickets/{tid}/dispatch-candidates")
         cand = next(c for c in cands.json()["candidates"] if c["username"] == "tech1")
-        r_disp = _post_idem(
-            backend_server,
-            admin_token,
-            f"/api/v1/tickets/{tid}/dispatch",
-            {
-                "technician_account_id": cand["account_id"],
-                "scope_authorization_id": cand["scope_authorization_id"],
-            },
-        )
+        auth_headers = {"Authorization": f"Bearer {admin_token}"}
+        url = f"{backend_server}/api/v1/tickets/{tid}"
+        with _localhost_client() as client:
+            admin_me = client.get(f"{backend_server}/api/v1/auth/me", headers=auth_headers)
+            assert admin_me.status_code == 200, admin_me.text
+            fence = client.get(f"{url}/operation-fence", headers=auth_headers)
+            assert fence.status_code == 200, fence.text
+            snapshot = fence.json()
+            assert snapshot["version"] == 1
+            r_disp = client.post(
+                f"{url}/dispatch",
+                headers=build_ticket_operation_headers(
+                    auth_headers,
+                    tid,
+                    "dispatch",
+                    epoch=snapshot["epoch"],
+                    owner_id=admin_me.json()["account"]["id"],
+                    generation=int(snapshot["generation"]),
+                ),
+                json={
+                    "technician_account_id": cand["account_id"],
+                    "scope_authorization_id": cand["scope_authorization_id"],
+                },
+            )
         assert r_disp.status_code == 201, r_disp.text
         # Re-query own dispatches after creating the real one
         own_dispatch_response = api_get(backend_server, token, "/api/v1/dispatches?page_size=5")

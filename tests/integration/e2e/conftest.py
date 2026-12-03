@@ -11,13 +11,13 @@ concurrently (without re-entering the same lock in one process).
 
 IMPORTANT — event-loop constraint (`asyncio_mode=auto` + `pytest-playwright`):
 `pytest-asyncio` wraps every fixture it can reach inside the `pytest-playwright` runner loop,
-so **no session fixture here may call `asyncio.run()`**. The 17-table reset uses a synchronous
-engine (`psycopg` sync driver), and schema migration / demo seeding invoke `tomori` CLI in a
-clean subprocess.
+so **no session fixture here may call `asyncio.run()`**. The reset uses a synchronous engine
+(`psycopg` sync driver), and schema migration / demo seeding invoke `tomori` CLI in a clean
+subprocess.
 
-Baseline state is produced by the application's own initialization CLI: the 17 business tables
-are truncated, the 3 roles + 5 v1 business rules restored, and `tomori seed-demo` runs once in
-`e2e_baseline` to create accounts, regions, scope authorizations, lighting points, and facility
+Each `e2e_baseline` reset truncates the 19 business tables, inserts a new operation epoch,
+and restores the 3 roles and 5 v1 business rules in one transaction. After the setup reset,
+`tomori seed-demo` creates accounts, regions, scope authorizations, lighting points, and facility
 assets before `uvicorn` starts (`uvicorn` `lifespan` itself performs zero demo seeding).
 """
 
@@ -43,6 +43,7 @@ from playwright.sync_api import Page, expect
 
 from integration.conftest import (
     _DEFAULT_ROLES,
+    _OPERATION_EPOCH_SEED_SQL,
     DEMO_CREDENTIALS,
     _default_business_rule_seeds,
     _ordered_business_table_names,
@@ -157,7 +158,7 @@ def _terminate(proc: subprocess.Popen[bytes], *, label: str, timeout: float = 20
 
 # ── database baseline (synchronous: no asyncio.run inside fixture) ───────────
 def _reset_and_reseed_rules() -> None:
-    """Truncate the 17 business tables and restore only roles + v1 business rules."""
+    """Reset business tables and seed the epoch, roles, and v1 rules atomically."""
     from sqlalchemy import create_engine, text
     from sqlalchemy.pool import NullPool
 
@@ -167,6 +168,7 @@ def _reset_and_reseed_rules() -> None:
     try:
         with engine.begin() as conn:
             conn.execute(text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE"))
+            conn.execute(text(_OPERATION_EPOCH_SEED_SQL))
             for code, name, desc in _DEFAULT_ROLES:
                 conn.execute(
                     text(

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.api.deps import (
@@ -20,7 +19,9 @@ from tomori.api.deps import (
     get_request_context,
     require_roles,
 )
-from tomori.api.idempotency import IdempotentOutcome, hash_json_payload, run_idempotent
+from tomori.api.idempotency import IdempotentOutcome, hash_json_payload
+from tomori.api.operation_fence import run_fenced
+from tomori.api.operation_preflight import OperationRequest, operation_preflight
 from tomori.db.session import get_session
 from tomori.models.acceptance_record import AcceptanceRecord
 from tomori.models.audit_log import AuditLog
@@ -40,12 +41,14 @@ from tomori.schemas.operations import (
 )
 from tomori.schemas.ticket import FaultTicketOut
 from tomori.services.auth import get_authorized_region_ids
+from tomori.services.authorization import guard_actor_write
 from tomori.services.exceptions import (
     FORBIDDEN_ROLE,
     INVALID_STATE_TRANSITION,
     RESOURCE_NOT_FOUND,
     AppError,
 )
+from tomori.services.request_identity import canonical_audit_request_id
 from tomori.services.rework import review_resolve_ticket, submit_acceptance
 from tomori.services.sla import run_sla_scan
 from tomori.services.state_machine import transition_notification
@@ -63,11 +66,12 @@ router = APIRouter(tags=["operations"])
 async def submit_acceptance_route(
     ticket_id: int,
     payload: AcceptanceSubmitIn,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    principal: CurrentPrincipal = Depends(require_roles("INSPECTOR", "ADMIN")),  # noqa: B008
+    operation: OperationRequest = Depends(operation_preflight("acceptance", ("INSPECTOR",))),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
+    principal = operation.principal
+
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
         ticket = await tx.scalar(
             select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
@@ -84,7 +88,6 @@ async def submit_acceptance_route(
             principal=principal,
             region_id=ticket.region_id,
             scope_type="INSPECT",
-            allow_admin_bypass=True,
             resource_type="ACCEPTANCE",
             resource_id=ticket.id,
             ticket_id=ticket.id,
@@ -119,17 +122,13 @@ async def submit_acceptance_route(
             extra_audits=audits[1:],
         )
 
-    return await run_idempotent(
+    return await run_fenced(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        method=ctx.method,
-        path=ctx.path,
-        idempotency_key=idempotency_key,
+        operation.identity,
+        principal,
+        ctx,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
+        allowed_roles=operation.allowed_roles,
         handler=_handler,
     )
 
@@ -278,11 +277,12 @@ async def get_rework_order(
 async def review_resolve_route(
     ticket_id: int,
     payload: ReviewResolveIn,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008
+    operation: OperationRequest = Depends(operation_preflight("review_resolve", ("ADMIN",))),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
+    principal = operation.principal
+
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
         ticket = await tx.scalar(
             select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
@@ -316,17 +316,13 @@ async def review_resolve_route(
             extra_audits=audits[1:],
         )
 
-    return await run_idempotent(
+    return await run_fenced(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        method=ctx.method,
-        path=ctx.path,
-        idempotency_key=idempotency_key,
+        operation.identity,
+        principal,
+        ctx,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
+        allowed_roles=operation.allowed_roles,
         handler=_handler,
     )
 
@@ -381,6 +377,7 @@ async def mark_notification_read(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> NotificationTaskOut:
+    await guard_actor_write(session, principal)
     task = await session.scalar(
         select(NotificationTask).where(NotificationTask.id == notification_id)
     )
@@ -404,8 +401,12 @@ async def mark_notification_read(
         raise AppError(FORBIDDEN_ROLE, "无权操作他人通知")
 
     if not task.is_read:
-        task.is_read = True
-        task.read_at = datetime.now(UTC)
+        await session.execute(
+            update(NotificationTask)
+            .where(NotificationTask.id == notification_id, NotificationTask.is_read.is_(False))
+            .values(is_read=True, read_at=datetime.now(UTC))
+            .execution_options(synchronize_session=False)
+        )
         await session.commit()
         await session.refresh(task)
     return NotificationTaskOut.model_validate(task)
@@ -452,6 +453,7 @@ async def retry_dead_letter_notification(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> NotificationTaskOut:
+    await guard_actor_write(session, principal)
     task = await session.scalar(
         select(NotificationTask).where(NotificationTask.id == notification_id).with_for_update()
     )
@@ -507,6 +509,7 @@ async def acknowledge_dead_letter_notification(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> NotificationTaskOut:
+    await guard_actor_write(session, principal)
     task = await session.scalar(
         select(NotificationTask).where(NotificationTask.id == notification_id).with_for_update()
     )
@@ -556,9 +559,10 @@ async def acknowledge_dead_letter_notification(
 )
 async def list_audit_logs(
     actor_account_id: int | None = Query(default=None, gt=0),
+    request_id: str | None = Query(default=None, min_length=1),
     action: str | None = Query(default=None),
     resource_type: str | None = Query(default=None),
-    resource_id: str | None = Query(default=None),
+    resource_id: int | None = Query(default=None, ge=0, le=9223372036854775807),
     ticket_id: int | None = Query(default=None, gt=0),
     created_from: AwareDatetime | None = Query(default=None),
     created_to: AwareDatetime | None = Query(default=None),
@@ -571,12 +575,14 @@ async def list_audit_logs(
     stmt = select(AuditLog)
     if actor_account_id is not None:
         stmt = stmt.where(AuditLog.actor_account_id == actor_account_id)
+    if request_id is not None:
+        stmt = stmt.where(AuditLog.request_id == canonical_audit_request_id(request_id))
     if action and action.strip():
         stmt = stmt.where(AuditLog.action == action.strip())
     if resource_type and resource_type.strip():
         stmt = stmt.where(AuditLog.resource_type == resource_type.strip())
-    if resource_id and resource_id.strip().isdigit():
-        stmt = stmt.where(AuditLog.resource_id == int(resource_id.strip()))
+    if resource_id is not None:
+        stmt = stmt.where(AuditLog.resource_id == resource_id)
     if ticket_id is not None:
         stmt = stmt.where(AuditLog.ticket_id == ticket_id)
     if created_from is not None:
@@ -613,14 +619,11 @@ async def trigger_sla_scan(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> SlaScanResponseOut:
-    try:
-        req_uuid = uuid.UUID(ctx.request_id)
-    except ValueError:
-        req_uuid = uuid.uuid4()
+    await guard_actor_write(session, principal)
     counts = await run_sla_scan(
         session,
         actor_account_id=principal.account.id,
-        request_id=req_uuid,
+        request_id=ctx.request_id,
     )
     await session.commit()
     return SlaScanResponseOut(**counts)

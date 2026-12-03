@@ -10,13 +10,32 @@ import ScopeAuthorizationView from '@/views/admin/ScopeAuthorizationView.vue'
 import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
 import { useMetadataStore } from '@/stores/metadata'
+import { useInspectionStore } from '@/stores/inspection'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 
-const originalAdapter = apiClient.defaults.adapter
+let originalAdapter: typeof apiClient.defaults.adapter
+let savedAuth: ReturnType<typeof useAuthStore>['$state']
+let savedMetadata: ReturnType<typeof useMetadataStore>['$state']
+let savedInspection: ReturnType<typeof useInspectionStore>['$state']
+let savedBanner: ReturnType<typeof useErrorBannerStore>['$state']
+let savedStorage: Array<[string, string]>
+let savedPath: string
+let savedTitle: string
 let writes: Array<{ method: string | undefined, url: string | undefined, body: unknown }>
 let queries: Array<Record<string, unknown>>
 enableAutoUnmount(afterEach)
 beforeEach(() => {
+  originalAdapter = apiClient.defaults.adapter
+  savedAuth = { ...useAuthStore(pinia).$state }
+  savedMetadata = { ...useMetadataStore(pinia).$state }
+  savedInspection = { ...useInspectionStore(pinia).$state }
+  savedBanner = { ...useErrorBannerStore(pinia).$state }
+  savedStorage = Array.from({ length: sessionStorage.length }, (_, index) => {
+    const key = sessionStorage.key(index)!
+    return [key, sessionStorage.getItem(key)!] as [string, string]
+  })
+  savedPath = router.currentRoute.value.fullPath
+  savedTitle = document.title
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
   vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   writes = []
@@ -35,7 +54,27 @@ beforeEach(() => {
     return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs() })
+afterEach(async () => {
+  try {
+    const auth = useAuthStore(pinia)
+    Object.assign(auth.$state, savedAuth)
+    if (auth.isAuthenticated) auth.meLoaded = true
+    await router.replace(savedPath)
+    await flushPromises()
+  } finally {
+    Object.assign(useAuthStore(pinia).$state, savedAuth)
+    Object.assign(useMetadataStore(pinia).$state, savedMetadata)
+    Object.assign(useInspectionStore(pinia).$state, savedInspection)
+    Object.assign(useErrorBannerStore(pinia).$state, savedBanner)
+    sessionStorage.clear()
+    savedStorage.forEach(([key, value]) => sessionStorage.setItem(key, value))
+    document.title = savedTitle
+    apiClient.defaults.adapter = originalAdapter
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
+  }
+})
 
 async function openScopes() {
   const wrapper = mount(ScopeAuthorizationView, { attachTo: document.body, global: { plugins: [pinia, ArcoVue], stubs: { transition: false } } })

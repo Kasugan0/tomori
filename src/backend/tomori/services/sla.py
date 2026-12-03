@@ -79,11 +79,12 @@ def compute_deadlines(
     policy = sla_policy if sla_policy is not None else DEFAULT_SLA_POLICY
 
     raw_hours = policy.get("statutory_deadline_hours", 48)
-    if not isinstance(raw_hours, int) or isinstance(raw_hours, bool) or raw_hours <= 0:
+    if not isinstance(raw_hours, int) or isinstance(raw_hours, bool) or raw_hours != 48:
         raise AppError(
             INVALID_RULE_PAYLOAD,
-            "sla_policy.statutory_deadline_hours 必须为正整数",
-            {"statutory_deadline_hours": raw_hours},
+            "sla_policy.statutory_deadline_hours 必须为整数 48；"
+            "请由运维创建并启用新的 48 小时 SLA 规则后重试。",
+            {"statutory_deadline_hours": raw_hours, "expected_statutory_deadline_hours": 48},
         )
 
     response_minutes = policy.get("response_minutes")
@@ -138,7 +139,7 @@ async def run_sla_scan(
     session: AsyncSession,
     *,
     actor_account_id: int | None = None,
-    request_id: uuid.UUID | None = None,
+    request_id: str | uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> dict[str, int]:
     """执行三段幂等 SLA 扫描；marked_overdue 统计阶段标记次数。
@@ -146,7 +147,7 @@ async def run_sla_scan(
     跳过的锁定行在后续扫描重试，持续锁竞争下不保证公平性或处理时限。
     """
     current_time = ensure_utc(now)
-    scan_request_id = request_id or uuid.uuid4()
+    scan_request_id = request_id if request_id is not None else uuid.uuid4()
     marked_overdue = 0
     timeout_reassigned = 0
     notifications_created = 0
@@ -242,8 +243,8 @@ async def run_sla_scan(
             session,
             recipients,
             "REPAIR_SLA_TIMEOUT",
-            f"工单 {ticket.ticket_no} 超过法定 48h 时限",
-            f"工单 {ticket.ticket_no} 已超过 48 小时法定维修养护/督促时限，请尽快处理。",
+            f"工单 {ticket.ticket_no} 超过维修期限",
+            f"工单 {ticket.ticket_no} 已超过维修期限，请尽快处理。",
             related_ticket_id=ticket.id,
             related_dispatch_id=active_dispatch.id if active_dispatch else None,
             payload_json={

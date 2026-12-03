@@ -17,6 +17,7 @@ from integration.conftest import (
     auth_headers_for,
     make_occluded_fault_png,
     new_idem_key,
+    ticket_operation_headers,
 )
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_ticket import FaultTicket
@@ -110,7 +111,7 @@ async def test_mixed_decisions_final_type_from_retained_and_audit_persisted(
                 },
             ],
         },
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("cdp-mix")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
     )
     assert r_conf.status_code == 200, r_conf.text
     confirmed = r_conf.json()
@@ -164,7 +165,7 @@ async def test_decision_validation_guards_and_no_dirty_write(
                 "safety_flag": False,
                 "candidate_decisions": decisions,
             },
-            headers={**insp_hdr, "Idempotency-Key": new_idem_key("cdp-neg")},
+            headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         )
 
     base_dec = {
@@ -269,7 +270,9 @@ async def test_decision_validation_guards_and_no_dirty_write(
                 {"evidence_id": 1, "candidate_id": "x", "decision": "confirmed"}
             ],
         },
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("cdp-nocand")},
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, body2["ticket"]["id"], "confirm"
+        ),
     )
     assert r_nocand.status_code == 422 and _err(r_nocand)["code"] == "VALIDATION_ERROR"
 
@@ -299,27 +302,27 @@ async def test_confirm_idempotency_replay_and_mismatch(
         "safety_flag": False,
         "candidate_decisions": decisions,
     }
-    key = new_idem_key("cdp-idem")
+    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
     r1 = await api_client.post(
         f"/api/v1/tickets/{draft['id']}/confirm",
         json=payload,
-        headers={**insp_hdr, "Idempotency-Key": key},
+        headers=confirm_headers,
     )
     assert r1.status_code == 200, r1.text
 
     r_rep = await api_client.post(
         f"/api/v1/tickets/{draft['id']}/confirm",
         json=payload,
-        headers={**insp_hdr, "Idempotency-Key": key},
+        headers=confirm_headers,
     )
     assert r_rep.status_code == 200
     assert r_rep.headers.get("x-idempotent-replay") == "true"
-    assert r_rep.json()["id"] == r1.json()["id"]
+    assert r_rep.json() == r1.json()
 
     r_mis = await api_client.post(
         f"/api/v1/tickets/{draft['id']}/confirm",
         json={**payload, "safety_flag": True},
-        headers={**insp_hdr, "Idempotency-Key": key},
+        headers=confirm_headers,
     )
     assert r_mis.status_code == 422
     assert _err(r_mis)["code"] == "IDEMPOTENCY_PAYLOAD_MISMATCH"
@@ -331,7 +334,7 @@ async def test_confirm_idempotency_replay_and_mismatch(
             **payload,
             "candidate_decisions": [{**decisions[0], "decision": "rejected"}, *decisions[1:]],
         },
-        headers={**insp_hdr, "Idempotency-Key": key},
+        headers=confirm_headers,
     )
     assert r_mis_dec.status_code == 422
     assert _err(r_mis_dec)["code"] == "IDEMPOTENCY_PAYLOAD_MISMATCH"
@@ -382,7 +385,7 @@ async def test_sensitive_modified_type_requires_manual_note(
                 },
             ],
         },
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("cdp-sens")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
     )
     assert r_sensitive.status_code == 422
     assert _err(r_sensitive)["code"] == "VALIDATION_ERROR"
@@ -409,7 +412,7 @@ async def test_sensitive_modified_type_requires_manual_note(
                 },
             ],
         },
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("cdp-sens-ok")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
     )
     assert r_ok.status_code == 200, r_ok.text
     assert r_ok.json()["fault_type"] == "FLICKERING"

@@ -41,6 +41,7 @@ export interface LightingPointListParams {
 
 export interface CreateLightingPointPayload {
   point_code: string
+  pole_number?: string | null
   region_id: number
   name: string
   road_name: string
@@ -54,6 +55,7 @@ export interface CreateLightingPointPayload {
 }
 
 export interface UpdateLightingPointPayload {
+  pole_number?: string | null
   region_id?: number
   name?: string
   road_name?: string
@@ -139,9 +141,11 @@ export async function updateRegionApi(
 
 export async function listLightingPointsApi(
   params?: LightingPointListParams,
+  skipGlobalErrorBanner = false,
 ): Promise<PaginatedResponse<LightingPointOut>> {
   const { data } = await apiClient.get<PaginatedResponse<LightingPointOut>>('/lighting-points', {
     params,
+    metaFlags: { skipGlobalErrorBanner },
   })
   return data
 }
@@ -163,9 +167,11 @@ export async function updateLightingPointApi(
 
 export async function listFacilityAssetsApi(
   params?: FacilityAssetListParams,
+  skipGlobalErrorBanner = false,
 ): Promise<PaginatedResponse<FacilityAssetOut>> {
   const { data } = await apiClient.get<PaginatedResponse<FacilityAssetOut>>('/facility-assets', {
     params,
+    metaFlags: { skipGlobalErrorBanner },
   })
   return data
 }

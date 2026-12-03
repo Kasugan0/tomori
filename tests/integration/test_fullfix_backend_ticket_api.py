@@ -7,7 +7,12 @@ from httpx import AsyncClient, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, make_static_image, new_idem_key
+from integration.conftest import (
+    auth_headers_for,
+    make_static_image,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from integration.test_api_state_machine import (
     SAFETY_OK,
     _create_manual_ticket,
@@ -108,7 +113,7 @@ async def test_evidence_write_permissions_through_rework(
     rejected = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/acceptance",
         json={"decision": "REJECTED", "comment": "返修"},
-        headers={**inspector, "Idempotency-Key": new_idem_key("b04-rework")},
+        headers=await ticket_operation_headers(api_client, inspector, ticket_id, "acceptance"),
     )
     assert rejected.status_code == 200, rejected.text
     assert rejected.json()["ticket"]["status"] == "REWORK_PENDING_DISPATCH"
@@ -126,7 +131,7 @@ async def test_evidence_write_permissions_through_rework(
     approved = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/acceptance",
         json={"decision": "APPROVED"},
-        headers={**inspector, "Idempotency-Key": new_idem_key("b04-approve")},
+        headers=await ticket_operation_headers(api_client, inspector, ticket_id, "acceptance"),
     )
     assert approved.status_code == 200, approved.text
     assert approved.json()["ticket"]["status"] == "CLOSED"

@@ -19,7 +19,12 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import (
+    auth_headers_for,
+    build_ticket_operation_headers,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from tomori.services.exceptions import VALIDATION_ERROR, AppError
 from tomori.services.grading import evaluate_ticket_grading
 
@@ -107,7 +112,7 @@ async def _dispatch(api_client: AsyncClient, tid: int, admin_hdr: dict[str, Any]
             "technician_account_id": cand["account_id"],
             "scope_authorization_id": cand["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p1t-d")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
     )
     assert r.status_code == 201, r.text
     return int(r.json()["id"])
@@ -133,7 +138,7 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
                 {"evidence_id": 1, "candidate_id": "x", "decision": "confirmed"}
             ],
         },
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p1t-cf")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "confirm"),
     )
     assert r_confirm.status_code == 422
     assert _err(r_confirm)["code"] == "INVALID_STATE_TRANSITION"
@@ -144,7 +149,7 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
     r_cancel = await api_client.post(
         f"/api/v1/tickets/{tid}/cancel",
         json={"cancel_reason": "尝试在派工中撤销工单测试负路径"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p1t-cc")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "cancel"),
     )
     assert r_cancel.status_code == 422
     err_cancel = _err(r_cancel)
@@ -172,7 +177,7 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
             "reason": "PENDING_DISPATCH 状态下不许改派测试",
             "escalate": False,
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p1u-rs")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid2, "reassign"),
     )
     assert r_reassign.status_code == 422
     assert _err(r_reassign)["code"] == "INVALID_STATE_TRANSITION"
@@ -186,7 +191,7 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
             "resolution": "TERMINATE_CANCEL",
             "reason": "试图在非复核态直接裁决",
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p1u-rv")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid2, "review_resolve"),
     )
     assert r_review.status_code == 422
     assert _err(r_review)["code"] == "INVALID_STATE_TRANSITION"
@@ -198,7 +203,7 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
             "resolution": "SPECIAL_CLOSE",
             "reason": "试图在非复核态直接裁决",
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p1u-sv")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid2, "review_resolve"),
     )
     assert r_sc_fields.status_code == 422
     assert _err(r_sc_fields)["code"] == "VALIDATION_ERROR"
@@ -207,7 +212,7 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
     r_acc = await api_client.post(
         f"/api/v1/tickets/{tid2}/acceptance",
         json={"decision": "APPROVED", "comment": "未验收先裁决"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p1u-ac")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid2, "acceptance"),
     )
     assert r_acc.status_code == 422
     assert _err(r_acc)["code"] == "INVALID_STATE_TRANSITION"
@@ -217,7 +222,7 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
     r_rg = await api_client.post(
         f"/api/v1/tickets/{aid}/regrade",
         json={"priority": "P2", "reason": "AI 草稿态禁止手工改级"},
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p1v-rg")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, aid, "regrade"),
     )
     assert r_rg.status_code == 422
     err_rg = _err(r_rg)
@@ -228,7 +233,7 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
     r_rg_ok = await api_client.post(
         f"/api/v1/tickets/{tid2}/regrade",
         json={"priority": "P2", "reason": "调度侧临时降级为 P2"},
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p1u-rg")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid2, "regrade"),
     )
     assert r_rg_ok.status_code == 200, r_rg_ok.text
     assert r_rg_ok.json()["priority"] == "P2"
@@ -347,27 +352,38 @@ async def test_region_scope_gate_precedes_state_gate_on_transitions(
     )
     assert r_t.status_code == 201
     zd_tid = int(r_t.json()["id"])
+    me = await api_client.get("/api/v1/auth/me", headers=insp_hdr)
+    assert me.status_code == 200, me.text
+    inspector_id = int(me.json()["account"]["id"])
+    # The inspector cannot read the cross-region fence. Use the global epoch with the
+    # inspector's own identity and the initial generation for this newly created ticket.
+    fence = await api_client.get(f"/api/v1/tickets/{zd_tid}/operation-fence", headers=admin_hdr)
+    assert fence.status_code == 200, fence.text
+    epoch = str(fence.json()["epoch"])
 
     # inspector1 (INSPECT on ZZ-JS only) tries cancel/patch/confirm on ZD ticket -> 403
     # Gate order varies by endpoint role requirement:
-    # cancel/confirm/patch require INSPECTOR|ADMIN -> inspector1 passes role gate -> region gate
-    #   fires -> 403 FORBIDDEN_REGION_SCOPE.
+    # cancel/patch allow INSPECTOR|ADMIN; confirm requires INSPECTOR. inspector1 passes
+    # the role gates, then the region gate returns 403 FORBIDDEN_REGION_SCOPE.
     # regrade is ADMIN-only -> role gate fires first -> 403 FORBIDDEN_ROLE.
     cases = [
         (
             "post",
+            "cancel",
             f"/api/v1/tickets/{zd_tid}/cancel",
             {"cancel_reason": "跨区撤销应被拒"},
             "FORBIDDEN_REGION_SCOPE",
         ),
         (
             "patch",
+            None,
             f"/api/v1/tickets/{zd_tid}",
             {"title": "跨区改草稿"},
             "FORBIDDEN_REGION_SCOPE",
         ),
         (
             "post",
+            "confirm",
             f"/api/v1/tickets/{zd_tid}/confirm",
             {
                 "fault_type": "LAMP_OUT",
@@ -380,16 +396,19 @@ async def test_region_scope_gate_precedes_state_gate_on_transitions(
         ),
         (
             "post",
+            "regrade",
             f"/api/v1/tickets/{zd_tid}/regrade",
             {"priority": "P2", "reason": "跨区改级"},
             "FORBIDDEN_ROLE",
         ),
     ]
-    for method, path, payload, expected_code in cases:
-        hdr = dict(insp_hdr)
-        if method == "post":
-            hdr["Idempotency-Key"] = new_idem_key("p1x")
-        r = await api_client.request(method, path, json=payload, headers=hdr)
+    for method, kind, path, payload, expected_code in cases:
+        headers = insp_hdr
+        if kind is not None:
+            headers = build_ticket_operation_headers(
+                insp_hdr, zd_tid, kind, epoch=epoch, owner_id=inspector_id, generation=0
+            )
+        r = await api_client.request(method, path, json=payload, headers=headers)
         assert r.status_code == 403, f"{method} {path}: {r.status_code} {r.text}"
         assert _err(r)["code"] == expected_code
 
@@ -476,7 +495,7 @@ async def test_idempotency_4xx_does_not_consume_key_and_2xx_only_replays(
     )
     assert r_replay.status_code == 201
     assert r_replay.headers.get("x-idempotent-replay") == "true"
-    assert r_replay.json()["id"] == tid
+    assert r_replay.json() == r_ok.json()
 
     # 4) Same key + DIFFERENT body -> 422 IDEMPOTENCY_PAYLOAD_MISMATCH
     r_diff = await api_client.post(

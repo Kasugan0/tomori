@@ -12,7 +12,7 @@
    - ④ 容器头多帧检测（PNG `acTL` 先于 `IDAT`、WebP `VP8X` 动画位 /
           Pillow `is_animated` / `n_frames > 1`）→ `415 UNSUPPORTED_IMAGE_FORMAT`
    - ⑤ 解码前像素与单边上限（总像素 `<= 40_000_000`、单边 `<= 12_000`、
-          `DecompressionBombWarning` 转错误）→ `422 IMAGE_PIXEL_LIMIT_EXCEEDED`
+          Pillow 解压炸弹错误或被提升的警告）→ `422 IMAGE_PIXEL_LIMIT_EXCEEDED`
    - ⑥ 解码 + `ImageOps.exif_transpose()` 方向归一化 + 重新编码纯净静态图字节 + `sha256`
 4. 落盘与安全路径解析：`save_upload_file`、`cleanup_files`（D2 回滚）、
    `resolve_evidence_paths`（防 `..` 路径穿越）。
@@ -23,12 +23,11 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import os
 import re
 import struct
-import threading
 import uuid
-import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -172,7 +171,6 @@ _SUSPICIOUS_KEY_SUFFIXES: Final[tuple[str, ...]] = (
 
 _SAFE_ANALYSIS_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHANGHAI_TZ: Final[ZoneInfo] = ZoneInfo("Asia/Shanghai")
-_PIL_LOCK = threading.Lock()
 
 
 class MediaPathTraversalError(AppError, ValueError):
@@ -661,74 +659,65 @@ def validate_and_normalize_image(
         )
 
     # ⑤ 读头像素防炸弹 + 解码 + EXIF 转正 + 纯净重编码
-    with _PIL_LOCK:
-        prev_max_pixels = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = max_pixels
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with Image.open(io.BytesIO(raw)) as img:
-                    if img.format not in _FORMAT_META:
-                        raise AppError(
-                            UNSUPPORTED_IMAGE_FORMAT,
-                            f"图片容器格式 {img.format} 不在静态图片白名单内",
-                            {"file_index": file_index, "detected_format": img.format},
-                        )
-                    n_frames = int(getattr(img, "n_frames", 1))
-                    if getattr(img, "is_animated", False) or n_frames > 1:
-                        raise AppError(
-                            UNSUPPORTED_IMAGE_FORMAT,
-                            f"检测到 {n_frames} 帧动图，仅支持单帧静态图片",
-                            {
-                                "file_index": file_index,
-                                "detected_kind": "ANIMATED_IMAGE",
-                                "n_frames": n_frames,
-                            },
-                        )
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.format not in _FORMAT_META:
+                raise AppError(
+                    UNSUPPORTED_IMAGE_FORMAT,
+                    f"图片容器格式 {img.format} 不在静态图片白名单内",
+                    {"file_index": file_index, "detected_format": img.format},
+                )
+            n_frames = int(getattr(img, "n_frames", 1))
+            if getattr(img, "is_animated", False) or n_frames > 1:
+                raise AppError(
+                    UNSUPPORTED_IMAGE_FORMAT,
+                    f"检测到 {n_frames} 帧动图，仅支持单帧静态图片",
+                    {
+                        "file_index": file_index,
+                        "detected_kind": "ANIMATED_IMAGE",
+                        "n_frames": n_frames,
+                    },
+                )
 
-                    raw_w, raw_h = img.size
-                    _check_dimensions(raw_w, raw_h, max_pixels=max_pixels, file_index=file_index)
+            raw_w, raw_h = img.size
+            _check_dimensions(raw_w, raw_h, max_pixels=max_pixels, file_index=file_index)
 
-                    img.load()
-                    transposed = ImageOps.exif_transpose(img)
-                    work_img = transposed if transposed is not None else img
-                    try:
-                        norm_w, norm_h = work_img.size
-                        _check_dimensions(
-                            norm_w, norm_h, max_pixels=max_pixels, file_index=file_index
-                        )
-                        clean_bytes = _encode_clean_image(
-                            work_img,
-                            detected_format=detected_format,
-                            max_bytes=max_bytes,
-                            file_index=file_index,
-                        )
-                    finally:
-                        if work_img is not img:
-                            work_img.close()
-        except AppError:
-            raise
-        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
-            probe_w, probe_h = _extract_header_dimensions(raw, detected_format)
-            raise AppError(
-                IMAGE_PIXEL_LIMIT_EXCEEDED,
-                "图片像素总量超过安全上限，疑似解压炸弹",
-                {
-                    "file_index": file_index,
-                    "width": probe_w,
-                    "height": probe_h,
-                    "pixels": probe_w * probe_h,
-                    "max_pixels": max_pixels,
-                },
-            ) from exc
-        except (UnidentifiedImageError, OSError, ValueError, EOFError, SyntaxError) as exc:
-            raise AppError(
-                UNSUPPORTED_IMAGE_FORMAT,
-                f"图片解码失败，文件可能已损坏：{exc}",
-                {"file_index": file_index, "reason": "DECODE_FAILED"},
-            ) from exc
-        finally:
-            Image.MAX_IMAGE_PIXELS = prev_max_pixels
+            img.load()
+            transposed = ImageOps.exif_transpose(img)
+            work_img = transposed if transposed is not None else img
+            try:
+                norm_w, norm_h = work_img.size
+                _check_dimensions(norm_w, norm_h, max_pixels=max_pixels, file_index=file_index)
+                clean_bytes = _encode_clean_image(
+                    work_img,
+                    detected_format=detected_format,
+                    max_bytes=max_bytes,
+                    file_index=file_index,
+                )
+            finally:
+                if work_img is not img:
+                    work_img.close()
+    except AppError:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        probe_w, probe_h = _extract_header_dimensions(raw, detected_format)
+        raise AppError(
+            IMAGE_PIXEL_LIMIT_EXCEEDED,
+            "图片像素总量超过安全上限，疑似解压炸弹",
+            {
+                "file_index": file_index,
+                "width": probe_w,
+                "height": probe_h,
+                "pixels": probe_w * probe_h,
+                "max_pixels": max_pixels,
+            },
+        ) from exc
+    except (UnidentifiedImageError, OSError, ValueError, EOFError, SyntaxError) as exc:
+        raise AppError(
+            UNSUPPORTED_IMAGE_FORMAT,
+            f"图片解码失败，文件可能已损坏：{exc}",
+            {"file_index": file_index, "reason": "DECODE_FAILED"},
+        ) from exc
 
     ext, mime = _FORMAT_META[detected_format]
     sha256_hex = hashlib.sha256(clean_bytes).hexdigest()
@@ -748,8 +737,9 @@ def save_upload_file(
     upload_dir: Path,
     *,
     now: datetime | None = None,
+    on_created: Callable[[Path, os.stat_result], None] | None = None,
 ) -> tuple[str, Path]:
-    """将校验并转正后的图片字节写入 `{upload_dir}/{yyyy}/{mm}/{uuid4}.{ext}`。"""
+    """独占创建图片文件；on_created 在创建成功后、写入内容前同步调用。"""
     if not validated.content:
         raise AppError(VALIDATION_ERROR, "无法保存空图片载荷", {"reason": "EMPTY_BUFFER"})
 
@@ -776,10 +766,46 @@ def save_upload_file(
     target_dir = upload_dir / yyyy / mm
     target_dir.mkdir(parents=True, exist_ok=True)
     full_path = target_dir / file_name
+    handle = full_path.open("xb")
+    created_stat: os.stat_result | None = None
     try:
-        full_path.write_bytes(validated.content)
-    except Exception:
-        cleanup_files((full_path,))
+        created_stat = os.fstat(handle.fileno())
+        if on_created is not None:
+            on_created(full_path, created_stat)
+        handle.write(validated.content)
+        handle.close()
+    except BaseException:
+        if created_stat is None:
+            try:
+                created_stat = os.fstat(handle.fileno())
+            except BaseException:
+                logging.getLogger(__name__).exception(
+                    "Failed to retry ownership metadata for media file %s", full_path
+                )
+        try:
+            handle.close()
+        except BaseException:
+            logging.getLogger(__name__).exception("Failed to close media file %s", full_path)
+        if created_stat is None:
+            logging.getLogger(__name__).exception(
+                "Cannot obtain ownership metadata; retained unregistered upload: %s", full_path
+            )
+        else:
+            try:
+                current_stat = full_path.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logging.getLogger(__name__).exception(
+                    "Cannot verify media file ownership for cleanup: %s", full_path
+                )
+            else:
+                if os.path.samestat(created_stat, current_stat):
+                    cleanup_files((full_path,))
+                else:
+                    logging.getLogger(__name__).error(
+                        "Media file was replaced; retained during cleanup: %s", full_path
+                    )
         raise
     return relative_path, full_path
 

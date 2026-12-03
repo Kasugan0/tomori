@@ -19,6 +19,7 @@ from tomori.services.exceptions import (
     VALIDATION_ERROR,
     AppError,
 )
+from tomori.services.media_journal import FileJournal, JournalState
 
 
 class Session:
@@ -29,6 +30,12 @@ class Session:
 
     def __init__(self) -> None:
         self.scalar = AsyncMock(return_value=7)
+        self.guard_actor = AsyncMock()
+        self.valid_scope = AsyncMock(return_value=object())
+        self.acquire_scope_locks = AsyncMock(
+            return_value=SimpleNamespace(valid_scope=self.valid_scope)
+        )
+        self.deny_scope = AsyncMock(side_effect=AppError(FORBIDDEN_REGION_SCOPE, "无区域权限"))
         self.flush = AsyncMock()
         self.added: list[Any] = []
 
@@ -44,8 +51,18 @@ def setup_flow(
     asset_id: int | None = None,
     region_id: int | None = 7,
     scope: AsyncMock | None = None,
-) -> tuple[Session, Coroutine[Any, Any, Any], AsyncMock, Mock, AsyncMock, Path, dict[str, Any]]:
+) -> tuple[
+    Session,
+    Coroutine[Any, Any, Any],
+    AsyncMock,
+    FileJournal,
+    AsyncMock,
+    Path,
+    dict[str, Any],
+]:
     session = Session()
+    monkeypatch.setattr(ticket_service, "acquire_scope_locks", session.acquire_scope_locks)
+    journal = FileJournal()
     media = SimpleNamespace(mime="image/jpeg", size_bytes=4, sha256="a" * 64, width=1, height=1)
     saved = tmp_path / "inspection.jpg"
     payload = {"candidates": candidates}
@@ -53,10 +70,9 @@ def setup_flow(
     monkeypatch.setattr(ticket_service, "_validate_media_batch", Mock(return_value=[media]))
     monkeypatch.setattr(ticket_service, "_lock_upload_files", AsyncMock())
 
-    def save_batch(
-        validated: Any, *, upload_dir: Any, now: Any, saved_paths: list[Path]
-    ) -> list[str]:
-        saved_paths.append(saved)
+    def save_batch(validated: Any, *, upload_dir: Any, now: Any, journal: FileJournal) -> list[str]:
+        saved.write_bytes(b"test media")
+        journal.track_created(saved, saved.stat())
         return [saved.name]
 
     monkeypatch.setattr(ticket_service, "_save_batch", save_batch)
@@ -67,8 +83,6 @@ def setup_flow(
     )
     create_ticket = AsyncMock()
     monkeypatch.setattr(ticket_service, "create_ticket_record", create_ticket)
-    cleanup = Mock()
-    monkeypatch.setattr(ticket_service, "cleanup_files", cleanup)
     if scope is None:
         scope = AsyncMock()
     operation = ticket_service.analyze_ai_candidates_flow(
@@ -81,10 +95,13 @@ def setup_flow(
         actor=cast(Account, SimpleNamespace(id=42, username="inspector")),
         actor_role_code="INSPECTOR",
         has_inspect_scope_fn=scope,
+        deny_inspect_scope_fn=session.deny_scope,
+        guard_actor_write_fn=session.guard_actor,
         upload_dir=Path(tmp_path),
         max_upload_bytes=1024,
+        journal=journal,
     )
-    return session, operation, create_ticket, cleanup, scope, saved, payload
+    return session, operation, create_ticket, journal, scope, saved, payload
 
 
 def test_fault_candidate_without_point_is_rejected(
@@ -95,7 +112,7 @@ def test_fault_candidate_without_point_is_rejected(
         "candidate_fault_type": "LAMP_OUT",
         "fused_confidence": 0.9,
     }
-    session, operation, create_ticket, cleanup, scope, saved, _ = setup_flow(
+    session, operation, create_ticket, journal, scope, saved, _ = setup_flow(
         monkeypatch, tmp_path, [candidate]
     )
 
@@ -105,6 +122,8 @@ def test_fault_candidate_without_point_is_rejected(
     assert caught.value.code == VALIDATION_ERROR
     assert caught.value.details == {"field": "lighting_point_id", "region_id": 7}
     scope.assert_awaited_once_with(7)
+    session.valid_scope.assert_awaited_once_with((42, 7, "INSPECT"))
+    session.guard_actor.assert_awaited_once()
     session.scalar.assert_awaited_once()
     assert (
         cast(Any, session.scalar.await_args).args[0].get_final_froms()[0].name
@@ -113,14 +132,21 @@ def test_fault_candidate_without_point_is_rejected(
     create_ticket.assert_not_awaited()
     session.flush.assert_not_awaited()
     assert session.added == []
-    cleanup.assert_called_once_with([saved])
+    assert journal.state is JournalState.OPEN
+    assert journal.owned_paths == {saved}
+    assert saved.exists()
+    session.rollback = AsyncMock()
+    asyncio.run(journal.rollback_and_cleanup(cast(AsyncSession, session)))
+    session.rollback.assert_awaited_once()
+    assert not saved.exists()
+    assert journal.owned_paths == set()
 
 
 @pytest.mark.parametrize("candidates", [[], [{"is_fault_candidate": False}]])
 def test_zero_fault_candidates_preserve_evidence_without_ticket(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, candidates: list[dict[str, Any]]
 ) -> None:
-    session, operation, create_ticket, cleanup, scope, _, payload = setup_flow(
+    session, operation, create_ticket, journal, scope, saved, payload = setup_flow(
         monkeypatch, tmp_path, candidates
     )
 
@@ -142,10 +168,14 @@ def test_zero_fault_candidates_preserve_evidence_without_ticket(
     }
     assert audits[0].ticket_id is None
     scope.assert_awaited_once_with(7)
+    session.valid_scope.assert_awaited_once_with((42, 7, "INSPECT"))
+    session.guard_actor.assert_awaited_once()
     session.scalar.assert_awaited_once()
     create_ticket.assert_not_awaited()
     session.flush.assert_awaited_once()
-    cleanup.assert_not_called()
+    assert journal.state is JournalState.OPEN
+    assert journal.owned_paths == {saved}
+    assert saved.exists()
 
 
 def test_asset_only_uses_its_point_and_region_with_two_authorized_regions(
@@ -182,7 +212,9 @@ def test_asset_only_uses_its_point_and_region_with_two_authorized_regions(
     assert cast(Any, create_ticket.await_args).kwargs["region_id"] == 9
     assert cast(Any, create_ticket.await_args).kwargs["lighting_point_id"] == 101
     assert cast(Any, create_ticket.await_args).kwargs["facility_asset_id"] == 50
-    assert scope.await_args_list == [call(9), call(9), call(9)]
+    assert scope.await_args_list == [call(9), call(9)]
+    session.valid_scope.assert_awaited_once_with((42, 9, "INSPECT"))
+    session.guard_actor.assert_awaited_once()
     authorized.assert_not_awaited()
 
 
@@ -234,7 +266,10 @@ def test_unauthorized_asset_rejected_before_region_conflict(
 
 @pytest.mark.parametrize("asset_id,expected_region", [(50, 9), (None, 7)])
 def test_zero_candidate_audit_uses_resolved_region(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, asset_id: int | None, expected_region: int
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    asset_id: int | None,
+    expected_region: int,
 ) -> None:
     session, operation, create_ticket, _, scope, _, _ = setup_flow(
         monkeypatch, tmp_path, [], asset_id=asset_id, region_id=None
@@ -243,7 +278,8 @@ def test_zero_candidate_audit_uses_resolved_region(
     monkeypatch.setattr(ticket_service, "get_authorized_region_ids", authorized)
     if asset_id is not None:
         point = SimpleNamespace(id=101, region_id=9)
-        session.scalar.side_effect = [SimpleNamespace(lighting_point_id=101), point, point]
+        asset = SimpleNamespace(lighting_point_id=101)
+        session.scalar.side_effect = [asset, point, point, point, asset]
 
     ticket, evidences, audits = asyncio.run(operation)
 
@@ -256,6 +292,8 @@ def test_zero_candidate_audit_uses_resolved_region(
     }
     assert all(item.args == (expected_region,) for item in scope.await_args_list)
     assert scope.await_count == (2 if asset_id else 1)
+    session.valid_scope.assert_awaited_once_with((42, expected_region, "INSPECT"))
+    session.guard_actor.assert_awaited_once()
     if asset_id:
         authorized.assert_not_awaited()
     else:
@@ -263,11 +301,46 @@ def test_zero_candidate_audit_uses_resolved_region(
     create_ticket.assert_not_awaited()
 
 
+@pytest.mark.parametrize("granted", [True, False])
+def test_zero_candidate_rechecks_scope_after_actor_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, granted: bool
+) -> None:
+    session, operation, create_ticket, _, scope, _, _ = setup_flow(monkeypatch, tmp_path, [])
+    key = (42, 7, "INSPECT")
+    order = Mock()
+    order.attach_mock(scope, "scope")
+    order.attach_mock(session.guard_actor, "actor")
+    order.attach_mock(session.acquire_scope_locks, "acquire")
+    order.attach_mock(session.valid_scope, "valid")
+    order.attach_mock(session.deny_scope, "deny")
+    session.valid_scope.return_value = object() if granted else None
+    expected_order = [
+        call.scope(7),
+        call.actor(),
+        call.acquire(session, [(key, "shared")]),
+        call.valid(key),
+    ]
+
+    if granted:
+        asyncio.run(operation)
+        session.deny_scope.assert_not_awaited()
+    else:
+        with pytest.raises(AppError) as caught:
+            asyncio.run(operation)
+        assert caught.value.code == FORBIDDEN_REGION_SCOPE
+        expected_order.append(call.deny(7))
+        session.flush.assert_not_awaited()
+        assert session.added == []
+
+    assert order.mock_calls == expected_order
+    create_ticket.assert_not_awaited()
+
+
 def test_zero_candidate_mock_session_adds_audit_and_evidence_before_commit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Verify session calls only; PostgreSQL transaction atomicity is not exercised."""
-    session, operation, _, _, _, _, _ = setup_flow(monkeypatch, tmp_path, [])
+    session, operation, _, journal, _, saved, _ = setup_flow(monkeypatch, tmp_path, [])
     session.scalar.side_effect = [True, 7]
     session.execute = AsyncMock(side_effect=AssertionError("unexpected execute call"))
 
@@ -298,6 +371,7 @@ def test_zero_candidate_mock_session_adds_audit_and_evidence_before_commit(
             cast(AsyncSession, session),
             actor=cast(Account, SimpleNamespace(id=42, username="inspector")),
             actor_role_code="INSPECTOR",
+            authenticated_token_version=1,
             method="POST",
             path="/api/v1/tickets/ai-candidates",
             idempotency_key=str(uuid4()),
@@ -306,6 +380,7 @@ def test_zero_candidate_mock_session_adds_audit_and_evidence_before_commit(
             client_ip=None,
             user_agent=None,
             handler=handler,
+            media_journal=journal,
         )
     )
 
@@ -324,9 +399,14 @@ def test_zero_candidate_mock_session_adds_audit_and_evidence_before_commit(
     session.execute.assert_not_awaited()
     session.commit.assert_awaited_once()
     session.rollback.assert_not_awaited()
+    assert journal.state is JournalState.COMMITTED
+    assert saved.exists()
+    assert journal.owned_paths == {saved}
 
 
-def test_ai_service_enforces_configured_file_count(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ai_service_enforces_configured_file_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(ticket_service, "MAX_FILES_PER_REQUEST", 2)
     monkeypatch.setattr(
         ticket_service,
@@ -340,7 +420,9 @@ def test_ai_service_enforces_configured_file_count(monkeypatch: pytest.MonkeyPat
     assert caught.value.code == TOO_MANY_FILES
 
 
-def test_ai_endpoint_enforces_configured_file_count(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ai_endpoint_enforces_configured_file_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class Form:
         def __init__(self, count: int) -> None:
             self.count = count
@@ -354,14 +436,19 @@ def test_ai_endpoint_enforces_configured_file_count(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(tickets, "MAX_FILES_PER_REQUEST", 2)
     monkeypatch.setattr(
-        tickets, "get_settings", Mock(return_value=SimpleNamespace(max_upload_size_bytes=1024))
+        tickets,
+        "get_settings",
+        Mock(return_value=SimpleNamespace(max_upload_size_bytes=1024)),
     )
     monkeypatch.setattr(tickets, "_reject_oversized_body", Mock())
     monkeypatch.setattr(tickets, "reject_stream_fields", Mock())
     monkeypatch.setattr(tickets, "_read_capped_file", AsyncMock(side_effect=AcceptedCount))
 
     def request(count: int) -> Any:
-        return SimpleNamespace(form=AsyncMock(return_value=Form(count)))
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=Form(count))
+        context.__aexit__ = AsyncMock(return_value=False)
+        return SimpleNamespace(form=Mock(return_value=context))
 
     with pytest.raises(AcceptedCount):
         asyncio.run(

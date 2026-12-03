@@ -41,10 +41,7 @@ def test_onnx_postprocess_filters_and_unprojects(client: VisionClient) -> None:
         [
             [0, 10, 430, 210, 0.25, 1],
             [20, 20, 50, 50, 0.249, 1],
-            [20, 20, 50, 50, float("nan"), 1],
-            [20, 20, 50, 50, 0.9, 9],
             [500, 500, 600, 600, 0.9, 0],
-            [30, 30, 30, 40, 0.9, 0],
         ],
         dtype=np.float32,
     )
@@ -56,6 +53,22 @@ def test_onnx_postprocess_filters_and_unprojects(client: VisionClient) -> None:
     assert found[0].detector_confidence == pytest.approx(0.25)
 
 
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        ([20, 20, 50, 50, float("nan"), 1], "ONNX 输出包含非有限数"),
+        ([20, 20, 50, 50, 0.9, 9], "ONNX 输出类别非法"),
+        ([30, 30, 30, 40, 0.9, 0], "ONNX 输出框不是正面积 xyxy"),
+    ],
+)
+def test_onnx_postprocess_rejects_invalid_rows(
+    client: VisionClient, row: list[float], message: str
+) -> None:
+    image = np.zeros((100, 200, 3), dtype=np.uint8)
+    with pytest.raises(ValueError, match=message):
+        client._postprocess_onnx(image, image, [np.array([row])], 2, 10, 10, Path("x.onnx"))
+
+
 def test_onnx_invalid_shape_is_not_empty_success(client: VisionClient) -> None:
     image = np.zeros((4, 4, 3), dtype=np.uint8)
     with pytest.raises(ValueError, match="维度异常"):
@@ -64,11 +77,17 @@ def test_onnx_invalid_shape_is_not_empty_success(client: VisionClient) -> None:
 
 def test_pt_postprocess_empty_and_clipped_boxes(client: VisionClient) -> None:
     image = np.zeros((100, 200, 3), dtype=np.uint8)
-    assert client._postprocess_pt(image, image, None, Path("x.pt"))[0] == []
+    empty = SimpleNamespace(xyxy=[], conf=[], cls=[])
+    assert client._postprocess_pt(image, image, [SimpleNamespace(boxes=empty)], Path("x.pt")) == (
+        [],
+        "yolo26s-pt-x",
+    )
+    with pytest.raises(ValueError, match="PT 输出缺少 Results"):
+        client._postprocess_pt(image, image, None, Path("x.pt"))
     boxes = SimpleNamespace(
-        xyxy=[[-5, -5, 210, 120], [1, 1, 5, 5], [2, 2, 2, 8]],
-        conf=[0.25, 0.1, 0.9],
-        cls=[0, 0, 1],
+        xyxy=[[-5, -5, 210, 120], [1, 1, 5, 5]],
+        conf=[0.25, 0.1],
+        cls=[0, 0],
     )
     found, _ = client._postprocess_pt(image, image, [SimpleNamespace(boxes=boxes)], Path("x.pt"))
     assert len(found) == 1
@@ -743,6 +762,7 @@ def test_pt_inference_passes_only_in_memory_image_with_configured_options(
             return ["prediction"]
 
     monkeypatch.setattr(client, "_get_pt_model", lambda _: Model())
+    monkeypatch.setenv("YOLO_AUTOINSTALL", "True")
     image = np.zeros((10, 20, 3), dtype=np.uint8)
     assert client._run_pt_infer(image, tmp_path / "model.pt") == ["prediction"]
     assert calls[0]["source"] is image
@@ -754,20 +774,9 @@ def test_pt_inference_passes_only_in_memory_image_with_configured_options(
         client._run_pt_infer("https://example.com/stream", tmp_path / "model.pt")
 
 
-def test_pt_postprocess_rejects_nonfinite_and_invalid_classes(
-    client: VisionClient,
-) -> None:
+def test_pt_postprocess_valid_box(client: VisionClient) -> None:
     image = np.zeros((20, 20, 3), dtype=np.uint8)
-    boxes = SimpleNamespace(
-        xyxy=[
-            [0, 0, 10, 10],
-            [0, 0, 10, 10],
-            [float("inf"), 0, 10, 10],
-            [0, 0, 10, 10],
-        ],
-        conf=[float("nan"), 0.9, 0.9, 0.9],
-        cls=[0, 99, 0, 1],
-    )
+    boxes = SimpleNamespace(xyxy=[[0, 0, 10, 10]], conf=[0.9], cls=[1])
     result, version = client._postprocess_pt(
         image, image, [SimpleNamespace(boxes=boxes)], Path("x.pt")
     )
@@ -775,6 +784,25 @@ def test_pt_postprocess_rejects_nonfinite_and_invalid_classes(
     assert len(result) == 1
     assert result[0].raw_class == "streetlight_off"
     assert result[0].box == (0, 0, 10, 10)
+    assert result[0].detector_confidence == pytest.approx(0.9)
+
+
+@pytest.mark.parametrize(
+    ("coords", "confidence", "cls", "message"),
+    [
+        ([0, 0, 10, 10], float("nan"), 0, "PT 输出包含非有限数"),
+        ([0, 0, 10, 10], 0.9, 99, "PT 输出类别非法"),
+        ([float("inf"), 0, 10, 10], 0.9, 0, "PT 输出坐标包含非有限数"),
+        ([2, 2, 2, 8], 0.9, 1, "PT 输出框在图像内部退化"),
+    ],
+)
+def test_pt_postprocess_rejects_nonfinite_and_invalid_classes(
+    client: VisionClient, coords: list[float], confidence: float, cls: float, message: str
+) -> None:
+    image = np.zeros((20, 20, 3), dtype=np.uint8)
+    boxes = SimpleNamespace(xyxy=[coords], conf=[confidence], cls=[cls])
+    with pytest.raises(ValueError, match=message):
+        client._postprocess_pt(image, image, [SimpleNamespace(boxes=boxes)], Path("x.pt"))
 
 
 def test_tensor_like_conversion_detaches_moves_to_cpu_and_materializes() -> None:

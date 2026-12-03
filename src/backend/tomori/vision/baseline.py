@@ -75,9 +75,11 @@ def _plausible_lamp_box(box: tuple[int, int, int, int], image_w: int, image_h: i
     return aspect <= 6.0  # 排除电线、栏杆等细长目标
 
 
-def detect(bgr: _U8, quality: ImageQuality) -> list[RawDetection]:
+def detect(bgr: _U8, quality: ImageQuality, gray: _U8 | None = None) -> list[RawDetection]:
     """真实检测：返回按物理证据分类的候选列表。空列表是合法结果。"""
     hsv = cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
+    if gray is None:
+        gray = cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
     image_h, image_w = bgr.shape[:2]
     mask = _highlight_mask(hsv, quality)
 
@@ -96,7 +98,7 @@ def detect(bgr: _U8, quality: ImageQuality) -> list[RawDetection]:
         box = (x, y, x + w, y + h)
         if not _plausible_lamp_box(box, image_w, image_h):
             continue
-        metrics = roi_metrics(bgr, hsv, box)
+        metrics = roi_metrics(bgr, hsv, box, gray=gray)
         detections.append(
             RawDetection(
                 box=box,
@@ -107,8 +109,8 @@ def detect(bgr: _U8, quality: ImageQuality) -> list[RawDetection]:
         )
 
     # 亮区只能给出 on/off；破损与遮挡由独立通道补充
-    detections.extend(_detect_occluded(bgr, hsv, quality, detections))
-    detections.extend(_detect_damaged(bgr, hsv, quality, detections))
+    detections.extend(_detect_occluded(bgr, hsv, quality, detections, gray=gray))
+    detections.extend(_detect_damaged(bgr, hsv, quality, detections, gray=gray))
     return detections[: config.MAX_FILES_PER_REQUEST * 3]
 
 
@@ -141,6 +143,8 @@ def _detect_occluded(
     hsv: _U8,
     quality: ImageQuality,
     existing: list[RawDetection],
+    *,
+    gray: _U8 | None = None,
 ) -> list[RawDetection]:
     """遮挡候选：高绿植占比的区域。真实来自 HSV 色相分布。"""
     lower = np.array([config.FOLIAGE_HUE_MIN, config.FOLIAGE_SAT_MIN, config.FOLIAGE_VAL_MIN])
@@ -167,7 +171,7 @@ def _detect_occluded(
             continue
         if _overlaps_any(box, existing):
             continue
-        metrics = roi_metrics(bgr, hsv, box)
+        metrics = roi_metrics(bgr, hsv, box, gray=gray)
         if metrics.green_foliage_ratio < config.OCCLUSION_OVERLAP_MIN:
             continue
         results.append(
@@ -188,9 +192,12 @@ def _detect_damaged(
     hsv: _U8,
     quality: ImageQuality,
     existing: list[RawDetection],
+    *,
+    gray: _U8 | None = None,
 ) -> list[RawDetection]:
     """破损候选：高边缘密度 + 低亮度的局部区域（碎裂/脱落灯罩的物理表征）。"""
-    gray = cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    if gray is None:
+        gray = cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
     edges = cast(_U8, cv2.Canny(gray, 60, 160))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     edges_dense = cast(_U8, cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel))
@@ -213,7 +220,7 @@ def _detect_damaged(
             continue
         if _overlaps_any(box, existing):
             continue
-        metrics = roi_metrics(bgr, hsv, box)
+        metrics = roi_metrics(bgr, hsv, box, gray=gray)
         if metrics.edge_density < 0.10:
             continue
         results.append(

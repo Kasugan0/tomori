@@ -17,10 +17,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
-import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,6 +35,7 @@ from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
+from tomori.services.authorization import guard_actor_write
 from tomori.services.exceptions import (
     IDEMPOTENCY_KEY_INVALID,
     IDEMPOTENCY_KEY_REQUIRED,
@@ -42,6 +43,11 @@ from tomori.services.exceptions import (
     IDEMPOTENCY_REQUEST_IN_PROGRESS,
     RESOURCE_NOT_FOUND,
     AppError,
+)
+from tomori.services.media_journal import FileJournal, join_task
+from tomori.services.request_identity import (
+    audit_snapshot_with_raw_request_id,
+    canonical_audit_request_id,
 )
 
 _KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
@@ -162,6 +168,7 @@ async def _authorize_replay(
     ctx: RequestContext,
 ) -> None:
     """Use the current GET permissions before returning a cached response."""
+    await guard_actor_write(session, principal)
     if existing.ticket_id is not None:
         ticket = await session.scalar(
             select(FaultTicket).where(FaultTicket.id == existing.ticket_id)
@@ -187,11 +194,23 @@ async def _authorize_replay(
         await check_evidence_read_access(session, ctx=ctx, principal=principal, evidence=evidence)
 
 
+async def _await_rollback(task: asyncio.Task[None]) -> None:
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError as cancelled:
+        try:
+            await join_task(task)
+        except BaseException as rollback_error:
+            cancelled.add_note(f"rollback failed: {rollback_error!r}")
+        raise
+
+
 async def run_idempotent(
     session: AsyncSession,
     *,
     actor: Account,
     actor_role_code: str,
+    authenticated_token_version: int,
     method: str,
     path: str,
     idempotency_key: str | None,
@@ -200,6 +219,7 @@ async def run_idempotent(
     client_ip: str | None,
     user_agent: str | None,
     handler: Callable[[AsyncSession], Awaitable[IdempotentOutcome]],
+    media_journal: FileJournal | None = None,
 ) -> JSONResponse:
     """在单事务内完成：键校验 → 快速查重 → 事务咨询锁 → 锁内二次查重 → 业务执行 → append-only 提交。
 
@@ -210,7 +230,11 @@ async def run_idempotent(
     key = validate_idempotency_key(idempotency_key)
     norm_method = method.upper()
     norm_path = path[:256]
-    principal = CurrentPrincipal(account=actor, role_code=actor_role_code)
+    principal = CurrentPrincipal(
+        account=actor,
+        role_code=actor_role_code,
+        authenticated_token_version=authenticated_token_version,
+    )
     ctx = RequestContext(
         request_id=request_id,
         method=norm_method,
@@ -219,6 +243,7 @@ async def run_idempotent(
         user_agent=user_agent,
     )
 
+    rollback_task: asyncio.Task[None] | None = None
     try:
         # 1) 第一次无锁快速只读查询（热重放命中免争锁）
         existing = await _find_completed_2xx_record(
@@ -276,12 +301,16 @@ async def run_idempotent(
         # 4) 执行业务写操作（若抛异常，catch 分支回滚事务，自动释放咨询锁且不占用幂等键）
         outcome = await handler(session)
 
+        headers: dict[str, str] = {"X-Request-Id": request_id}
+        if outcome.location:
+            headers["Location"] = outcome.location
+        response = JSONResponse(
+            status_code=outcome.status_code, content=outcome.body, headers=headers
+        )
+
         # 5) 严格 append-only：仅 2xx 写入 1 行带幂等键的审计行（不写占位行，无 UPDATE）
         if 200 <= outcome.status_code < 300:
-            try:
-                req_uuid = uuid.UUID(request_id)
-            except ValueError:
-                req_uuid = uuid.uuid4()
+            req_uuid = canonical_audit_request_id(request_id)
 
             audit_row = AuditLog(
                 request_id=req_uuid,
@@ -299,7 +328,9 @@ async def run_idempotent(
                 idempotency_key=key,
                 response_status=outcome.status_code,
                 error_code=None,
-                business_snapshot_json=outcome.business_snapshot_json,
+                business_snapshot_json=audit_snapshot_with_raw_request_id(
+                    outcome.business_snapshot_json, request_id
+                ),
                 response_body_json=outcome.body,
                 client_ip=client_ip,
                 user_agent=user_agent[:256] if user_agent else None,
@@ -307,6 +338,9 @@ async def run_idempotent(
             session.add(audit_row)
             for extra in outcome.extra_audits:
                 extra.request_id = req_uuid
+                extra.business_snapshot_json = audit_snapshot_with_raw_request_id(
+                    extra.business_snapshot_json, request_id
+                )
                 extra.actor_account_id = actor.id
                 extra.actor_username = actor.username
                 extra.actor_role_code = actor_role_code
@@ -318,18 +352,24 @@ async def run_idempotent(
                 extra.user_agent = user_agent[:256] if user_agent else None
                 session.add(extra)
             await session.flush()
-            await session.commit()
+            if media_journal is None:
+                await session.commit()
+            else:
+                await media_journal.commit(session)
+        elif media_journal is None:
+            rollback_task = asyncio.create_task(session.rollback())
+            await _await_rollback(rollback_task)
         else:
-            await session.rollback()
-
-        headers: dict[str, str] = {"X-Request-Id": request_id}
-        if outcome.location:
-            headers["Location"] = outcome.location
-        return JSONResponse(
-            status_code=outcome.status_code,
-            content=outcome.body,
-            headers=headers,
-        )
-    except Exception:
-        await session.rollback()
+            await media_journal.rollback_and_cleanup(session)
+        return response
+    except BaseException as original:
+        try:
+            if media_journal is None:
+                if rollback_task is None:
+                    rollback_task = asyncio.create_task(session.rollback())
+                await _await_rollback(rollback_task)
+            else:
+                await media_journal.rollback_and_cleanup(session)
+        except BaseException as cleanup_error:
+            original.add_note(f"rollback or media cleanup failed: {cleanup_error!r}")
         raise

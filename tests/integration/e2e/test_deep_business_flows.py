@@ -26,6 +26,7 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from integration.conftest import build_ticket_operation_headers
 from integration.e2e.conftest import (
     E2E_DATABASE_URL,
     SYNC_DATABASE_URL,
@@ -73,7 +74,7 @@ def _run_async(coro: Any) -> Any:
 def _api_post_idem(
     backend_url: str, token: str, path: str, *, json_body: Any = None
 ) -> httpx.Response:
-    """POST with Authorization + Idempotency-Key (all idempotent write endpoints)."""
+    """POST to endpoints that accept a plain Idempotency-Key."""
     with _localhost_client() as client:
         return client.post(
             f"{backend_url}{path}",
@@ -81,6 +82,32 @@ def _api_post_idem(
                 "Authorization": f"Bearer {token}",
                 "Idempotency-Key": _idem_key(),
             },
+            json=json_body,
+        )
+
+
+def _api_post_ticket_operation(
+    backend_url: str, token: str, ticket_id: int, kind: str, *, json_body: Any
+) -> httpx.Response:
+    auth_headers = {"Authorization": f"Bearer {token}"}
+    url = f"{backend_url}/api/v1/tickets/{ticket_id}"
+    with _localhost_client() as client:
+        me = client.get(f"{backend_url}/api/v1/auth/me", headers=auth_headers)
+        assert me.status_code == 200, me.text
+        fence = client.get(f"{url}/operation-fence", headers=auth_headers)
+        assert fence.status_code == 200, fence.text
+        snapshot = fence.json()
+        assert snapshot["version"] == 1
+        return client.post(
+            f"{url}/{kind}",
+            headers=build_ticket_operation_headers(
+                auth_headers,
+                ticket_id,
+                kind,
+                epoch=snapshot["epoch"],
+                owner_id=me.json()["account"]["id"],
+                generation=int(snapshot["generation"]),
+            ),
             json=json_body,
         )
 
@@ -166,10 +193,11 @@ def _dispatch(backend_url: str, admin_token: str, tid: int, username: str = "tec
         "candidates"
     ]
     cand = next(c for c in cands if c["username"] == username)
-    r = _api_post_idem(
+    r = _api_post_ticket_operation(
         backend_url,
         admin_token,
-        f"/api/v1/tickets/{tid}/dispatch",
+        tid,
+        "dispatch",
         json_body={
             "technician_account_id": cand["account_id"],
             "scope_authorization_id": cand["scope_authorization_id"],
@@ -211,10 +239,11 @@ def _api_complete_dispatch(backend_url: str, tech_token: str, did: int) -> None:
 def _api_reject_acceptance(
     backend_url: str, insp_token: str, tid: int, comment: str
 ) -> dict[str, Any]:
-    r = _api_post_idem(
+    r = _api_post_ticket_operation(
         backend_url,
         insp_token,
-        f"/api/v1/tickets/{tid}/acceptance",
+        tid,
+        "acceptance",
         json_body={"decision": "REJECTED", "comment": comment},
     )
     assert r.status_code == 200, r.text
@@ -972,10 +1001,11 @@ def test_technician_notification_links_to_dispatch_and_todo(
         "candidates"
     ]
     cand2 = next(c for c in cands if c["username"] == "tech2")
-    r_reassign = _api_post_idem(
+    r_reassign = _api_post_ticket_operation(
         backend,
         admin_t,
-        f"/api/v1/tickets/{tid}/reassign",
+        tid,
+        "reassign",
         json_body={
             "technician_account_id": cand2["account_id"],
             "scope_authorization_id": cand2["scope_authorization_id"],

@@ -1,3 +1,4 @@
+import type { AxiosRequestConfig } from 'axios'
 import { apiClient } from '@/shared/api'
 import type {
   DispatchCandidatesResponseOut,
@@ -69,12 +70,13 @@ export async function getDispatchCandidatesApi(
 export async function dispatchTicketApi(
   ticketId: number,
   payload: DispatchTicketPayload,
-  idempotencyKey: string,
+  writeConfig: AxiosRequestConfig,
   onReplay?: () => void,
 ): Promise<DispatchRecordOut> {
-  const res = await apiClient.post<DispatchRecordOut>(`/tickets/${ticketId}/dispatch`, payload, {
-    headers: { 'Idempotency-Key': idempotencyKey },
-  })
+  const res = await apiClient.post<DispatchRecordOut>(`/tickets/${ticketId}/dispatch`, payload, writeConfig)
+  if (res.status !== 201 || res.data?.ticket_id !== ticketId) {
+    throw new Error('工单操作响应无效，须核对结果')
+  }
   if (String(res.headers['x-idempotent-replay']).toLowerCase() === 'true') {
     onReplay?.()
   }
@@ -84,12 +86,13 @@ export async function dispatchTicketApi(
 export async function reassignTicketApi(
   ticketId: number,
   payload: ReassignTicketPayload,
-  idempotencyKey: string,
+  writeConfig: AxiosRequestConfig,
   onReplay?: () => void,
 ): Promise<DispatchRecordOut> {
-  const res = await apiClient.post<DispatchRecordOut>(`/tickets/${ticketId}/reassign`, payload, {
-    headers: { 'Idempotency-Key': idempotencyKey },
-  })
+  const res = await apiClient.post<DispatchRecordOut>(`/tickets/${ticketId}/reassign`, payload, writeConfig)
+  if (res.status !== 200 || res.data?.ticket_id !== ticketId) {
+    throw new Error('工单操作响应无效，须核对结果')
+  }
   if (String(res.headers['x-idempotent-replay']).toLowerCase() === 'true') {
     onReplay?.()
   }

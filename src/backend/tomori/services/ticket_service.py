@@ -3,8 +3,7 @@
 严格遵循 `docs/API.md` §2.3 / §4 / §5 / §5.2 与 `docs/DESIGN.md` §3.3 / §5.1 / §5.2：
 - **D1 视觉隔离**：模块顶层绝不导入 `tomori.vision`，只在 `_run_vision_on_file` 内延迟导入，
   保证 `POST /tickets` 人工报障在视觉包缺失、权重未就绪或开关关闭时仍返回 `201`。
-- **D2 失败原子清理**：媒体一旦落盘，任何后续失败（视觉降级、建单冲突、关联校验）都必须
-  `cleanup_files` 删除已写盘的原图与标注图，绝不留下孤儿文件。
+- **D2 事务媒体登记**：本次创建的文件由事务边界登记与清理；提交结果未知时保留文件。
 - **D-30 零故障候选**：仅有 `NORMAL_LIT` / `DAYTIME_UNPOWERED_EXPECTED` 等非故障候选时
   不建票、不锁点位，只落 `fault_evidences(ticket_id=NULL)` 并返回 `{ticket: null, ...}`。
 - **`uq_fault_tickets_active_point_type`**：应用层先查活跃单；并发竞争由 PG 部分唯一索引兜底，
@@ -15,13 +14,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import null, select, text
@@ -70,12 +68,13 @@ from tomori.services.exceptions import (
 from tomori.services.grading import evaluate_ticket_grading
 from tomori.services.media import (
     ValidatedMediaFile,
-    cleanup_files,
     resolve_evidence_paths,
     save_upload_file,
     validate_and_normalize_image,
     validate_upload_count,
 )
+from tomori.services.media_journal import FileJournal
+from tomori.services.scope_locks import ScopeKey, acquire_scope_locks
 from tomori.services.sla import get_ticket_deadlines
 from tomori.services.state_machine import (
     build_audit_entry,
@@ -376,13 +375,12 @@ def _save_batch(
     *,
     upload_dir: Path,
     now: datetime,
-    saved_paths: list[Path],
+    journal: FileJournal,
 ) -> list[str]:
-    """把已校验图片写入磁盘，返回相对存储路径；绝对路径累积进 `saved_paths` 供失败回滚。"""
+    """保存已校验图片并登记新建文件。"""
     rel_paths: list[str] = []
     for media in validated:
-        rel_path, full_path = save_upload_file(media, upload_dir, now=now)
-        saved_paths.append(full_path)
+        rel_path, _ = save_upload_file(media, upload_dir, now=now, on_created=journal.track_created)
         rel_paths.append(rel_path)
     return rel_paths
 
@@ -438,6 +436,7 @@ async def _run_vision_on_file(
     upload_dir: Path,
     original_image_url: str,
     scene_lighting_hint: str,
+    journal: FileJournal,
 ) -> tuple[dict[str, Any], str, bool, Path | None]:
     """函数内延迟导入视觉包并在工作线程推理（`asyncio.to_thread` 不阻塞事件循环）。
 
@@ -460,13 +459,15 @@ async def _run_vision_on_file(
             message_key="vision.disabled.manual_fallback",
         ) from exc
 
+    analysis_id, candidate = journal.reserve_annotation(upload_dir)
     try:
-        result = await asyncio.to_thread(
+        result = await journal.run_worker(
             analyze_image,
             full_path,
             original_image_url=original_image_url,
             scene_lighting_hint=scene_lighting_hint,
             save_annotated=True,
+            analysis_id=analysis_id,
         )
     except VisionError:
         raise
@@ -480,8 +481,9 @@ async def _run_vision_on_file(
     payload = result.to_json_dict()
     # 标注图在库内只留 API URL（输出期注入），绝不写入服务器本地绝对路径。
     payload["annotated_image_url"] = None
-    candidate = upload_dir / "vision" / f"{result.analysis_id}_annotated.jpg"
-    annotated = candidate if candidate.is_file() else None
+    annotated = candidate if result.annotated_image_url is not None else None
+    if annotated is None:
+        journal.discard_owned(candidate)
     return payload, str(result.analysis_id), bool(result.ai_is_baseline_mode), annotated
 
 
@@ -568,8 +570,11 @@ async def analyze_ai_candidates_flow(
     actor: Account,
     actor_role_code: str,
     has_inspect_scope_fn: Callable[[int], Awaitable[None]],
+    deny_inspect_scope_fn: Callable[[int], Awaitable[Never]],
+    guard_actor_write_fn: Callable[[], Awaitable[None]],
     upload_dir: Path,
     max_upload_bytes: int,
+    journal: FileJournal,
 ) -> tuple[FaultTicket | None, list[FaultEvidence], list[AuditLog]]:
     """执行 12 步静态巡查识别：零候选留证不建票，否则建 `AI_CANDIDATE_PENDING` 草稿单。"""
     now = ensure_utc()
@@ -610,67 +615,36 @@ async def analyze_ai_candidates_flow(
 
     # 8–9. 落盘 + 逐图视觉推理（D2：任一步失败删除全部已写文件）
     await _lock_upload_files(session)
-    saved_paths: list[Path] = []
-    try:
-        rel_paths = _save_batch(validated, upload_dir=upload_dir, now=now, saved_paths=saved_paths)
+    rel_paths = _save_batch(validated, upload_dir=upload_dir, now=now, journal=journal)
 
-        results: list[dict[str, Any]] = []
-        for rel_path, original in zip(rel_paths, raw_files, strict=True):
-            payload, analysis_id, baseline, annotated = await _run_vision_on_file(
-                upload_dir / rel_path,
-                upload_dir=upload_dir,
-                original_image_url=original[1] or Path(rel_path).name,
-                scene_lighting_hint=scene_lighting_hint,
-            )
-            if annotated is not None:
-                saved_paths.append(annotated)
-            results.append(
-                {
-                    "result": payload,
-                    "analysis_id": analysis_id,
-                    "baseline": baseline,
-                }
-            )
+    results: list[dict[str, Any]] = []
+    for rel_path, original in zip(rel_paths, raw_files, strict=True):
+        payload, analysis_id, baseline, _ = await _run_vision_on_file(
+            upload_dir / rel_path,
+            upload_dir=upload_dir,
+            original_image_url=original[1] or Path(rel_path).name,
+            scene_lighting_hint=scene_lighting_hint,
+            journal=journal,
+        )
+        results.append(
+            {
+                "result": payload,
+                "analysis_id": analysis_id,
+                "baseline": baseline,
+            }
+        )
 
-        primary = _pick_primary_candidate([entry["result"] for entry in results])
+    primary = _pick_primary_candidate([entry["result"] for entry in results])
+    await guard_actor_write_fn()
 
-        # 10. 零故障候选（含 D-30 NORMAL_LIT / DAYTIME_UNPOWERED_EXPECTED）：留证不建票
-        if primary is None:
-            evidences = _persist_evidences(
-                session,
-                validated,
-                rel_paths,
-                ticket_id=None,
-                evidence_type="INSPECTION_PHOTO",
-                actor_id=actor.id,
-                now=now,
-                ai_results=results,
-            )
-            await session.flush()
-            audit = build_audit_entry(
-                action="AI_CANDIDATE_GENERATED",
-                resource_type="FAULT_EVIDENCE",
-                resource_id=None,
-                ticket_id=None,
-                actor_account_id=actor.id,
-                actor_username=actor.username,
-                actor_role_code=actor_role_code,
-                snapshot={
-                    "zero_candidate": True,
-                    "evidence_count": len(evidences),
-                    "target_region_id": target_region_id,
-                },
-            )
-            return None, evidences, [audit]
+    scope_key: ScopeKey = (actor.id, target_region_id, "INSPECT")
+    scope_locks = (
+        await acquire_scope_locks(session, [(scope_key, "shared")])
+        if actor_role_code != "ADMIN"
+        else None
+    )
 
-        # 11. 至少一个故障候选：定位点位 → 查重 → 建草稿单 → 逐图建证据
-        if point is None:
-            raise AppError(
-                VALIDATION_ERROR,
-                "存在故障候选，请显式指定照明点位或设施资产",
-                {"field": "lighting_point_id", "region_id": target_region_id},
-            )
-
+    if point is not None:
         point = await session.scalar(
             select(LightingPoint)
             .where(LightingPoint.id == point.id)
@@ -683,7 +657,6 @@ async def analyze_ai_candidates_flow(
                 "点位所属区域已变更，请重新提交",
                 {"region_id": target_region_id},
             )
-        await has_inspect_scope_fn(point.region_id)
         if facility_asset_id is not None:
             asset = await session.scalar(
                 select(FacilityAsset)
@@ -693,74 +666,110 @@ async def analyze_ai_candidates_flow(
             )
             if asset is None or asset.lighting_point_id != point.id:
                 raise AppError(VALIDATION_ERROR, "设施资产关联点位已变更，请重新提交")
+    if scope_locks is not None and await scope_locks.valid_scope(scope_key) is None:
+        await deny_inspect_scope_fn(target_region_id)
 
-        fault_type = str(primary["candidate_fault_type"])
-        max_confidence = Decimal(str(round(float(primary.get("fused_confidence") or 0.0), 3)))
-
-        existing = await _find_active_duplicate_ticket(
-            session, lighting_point_id=point.id, fault_type=fault_type
-        )
-        if existing is not None:
-            raise _duplicate_error(existing)
-
-        try:
-            async with session.begin_nested():
-                ticket, audits = await create_ticket_record(
-                    session,
-                    ticket_no=await next_ticket_no(session, now=now),
-                    region_id=point.region_id,
-                    lighting_point_id=point.id,
-                    facility_asset_id=facility_asset_id,
-                    report_source="AI_CANDIDATE",
-                    fault_type=fault_type,
-                    title=f"[AI候选] {point.name} {fault_type}"[:128],
-                    description=primary.get("diagnostic_summary"),
-                    reporter_account_id=actor.id,
-                    initial_status="AI_CANDIDATE_PENDING",
-                    priority=None,
-                    grading_snapshot_json=None,
-                    confirmed_by_inspector=False,
-                    confirmed_by_inspector_id=None,
-                    confirmed_at=None,
-                    ai_suggestion_json={
-                        "primary_fault_type": fault_type,
-                        "max_fused_confidence": float(max_confidence),
-                        "requires_inspector_confirmation": True,
-                    },
-                    ai_max_confidence=max_confidence,
-                    response_deadline_at=None,
-                    repair_deadline_at=None,
-                    actor_username=actor.username,
-                    actor_role_code=actor_role_code,
-                    action="AI_CANDIDATE_GENERATED",
-                    notify=[("AI_CANDIDATE_CREATED", [actor.id])],
-                    persist_audit=False,
-                )
-        except IntegrityError as exc:
-            if not _is_active_duplicate_violation(exc):
-                raise
-            conflict = await _find_active_duplicate_ticket(
-                session, lighting_point_id=point.id, fault_type=fault_type
-            )
-            if conflict is None:
-                raise
-            raise _duplicate_error(conflict) from exc
-
+    # 10. 零故障候选（含 D-30 NORMAL_LIT / DAYTIME_UNPOWERED_EXPECTED）：留证不建票
+    if primary is None:
         evidences = _persist_evidences(
             session,
             validated,
             rel_paths,
-            ticket_id=ticket.id,
+            ticket_id=None,
             evidence_type="INSPECTION_PHOTO",
             actor_id=actor.id,
             now=now,
             ai_results=results,
         )
         await session.flush()
-        return ticket, evidences, audits
-    except Exception:
-        cleanup_files(saved_paths)
-        raise
+        audit = build_audit_entry(
+            action="AI_CANDIDATE_GENERATED",
+            resource_type="FAULT_EVIDENCE",
+            resource_id=None,
+            ticket_id=None,
+            actor_account_id=actor.id,
+            actor_username=actor.username,
+            actor_role_code=actor_role_code,
+            snapshot={
+                "zero_candidate": True,
+                "evidence_count": len(evidences),
+                "target_region_id": target_region_id,
+            },
+        )
+        return None, evidences, [audit]
+
+    # 11. 至少一个故障候选：定位点位 → 查重 → 建草稿单 → 逐图建证据
+    if point is None:
+        raise AppError(
+            VALIDATION_ERROR,
+            "存在故障候选，请显式指定照明点位或设施资产",
+            {"field": "lighting_point_id", "region_id": target_region_id},
+        )
+
+    fault_type = str(primary["candidate_fault_type"])
+    max_confidence = Decimal(str(round(float(primary.get("fused_confidence") or 0.0), 3)))
+
+    existing = await _find_active_duplicate_ticket(
+        session, lighting_point_id=point.id, fault_type=fault_type
+    )
+    if existing is not None:
+        raise _duplicate_error(existing)
+
+    try:
+        async with session.begin_nested():
+            ticket, audits = await create_ticket_record(
+                session,
+                ticket_no=await next_ticket_no(session, now=now),
+                region_id=point.region_id,
+                lighting_point_id=point.id,
+                facility_asset_id=facility_asset_id,
+                report_source="AI_CANDIDATE",
+                fault_type=fault_type,
+                title=f"[AI候选] {point.name} {fault_type}"[:128],
+                description=primary.get("diagnostic_summary"),
+                reporter_account_id=actor.id,
+                initial_status="AI_CANDIDATE_PENDING",
+                priority=None,
+                grading_snapshot_json=None,
+                confirmed_by_inspector=False,
+                confirmed_by_inspector_id=None,
+                confirmed_at=None,
+                ai_suggestion_json={
+                    "primary_fault_type": fault_type,
+                    "max_fused_confidence": float(max_confidence),
+                    "requires_inspector_confirmation": True,
+                },
+                ai_max_confidence=max_confidence,
+                response_deadline_at=None,
+                repair_deadline_at=None,
+                actor_username=actor.username,
+                actor_role_code=actor_role_code,
+                action="AI_CANDIDATE_GENERATED",
+                notify=[("AI_CANDIDATE_CREATED", [actor.id])],
+                persist_audit=False,
+            )
+    except IntegrityError as exc:
+        if not _is_active_duplicate_violation(exc):
+            raise
+        conflict = await _find_active_duplicate_ticket(
+            session, lighting_point_id=point.id, fault_type=fault_type
+        )
+        if conflict is None:
+            raise
+        raise _duplicate_error(conflict) from exc
+
+    evidences = _persist_evidences(
+        session,
+        validated,
+        rel_paths,
+        ticket_id=ticket.id,
+        evidence_type="INSPECTION_PHOTO",
+        actor_id=actor.id,
+        now=now,
+        ai_results=results,
+    )
+    await session.flush()
+    return ticket, evidences, audits
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -785,6 +794,7 @@ async def create_manual_ticket_flow(
     actor_role_code: str,
     upload_dir: Path,
     max_upload_bytes: int,
+    journal: FileJournal,
     now: datetime | None = None,
 ) -> tuple[FaultTicket, list[AuditLog]]:
     """纯人工报障：直接 `PENDING_DISPATCH` + 分级 + 48h 暂不写入的响应/修复截止时间。
@@ -843,122 +853,113 @@ async def create_manual_ticket_flow(
     admin_ids = await list_region_admin_ids(session, point.region_id)
 
     await _lock_upload_files(session)
-    saved_paths: list[Path] = []
     try:
-        try:
-            async with session.begin_nested():
-                ticket, audits = await create_ticket_record(
-                    session,
-                    ticket_no=await next_ticket_no(session, now=ts),
-                    region_id=point.region_id,
-                    lighting_point_id=point.id,
-                    facility_asset_id=facility_asset_id,
-                    report_source=(
-                        "MANUAL_ADMIN" if actor_role_code == "ADMIN" else "MANUAL_INSPECT"
-                    ),
-                    fault_type=fault_type,
-                    title=title,
-                    description=description,
-                    reporter_account_id=actor.id,
-                    initial_status="PENDING_DISPATCH",
-                    priority=grade.priority,
-                    grading_snapshot_json=grade.snapshot_json,
-                    confirmed_by_inspector=True,
-                    confirmed_by_inspector_id=actor.id,
-                    confirmed_at=ts,
-                    response_deadline_at=response_deadline_at,
-                    repair_deadline_at=repair_deadline_at,
-                    actor_username=actor.username,
-                    actor_role_code=actor_role_code,
-                    action="TICKET_CREATED",
-                    notify=[("TICKET_CONFIRMED", admin_ids)],
-                    persist_audit=False,
-                )
-        except IntegrityError as exc:
-            if not _is_active_duplicate_violation(exc):
-                raise
-            conflict = await _find_active_duplicate_ticket(
-                session, lighting_point_id=point.id, fault_type=fault_type
-            )
-            if conflict is None:
-                raise
-            raise _duplicate_error(conflict) from exc
-
-        audits.append(
-            build_audit_entry(
-                action="TICKET_GRADED",
-                resource_type="FAULT_TICKET",
-                resource_id=ticket.id,
-                ticket_id=ticket.id,
-                actor_account_id=actor.id,
+        async with session.begin_nested():
+            ticket, audits = await create_ticket_record(
+                session,
+                ticket_no=await next_ticket_no(session, now=ts),
+                region_id=point.region_id,
+                lighting_point_id=point.id,
+                facility_asset_id=facility_asset_id,
+                report_source=("MANUAL_ADMIN" if actor_role_code == "ADMIN" else "MANUAL_INSPECT"),
+                fault_type=fault_type,
+                title=title,
+                description=description,
+                reporter_account_id=actor.id,
+                initial_status="PENDING_DISPATCH",
+                priority=grade.priority,
+                grading_snapshot_json=grade.snapshot_json,
+                confirmed_by_inspector=True,
+                confirmed_by_inspector_id=actor.id,
+                confirmed_at=ts,
+                response_deadline_at=response_deadline_at,
+                repair_deadline_at=repair_deadline_at,
                 actor_username=actor.username,
                 actor_role_code=actor_role_code,
-                snapshot=grade.snapshot_json,
+                action="TICKET_CREATED",
+                notify=[("TICKET_CONFIRMED", admin_ids)],
+                persist_audit=False,
             )
+    except IntegrityError as exc:
+        if not _is_active_duplicate_violation(exc):
+            raise
+        conflict = await _find_active_duplicate_ticket(
+            session, lighting_point_id=point.id, fault_type=fault_type
         )
+        if conflict is None:
+            raise
+        raise _duplicate_error(conflict) from exc
 
-        _persist_evidences(
-            session,
-            validated,
-            _save_batch(validated, upload_dir=upload_dir, now=ts, saved_paths=saved_paths),
+    audits.append(
+        build_audit_entry(
+            action="TICKET_GRADED",
+            resource_type="FAULT_TICKET",
+            resource_id=ticket.id,
             ticket_id=ticket.id,
-            evidence_type="INSPECTION_PHOTO",
-            actor_id=actor.id,
-            now=ts,
+            actor_account_id=actor.id,
+            actor_username=actor.username,
+            actor_role_code=actor_role_code,
+            snapshot=grade.snapshot_json,
         )
+    )
 
-        orphans: list[FaultEvidence] = []
-        if evidence_ids:
-            orphan_stmt = select(FaultEvidence).where(
-                FaultEvidence.id.in_(evidence_ids),
-                FaultEvidence.ticket_id.is_(None),
+    _persist_evidences(
+        session,
+        validated,
+        _save_batch(validated, upload_dir=upload_dir, now=ts, journal=journal),
+        ticket_id=ticket.id,
+        evidence_type="INSPECTION_PHOTO",
+        actor_id=actor.id,
+        now=ts,
+    )
+
+    orphans: list[FaultEvidence] = []
+    if evidence_ids:
+        orphan_stmt = select(FaultEvidence).where(
+            FaultEvidence.id.in_(evidence_ids),
+            FaultEvidence.ticket_id.is_(None),
+        )
+        if actor_role_code != "ADMIN":
+            orphan_stmt = orphan_stmt.where(FaultEvidence.uploaded_by_account_id == actor.id)
+        orphans = list((await session.scalars(orphan_stmt.with_for_update())).all())
+        if len(orphans) != len(set(evidence_ids)):
+            raise AppError(
+                VALIDATION_ERROR,
+                "证据不存在、已绑定或无权使用",
+                {"field": "evidence_ids"},
             )
-            if actor_role_code != "ADMIN":
-                orphan_stmt = orphan_stmt.where(FaultEvidence.uploaded_by_account_id == actor.id)
-            orphans = list((await session.scalars(orphan_stmt.with_for_update())).all())
-            if len(orphans) != len(set(evidence_ids)):
-                raise AppError(
-                    VALIDATION_ERROR,
-                    "证据不存在、已绑定或无权使用",
-                    {"field": "evidence_ids"},
-                )
-            taken = {media.sha256 for media in validated} | {ev.sha256 for ev in orphans}
-            if len(taken) != len(validated) + len(orphans):
-                raise AppError(
-                    VALIDATION_ERROR,
-                    "evidence_ids 中存在与本次上传内容重复的证据",
-                    {"reason": "DUPLICATE_EVIDENCE", "evidence_ids": evidence_ids},
-                )
-            for evidence in orphans:
-                evidence.ticket_id = ticket.id
+        taken = {media.sha256 for media in validated} | {ev.sha256 for ev in orphans}
+        if len(taken) != len(validated) + len(orphans):
+            raise AppError(
+                VALIDATION_ERROR,
+                "evidence_ids 中存在与本次上传内容重复的证据",
+                {"reason": "DUPLICATE_EVIDENCE", "evidence_ids": evidence_ids},
+            )
+        for evidence in orphans:
+            evidence.ticket_id = ticket.id
 
-        # 有决定必须落在本次绑入证据的真实候选上；无证据携带决定一律 422（防静默丢弃）
-        if candidate_decisions:
-            bound_candidates = {
-                (ev.id, candidate["candidate_id"])
-                for ev in orphans
-                if ev.ai_result_json is not None
-                for candidate in ev.ai_result_json["candidates"]
-            }
-            submitted = {(d.evidence_id, d.candidate_id) for d in candidate_decisions}
-            if len(submitted) != len(candidate_decisions) or not submitted <= bound_candidates:
-                raise AppError(
-                    VALIDATION_ERROR,
-                    "候选处置必须唯一且属于本次绑定证据的 AI 候选",
-                    {"field": "candidate_decisions"},
-                )
-            audits[0].business_snapshot_json = {
-                **(audits[0].business_snapshot_json or {}),
-                "candidate_decisions": [
-                    entry.model_dump(mode="json") for entry in candidate_decisions
-                ],
-            }
+    # 有决定必须落在本次绑入证据的真实候选上；无证据携带决定一律 422（防静默丢弃）
+    if candidate_decisions:
+        bound_candidates = {
+            (ev.id, candidate["candidate_id"])
+            for ev in orphans
+            if ev.ai_result_json is not None
+            for candidate in ev.ai_result_json["candidates"]
+        }
+        submitted = {(d.evidence_id, d.candidate_id) for d in candidate_decisions}
+        if len(submitted) != len(candidate_decisions) or not submitted <= bound_candidates:
+            raise AppError(
+                VALIDATION_ERROR,
+                "候选处置必须唯一且属于本次绑定证据的 AI 候选",
+                {"field": "candidate_decisions"},
+            )
+        audits[0].business_snapshot_json = {
+            **(audits[0].business_snapshot_json or {}),
+            "candidate_decisions": [entry.model_dump(mode="json") for entry in candidate_decisions],
+        }
 
-        await session.flush()
-        return ticket, audits
-    except Exception:
-        cleanup_files(saved_paths)
-        raise
+    await session.flush()
+    return ticket, audits
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1055,6 +1056,8 @@ async def confirm_ticket_flow(
     now: datetime | None = None,
 ) -> tuple[FaultTicket, list[AuditLog]]:
     """巡查员确认 AI 候选：分级 + 48h 基准 deadline + 转 `PENDING_DISPATCH`（A3）。"""
+    if actor_role_code != "INSPECTOR":
+        raise AppError(FORBIDDEN_ROLE, "仅巡查员可以确认 AI 候选工单")
     ts = ensure_utc(now)
     if ticket.status != "AI_CANDIDATE_PENDING":
         raise AppError(
@@ -1375,6 +1378,7 @@ async def upload_ticket_evidences_flow(
     actor: Account,
     upload_dir: Path,
     max_upload_bytes: int,
+    journal: FileJournal,
     now: datetime | None = None,
 ) -> list[FaultEvidence]:
     """为既有工单补传静态图片证据（1..10 张，同票 sha256 去重由 DB 兜底）。"""
@@ -1415,26 +1419,21 @@ async def upload_ticket_evidences_flow(
         )
 
     await _lock_upload_files(session)
-    saved_paths: list[Path] = []
-    try:
-        created = _persist_evidences(
-            session,
-            validated,
-            _save_batch(validated, upload_dir=upload_dir, now=ts, saved_paths=saved_paths),
-            ticket_id=ticket.id,
-            evidence_type=evidence_type,
-            actor_id=actor.id,
-            now=ts,
-        )
-        await session.flush()
-        # `_persist_evidences` 对无 AI 载荷写入了 SQL `null()` 表达式，flush 后需显式
-        # refresh 才能把 `ai_result_json=None` 与服务端时间落回 Python 实例，防 `MissingGreenlet`。
-        for ev in created:
-            await session.refresh(ev)
-        return created
-    except Exception:
-        cleanup_files(saved_paths)
-        raise
+    created = _persist_evidences(
+        session,
+        validated,
+        _save_batch(validated, upload_dir=upload_dir, now=ts, journal=journal),
+        ticket_id=ticket.id,
+        evidence_type=evidence_type,
+        actor_id=actor.id,
+        now=ts,
+    )
+    await session.flush()
+    # `_persist_evidences` 对无 AI 载荷写入了 SQL `null()` 表达式，flush 后需显式
+    # refresh 才能把 `ai_result_json=None` 与服务端时间落回 Python 实例，防 `MissingGreenlet`。
+    for ev in created:
+        await session.refresh(ev)
+    return created
 
 
 async def build_ticket_detail(

@@ -68,7 +68,7 @@ async function loadMine(targetPage = minePage.value): Promise<void> {
   }
   try {
     while (true) {
-      const mineRes = await listNotificationsApi(params)
+      const mineRes = await listNotificationsApi(params, true)
       if (sequence !== mineSequence) return
       const lastPage = Math.max(1, Math.ceil(mineRes.total / minePageSize))
       if (params.page > lastPage) {
@@ -80,8 +80,8 @@ async function loadMine(targetPage = minePage.value): Promise<void> {
       totalMine.value = mineRes.total
       return
     }
-  } catch {
-    // 全局错误横幅已处理
+  } catch (err: unknown) {
+    if (sequence === mineSequence && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (sequence === mineSequence) mineLoading.value = false
   }
@@ -95,7 +95,7 @@ async function loadDeadLetters(targetPage = deadPage.value): Promise<void> {
   const params = { page: targetPage, page_size: deadPageSize }
   try {
     while (true) {
-      const dlRes = await listDeadLetterNotificationsApi(params)
+      const dlRes = await listDeadLetterNotificationsApi(params, true)
       if (sequence !== deadSequence) return
       const lastPage = Math.max(1, Math.ceil(dlRes.total / deadPageSize))
       if (params.page > lastPage) {
@@ -107,8 +107,8 @@ async function loadDeadLetters(targetPage = deadPage.value): Promise<void> {
       totalDeadLetters.value = dlRes.total
       return
     }
-  } catch {
-    // 全局错误横幅已处理
+  } catch (err: unknown) {
+    if (sequence === deadSequence && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (sequence === deadSequence) deadLoading.value = false
   }

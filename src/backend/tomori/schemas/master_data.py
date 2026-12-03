@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from tomori.schemas.common import (
     AssetImportance,
@@ -59,10 +66,14 @@ class MaintenanceRegionOut(ORMModel):
     updated_at: datetime | None = None
 
 
+PoleNumber = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+
+
 class LightingPointCreateIn(BaseModel):
     """创建照明点位请求体。"""
 
     point_code: str = Field(min_length=1, max_length=64)
+    pole_number: PoleNumber | None = None
     region_id: int = Field(gt=0)
     name: str = Field(min_length=1, max_length=128)
     road_name: str = Field(min_length=1, max_length=128)
@@ -79,6 +90,7 @@ class LightingPointUpdateIn(BaseModel):
     """更新照明点位请求体。"""
 
     region_id: int | None = Field(default=None, gt=0)
+    pole_number: PoleNumber | None = None
     name: str | None = Field(default=None, min_length=1, max_length=128)
     road_name: str | None = Field(default=None, min_length=1, max_length=128)
     road_level: RoadLevel | None = None
@@ -96,6 +108,7 @@ class LightingPointOut(ORMModel):
 
     id: int
     point_code: str
+    pole_number: str | None = None
     region_id: int
     region_name: str | None = None
     name: str
@@ -244,7 +257,7 @@ class SlaPolicyValue(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    statutory_deadline_hours: int = Field(gt=0)
+    statutory_deadline_hours: int = Field(strict=True, ge=48, le=48)
     response_minutes: int | None = Field(default=None, gt=0)
     emergency_notice_hours: int = Field(default=24, gt=0)
     applies_to_priorities: list[PriorityCode] = Field(

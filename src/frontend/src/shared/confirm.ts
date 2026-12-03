@@ -11,37 +11,49 @@ interface ConfirmOptions {
   okText?: string
   cancelText?: string
   okButtonProps?: ButtonProps
+  preserveAcceptedOnNavigation?: boolean
 }
 
-let appContext: AppContext | undefined
-export function setConfirmContext(context: AppContext): void { appContext = context }
+const registrations: Array<{ context: AppContext; pending: Set<() => void> }> = []
+export function setConfirmContext(context: AppContext): () => void {
+  const current = { context, pending: new Set<() => void>() }
+  registrations.push(current)
+  const dispose = (): void => {
+    const index = registrations.indexOf(current)
+    if (index >= 0) registrations.splice(index, 1)
+    for (const cancel of current.pending) cancel()
+  }
+  context.app.onUnmount(dispose)
+  return dispose
+}
 
 export function confirmAction(options: ConfirmOptions): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const host = document.createElement('div')
     let settled = false
+    let decision: boolean | undefined
     let removeRouteGuard = () => {}
     let stopSessionWatch = () => {}
-    const finish = (result: boolean, error?: unknown): void => {
+    const current = registrations.at(-1)
+    const cancel = (): void => finish(false)
+    const finish = (result: boolean, failure?: { error: unknown }): void => {
       if (settled) return
       settled = true
-      try {
-        removeRouteGuard()
-        stopSessionWatch()
-        render(null, host)
-      } catch (cleanupError) {
-        error ??= cleanupError
-      } finally {
-        host.remove()
+      current?.pending.delete(cancel)
+      for (const cleanup of [removeRouteGuard, stopSessionWatch, () => render(null, host), () => host.remove()]) {
+        try { cleanup() } catch (error) { failure ??= { error } }
       }
-      if (error !== undefined) reject(error)
+      if (failure) reject(failure.error)
       else resolve(result)
     }
     try {
-      if (!appContext) throw new Error('Confirm app context is not configured')
+      if (!current) throw new Error('Confirm app context is not configured')
+      current.pending.add(cancel)
       const auth = useAuthStore(pinia)
       const session = auth.sessionGeneration
-      removeRouteGuard = router.afterEach((_to, _from, failure) => { if (!failure) finish(false) })
+      removeRouteGuard = router.afterEach((_to, _from, failure) => {
+        if (!failure && !(options.preserveAcceptedOnNavigation && decision === true)) finish(false)
+      })
       stopSessionWatch = watch(() => auth.sessionGeneration, (next) => {
         if (next !== session) finish(false)
       }, { flush: 'sync' })
@@ -49,7 +61,6 @@ export function confirmAction(options: ConfirmOptions): Promise<boolean> {
       const dialog = defineComponent({
         setup() {
           const visible = ref(true)
-          let decision: boolean | undefined
           function choose(result: boolean): void {
             if (decision !== undefined) return
             decision = result
@@ -60,7 +71,7 @@ export function confirmAction(options: ConfirmOptions): Promise<boolean> {
             title: options.title || '确认操作',
             'onUpdate:visible': (value: boolean) => { if (!value) choose(false) },
             onClose: () => finish(decision === true),
-            onError: (error: unknown) => finish(false, error),
+            onError: (error: unknown) => finish(false, { error }),
           }, {
             default: () => h('div', { style: { whiteSpace: 'pre-line' } }, options.content),
             footer: () => [
@@ -71,10 +82,10 @@ export function confirmAction(options: ConfirmOptions): Promise<boolean> {
         },
       })
       const vnode = h(dialog)
-      if (appContext) vnode.appContext = appContext
+      vnode.appContext = current.context
       render(vnode, host)
     } catch (error) {
-      finish(false, error)
+      finish(false, { error })
     }
   })
 }

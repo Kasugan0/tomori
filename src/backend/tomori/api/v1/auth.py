@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import uuid
 from datetime import UTC, datetime
 from typing import Final
 
 from fastapi import APIRouter, Depends, Query, Response, status
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +47,7 @@ from tomori.services.auth import (
     record_audit_independently,
     verify_password,
 )
+from tomori.services.authorization import guard_actor_write, lock_actor_accounts
 from tomori.services.exceptions import (
     INVALID_CREDENTIALS,
     RESOURCE_NOT_FOUND,
@@ -55,6 +55,11 @@ from tomori.services.exceptions import (
     VALIDATION_ERROR,
     AppError,
 )
+from tomori.services.request_identity import (
+    audit_snapshot_with_raw_request_id,
+    canonical_audit_request_id,
+)
+from tomori.services.scope_locks import acquire_scope_locks
 
 router = APIRouter(tags=["auth"])
 
@@ -132,13 +137,9 @@ def _add_audit(
     response_status: int,
     snapshot: dict[str, object] | None = None,
 ) -> None:
-    try:
-        req_uuid = uuid.UUID(ctx.request_id)
-    except ValueError:
-        req_uuid = uuid.uuid4()
     session.add(
         AuditLog(
-            request_id=req_uuid,
+            request_id=canonical_audit_request_id(ctx.request_id),
             actor_account_id=actor.id if actor else None,
             actor_username=actor.username if actor else None,
             actor_role_code=role_code,
@@ -153,7 +154,7 @@ def _add_audit(
             idempotency_key=None,
             response_status=response_status,
             error_code=None,
-            business_snapshot_json=snapshot,
+            business_snapshot_json=audit_snapshot_with_raw_request_id(snapshot, ctx.request_id),
             response_body_json=None,
             client_ip=ctx.client_ip,
             user_agent=ctx.user_agent[:256] if ctx.user_agent else None,
@@ -165,7 +166,8 @@ async def _lock_accounts(
     session: AsyncSession, principal: CurrentPrincipal, target_id: int
 ) -> Account | None:
     actor_id = principal.account.id
-    token_version = principal.account.token_version
+    token_version = principal.authenticated_token_version
+    await lock_actor_accounts(session, [actor_id, target_id], exclusive=True)
     accounts: dict[int, Account | None] = {}
     for account_id in sorted({actor_id, target_id}):
         accounts[account_id] = await session.scalar(
@@ -399,6 +401,7 @@ async def create_account(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> AccountOut:
+    await guard_actor_write(session, principal)
     role = await session.scalar(select(Role).where(Role.code == payload.role_code))
     if role is None:
         raise AppError(RESOURCE_NOT_FOUND, "角色不存在", {"resource_type": "ROLE"})
@@ -638,6 +641,7 @@ async def create_scope_authorization(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> ScopeAuthorizationOut:
+    await guard_actor_write(session, principal)
     acc = await session.scalar(select(Account).where(Account.id == payload.account_id))
     if acc is None:
         raise AppError(
@@ -677,14 +681,8 @@ async def create_scope_authorization(
             {"resource_type": "REGION", "resource_id": payload.region_id},
         )
 
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"),
-        {
-            "lock_name": (
-                f"tomori:scope:{payload.account_id}:{payload.region_id}:{payload.scope_type}"
-            )
-        },
-    )
+    key = (payload.account_id, payload.region_id, payload.scope_type)
+    locks = await acquire_scope_locks(session, [(key, "exclusive")])
     # 锁后重新读取同键活跃授权，保留因果链不物理删除。
     old_active = (
         await session.scalars(
@@ -698,6 +696,7 @@ async def create_scope_authorization(
             .execution_options(populate_existing=True)
         )
     ).all()
+    locks.require(key, "exclusive")
     for prev in old_active:
         prev.is_active = False
 
@@ -750,20 +749,37 @@ async def deactivate_scope_authorization(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> ScopeAuthorizationOut:
+    await guard_actor_write(session, principal)
+    not_found = AppError(
+        RESOURCE_NOT_FOUND,
+        "授权记录不存在",
+        {"resource_type": "SCOPE_AUTHORIZATION", "resource_id": scope_id},
+    )
+    key_row = (
+        await session.execute(
+            select(
+                ScopeAuthorization.account_id,
+                ScopeAuthorization.region_id,
+                ScopeAuthorization.scope_type,
+            ).where(ScopeAuthorization.id == scope_id)
+        )
+    ).first()
+    if key_row is None:
+        raise not_found
+    account_id, region_id, scope_type = key_row
+    locks = await acquire_scope_locks(session, [((account_id, region_id, scope_type), "exclusive")])
     row = (
         await session.execute(
             select(ScopeAuthorization, MaintenanceRegion.region_code, MaintenanceRegion.name)
             .join(MaintenanceRegion, MaintenanceRegion.id == ScopeAuthorization.region_id)
             .where(ScopeAuthorization.id == scope_id)
+            .execution_options(populate_existing=True)
         )
     ).first()
     if row is None:
-        raise AppError(
-            RESOURCE_NOT_FOUND,
-            "授权记录不存在",
-            {"resource_type": "SCOPE_AUTHORIZATION", "resource_id": scope_id},
-        )
+        raise not_found
     scope, rcode, rname = row
+    locks.require((scope.account_id, scope.region_id, scope.scope_type), "exclusive")
     scope.is_active = False
     _add_audit(
         session,

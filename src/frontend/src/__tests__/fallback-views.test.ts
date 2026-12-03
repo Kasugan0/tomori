@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ArcoVue from '@arco-design/web-vue'
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { router } from '@/router'
 import ForbiddenView from '@/views/fallback/ForbiddenView.vue'
 import NotFoundView from '@/views/fallback/NotFoundView.vue'
@@ -9,28 +9,56 @@ import { useAuthStore } from '@/stores/auth'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 
 let savedTitle: string
+let savedPath: string
+let savedAuth: ReturnType<typeof useAuthStore>['$state']
+let savedBanner: ReturnType<typeof useErrorBannerStore>['$state']
+let savedStorage: Array<[string, string]>
 let scrollToSpy: { mockRestore: () => void }
+const wrappers: Array<{ unmount: () => void }> = []
 
-enableAutoUnmount(afterEach)
+function track<T extends { unmount: () => void }>(wrapper: T): T {
+  wrappers.push(wrapper)
+  return wrapper
+}
 
 beforeEach(() => {
   savedTitle = document.title
+  savedPath = router.currentRoute.value.fullPath
+  savedAuth = { ...useAuthStore(pinia).$state }
+  savedBanner = { ...useErrorBannerStore(pinia).$state }
+  savedStorage = Array.from({ length: sessionStorage.length }, (_, index) => {
+    const key = sessionStorage.key(index)!
+    return [key, sessionStorage.getItem(key)!] as [string, string]
+  })
   scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   sessionStorage.clear()
   useAuthStore(pinia).clearSession()
 })
 
 afterEach(async () => {
-  useAuthStore(pinia).clearSession()
-  sessionStorage.clear()
-  try {
-    await router.replace('/login')
-    await flushPromises()
-  } finally {
-    useErrorBannerStore(pinia).clear()
-    document.title = savedTitle
-    scrollToSpy.mockRestore()
+  const errors: unknown[] = []
+  const attempt = (action: () => void) => {
+    try { action() } catch (error) { errors.push(error) }
   }
+  wrappers.splice(0).forEach(wrapper => attempt(() => wrapper.unmount()))
+  try {
+    const auth = useAuthStore(pinia)
+    auth.$patch(savedAuth)
+    if (auth.isAuthenticated) auth.meLoaded = true
+    await router.replace(savedPath)
+    await flushPromises()
+  } catch (error) {
+    errors.push(error)
+  }
+  attempt(() => useAuthStore(pinia).$patch(savedAuth))
+  attempt(() => useErrorBannerStore(pinia).$patch(savedBanner))
+  attempt(() => {
+    sessionStorage.clear()
+    savedStorage.forEach(([key, value]) => sessionStorage.setItem(key, value))
+  })
+  attempt(() => { document.title = savedTitle })
+  attempt(() => scrollToSpy.mockRestore())
+  if (errors.length) throw new AggregateError(errors, 'fallback test cleanup failed')
 })
 
 async function routerAt(path: string) {
@@ -54,7 +82,7 @@ describe('fallback pages', () => {
     await routerAt('/dispatch?tab=active')
     expect(router.currentRoute.value.path).toBe('/403')
     expect(router.currentRoute.value.query.from).toBe('/dispatch?tab=active')
-    const wrapper = mount(ForbiddenView, { global: { plugins: [pinia, router, ArcoVue] } })
+    const wrapper = track(mount(ForbiddenView, { global: { plugins: [pinia, router, ArcoVue] } }))
     expect(wrapper.get('[data-testid="forbidden-page"]').text()).toContain('/dispatch?tab=active')
   })
 
@@ -64,7 +92,7 @@ describe('fallback pages', () => {
     auth.roleCode = 'TECHNICIAN'
     auth.meLoaded = true
     await routerAt('/403')
-    const wrapper = mount(ForbiddenView, { global: { plugins: [pinia, router, ArcoVue] } })
+    const wrapper = track(mount(ForbiddenView, { global: { plugins: [pinia, router, ArcoVue] } }))
     expect(wrapper.text()).not.toContain('受限目标路径')
   })
 
@@ -74,7 +102,7 @@ describe('fallback pages', () => {
     auth.roleCode = 'TECHNICIAN'
     auth.meLoaded = true
     await routerAt('/403?from=%2Fdispatch&from=%2Fdashboard')
-    const wrapper = mount(ForbiddenView, { global: { plugins: [pinia, router, ArcoVue] } })
+    const wrapper = track(mount(ForbiddenView, { global: { plugins: [pinia, router, ArcoVue] } }))
     expect(wrapper.get('[data-testid="forbidden-page"]').text()).toContain('/dispatch')
     expect(wrapper.get('[data-testid="forbidden-page"]').text()).not.toContain('/dashboard')
   })
@@ -86,7 +114,7 @@ describe('fallback pages', () => {
     auth.meLoaded = true
     await routerAt('/missing?foo=1')
     expect(router.currentRoute.value.name).toBe('not-found')
-    const wrapper = mount(NotFoundView, { global: { plugins: [pinia, router, ArcoVue] } })
+    const wrapper = track(mount(NotFoundView, { global: { plugins: [pinia, router, ArcoVue] } }))
     expect(wrapper.text()).toContain('/missing?foo=1')
     expect(wrapper.get('button').text()).toContain('返回工作台首页')
     await wrapper.get('button').trigger('click')
@@ -100,7 +128,7 @@ describe('fallback pages', () => {
     auth.roleCode = 'TECHNICIAN'
     auth.meLoaded = true
     const router = await routerAt('/403?from=%2Fdispatch')
-    const wrapper = mount(ForbiddenView, { global: { plugins: [pinia, router, ArcoVue] } })
+    const wrapper = track(mount(ForbiddenView, { global: { plugins: [pinia, router, ArcoVue] } }))
     expect(wrapper.get('h1').text()).toBe('当前账号无权访问该页面')
     expect(wrapper.get('[data-testid="forbidden-page"]').text()).toContain('/dispatch')
     expect(wrapper.text()).toContain('TECHNICIAN')
@@ -112,7 +140,7 @@ describe('fallback pages', () => {
   it('shows the requested missing URL and sends anonymous users to login', async () => {
     const router = await routerAt('/missing?foo=1')
     expect(router.currentRoute.value.name).toBe('not-found')
-    const wrapper = mount(NotFoundView, { global: { plugins: [pinia, router, ArcoVue] } })
+    const wrapper = track(mount(NotFoundView, { global: { plugins: [pinia, router, ArcoVue] } }))
     expect(wrapper.get('h1').text()).toBe('页面不存在')
     expect(wrapper.text()).toContain('/missing?foo=1')
     await wrapper.get('button').trigger('click')

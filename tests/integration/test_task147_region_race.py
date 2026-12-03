@@ -17,6 +17,7 @@ from tomori.models.fault_ticket import FaultTicket
 from tomori.models.lighting_point import LightingPoint
 
 _hold_commit: ContextVar[bool] = ContextVar("task147_hold_commit", default=False)
+_track_waiter: ContextVar[bool] = ContextVar("task147_track_waiter", default=False)
 
 
 async def _points(
@@ -48,18 +49,32 @@ async def _race(
 ) -> tuple[Response, Response]:
     held = asyncio.Event()
     release = asyncio.Event()
+    waiter_ready = asyncio.Event()
     holder_pid = None
+    waiter_pid = None
     original_commit = AsyncSession.commit
+    original_scalar = AsyncSession.scalar
 
     async def controlled_commit(session: AsyncSession) -> None:
         nonlocal holder_pid
         if _hold_commit.get():
-            holder_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            holder_pid = await original_scalar(session, text("SELECT pg_backend_pid()"))
             held.set()
-            await release.wait()
+            await asyncio.wait_for(release.wait(), timeout=35)
         await original_commit(session)
 
+    async def tracked_scalar(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal waiter_pid
+        sql = str(statement).upper()
+        if _track_waiter.get() and "LIGHTING_POINTS" in sql and "FOR UPDATE" in sql:
+            waiter_pid = await original_scalar(session, text("SELECT pg_backend_pid()"))
+            waiter_ready.set()
+        return await original_scalar(session, statement, *args, **kwargs)
+
     monkeypatch.setattr(AsyncSession, "commit", controlled_commit)
+    monkeypatch.setattr(AsyncSession, "scalar", tracked_scalar)
 
     async def run_first() -> Response:
         token = _hold_commit.set(True)
@@ -68,12 +83,21 @@ async def _race(
         finally:
             _hold_commit.reset(token)
 
+    async def run_second() -> Response:
+        token = _track_waiter.set(True)
+        try:
+            return await second()
+        finally:
+            _track_waiter.reset(token)
+
     first_task = asyncio.create_task(run_first())
     second_task: asyncio.Task[Response] | None = None
     try:
         await asyncio.wait_for(held.wait(), timeout=15)
         assert holder_pid is not None
-        second_task = asyncio.create_task(second())
+        second_task = asyncio.create_task(run_second())
+        await asyncio.wait_for(waiter_ready.wait(), timeout=15)
+        assert waiter_pid is not None and waiter_pid != holder_pid
         async with AsyncSession(engine) as observer:
             async with asyncio.timeout(15):
                 while True:
@@ -81,10 +105,12 @@ async def _race(
                     blocked = await observer.scalar(
                         text(
                             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
-                            "WHERE :pid = ANY(pg_blocking_pids(pid)) "
-                            "AND query ILIKE '%lighting_points%')"
+                            "WHERE pid = :waiter_pid AND wait_event_type = 'Lock' "
+                            "AND :holder_pid = ANY(pg_blocking_pids(pid)) "
+                            "AND query ILIKE '%lighting_points%' "
+                            "AND query ILIKE '%for update%')"
                         ),
-                        {"pid": holder_pid},
+                        {"holder_pid": holder_pid, "waiter_pid": waiter_pid},
                     )
                     if blocked:
                         break
@@ -100,7 +126,11 @@ async def _race(
         for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        done, pending = await asyncio.wait(tasks, timeout=15)
+        for task in done:
+            if not task.cancelled():
+                task.exception()
+        assert not pending, "race tasks did not stop after cancellation"
 
 
 async def _assert_state(engine: AsyncEngine, point_id: int, region_id: int, ticket_id: int) -> None:

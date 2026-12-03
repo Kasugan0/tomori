@@ -15,11 +15,12 @@ app.use(router)
 app.use(ArcoVue)
 setConfirmContext(app._context)
 
-registerUnauthorizedHandler(() => {
+const unregisterUnauthorizedHandler = registerUnauthorizedHandler(() => {
   const current = router.currentRoute.value.fullPath
   if (!current.startsWith('/login')) {
     void router.replace({ path: '/login', query: { redirect: current } })
   }
 })
+app.onUnmount(unregisterUnauthorizedHandler)
 
 app.mount('#app')

@@ -103,7 +103,7 @@ describe('business rule versions', () => {
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
-    const deadline = wrapper.findAll('input[type="number"]')[0]
+    const deadline = wrapper.get<HTMLInputElement>('input[placeholder="留空表示不单独设置"]')
     await deadline.setValue('36')
     const publish = wrapper.findAll('button').find(button => button.text() === '发布新版本')!
     ;(publish.element as HTMLButtonElement).focus()
@@ -117,7 +117,7 @@ describe('business rule versions', () => {
     await publish.trigger('click')
     await confirmButton('确认')
     expect(writes).toHaveLength(1)
-    expect(writes[0]).toMatchObject({ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36 } } })
+    expect(writes[0]).toMatchObject({ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 48, response_minutes: 36 } } })
     wrapper.unmount()
   })
 
@@ -138,8 +138,8 @@ describe('business rule versions', () => {
     wrapper.unmount()
   })
 
-  it('saves a missing version description without changing activation', async () => {
-    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: false, created_at: '2026-01-01T00:00:00Z' }]
+  it.each([true, false])('saves a legacy version description without resubmitting active=%s', async active => {
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: active, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
@@ -149,12 +149,12 @@ describe('business rule versions', () => {
     await input.setValue('历史说明')
     await wrapper.findAll('button').find(button => button.text() === '保存说明和状态')!.trigger('click')
     await flushPromises()
-    expect(writes).toEqual([{ method: 'patch', url: '/business-rules/8', body: { description: '历史说明', is_active: false } }])
+    expect(writes).toEqual([{ method: 'patch', url: '/business-rules/8', body: { description: '历史说明' } }])
     wrapper.unmount()
   })
 
   it('keeps metadata edits open if activation confirmation is cancelled', async () => {
-    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: false, created_at: '2026-01-01T00:00:00Z' }]
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 48, response_minutes: null }, description: null, is_active: false, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
@@ -196,7 +196,86 @@ describe('business rule versions', () => {
     await wrapper.get('input[placeholder="留空表示不单独设置"]').setValue('')
     await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
     await confirmButton('确认')
-    expect(writes[0]).toMatchObject({ method: 'post', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36, response_minutes: null, emergency_notice_hours: 24 } } })
+    expect(writes).toEqual([{ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', description: '现行规则', rule_value: { statutory_deadline_hours: 48, response_minutes: null, emergency_notice_hours: 24 } } }])
+    wrapper.unmount()
+  })
+
+  it('copies a disabled historical SLA into a valid replacement while preserving its original values', async () => {
+    const original = { statutory_deadline_hours: 36, response_minutes: 75, emergency_notice_hours: 12 }
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: original, description: '历史 SLA', is_active: false, created_at: '2026-01-01T00:00:00Z' }]
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    const row = wrapper.get('[data-testid="rule-version-8"]')
+    await row.get('summary').trigger('click')
+    expect(row.get('details').element.open).toBe(true)
+    expect(JSON.parse(row.get('pre').text())).toEqual(original)
+    const activate = row.findAll('button').find(button => button.text() === '启用')!
+    expect(activate.attributes('disabled')).toBeDefined()
+    await activate.trigger('click')
+    expect(writes).toEqual([])
+    await row.findAll('button').find(button => button.text() === '编辑说明')!.trigger('click')
+    expect(wrapper.get('input[type="checkbox"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[role="dialog"]').findAll('button').find(button => button.text() === '取消')!.trigger('click')
+    await row.findAll('button').find(button => button.text() === '基于此版本调整')!.trigger('click')
+    const dialog = wrapper.get('[role="dialog"][aria-label="调整响应与维修时限"]')
+    expect(dialog.get('[data-testid="sla-repair-hours"]').text()).toBe('48 小时')
+    expect(dialog.get<HTMLInputElement>('input[data-testid="sla-response-minutes"]').element.value).toBe('75')
+    await dialog.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    await confirmButton('确认')
+    expect(writes).toEqual([{ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', description: '历史 SLA', rule_value: { ...original, statutory_deadline_hours: 48 } } }])
+    expect(JSON.parse(wrapper.get('[data-testid="rule-version-8"] pre').text())).toEqual(original)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['historical number 36', 36],
+    ['zero', 0],
+    ['string 48', '48'],
+    ['null', null],
+    ['missing', undefined],
+  ])('blocks applying or publishing raw SLA repair hours: %s', async (_label, hours) => {
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    const dialog = wrapper.get('[role="dialog"][aria-label="调整响应与维修时限"]')
+    await dialog.findAll('button').find(button => button.text() === '编辑完整数据')!.trigger('click')
+    const raw = JSON.stringify({ statutory_deadline_hours: hours, response_minutes: 30 })
+    await dialog.get('textarea[aria-label="完整规则数据"]').setValue(raw)
+    for (const action of ['应用数据到表单', '发布新版本']) {
+      await dialog.findAll('button').find(button => button.text() === action)!.trigger('click')
+      await flushPromises()
+      expect(dialog.get('[role="alert"]').text()).toContain('维修截止时间固定为 48 小时')
+      expect(dialog.get<HTMLTextAreaElement>('textarea[aria-label="完整规则数据"]').element.value).toBe(raw)
+      expect(document.querySelector('[role="dialog"][aria-label="确认发布新版本"]')).toBeNull()
+      expect(writes).toEqual([])
+    }
+    wrapper.unmount()
+  })
+
+  it('publishes valid raw SLA data after correcting a rejected draft', async () => {
+    const wrapper = await openRules()
+    await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
+    const dialog = wrapper.get('[role="dialog"][aria-label="调整响应与维修时限"]')
+    const rawSection = dialog.get<HTMLDetailsElement>('details.raw')
+    await rawSection.get('summary').trigger('click')
+    expect(rawSection.element.open).toBe(true)
+    await rawSection.findAll('button').find(button => button.text() === '编辑完整数据')!.trigger('click')
+    const raw = rawSection.get('textarea[aria-label="完整规则数据"]')
+    const publish = dialog.findAll('button').find(button => button.text() === '发布新版本')!
+    const rule = { statutory_deadline_hours: 48, response_minutes: 60, emergency_notice_hours: 18 }
+    await raw.setValue(JSON.stringify({ ...rule, statutory_deadline_hours: 36 }))
+    await publish.trigger('click')
+    expect(dialog.get('[role="alert"]').text()).toContain('维修截止时间固定为 48 小时')
+    expect(writes).toEqual([])
+    await raw.setValue(JSON.stringify(rule))
+    await rawSection.findAll('button').find(button => button.text() === '应用数据到表单')!.trigger('click')
+    expect(dialog.find('[role="alert"]').exists()).toBe(false)
+    expect(dialog.get<HTMLInputElement>('input[data-testid="sla-response-minutes"]').element.value).toBe('60')
+    await publish.trigger('click')
+    await confirmButton('确认')
+    expect(writes).toEqual([{ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', description: null, rule_value: rule } }])
     wrapper.unmount()
   })
 
@@ -224,7 +303,7 @@ describe('business rule versions', () => {
   })
 
   it.each([[true, '停用', false], [false, '启用', true]] as const)('confirms before changing a version with active=%s', async (active, action, expected) => {
-    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: active, created_at: '2026-01-01T00:00:00Z' }]
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 48, response_minutes: null }, description: null, is_active: active, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
@@ -299,7 +378,7 @@ describe('business rule versions', () => {
   })
 
   it('edits a historical version description and confirms activation', async () => {
-    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: '旧说明', is_active: false, created_at: '2026-01-01T00:00:00Z' }]
+    savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 48, response_minutes: null }, description: '旧说明', is_active: false, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
@@ -336,8 +415,8 @@ describe('business rule versions', () => {
     ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P1', any: [{ safety_flag: false }] }], default_rule_id: ' ' }, '未命中时的规则标识须为'],
     ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P1', any: [{ safety_flag: false }] }], default_rule_id: ' R1 ', default_priority: 'P4' }, '未命中时的规则标识不能与分级规则重复'],
     ['故障优先级', { rules: [{ rule_id: 'R1', priority: 'P1', any: [{ safety_flag: false }] }], default_rule_id: 'DEFAULT', default_priority: 'P3' }, '未命中时的优先级必须为 P4'],
-    ['响应与维修时限', { statutory_deadline_hours: 24, response_minutes: 0 }, '响应截止时间须为正整数分钟'],
-    ['响应与维修时限', { statutory_deadline_hours: 24, response_minutes: 1.5 }, '响应截止时间须为正整数分钟'],
+    ['响应与维修时限', { statutory_deadline_hours: 48, response_minutes: 0 }, '响应截止时间须为正整数分钟'],
+    ['响应与维修时限', { statutory_deadline_hours: 48, response_minutes: 1.5 }, '响应截止时间须为正整数分钟'],
     ['维修人员推荐', { weights: { workload: 0.5, skill: 0.3, on_time_rate: 0.3 } }, '合计为 100%'],
     ['维修人员推荐', { weights: { workload: -0.1, skill: 0.5, on_time_rate: 0.6 } }, '推荐权重须在'],
     ['维修人员推荐', { weights: { workload: 0.5, skill: 0.3, on_time_rate: 0.2 }, max_recommendations: 51 }, '最多推荐人数须为 1 至 50'],
@@ -360,18 +439,20 @@ describe('business rule versions', () => {
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '调整并发布新版本')!.trigger('click')
-    const numbers = wrapper.findAll('input[type="number"]')
-    await numbers[0].setValue('0')
-    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
-    expect(wrapper.text()).toContain('维修截止时间须为正整数')
+    const dialog = wrapper.get('[role="dialog"][aria-label="调整响应与维修时限"]')
+    expect(dialog.get('[data-testid="sla-repair-hours"]').text()).toBe('48 小时')
+    const response = dialog.get('input[data-testid="sla-response-minutes"]')
+    await response.setValue('0')
+    const publish = dialog.findAll('button').find(button => button.text() === '发布新版本')!
+    await publish.trigger('click')
+    expect(dialog.get('[role="alert"]').text()).toContain('响应截止时间须为正整数分钟')
     expect(writes).toHaveLength(0)
-    await numbers[0].setValue('36')
-    await numbers[1].setValue('45')
-    await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
+    await response.setValue('45')
+    await publish.trigger('click')
     await confirmButton('确认')
-    expect(writes[0]).toMatchObject({ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 36, response_minutes: 45, emergency_notice_hours: 24 } } })
+    expect(writes).toEqual([{ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', description: null, rule_value: { statutory_deadline_hours: 48, response_minutes: 45, emergency_notice_hours: 24, applies_to_priorities: ['P1', 'P2', 'P3', 'P4'] } } }])
     expect(wrapper.text()).toContain('当前启用 · 版本 3')
-    expect(wrapper.text()).toContain('36 小时')
+    expect(wrapper.text()).toContain('48 小时')
     expect(wrapper.text()).toContain('45 分钟')
     wrapper.unmount()
   })
@@ -384,7 +465,9 @@ describe('business rule versions', () => {
     await wrapper.findAll('button').find(button => button.text() === '发布新版本')!.trigger('click')
     await confirmButton('确认')
     expect(wrapper.findComponent(AccessibleModal).props('visible')).toBe(true)
-    expect(wrapper.text()).toContain('维修截止时间：不可用')
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toMatchObject({ method: 'post', url: '/business-rules', body: { rule_code: 'sla_policy', rule_value: { statutory_deadline_hours: 48 } } })
+    expect(wrapper.get('[role="alert"]').text()).toContain('维修截止时间：不可用')
     expect(wrapper.findAll('button').some(button => button.text() === '发布新版本')).toBe(true)
     wrapper.unmount()
   })

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import itertools
+import math
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any, Final
@@ -19,6 +21,139 @@ _SPLIT_ENUM_LIMIT: Final[int] = 12
 _OCCLUDED_MIN_PER_SPLIT: Final[int] = 30
 
 
+def _solve_hard_constraints(
+    groups: list[tuple[int, int, Counter[int]]],
+    base_imgs: dict[str, int],
+    base_cls: dict[str, Counter[int]],
+    present_classes: set[int],
+    min_occl: int,
+    deadline: float | None = None,
+) -> tuple[dict[int, str], dict[str, Any]]:
+    if deadline is None:
+        deadline = time.monotonic() + 30.0
+
+    def check_deadline() -> None:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("分层切分硬约束在求解预算内未确定 (UNKNOWN)")
+
+    check_deadline()
+    try:
+        import numpy as np
+        from scipy import __version__ as solver_version
+        from scipy.optimize import Bounds, LinearConstraint, milp
+        from scipy.sparse import csc_matrix
+    except ImportError as exc:
+        raise RuntimeError("硬约束求解依赖 SciPy 不可用，请安装 vision extra") from exc
+
+    split_names = ("train", "val", "test")
+    counts = [min_occl, *base_imgs.values()]
+    counts.extend(count for boxes in base_cls.values() for count in boxes.values())
+    counts.extend(count for _, _, boxes in groups for count in boxes.values())
+    if any(type(count) is not int or count < 0 for count in counts) or any(
+        type(size) is not int or size <= 0 for _, size, _ in groups
+    ):
+        raise ValueError("硬约束计数必须为非负整数，组大小必须为正整数")
+    if len({gid for gid, _, _ in groups}) != len(groups):
+        raise ValueError("硬约束组标识必须唯一")
+
+    rows: list[dict[int, int]] = []
+    lower: list[int] = []
+    upper: list[int] = []
+
+    def add_row(coefficients: dict[int, int], minimum: int, maximum: int | None = None) -> None:
+        check_deadline()
+        total = sum(coefficients.values())
+        bound = max(total, minimum) if maximum is None else maximum
+        if max(total, minimum, bound) > 2**53:
+            raise ValueError("硬约束数值模型超出 double 精确整数范围 (2**53)")
+        rows.append(coefficients)
+        lower.append(minimum)
+        upper.append(bound)
+
+    for idx, _ in enumerate(groups):
+        add_row({3 * idx + sp: 1 for sp in range(3)}, 1, 1)
+    for sp_idx, sp in enumerate(split_names):
+        if base_imgs[sp] == 0:
+            add_row({3 * idx + sp_idx: 1 for idx in range(len(groups))}, 1)
+        for cid in sorted(present_classes):
+            if base_cls[sp][cid] == 0:
+                add_row(
+                    {3 * idx + sp_idx: 1 for idx, (_, _, boxes) in enumerate(groups) if boxes[cid]},
+                    1,
+                )
+        need = max(0, min_occl - base_cls[sp][3]) if sp != "train" else 0
+        if need:
+            # Truncating a nonnegative contribution at the required total preserves feasibility.
+            add_row(
+                {
+                    3 * idx + sp_idx: min(boxes[3], need)
+                    for idx, (_, _, boxes) in enumerate(groups)
+                    if boxes[3]
+                },
+                need,
+            )
+
+    row_indices, columns, data = [], [], []
+    for row_idx, coefficients in enumerate(rows):
+        check_deadline()
+        for column, value in coefficients.items():
+            row_indices.append(row_idx)
+            columns.append(column)
+            data.append(value)
+    # SciPy requires at least one variable, including when every group is locked to train.
+    num_vars = max(1, 3 * len(groups))
+    matrix = csc_matrix((data, (row_indices, columns)), shape=(len(rows), num_vars), dtype=float)
+    objective = np.zeros(num_vars)
+    integrality = np.ones(num_vars)
+    bounds = Bounds(np.zeros(num_vars), np.ones(num_vars) if groups else np.zeros(num_vars))
+    constraints = LinearConstraint(matrix, lower, upper)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("分层切分硬约束在求解预算内未确定 (UNKNOWN)")
+    result = milp(
+        objective,
+        integrality=integrality,
+        bounds=bounds,
+        constraints=constraints,
+        options={"time_limit": remaining, "node_limit": 100_000},
+    )
+    # SciPy 1.18 maps both HiGHS model errors and infeasibility to status 2.
+    if result.status == 2 and result.message.startswith("The problem is infeasible. "):
+        raise RuntimeError("分层切分硬约束由 HiGHS 报告无解 (INFEASIBLE)，非形式化无解证明")
+    if result.status == 1 and result.x is None:
+        raise RuntimeError("分层切分硬约束在求解预算内未确定 (UNKNOWN)")
+    if result.status not in (0, 1):
+        raise RuntimeError(f"分层切分硬约束求解错误: status={result.status}, {result.message}")
+    values = result.x
+    if (
+        values is None
+        or np.shape(values) != (num_vars,)
+        or not np.all(np.isfinite(values))
+        or not np.all(np.abs(values - np.rint(values)) <= 1e-6)
+        or not np.all((values >= -1e-6) & (values <= 1 + 1e-6))
+    ):
+        raise RuntimeError("硬约束求解器返回非法整数候选")
+    rounded = [int(round(value)) for value in values]
+    if any(
+        not minimum <= sum(value * rounded[col] for col, value in row.items()) <= maximum
+        for row, minimum, maximum in zip(rows, lower, upper, strict=True)
+    ):
+        raise RuntimeError("硬约束求解器返回的候选未通过 Python 整数校验")
+    assignment = {
+        gid: split_names[next(sp for sp in range(3) if rounded[3 * idx + sp])]
+        for idx, (gid, _, _) in enumerate(groups)
+    }
+    return assignment, {
+        "method": "scipy.optimize.milp/HiGHS",
+        "status": "FEASIBLE" if result.status == 0 else "FEASIBLE_LIMIT",
+        "status_code": int(result.status),
+        "version": solver_version,
+        "time_limit": remaining,
+        "node_limit": 100_000,
+        "proportion_objective_optimal": False,
+    }
+
+
 def _assign_group_splits(
     samples: list[_ImageSample],
     *,
@@ -30,6 +165,7 @@ def _assign_group_splits(
     forbid_preaug_in_val_test: bool,
     occluded_min_per_split: int = _OCCLUDED_MIN_PER_SPLIT,
     enumeration_limit: int = _SPLIT_ENUM_LIMIT,
+    search_budget_seconds: float = 30.0,
 ) -> dict[str, Any]:
     """组 + 单图混合的字典序三目标按类分层装箱（Union-Find 分组不变）.
 
@@ -44,6 +180,15 @@ def _assign_group_splits(
 
     返回切分目标信息（`split_assignment` / `objective`），供 `prep_manifest.json` 落盘。
     """
+    started = time.monotonic()
+    if not math.isfinite(search_budget_seconds) or search_budget_seconds <= 0:
+        raise ValueError("search_budget_seconds 必须为有限正数")
+    deadline = started + search_budget_seconds
+
+    def check_deadline() -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("分层切分在求解预算内未确定 (UNKNOWN)")
+
     if enumeration_limit < 0:
         raise ValueError("enumeration_limit 不能为负")
     n = len(samples)
@@ -57,6 +202,7 @@ def _assign_group_splits(
     by_sha: dict[str, int] = {}
 
     for idx, s in enumerate(samples):
+        check_deadline()
         for vkey in s.lineage_video_keys:
             prev = by_video_key.get(vkey)
             if prev is not None:
@@ -84,6 +230,7 @@ def _assign_group_splits(
 
     groups_map: dict[int, list[_ImageSample]] = defaultdict(list)
     for idx, s in enumerate(samples):
+        check_deadline()
         groups_map[uf.find(idx)].append(s)
 
     # 组特征汇总
@@ -101,6 +248,7 @@ def _assign_group_splits(
     total_images = len(samples)
 
     for gid, members in groups_map.items():
+        check_deadline()
         cls_boxes: Counter[int] = Counter()
         for m in members:
             for cid, *_ in m.boxes:
@@ -182,6 +330,7 @@ def _assign_group_splits(
     ) -> None:
         """稀有度加权贪心：把单图池逐组分配到三集，使各类别框数占比最贴近 `ratio`."""
         for g in single_groups:
+            check_deadline()
             best_sp = splits_order[0]
             best_key: tuple[int, int, int, float, float] | None = None
             for sp in splits_order:
@@ -233,7 +382,11 @@ def _assign_group_splits(
     best_combo: tuple[int, ...] | None = None
     best_cls: dict[str, Counter[int]] = {}
     best_assign: dict[int, str] = {}
+    search_complete = True
     for combo in itertools.product(range(3), repeat=k):
+        if time.monotonic() >= deadline:
+            search_complete = False
+            break
         n_eval += 1
         m_occl = [0, 0, 0]
         for i, sp_idx in enumerate(combo):
@@ -255,7 +408,11 @@ def _assign_group_splits(
             imgs[sp] += g.size
             for cid, cnt in g.cls_boxes.items():
                 cls[sp][cid] += cnt
-        _greedy_fill(imgs, cls, out_assign)
+        try:
+            _greedy_fill(imgs, cls, out_assign)
+        except TimeoutError:
+            search_complete = False
+            break
         empty_splits = sum(1 for sp in splits_order if imgs[sp] == 0)
         missing_cells = sum(
             1 for c in present_classes for sp in splits_order if cls[sp].get(c, 0) == 0
@@ -286,29 +443,40 @@ def _assign_group_splits(
                 out_assign,
             )
 
-    fallback_evaluated = 0
-    if (best_key is None or best_key[2] != 0) and len(eligible_groups) <= 10:
-        for candidate in itertools.product(range(3), repeat=len(eligible_groups)):
-            fallback_evaluated += 1
-            imgs = dict(base_imgs)
-            cls = {sp: Counter(base_cls[sp]) for sp in splits_order}
-            assignment: dict[int, str] = {}
-            for group, sp_idx in zip(eligible_groups, candidate, strict=True):
-                sp = splits_order[sp_idx]
-                assignment[group.gid] = sp
-                imgs[sp] += group.size
-                cls[sp].update(group.cls_boxes)
-            if any(imgs[sp] == 0 for sp in splits_order):
-                continue
-            if any(cls[sp][cid] == 0 for sp in splits_order for cid in present_classes):
-                continue
-            if min_occl and any(cls[sp][3] < min_occl for sp in ("val", "test")):
-                continue
-            cdev, idev = _deviation(cls, imgs)
-            best_key = (0, 0, 0, round(cdev, 4), round(idev, 4), cls["val"][3] - cls["test"][3])
-            best_combo = tuple(splits_order.index(assignment[g.gid]) for g in enum_groups)
-            best_cls, best_assign = cls, assignment
-            break
+    solver_info: dict[str, Any] | None = None
+    if best_key is None or best_key[2] != 0:
+        check_deadline()
+        assignment, solver_info = _solve_hard_constraints(
+            [
+                (g.gid, g.size, g.cls_boxes)
+                for g in sorted(eligible_groups, key=lambda g: g.tie_key)
+            ],
+            base_imgs,
+            base_cls,
+            present_classes,
+            min_occl,
+            deadline,
+        )
+        if set(assignment) != {g.gid for g in eligible_groups} or any(
+            sp not in splits_order for sp in assignment.values()
+        ):
+            raise RuntimeError("硬约束求解器返回不完整或非法分配")
+        imgs = dict(base_imgs)
+        cls = {sp: Counter(base_cls[sp]) for sp in splits_order}
+        for group in eligible_groups:
+            sp = assignment[group.gid]
+            imgs[sp] += group.size
+            cls[sp].update(group.cls_boxes)
+        if (
+            any(imgs[sp] == 0 for sp in splits_order)
+            or any(cls[sp][cid] == 0 for sp in splits_order for cid in present_classes)
+            or (min_occl and any(cls[sp][3] < min_occl for sp in ("val", "test")))
+        ):
+            raise RuntimeError("硬约束求解器返回的分配未通过独立整数校验")
+        cdev, idev = _deviation(cls, imgs)
+        best_key = (0, 0, 0, round(cdev, 4), round(idev, 4), cls["val"][3] - cls["test"][3])
+        best_combo = tuple(splits_order.index(assignment[g.gid]) for g in enum_groups)
+        best_cls, best_assign = cls, assignment
 
     if best_combo is None or best_key is None:
         raise RuntimeError("分层切分搜索未找到满足硬约束的分配")
@@ -319,7 +487,27 @@ def _assign_group_splits(
             f"missing_class_cells={best_key[1]}, occluded_min_per_split={min_occl}"
         )
 
-    # --- 5) 应用最优分配 ---
+    if set(best_assign) != {g.gid for g in eligible_groups} or any(
+        sp not in splits_order for sp in best_assign.values()
+    ):
+        raise RuntimeError("切分返回不完整或非法分配")
+    verified_imgs = dict(base_imgs)
+    verified_cls = {sp: Counter(base_cls[sp]) for sp in splits_order}
+    for group in eligible_groups:
+        sp = best_assign[group.gid]
+        verified_imgs[sp] += group.size
+        verified_cls[sp].update(group.cls_boxes)
+    if (
+        any(verified_imgs[sp] == 0 for sp in splits_order)
+        or any(verified_cls[sp][cid] == 0 for sp in splits_order for cid in present_classes)
+        or (min_occl and any(verified_cls[sp][3] < min_occl for sp in ("val", "test")))
+    ):
+        raise RuntimeError("切分分配未通过独立整数校验")
+    elapsed = time.monotonic() - started
+    if elapsed >= search_budget_seconds:
+        search_complete = False
+
+    # --- 5) 应用已验证分配 ---
     for g in groups:
         sp = "train" if not g.val_test_eligible else best_assign.get(g.gid, "train")
         for m in g.members:
@@ -354,7 +542,12 @@ def _assign_group_splits(
                 "occluded_boxes_test": best_cls["test"].get(3, 0),
                 "combos_evaluated": n_eval,
                 "combos_feasible": n_feasible,
-                "fallback_combos_evaluated": fallback_evaluated,
+                "fallback_combos_evaluated": 0,
+                "hard_constraint_solver": solver_info,
+                "enumeration_complete": search_complete,
+                "search_budget_seconds": search_budget_seconds,
+                "deadline_kind": "cooperative",
+                "proportion_objective_optimal": False,
             },
         },
     }

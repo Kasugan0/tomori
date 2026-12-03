@@ -52,39 +52,42 @@ function activateTrap(): void {
     })
     trap.activate()
   } catch (error) {
-    try { trap?.deactivate({ returnFocus: false }) } finally {
-      trap = undefined
-      opened = false
-      removeOwner()
-      emit('update:visible', false)
-      emit('error', error)
+    const cleanupErrors = cleanup(false)
+    emit('update:visible', false)
+    emit('error', error)
+    cleanupErrors.forEach(cleanupError => emit('error', cleanupError))
+  }
+}
+
+function cleanup(returnFocus: boolean): unknown[] {
+  const errors: unknown[] = []
+  const currentTrap = trap
+  try {
+    currentTrap?.deactivate({ returnFocus: returnFocus && !currentTrap.paused })
+  } catch (error) {
+    errors.push(error)
+    if (currentTrap?.active) {
+      try { currentTrap.deactivate({ returnFocus: false }) } catch (retryError) { errors.push(retryError) }
     }
   }
+  trap = undefined
+  opened = false
+  try { removeOwner() } catch (error) { errors.push(error) }
+  return errors
 }
 
 function handleClose(): void {
   if (props.visible) return
-  try {
-    if (trap) trap.deactivate({ returnFocus: !trap.paused })
-    trap = undefined
-    opened = false
-    removeOwner()
-    emit('close')
-  } catch (error) {
-    trap = undefined
-    opened = false
-    removeOwner()
-    emit('error', error)
-  }
+  const errors = cleanup(true)
+  if (errors.length) errors.forEach(error => emit('error', error))
+  else emit('close')
 }
 
 onBeforeUnmount(() => {
-  try {
-    if (trap) trap.deactivate({ returnFocus: !trap.paused })
-  } finally {
-    trap = undefined
-    opened = false
-    removeOwner()
+  const errors = cleanup(true)
+  if (errors.length) {
+    errors.slice(1).forEach(error => emit('error', error))
+    throw errors[0]
   }
 })
 </script>

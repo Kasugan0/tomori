@@ -85,6 +85,7 @@ async def test_dead_letter_retry_resets_attempt_count_then_requeues_and_delivers
     # POST /retry -> PENDING with attempt_count=0, next_retry_at≈now, sent_at NULL, last_error NULL
     t_retry = datetime.now(UTC)
     r_retry = await api_client.post(f"/api/v1/notifications/{nid}/retry", headers=admin_hdr)
+    t_retry_end = datetime.now(UTC)
     assert r_retry.status_code == 200, r_retry.text
     body = r_retry.json()
     assert body["status"] == "PENDING"
@@ -102,7 +103,8 @@ async def test_dead_letter_retry_resets_attempt_count_then_requeues_and_delivers
         assert row.sent_at is None
         assert row.last_error is None
         assert row.next_retry_at is not None
-        assert abs((row.next_retry_at - t_retry).total_seconds()) < 5.0
+        assert t_retry <= row.next_retry_at <= t_retry_end
+        retry_at = row.next_retry_at
         audits = (
             await s.scalars(
                 select(AuditLog).where(
@@ -113,10 +115,20 @@ async def test_dead_letter_retry_resets_attempt_count_then_requeues_and_delivers
         ).all()
         assert len(audits) == 1
 
-    # Re-deliver via real worker with a succeeding dispatcher -> SENT
-    t_sent = t_retry + timedelta(seconds=1)
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
-        summary = await process_due_notifications_once(s, dispatcher=lambda _task: True, now=t_sent)
+        await process_due_notifications_once(
+            s, dispatcher=lambda _task: True, now=retry_at - timedelta(microseconds=1)
+        )
+    async with AsyncSession(async_engine, expire_on_commit=False) as s:
+        row = await s.get(NotificationTask, nid)
+        assert row is not None
+        assert (row.status, row.attempt_count, row.next_retry_at) == ("PENDING", 0, retry_at)
+
+    # Re-deliver at the persisted threshold.
+    async with AsyncSession(async_engine, expire_on_commit=False) as s:
+        summary = await process_due_notifications_once(
+            s, dispatcher=lambda _task: True, now=retry_at
+        )
     # >=1: retried task + previously created IN_APP admin dead-letter alerts all get sent
     assert summary["sent"] >= 1
 
@@ -124,7 +136,7 @@ async def test_dead_letter_retry_resets_attempt_count_then_requeues_and_delivers
         row2 = await s.scalar(select(NotificationTask).where(NotificationTask.id == nid))
         assert row2 is not None
         assert row2.status == "SENT"
-        assert row2.sent_at is not None
+        assert row2.sent_at == retry_at
         assert row2.next_retry_at is None
 
 

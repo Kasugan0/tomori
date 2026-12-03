@@ -4,6 +4,7 @@ import { onMounted, ref } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
 import { listAuditLogsApi } from '@/api/operations'
+import { isApiError } from '@/shared/api'
 import { formatDateTime } from '@/shared/format'
 import type { AuditLogOut } from '@/shared/types'
 import { useErrorBannerStore } from '@/stores/errorBanner'
@@ -48,20 +49,30 @@ async function load(targetPage = filters.value.page): Promise<void> {
     const ticketIdNum = ticketId ? Number(ticketId) : undefined
     const statusNum = responseStatus ? Number(responseStatus) : undefined
 
-    const res = await listAuditLogsApi({
+    const params = {
       actor_account_id: filters.value.actor_account_id,
       action: filters.value.action.trim() || undefined,
       resource_type: filters.value.resource_type.trim() || undefined,
       ticket_id: ticketIdNum !== undefined && !Number.isNaN(ticketIdNum) ? ticketIdNum : undefined,
       response_status: statusNum !== undefined && !Number.isNaN(statusNum) ? statusNum : undefined,
-      page: filters.value.page,
+      page: targetPage,
       page_size: pageSize,
-    })
-    if (sequence !== loadSequence) return
-    logs.value = res.items
-    total.value = res.total
-  } catch {
-    // 全局错误横幅已处理
+    }
+    while (true) {
+      const res = await listAuditLogsApi(params, true)
+      if (sequence !== loadSequence) return
+      const lastPage = Math.max(1, Math.ceil(res.total / params.page_size))
+      if (params.page > lastPage) {
+        params.page = lastPage
+        filters.value.page = lastPage
+        continue
+      }
+      logs.value = res.items
+      total.value = res.total
+      break
+    }
+  } catch (err: unknown) {
+    if (sequence === loadSequence && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (sequence === loadSequence) loading.value = false
   }

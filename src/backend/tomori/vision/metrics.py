@@ -46,9 +46,10 @@ def to_hsv(bgr: _U8) -> _U8:
     return cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
 
 
-def laplacian_variance(bgr: _U8) -> float:
+def laplacian_variance(bgr: _U8, *, gray: _U8 | None = None) -> float:
     """清晰度：灰度图拉普拉斯响应的方差。越低越模糊。"""
-    gray = cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    if gray is None:
+        gray = cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
@@ -69,7 +70,9 @@ def _is_nightish(scene: str) -> bool:
     return scene in {"night", "twilight"}
 
 
-def roi_metrics(bgr: _U8, hsv: _U8, box: tuple[int, int, int, int]) -> RoiMetrics:
+def roi_metrics(
+    bgr: _U8, hsv: _U8, box: tuple[int, int, int, int], *, gray: _U8 | None = None
+) -> RoiMetrics:
     """灯头 ROI 发光物理验算：ROI 内 V 分位数 vs 外扩 1.5× 背景环 V 中位数。"""
     height, width = bgr.shape[:2]
     x1, y1, x2, y2 = box
@@ -103,7 +106,8 @@ def roi_metrics(bgr: _U8, hsv: _U8, box: tuple[int, int, int, int]) -> RoiMetric
     bg_values = outer_v[outer_mask]
     bg_ring_v_median = float(np.median(bg_values)) if bg_values.size else float(np.median(v))
 
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    if gray is None:
+        gray = cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
     roi_gray = gray[y1:y2, x1:x2]
     edges = cv2.Canny(roi_gray, 50, 150)
     edge_density = float(np.count_nonzero(edges) / edges.size)
@@ -131,13 +135,13 @@ def green_foliage_ratio(hsv: _U8, box: tuple[int, int, int, int]) -> float:
     return float(np.count_nonzero(mask) / mask.size)
 
 
-def assess_quality(bgr: _U8, hsv: _U8) -> ImageQuality:
+def assess_quality(bgr: _U8, hsv: _U8, gray: _U8 | None = None) -> ImageQuality:
     """图像质量预检：失焦 / 全黑 / 过曝 → pass / warn / fail。"""
     v = hsv[:, :, V_CHANNEL]
     total = v.size
     overexposed_ratio = float(np.count_nonzero(v >= config.OVEREXPOSED_V) / total)
     underexposed_ratio = float(np.count_nonzero(v <= config.UNDEREXPOSED_V) / total)
-    lap = laplacian_variance(bgr)
+    lap = laplacian_variance(bgr, gray=gray)
     scene = scene_lighting(hsv)
 
     warnings_out: list[str] = []

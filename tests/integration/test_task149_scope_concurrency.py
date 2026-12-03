@@ -1,20 +1,27 @@
 """Real PostgreSQL concurrency regressions for scope authorization grants."""
 
 import asyncio
+from typing import Any
+from uuid import uuid4
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import auth_headers_for
+from tomori.models.audit_log import AuditLog
 from tomori.models.scope_authorization import ScopeAuthorization
 
 
-async def _wait_for_waiters(session: AsyncSession, holder_pid: int, count: int) -> None:
+async def _wait_for_waiters(
+    session: AsyncSession, holder_pid: int, expected_pids: set[int]
+) -> None:
+    assert expected_pids
+    assert holder_pid not in expected_pids
     statement = text(
         """
-        SELECT count(*)
+        SELECT waiter.pid
         FROM pg_locks holder
         JOIN pg_locks waiter ON waiter.locktype = holder.locktype
           AND waiter.database IS NOT DISTINCT FROM holder.database
@@ -23,16 +30,23 @@ async def _wait_for_waiters(session: AsyncSession, holder_pid: int, count: int) 
           AND waiter.objsubid IS NOT DISTINCT FROM holder.objsubid
         WHERE holder.pid = :pid AND holder.locktype = 'advisory' AND holder.granted
           AND NOT waiter.granted
+          AND :pid = ANY(pg_blocking_pids(waiter.pid))
         """
     )
     async with asyncio.timeout(15):
-        while await session.scalar(statement, {"pid": holder_pid}) != count:  # noqa: ASYNC110
+        while True:
+            waiting_pids = set((await session.scalars(statement, {"pid": holder_pid})).all())
+            if waiting_pids == expected_pids:
+                return
             await asyncio.sleep(0.02)
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["empty", "existing"])
 async def test_concurrent_scope_grants_preserve_history(
-    api_client: AsyncClient, async_engine: AsyncEngine, existing: bool
+    api_client: AsyncClient,
+    async_engine: AsyncEngine,
+    existing: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     admin = await auth_headers_for(api_client, "admin")
     tech = await auth_headers_for(api_client, "tech1")
@@ -65,6 +79,28 @@ async def test_concurrent_scope_grants_preserve_history(
         previous_id = previous.json()["id"]
 
     lock_name = f"tomori:scope:{account_id}:{region_ids[0]}:REPAIR"
+    request_ids = [uuid4(), uuid4(), uuid4()]
+    original_execute = AsyncSession.execute
+    request_pids: dict[asyncio.Task[Any], int] = {}
+    captured = asyncio.Event()
+    tasks: list[asyncio.Task[Response]] = []
+
+    async def capture_pid(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        task = asyncio.current_task()
+        if (
+            task in tasks
+            and "pg_advisory_xact_lock" in str(statement)
+            and args
+            and args[0] == {"lock_name": lock_name}
+        ):
+            assert task is not None
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            request_pids[task] = pid
+            captured.set()
+        return await original_execute(session, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", capture_pid)
     async with (
         AsyncSession(async_engine) as holder,
         AsyncSession(async_engine) as observer,
@@ -74,30 +110,40 @@ async def test_concurrent_scope_grants_preserve_history(
             {"name": lock_name},
         )
         pid = await holder.scalar(text("SELECT pg_backend_pid()"))
-        assert pid is not None
-        tasks = []
+        assert isinstance(pid, int)
         try:
-            for remark in ("first", "second"):
+            for remark, request_id in zip(("first", "second"), request_ids[:2], strict=True):
+                captured.clear()
                 tasks.append(
                     asyncio.create_task(
                         api_client.post(
                             "/api/v1/scope-authorizations",
-                            headers=admin,
+                            headers={**admin, "X-Request-Id": str(request_id)},
                             json={**payload, "remark": remark},
                         )
                     )
                 )
-                await _wait_for_waiters(observer, pid, len(tasks))
+                await asyncio.wait_for(captured.wait(), timeout=15)
+                assert len(set(request_pids.values())) == len(tasks)
+                await _wait_for_waiters(observer, pid, set(request_pids.values()))
 
             other = await asyncio.wait_for(
                 api_client.post(
                     "/api/v1/scope-authorizations",
-                    headers=admin,
+                    headers={**admin, "X-Request-Id": str(request_ids[2])},
                     json={**payload, "region_id": region_ids[1], "remark": "other"},
                 ),
                 timeout=15,
             )
             assert other.status_code == 201, other.text
+            async with AsyncSession(async_engine) as session:
+                stored_other = await session.get(ScopeAuthorization, other.json()["id"])
+                assert stored_other is not None
+                assert stored_other.account_id == account_id
+                assert stored_other.region_id == region_ids[1]
+                assert stored_other.scope_type == "REPAIR"
+                assert stored_other.remark == "other"
+                assert stored_other.is_active is True
             assert all(not task.done() for task in tasks)
             await holder.commit()
             responses = await asyncio.wait_for(asyncio.gather(*tasks), timeout=15)
@@ -127,6 +173,48 @@ async def test_concurrent_scope_grants_preserve_history(
                 )
             ).all()
         )
+        other_rows = list(
+            (
+                await session.scalars(
+                    select(ScopeAuthorization).where(
+                        ScopeAuthorization.account_id == account_id,
+                        ScopeAuthorization.region_id == region_ids[1],
+                        ScopeAuthorization.scope_type == "REPAIR",
+                    )
+                )
+            ).all()
+        )
+        assert len(other_rows) == 1
+        stored_other = other_rows[0]
+        assert stored_other.id == other.json()["id"]
+        assert stored_other.remark == "other"
+        assert stored_other.is_active is True
+        all_bodies = [*bodies, other.json()]
+        audits = list(
+            (
+                await session.scalars(select(AuditLog).where(AuditLog.request_id.in_(request_ids)))
+            ).all()
+        )
+        assert len(audits) == 3
+        by_request = {audit.request_id: audit for audit in audits}
+        assert set(by_request) == set(request_ids)
+        for body, request_id in zip(all_bodies, request_ids, strict=True):
+            audit = by_request[request_id]
+            assert audit.action == "SCOPE_AUTHORIZATION_GRANTED"
+            assert audit.resource_type == "SCOPE_AUTHORIZATION"
+            assert audit.resource_id == body["id"]
+            assert audit.response_status == 201
+            assert audit.error_code is None
+            assert audit.method == "POST"
+            assert audit.path == "/api/v1/scope-authorizations"
+            assert audit.actor_username == "admin"
+            assert audit.actor_role_code == "ADMIN"
+            assert audit.business_snapshot_json == {
+                "account_id": account_id,
+                "region_id": body["region_id"],
+                "scope_type": "REPAIR",
+                "raw_request_id": str(request_id),
+            }
     expected_ids = {body["id"] for body in bodies}
     if previous_id is not None:
         expected_ids.add(previous_id)

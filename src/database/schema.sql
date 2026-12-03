@@ -1,13 +1,13 @@
 -- ============================================================================
 -- Tomori (#141 公共照明故障工单系统) — 数据库建表脚本（schema.sql）
 -- ----------------------------------------------------------------------------
--- 结构对应 `migrations/` 的 0001–0005（当前 head：
--- 0005_confirmation_and_actor_integrity）；可通过
+-- 结构对应 `migrations/` 至 0011（当前 head：
+-- 0011_ticket_operation_fences）；可通过
 -- `psql -f src/database/schema.sql` 重建结构。
 -- 不含 `alembic_version` 版本台账，由 Alembic 自管。
 --
--- 规模（实测口径）：17 业务表 / 76 CHECK / 41 FOREIGN KEY / 16 UNIQUE 约束 +
--- 43 INDEX（含 6 partial UNIQUE INDEX）/ 17 SEQUENCE。
+-- 规模（脚本文本静态计数）：19 表 / 80 CHECK / 42 FOREIGN KEY / 17 UNIQUE 约束 +
+-- 44 INDEX（含 6 partial UNIQUE INDEX）/ 17 SEQUENCE。
 --
 -- 当前 Compose 内置数据库镜像基于 postgres:17.12-bookworm；本注释不表示导出来源。
 -- 使用：psql -h 127.0.0.1 -p 25432 -U tomori -d <new_db> -f src/database/schema.sql
@@ -266,12 +266,16 @@ CREATE TABLE public.dispatch_records (
     rejected_at timestamp with time zone,
     reject_reason character varying(256),
     completed_at timestamp with time zone,
+    completed_repair_id bigint,
+    completion_marker boolean DEFAULT true NOT NULL,
     escalated_at timestamp with time zone,
     escalate_reason character varying(256),
     cancelled_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_dispatch_records_accepted_at_required CHECK ((((status)::text = ANY ((ARRAY['ACCEPTED'::character varying, 'COMPLETED'::character varying])::text[])) = (accepted_at IS NOT NULL))),
     CONSTRAINT ck_dispatch_records_completed_at_required CHECK ((((status)::text = 'COMPLETED'::text) = (completed_at IS NOT NULL))),
+    CONSTRAINT ck_dispatch_records_completed_repair_required CHECK (((status = 'COMPLETED') = (completed_repair_id IS NOT NULL))),
+    CONSTRAINT ck_dispatch_records_completion_marker_true CHECK ((completion_marker IS TRUE)),
     CONSTRAINT ck_dispatch_records_dispatch_mode_enum CHECK (((dispatch_mode)::text = ANY ((ARRAY['MANUAL'::character varying, 'AUTO_RECOMMENDED'::character varying, 'REASSIGN'::character varying])::text[]))),
     CONSTRAINT ck_dispatch_records_escalate_reason_required CHECK ((((status)::text <> ALL ((ARRAY['ESCALATED'::character varying, 'TIMEOUT_REASSIGNED'::character varying])::text[])) OR (escalated_at IS NOT NULL))),
     CONSTRAINT ck_dispatch_records_recommend_score_range CHECK (((recommend_score IS NULL) OR (recommend_score >= (0)::numeric))),
@@ -487,6 +491,7 @@ CREATE TABLE public.lighting_points (
     description character varying(512),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    pole_number character varying(64),
     CONSTRAINT ck_lighting_points_lamp_count_positive CHECK ((lamp_count >= 1)),
     CONSTRAINT ck_lighting_points_latitude_range CHECK (((latitude >= ('-90'::integer)::numeric) AND (latitude <= (90)::numeric))),
     CONSTRAINT ck_lighting_points_longitude_range CHECK (((longitude >= ('-180'::integer)::numeric) AND (longitude <= (180)::numeric))),
@@ -568,7 +573,7 @@ CREATE TABLE public.material_usages (
     unit character varying(16) NOT NULL,
     unit_price numeric(12,2),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_material_usages_quantity_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT ck_material_usages_quantity_non_negative CHECK ((quantity >= (0)::numeric)),
     CONSTRAINT ck_material_usages_unit_enum CHECK (((unit)::text = ANY ((ARRAY['PCS'::character varying, 'M'::character varying, 'KG'::character varying, 'SET'::character varying])::text[]))),
     CONSTRAINT ck_material_usages_unit_price_non_negative CHECK (((unit_price IS NULL) OR (unit_price >= (0)::numeric)))
 );
@@ -1167,6 +1172,14 @@ ALTER TABLE ONLY public.material_usages
 
 
 --
+-- Name: repair_processes uq_repair_processes_completion_identity; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.repair_processes
+    ADD CONSTRAINT uq_repair_processes_completion_identity UNIQUE (id, dispatch_record_id, ticket_id, technician_account_id, electrical_safety_checked);
+
+
+--
 -- Name: repair_processes uq_repair_processes_dispatch_record_id; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1266,6 +1279,13 @@ CREATE INDEX ix_audit_logs_resource ON public.audit_logs USING btree (resource_t
 --
 
 CREATE INDEX ix_audit_logs_ticket_id ON public.audit_logs USING btree (ticket_id, created_at) WHERE (ticket_id IS NOT NULL);
+
+
+--
+-- Name: ix_dispatch_records_completed_repair_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_dispatch_records_completed_repair_id ON public.dispatch_records USING btree (completed_repair_id) WHERE (completed_repair_id IS NOT NULL);
 
 
 --
@@ -1580,6 +1600,14 @@ ALTER TABLE ONLY public.business_rules
 
 
 --
+-- Name: dispatch_records fk_dispatch_records_completed_repair_identity; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dispatch_records
+    ADD CONSTRAINT fk_dispatch_records_completed_repair_identity FOREIGN KEY (completed_repair_id, id, ticket_id, technician_account_id, completion_marker) REFERENCES public.repair_processes(id, dispatch_record_id, ticket_id, technician_account_id, electrical_safety_checked) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
 -- Name: dispatch_records fk_dispatch_records_dispatched_by_account_id_accounts; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1828,6 +1856,25 @@ ALTER TABLE ONLY public.scope_authorizations
 
 
 --
+-- Persistent operation epoch and ticket watermarks.
+CREATE TABLE public.operation_epoch (
+    id smallint NOT NULL,
+    epoch uuid NOT NULL,
+    CONSTRAINT pk_operation_epoch PRIMARY KEY (id),
+    CONSTRAINT ck_operation_epoch_singleton CHECK (id = 1)
+);
+
+INSERT INTO public.operation_epoch (id, epoch) VALUES (1, gen_random_uuid());
+
+CREATE TABLE public.ticket_operation_fences (
+    epoch uuid NOT NULL,
+    owner_account_id bigint NOT NULL,
+    ticket_id bigint NOT NULL,
+    generation bigint NOT NULL,
+    CONSTRAINT pk_ticket_operation_fences PRIMARY KEY (epoch, owner_account_id, ticket_id),
+    CONSTRAINT ck_ticket_operation_fences_generation CHECK (generation >= 0)
+);
+
 -- PostgreSQL database dump complete
 --
 

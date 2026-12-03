@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
@@ -105,7 +105,7 @@ const repairPhotoUploading = ref(false)
 const repairFileInputRef = ref<HTMLInputElement | null>(null)
 
 // 完工提交与异常升级
-const completeSubmit = useIdempotentSubmit()
+const completeSubmit = shallowRef(useIdempotentSubmit())
 const escalateDialogVisible = ref(false)
 const escalateReason = ref('')
 const escalateSubmitting = ref(false)
@@ -123,8 +123,8 @@ const allFiveChecked = computed(() =>
 
 function hasMaterialRowError(row: MaterialDraftRow): string | null {
   if (row.material_name.trim().length === 0) return '请填写材料名称'
-  if (typeof row.quantity !== 'number' || !Number.isFinite(row.quantity) || row.quantity <= 0) {
-    return '耗材数量必须大于 0'
+  if (typeof row.quantity !== 'number' || !Number.isFinite(row.quantity) || row.quantity < 0) {
+    return '耗材数量不能小于 0'
   }
   return null
 }
@@ -154,7 +154,7 @@ const canSubmitComplete = computed(() => {
   if (safetyNote.value.trim().length === 0) return false
   if (repairSummary.value.trim().length === 0) return false
   if (!materialsValid.value) return false
-  if (repairPhotoUploading.value || completeSubmit.isSubmitting.value) return false
+  if (repairPhotoUploading.value || completeSubmit.value.isSubmitting.value) return false
   return true
 })
 
@@ -170,14 +170,15 @@ const completeDisabledReasons = computed<string[]>(() => {
   return reasons
 })
 
-const isOverdue = computed(() => {
-  const d = dispatch.value
-  if (!d) return false
-  if (d.status !== 'PENDING_ACCEPT' && d.status !== 'ACCEPTED') return false
-  if (isDeadlinePast(d.repair_deadline_at)) return true
-  if (d.status === 'PENDING_ACCEPT' && isDeadlinePast(d.accept_deadline_at)) return true
-  return false
-})
+const repairDeadline = computed(() => dispatch.value?.repair_deadline_at ?? ticketDetail.value?.repair_deadline_at)
+const isAcceptOverdue = computed(() =>
+  dispatch.value?.status === 'PENDING_ACCEPT' && isDeadlinePast(dispatch.value.accept_deadline_at),
+)
+const isRepairOverdue = computed(() =>
+  (dispatch.value?.status === 'PENDING_ACCEPT' || dispatch.value?.status === 'ACCEPTED') &&
+  isDeadlinePast(repairDeadline.value),
+)
+const isOverdue = computed(() => isAcceptOverdue.value || isRepairOverdue.value)
 
 async function confirmDialog(
   message: string,
@@ -221,7 +222,7 @@ function resetLocalState(): void {
   escalateReason.value = ''
   acceptSubmit.resetKey()
   rejectSubmit.resetKey()
-  completeSubmit.resetKey()
+  completeSubmit.value = useIdempotentSubmit()
 }
 
 async function resolveDispatchRecord(id: number): Promise<DispatchRecordOut | null> {
@@ -269,14 +270,14 @@ async function loadDetail(): Promise<void> {
   }
 }
 
-async function refreshAfterAction(context: number): Promise<void> {
+async function refreshAfterAction(context: number, completed?: DispatchRecordOut): Promise<void> {
   if (!isCurrent(context)) return
   const request = ++detailVersion
   const current = () => isCurrent(context) && request === detailVersion
   const id = dispatchId.value
   loading.value = false
   try {
-    const fresh = dispatchesStore.myDispatches.find((item) => item.id === id) ?? await resolveDispatchRecord(id)
+    const fresh = completed ?? dispatchesStore.myDispatches.find((item) => item.id === id) ?? await resolveDispatchRecord(id)
     if (!current()) return
     const targetTicketId = fresh?.ticket_id ?? ticketDetail.value?.id
     if (!targetTicketId) {
@@ -295,6 +296,13 @@ async function refreshAfterAction(context: number): Promise<void> {
     // 刷新失败由全局错误横幅处理，保留写入成功状态。
   }
 }
+
+watch(() => dispatchesStore.lastCompletion, receipt => {
+  if (!receipt || disposed || receipt.session !== auth.sessionGeneration || receipt.dispatch.id !== dispatchId.value) return
+  if (dispatch.value && dispatch.value.ticket_id !== receipt.dispatch.ticket_id) return
+  dispatch.value = receipt.dispatch
+  void refreshAfterAction(currentContext(), receipt.dispatch)
+}, { flush: 'sync' })
 
 watch(rejectReason, () => {
   if (!rejectSubmit.isSubmitting.value) rejectSubmit.resetKey()
@@ -315,7 +323,7 @@ watch(
     materials,
   ],
   () => {
-    if (!completeSubmit.isSubmitting.value) completeSubmit.resetKey()
+    if (!completeSubmit.value.isSubmitting.value) completeSubmit.value.resetKey()
   },
   { deep: true },
 )
@@ -466,7 +474,7 @@ async function onRepairFilesChange(event: Event): Promise<void> {
     return
   }
 
-  pendingRepairFiles.value = combined
+  pendingRepairFiles.value = [...pendingRepairFiles.value, ...files]
   if (input) input.value = ''
 }
 
@@ -476,37 +484,49 @@ function removePendingRepairFile(idx: number): void {
   repairPhotoError.value = null
 }
 
-async function uploadPendingRepairPhotos(context: number): Promise<boolean> {
-  const d = dispatch.value
-  if (!d || pendingRepairFiles.value.length === 0 || repairPhotoUploading.value) return false
+function canContinueRepair(source: DispatchRecordOut, session: number): boolean {
+  const record = dispatchesStore.myDispatches.find(item => item.id === source.id)
+  return session === auth.sessionGeneration && record?.ticket_id === source.ticket_id && record.status === 'ACCEPTED' &&
+    record.technician_account_id === source.technician_account_id
+}
+
+async function uploadPendingRepairPhotos(source: DispatchRecordOut, context: number, session: number): Promise<boolean> {
   const files = [...pendingRepairFiles.value]
-  if (!checkRepairFileLimits(files)) return false
-  const limits = uploadLimits.limits
+  if (files.length === 0 || repairPhotoUploading.value || !checkRepairFileLimits(files)) return false
   const version = ++fileVersion
   repairPhotoUploading.value = true
   try {
     const validation = await validateStaticImageFiles(files)
-    if (!isCurrent(context) || version !== fileVersion || !uploadLimits.canUpload || limits !== uploadLimits.limits) return false
+    if (!canContinueRepair(source, session)) return false
     if (!validation.valid) {
-      repairPhotoError.value = validation.message || '图片校验未通过'
-      throw new Error(validation.code || 'VALIDATION_ERROR')
+      if (isCurrent(context) && version === fileVersion) repairPhotoError.value = validation.message || '图片校验未通过'
+      return false
     }
-    await uploadTicketEvidencesApi(d.ticket_id, files, 'REPAIR_PHOTO')
-    if (!isCurrent(context) || version !== fileVersion) return false
-    pendingRepairFiles.value = []
-    if (repairFileInputRef.value) repairFileInputRef.value.value = ''
+    await uploadTicketEvidencesApi(source.ticket_id, files, 'REPAIR_PHOTO')
+    if (session !== auth.sessionGeneration) return false
+    if (isCurrent(context)) {
+      pendingRepairFiles.value = pendingRepairFiles.value.filter(file => !files.includes(file))
+      if (version === fileVersion && repairFileInputRef.value) repairFileInputRef.value.value = ''
+    }
     return true
+  } catch (error) {
+    if (isCurrent(context) && session === auth.sessionGeneration && isApiError(error) && error.httpStatus !== 401) {
+      bannerStore.showFromApiError(error)
+    }
+    return false
   } finally {
     if (isCurrent(context)) repairPhotoUploading.value = false
   }
 }
 
 async function handleManualUploadRepairPhotos(): Promise<void> {
-  if (!isAccepted.value || pendingRepairFiles.value.length === 0) return
+  const source = dispatch.value
+  if (!source || !isAccepted.value || pendingRepairFiles.value.length === 0) return
   const context = currentContext()
+  const session = auth.sessionGeneration
   bannerStore.clear()
   try {
-    if (!await uploadPendingRepairPhotos(context)) return
+    if (!await uploadPendingRepairPhotos(source, context, session) || !isCurrent(context)) return
     await refreshAfterAction(context)
     if (isCurrent(context)) actionSuccessMessage.value = '维修照片上传成功'
   } catch {
@@ -515,52 +535,35 @@ async function handleManualUploadRepairPhotos(): Promise<void> {
 }
 
 async function handleComplete(): Promise<void> {
-  const d = dispatch.value
-  if (!d || !canSubmitComplete.value || !arrivedAt.value) return
+  const source = dispatch.value
+  if (!source || !canSubmitComplete.value || !arrivedAt.value) return
   const context = currentContext()
-  const currentArrivedAt = arrivedAt.value
+  const session = auth.sessionGeneration
+  const submitter = completeSubmit.value
+  const payload = {
+    electrical_safety_checked: electricalSafetyChecked.value,
+    safety_checklist: { ...checklist },
+    safety_note: safetyNote.value.trim(),
+    arrived_at: arrivedAt.value,
+    root_cause: rootCause.value.trim() || null,
+    repair_summary: repairSummary.value.trim(),
+    materials: materials.value.map((mat, idx) => ({
+      material_code: materialCode(mat, idx),
+      material_name: mat.material_name.trim(),
+      quantity: Number(mat.quantity),
+      unit: mat.unit,
+    })),
+  }
 
   bannerStore.clear()
   actionSuccessMessage.value = null
   missingSafetyItems.value = []
 
   try {
-    if (pendingRepairFiles.value.length > 0) {
-      if (!await uploadPendingRepairPhotos(context)) return
-    }
-    if (!isCurrent(context) || !canSubmitComplete.value) return
+    if (pendingRepairFiles.value.length > 0 && !await uploadPendingRepairPhotos(source, context, session)) return
+    if (!canContinueRepair(source, session)) return
+    const res = await submitter.run((key, onReplay) => dispatchesStore.complete(source.id, payload, key, onReplay))
 
-    const res = await completeSubmit.run((key, onReplay) =>
-      dispatchesStore.complete(
-        d.id,
-        {
-          electrical_safety_checked: electricalSafetyChecked.value,
-          safety_checklist: {
-            power_isolated: checklist.power_isolated,
-            voltage_verified_zero: checklist.voltage_verified_zero,
-            insulation_intact: checklist.insulation_intact,
-            grounding_connected: checklist.grounding_connected,
-            ppe_worn: checklist.ppe_worn,
-          },
-          safety_note: safetyNote.value.trim(),
-          arrived_at: currentArrivedAt,
-          root_cause: rootCause.value.trim() || null,
-          repair_summary: repairSummary.value.trim(),
-          materials: materials.value.map((mat, idx) => ({
-            material_code: materialCode(mat, idx),
-            material_name: mat.material_name.trim(),
-            quantity: Number(mat.quantity),
-            unit: mat.unit,
-          })),
-        },
-        key,
-        onReplay,
-      ),
-    )
-
-    if (!isCurrent(context)) return
-    dispatch.value = res.dispatch
-    await refreshAfterAction(context)
     if (!isCurrent(context)) return
     actionSuccessMessage.value = `维修完工已提交（派工状态：${res.dispatch.status}，工单状态：${res.ticket.status}）`
   } catch (err: unknown) {
@@ -569,7 +572,7 @@ async function handleComplete(): Promise<void> {
       const rawMissing = err.error.details?.missing_items
       missingSafetyItems.value = Array.isArray(rawMissing) ? rawMissing.map(String) : []
     }
-    handleIdempotentError(err, completeSubmit)
+    handleIdempotentError(err, submitter)
   }
 }
 
@@ -668,14 +671,19 @@ async function handleEscalateSubmit(): Promise<void> {
           <div class="deadline-facts">
             <div class="meta-item">
               <span class="meta-label">接单截止</span>
-              <span>{{ formatDateTime(dispatch.accept_deadline_at) }}</span>
+              <span :class="{ 'overdue-text': isAcceptOverdue }">
+                {{ formatDateTime(dispatch.accept_deadline_at) }}
+                <span v-if="isAcceptOverdue && dispatch.accept_deadline_at">
+                  （{{ formatOverdueDuration(dispatch.accept_deadline_at) }}）
+                </span>
+              </span>
             </div>
             <div class="meta-item">
               <span class="meta-label">维修截止时间</span>
-              <span :class="{ 'overdue-text': isOverdue }">
-                {{ formatRepairDeadline(dispatch.repair_deadline_at ?? ticketDetail?.repair_deadline_at, dispatch.ticket_status ?? ticketDetail?.status) }}
-                <span v-if="isOverdue && (dispatch.repair_deadline_at ?? ticketDetail?.repair_deadline_at)">
-                  （{{ formatOverdueDuration(dispatch.repair_deadline_at ?? ticketDetail?.repair_deadline_at) }}）
+              <span :class="{ 'overdue-text': isRepairOverdue }">
+                {{ formatRepairDeadline(repairDeadline, dispatch.ticket_status ?? ticketDetail?.status) }}
+                <span v-if="isRepairOverdue && repairDeadline">
+                  （{{ formatOverdueDuration(repairDeadline) }}）
                 </span>
               </span>
             </div>
@@ -827,7 +835,7 @@ async function handleEscalateSubmit(): Promise<void> {
             <div class="materials-block">
               <div class="materials-head">
                 <span class="materials-title">
-                  耗材使用明细（数量必须 &gt; 0）
+                  耗材使用明细（数量必须 ≥ 0）
                 </span>
                 <a-button
                   
@@ -860,7 +868,7 @@ async function handleEscalateSubmit(): Promise<void> {
                   </div>
 
                   <div class="form-field">
-                    <label><span class="meta-label">数量（&gt; 0）</span><a-input :model-value="Number.isNaN(mat.quantity) ? '' : String(mat.quantity)" :input-attrs="{ type: 'number', min: 0.01, step: 0.01, 'data-testid': `repair-material-qty-${idx}` }" :disabled="!isAccepted" @input="(value: string) => { mat.quantity = value.trim() ? Number(value) : NaN }" /></label>
+                    <label><span class="meta-label">数量（≥ 0）</span><a-input :model-value="Number.isNaN(mat.quantity) ? '' : String(mat.quantity)" :input-attrs="{ type: 'number', min: 0, step: 0.01, 'data-testid': `repair-material-qty-${idx}` }" :disabled="!isAccepted" @input="(value: string) => { mat.quantity = value.trim() ? Number(value) : NaN }" /></label>
                   </div>
 
                   <div class="form-field">

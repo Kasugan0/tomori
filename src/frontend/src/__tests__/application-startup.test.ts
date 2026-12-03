@@ -1,20 +1,52 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
-import { apiClient, registerUnauthorizedHandler } from '@/shared/api'
+import { apiClient } from '@/shared/api'
 import { useAuthStore } from '@/stores/auth'
+import { useErrorBannerStore } from '@/stores/errorBanner'
 import { pinia } from '@/stores/pinia'
 import { router } from '@/router'
 
-const originalAdapter = apiClient.defaults.adapter
-afterEach(() => {
-  apiClient.defaults.adapter = originalAdapter
-  registerUnauthorizedHandler(() => {})
-  useAuthStore(pinia).clearSession()
-  const appElement = document.querySelector('#app') as (Element & { __vue_app__?: { unmount: () => void } }) | null
-  appElement?.__vue_app__?.unmount()
-  vi.unstubAllGlobals()
-  document.body.innerHTML = ''
+let originalAdapter: typeof apiClient.defaults.adapter
+let savedAuth: ReturnType<typeof useAuthStore>['$state']
+let savedBanner: ReturnType<typeof useErrorBannerStore>['$state']
+let savedStorage: Array<[string, string]>
+let savedPath: string
+let savedTitle: string
+let savedBody: Node[]
+
+beforeEach(() => {
+  originalAdapter = apiClient.defaults.adapter
+  savedAuth = { ...useAuthStore(pinia).$state }
+  savedBanner = { ...useErrorBannerStore(pinia).$state }
+  savedStorage = Array.from({ length: sessionStorage.length }, (_, index) => {
+    const key = sessionStorage.key(index)!
+    return [key, sessionStorage.getItem(key)!] as [string, string]
+  })
+  savedPath = router.currentRoute.value.fullPath
+  savedTitle = document.title
+  savedBody = Array.from(document.body.childNodes)
+})
+
+afterEach(async () => {
+  try {
+    const appElement = document.querySelector('#app') as (Element & { __vue_app__?: { unmount: () => void } }) | null
+    appElement?.__vue_app__?.unmount()
+    const auth = useAuthStore(pinia)
+    Object.assign(auth.$state, savedAuth)
+    if (auth.isAuthenticated) auth.meLoaded = true
+    await router.replace(savedPath)
+    await flushPromises()
+  } finally {
+    Object.assign(useAuthStore(pinia).$state, savedAuth)
+    Object.assign(useErrorBannerStore(pinia).$state, savedBanner)
+    sessionStorage.clear()
+    savedStorage.forEach(([key, value]) => sessionStorage.setItem(key, value))
+    document.title = savedTitle
+    document.body.replaceChildren(...savedBody)
+    vi.unstubAllGlobals()
+    apiClient.defaults.adapter = originalAdapter
+  }
 })
 
 describe('application startup', () => {

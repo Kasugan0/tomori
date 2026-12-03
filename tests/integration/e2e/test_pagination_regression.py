@@ -5,6 +5,7 @@
 - recovery → options complete again.
 """
 
+import sys
 from typing import Any
 
 from playwright.sync_api import Page
@@ -31,7 +32,6 @@ def test_pagination_over_100_points_in_options_and_page2_error(
     )
     page.keyboard.press("Escape")
 
-    # 注入第 2 页失败 -> 错误可见且不得静默截断为首页
     page2_hits: list[str] = []
 
     def _fail_page2(route: Any) -> None:
@@ -46,13 +46,20 @@ def test_pagination_over_100_points_in_options_and_page2_error(
         return "/api/v1/lighting-points" in url and "page=2" in url
 
     page.route(_page2_pred, _fail_page2)
-    page.goto(f"{frontend_url}/tickets", wait_until="networkidle")
-    page.goto(f"{frontend_url}/inspection/new", wait_until="networkidle")
-    assert page2_hits, "page=2 请求必须命中故障注入"
-    assert "injected" in page.get_by_test_id("error-banner-message").inner_text()
+    try:
+        page.goto(f"{frontend_url}/tickets", wait_until="networkidle")
+        page.goto(f"{frontend_url}/inspection/new", wait_until="networkidle")
+        assert page2_hits, "page=2 请求必须命中故障注入"
+        assert "injected" in page.get_by_test_id("error-banner-message").inner_text()
+    finally:
+        failure = sys.exception()
+        try:
+            page.unroute(_page2_pred, handler=_fail_page2)
+        except Exception as cleanup_error:
+            if failure is None:
+                raise
+            failure.add_note(f"注销分页故障路由失败: {cleanup_error!r}")
 
-    # 恢复后完整选项再次可见
-    page.unroute(_page2_pred, handler=_fail_page2)
     page.goto(f"{frontend_url}/tickets", wait_until="networkidle")
     page.goto(f"{frontend_url}/inspection/new", wait_until="networkidle")
     page.get_by_test_id("inspection-pole-select").click()

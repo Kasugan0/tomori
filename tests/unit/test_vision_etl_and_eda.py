@@ -15,6 +15,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw
 
 from tomori.vision.dataset_prep import (
@@ -138,20 +139,18 @@ def test_polygon_to_bbox_5col_vs_polygon_precision(tmp_path: Path) -> None:
     assert fmt_counts["yolo_bbox"] == 5
     assert fmt_counts["yolo_polygon"] == 1
 
-    lbl_hits = list((out / "labels").rglob("*_sample_0.txt"))
-    assert len(lbl_hits) == 1
-    rows = [
-        [float(x) for x in line.split()]
-        for line in lbl_hits[0].read_text(encoding="utf-8").splitlines()
-    ]
-    assert len(rows) == 2
-    assert rows[0] == [0.0, 0.5, 0.5, 0.2, 0.3]
-    cls_p, xc_p, yc_p, bw_p, bh_p = rows[1]
-    assert int(cls_p) == 3
-    assert abs(xc_p - 0.25) < 1e-5
-    assert abs(yc_p - 0.45) < 1e-5
-    assert abs(bw_p - 0.30) < 1e-5
-    assert abs(bh_p - 0.50) < 1e-5
+    expected = {
+        "sample_0": [[0, 0.5, 0.5, 0.2, 0.3], [3, 0.25, 0.45, 0.3, 0.5]],
+        "sample_1": [[0, 0.25, 0.25, 0.2, 0.2], [3, 0.7, 0.7, 0.2, 0.2]],
+        "sample_2": [[0, 0.25, 0.25, 0.2, 0.2], [3, 0.7, 0.7, 0.2, 0.2]],
+    }
+    for stem, expected_rows in expected.items():
+        hits = list((res.output_dir / "labels").rglob(f"*_{stem}.txt"))
+        assert len(hits) == 1
+        rows = [[float(x) for x in line.split()] for line in hits[0].read_text().splitlines()]
+        assert len(rows) == len(expected_rows)
+        for row, expected_row in zip(rows, expected_rows, strict=True):
+            assert row == pytest.approx(expected_row, abs=1e-6)
 
 
 def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_path: Path) -> None:
@@ -229,8 +228,8 @@ def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_pa
     assert res.total_kept_images == 6
 
     for sample_tag, expected_cls in (("rot_coco", 2), ("rot_voc", 3)):
-        img_hits = list((out / "images").rglob(f"*{sample_tag}.jpg"))
-        lbl_hits = list((out / "labels").rglob(f"*{sample_tag}.txt"))
+        img_hits = list((res.output_dir / "images").rglob(f"*{sample_tag}.jpg"))
+        lbl_hits = list((res.output_dir / "labels").rglob(f"*{sample_tag}.txt"))
         assert len(img_hits) == 1 and len(lbl_hits) == 1
 
         bgr = cv2.imdecode(
@@ -312,7 +311,7 @@ def test_drop_unmapped_clip_01_degenerate_2px_and_video_n1_rejection(tmp_path: P
         )
     )
     assert res.total_skipped_videos == 1
-    assert list(out.rglob("*.mp4")) == []
+    assert list(res.output_dir.rglob("*.mp4")) == []
     manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
     st = manifest["sources"][0]
     assert st["skipped_videos"] == 1
@@ -402,6 +401,37 @@ def test_rf_prefix_collision_stem_false_merge_vs_phash_and_sha256(tmp_path: Path
     assert res_phash.total_kept_images == 7
 
 
+def _cross_split_leaks(images: dict[str, list[Path]]) -> tuple[set[str], set[str]]:
+    groups: dict[str, set[str]] = {}
+    hashes: dict[str, set[str]] = {}
+    for split, paths in images.items():
+        for path in paths:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            hashes.setdefault(digest, set()).add(split)
+            original = path.stem.rsplit("_", 2)
+            if len(original) == 3 and original[1].startswith("v") and original[2].startswith("f"):
+                groups.setdefault(original[1], set()).add(split)
+    return (
+        {group for group, splits in groups.items() if len(splits) > 1},
+        {digest for digest, splits in hashes.items() if len(splits) > 1},
+    )
+
+
+def test_cross_split_leak_detection_has_positive_and_negative_examples(tmp_path: Path) -> None:
+    train = tmp_path / "train" / "source_000001_v1_f0.jpg"
+    val = tmp_path / "val" / "source_000002_v1_f1.jpg"
+    other = tmp_path / "val" / "source_000003_v2_f0.jpg"
+    _write_noise_img(train, "first")
+    _write_noise_img(val, "second")
+    _write_noise_img(other, "third")
+    assert _cross_split_leaks({"train": [train], "val": [other]}) == (set(), set())
+    assert _cross_split_leaks({"train": [train], "val": [val]}) == ({"v1"}, set())
+    other.write_bytes(train.read_bytes())
+    groups, hashes = _cross_split_leaks({"train": [train], "val": [other]})
+    assert groups == set()
+    assert hashes == {hashlib.sha256(train.read_bytes()).hexdigest()}
+
+
 def test_stratified_group_split_all_13_leakage_checks_zero_and_no_preaug_in_val_test(
     tmp_path: Path,
 ) -> None:
@@ -460,15 +490,29 @@ def test_stratified_group_split_all_13_leakage_checks_zero_and_no_preaug_in_val_
         )
     )
 
+    output_images = {
+        split: list((res.output_dir / "images" / split).glob("*.jpg"))
+        for split in ("train", "val", "test")
+    }
+    assert sum(map(len, output_images.values())) == 26
+    assert _cross_split_leaks(output_images) == (set(), set())
+    for vid_idx in range(12):
+        matches = [
+            path
+            for paths in output_images.values()
+            for path in paths
+            if path.stem.endswith((f"_v{vid_idx}_f0", f"_v{vid_idx}_f1"))
+        ]
+        assert len(matches) == 2
     assert len(res.leakage_checks) == 13
     assert all(v == 0 for v in res.leakage_checks.values()), res.leakage_checks
     assert res.leakage_checks["val_test_preaugmented_count"] == 0
     assert res.split_image_counts["train"] > 0
     assert res.split_image_counts["val"] > 0
     assert res.split_image_counts["test"] > 0
-    assert list((out / "images" / "val").glob("*preaug*")) == []
-    assert list((out / "images" / "test").glob("*preaug*")) == []
-    assert (out / "data.yaml").is_file()
+    assert list((res.output_dir / "images" / "val").glob("*preaug*")) == []
+    assert list((res.output_dir / "images" / "test").glob("*preaug*")) == []
+    assert res.data_yaml_path.is_file()
     assert res.manifest_path.is_file()
 
 
@@ -702,7 +746,7 @@ def test_eda_native_pixels_kept_capped_at_one_and_mixed_resolutions(tmp_path: Pa
     assert (eda_out / "dataset-eda-report.md").is_file()
 
 
-def test_vision_init_pep562_lazy_export_does_not_import_ultralytics() -> None:
+def test_vision_init_pep562_lazy_export_does_not_import_ultralytics(tmp_path: Path) -> None:
     """Subprocess importing `tomori.vision` + ETL/EDA never loads ultralytics/torch."""
     probe = """
 import sys
@@ -722,7 +766,10 @@ assert "torch" not in sys.modules
 print("PEP562_LAZY_OK")
 """
     proc = subprocess.run(
-        [sys.executable, "-c", probe],
+        [sys.executable, "-B", "-c", probe],
+        cwd=tmp_path,
+        env={"PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src" / "backend")},
+        timeout=30,
         capture_output=True,
         text=True,
         check=False,
@@ -798,7 +845,7 @@ def test_clean_drop_occluded_produces_nc3_names_and_drops_cid3_boxes(tmp_path: P
     assert manifest["clean_stats"]["occluded_deleted"] == 3
 
     # 5) 输出 labels 中不存在 cid==3 行
-    for lbl in (out / "labels").rglob("*.txt"):
+    for lbl in (res.output_dir / "labels").rglob("*.txt"):
         for line in lbl.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 assert int(line.split()[0]) != 3, lbl
@@ -894,13 +941,15 @@ def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(tmp_path: Path, monkeypat
     monkeypatch.setitem(sys.modules, "ultralytics", fake_mod)
     monkeypatch.setenv("YOLO_AUTOINSTALL", "False")
 
+    weights = tmp_path / "fake_best.pt"
+    weights.write_bytes(b"fake damaged model weights")
     out = tmp_path / "out_d3"
     res = prepare_dataset(
         DatasetPrepConfig(
             sources=(DatasetSourceSpec(name="d3", root_dir=src),),
             output_dir=out,
             dedupe_phash=False,
-            clean_damaged_lamp_model=tmp_path / "fake_best.pt",
+            clean_damaged_lamp_model=weights,
             allow_small_groups=True,
         )
     )
@@ -913,7 +962,7 @@ def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(tmp_path: Path, monkeypat
     assert cstats["damaged_dropped_nonlamp_images"] == 2
 
     # 输出 labels：s0/s2 无 cid==2 行；s1 有 cid==2 行
-    out_labels = {p.stem: p for p in (out / "labels").rglob("*.txt")}
+    out_labels = {p.stem: p for p in (res.output_dir / "labels").rglob("*.txt")}
     s0_lines = [
         ln
         for lbl in out_labels.values()
@@ -999,13 +1048,15 @@ def test_clean_occluded_model_relabels_on(tmp_path: Path, monkeypatch: Any) -> N
     monkeypatch.setitem(sys.modules, "ultralytics", fake_mod)
     monkeypatch.setenv("YOLO_AUTOINSTALL", "False")
 
+    weights = tmp_path / "fake_best.pt"
+    weights.write_bytes(b"fake occluded model weights")
     out = tmp_path / "out_occl"
     res = prepare_dataset(
         DatasetPrepConfig(
             sources=(DatasetSourceSpec(name="occl", root_dir=src),),
             output_dir=out,
             dedupe_phash=False,
-            clean_occluded_model=tmp_path / "fake_best.pt",
+            clean_occluded_model=weights,
             allow_small_groups=True,
         )
     )
@@ -1023,7 +1074,7 @@ def test_clean_occluded_model_relabels_on(tmp_path: Path, monkeypatch: Any) -> N
     assert res.total_kept_images == 3
 
     # 3) 输出 labels：s0/s2 无文件（整帧丢）；s1 有 `0 ` 行且无 `3 ` 行；全局零 `3 ` 行
-    out_labels = {p.stem: p for p in (out / "labels").rglob("*.txt")}
+    out_labels = {p.stem: p for p in (res.output_dir / "labels").rglob("*.txt")}
     assert not any("s0" in stem for stem in out_labels), out_labels
     assert not any("s2" in stem for stem in out_labels), out_labels
     s1_labels = [

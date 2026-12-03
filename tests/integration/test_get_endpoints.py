@@ -13,13 +13,15 @@ Coverage targets (real PG17, exact `error.code` where applicable):
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, clear_settings_cache, new_idem_key
 from tomori.models.account import Account
 from tomori.services.state_machine import create_notification_task
 
@@ -131,6 +133,31 @@ async def test_region_scoped_get_lists_filter_and_detail_403(
     r_assets = await api_client.get("/api/v1/facility-assets", headers=insp_hdr)
     assert r_assets.status_code == 200
     _assert_paginated(r_assets.json())
+
+    all_points = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
+    asset_ids = set()
+    for code in ("SL-ZZ-JS-0001", "SL-ZZ-ZD-0001"):
+        point = next(p for p in all_points if p["point_code"] == code)
+        created_asset = await api_client.post(
+            "/api/v1/facility-assets",
+            json={
+                "asset_code": f"GET-{code}",
+                "lighting_point_id": point["id"],
+                "asset_type": "POLE",
+                "name": code,
+                "importance": "HIGH",
+            },
+            headers=admin_hdr,
+        )
+        assert created_asset.status_code == 201, created_asset.text
+        asset_ids.add(created_asset.json()["id"])
+        if code == "SL-ZZ-JS-0001":
+            allowed_asset = created_asset.json()["id"]
+    scoped_assets = await api_client.get("/api/v1/facility-assets?page_size=100", headers=insp_hdr)
+    assert scoped_assets.status_code == 200
+    assert {a["id"] for a in scoped_assets.json()["items"]} & asset_ids == {allowed_asset}
 
     # Detail: cross-region ticket detail -> 403 FORBIDDEN_REGION_SCOPE
     # (admin creates ticket on ZD; inspector1 lacks INSPECT there)
@@ -298,8 +325,18 @@ async def test_get_list_ordering_stability_and_filter_parameters(
             title="P1 通知过滤验证",
             body="过滤参数生效检查",
         )
+        read_n = create_notification_task(
+            s,
+            recipient_account_id=inspector.id,
+            event_type="AI_CANDIDATE_CREATED",
+            channel="IN_APP",
+            title="P1 已读反例",
+            body="过滤参数生效检查",
+        )
+        read_n.is_read = True
+        read_n.read_at = datetime.now(UTC)
         await s.flush()
-        nid = n.id
+        nid, read_id = n.id, read_n.id
 
     r_n = await api_client.get("/api/v1/notifications?is_read=false", headers=insp_hdr)
     assert r_n.status_code == 200
@@ -307,6 +344,7 @@ async def test_get_list_ordering_stability_and_filter_parameters(
     _assert_paginated(notifs)
     ids = [x["id"] for x in notifs["items"]]
     assert nid in ids
+    assert read_id not in ids
     assert all(not x["is_read"] for x in notifs["items"])
 
     # /scope-authorizations?account_id= filters to that account only
@@ -363,6 +401,7 @@ async def test_notifications_are_per_user_scoped(
 
 async def test_health_endpoint_structure_and_vision_degraded_modes(
     api_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """GET /health: 200 + fields; service probes for strict_custom/disabled degrade."""
     r = await api_client.get("/api/v1/health")
@@ -404,3 +443,24 @@ async def test_health_endpoint_structure_and_vision_degraded_modes(
     disabled_cfg = strict_cfg.__class__(**{**vars(strict_cfg), "yolo_inference_enabled": False})
     probe2 = VisionClient(settings=disabled_cfg).check_readiness()
     assert probe2.ready is False
+
+    monkeypatch.setenv("YOLO_INFERENCE_ENABLED", "false")
+    clear_settings_cache()
+    r_http_disabled = await api_client.get("/api/v1/health")
+    assert r_http_disabled.status_code == 200
+    disabled_body = r_http_disabled.json()
+    assert disabled_body["status"] == "ok"
+    assert disabled_body["database"] == "ok"
+    assert disabled_body["vision"]["ready"] is False
+    assert disabled_body["vision"]["mode"] is None
+    assert disabled_body["vision"]["detail"] == "视觉推理暂不可用"
+
+    monkeypatch.setenv("YOLO_INFERENCE_ENABLED", "true")
+    monkeypatch.setenv("YOLO_INFERENCE_MODE", "strict_custom")
+    monkeypatch.setenv("YOLO_WEIGHTS_PATH", "/tmp/definitely-missing-best.pt")
+    clear_settings_cache()
+    r_http_strict = await api_client.get("/api/v1/health")
+    assert r_http_strict.status_code == 200
+    assert r_http_strict.json()["vision"]["ready"] is False
+    assert r_http_strict.json()["vision"]["mode"] is None
+    assert r_http_strict.json()["vision"]["detail"] == "视觉推理暂不可用"

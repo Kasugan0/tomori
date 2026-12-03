@@ -1,9 +1,8 @@
-import { beforeEach, expect, it, vi } from 'vitest'
-import { createPinia, defineStore, setActivePinia } from 'pinia'
-import { ref } from 'vue'
+import { webcrypto } from 'node:crypto'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import type { AiCandidatesResponseOut, FaultEvidenceOut, FaultTicketOut } from '@/shared/types'
 
-vi.mock('@/stores/auth', () => ({ useAuthStore: defineStore('test-auth', () => ({ sessionGeneration: ref(0) })) }))
 vi.mock('@/api/tickets', () => ({
   analyzeAiCandidatesApi: vi.fn(), confirmTicketApi: vi.fn(), createManualTicketJsonApi: vi.fn(),
   createManualTicketMultipartApi: vi.fn(), listTicketsApi: vi.fn(), getTicketDetailApi: vi.fn(),
@@ -12,13 +11,14 @@ vi.mock('@/api/tickets', () => ({
 vi.mock('@/api/operations', () => ({ submitAcceptanceApi: vi.fn(), reviewResolveTicketApi: vi.fn() }))
 vi.mock('@/api/dispatches', () => ({ listDispatchesApi: vi.fn(), acceptDispatchApi: vi.fn(), rejectDispatchApi: vi.fn(), escalateDispatchApi: vi.fn(), completeDispatchApi: vi.fn(), dispatchTicketApi: vi.fn(), reassignTicketApi: vi.fn() }))
 vi.mock('@/api/admin', () => ({ listRegionsApi: vi.fn(), listLightingPointsApi: vi.fn(), listFacilityAssetsApi: vi.fn() }))
-vi.mock('@/api/auth', () => ({ listAccountsApi: vi.fn() }))
-vi.mock('@/shared/api', () => ({ isApiError: () => false }))
+vi.mock('@/api/auth', () => ({ listAccountsApi: vi.fn(), loginApi: vi.fn(), logoutApi: vi.fn(), fetchMeApi: vi.fn() }))
+vi.mock('@/shared/api', () => ({ apiClient: { get: vi.fn() }, isApiError: () => false }))
 
 import * as ticketsApi from '@/api/tickets'
 import * as dispatchApi from '@/api/dispatches'
 import * as adminApi from '@/api/admin'
 import { useAuthStore } from '@/stores/auth'
+import { apiClient } from '@/shared/api'
 import { useInspectionStore } from '@/stores/inspection'
 import { useDispatchesStore } from '@/stores/dispatches'
 import { useMetadataStore } from '@/stores/metadata'
@@ -29,9 +29,24 @@ function deferred<T>() {
   const promise = new Promise<T>(yes => { resolve = yes })
   return { promise, resolve }
 }
-const ticket = (id: number) => ({ id, title: 'draft', fault_type: 'LAMP_OUT', description: 'old', lighting_point_id: 12, region_id: 2, facility_asset_id: null } as FaultTicketOut)
+const ticket = (id: number) => ({ id, title: 'draft', fault_type: 'LAMP_OUT', status: 'AI_CANDIDATE_PENDING', description: 'old', lighting_point_id: 12, region_id: 2, facility_asset_id: null } as FaultTicketOut)
 
-beforeEach(() => { setActivePinia(createPinia()); vi.resetAllMocks() })
+beforeEach(() => {
+  setActivePinia(createPinia())
+  vi.resetAllMocks()
+  sessionStorage.clear()
+  vi.stubGlobal('crypto', webcrypto)
+  const auth = useAuthStore()
+  auth.token = 'token'
+  auth.account = { id: 37 } as NonNullable<typeof auth.account>
+  auth.meLoaded = true
+  vi.mocked(apiClient.get).mockResolvedValue({ status: 200, data: { version: 1, epoch: '3e3520dc-50a8-4736-a6c6-0f987e283865', generation: '7' } })
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  sessionStorage.clear()
+})
 
 it('keeps the latest list and its loading state when requests finish out of order', async () => {
   const store = useTicketsStore()
@@ -100,9 +115,13 @@ it('sends null when confirming a draft with its description cleared', async () =
   store.decideCandidate(10, 'c', 'confirmed')
   store.selectedMainFaultType = 'LAMP_OUT'
   store.description = '  '
-  vi.mocked(ticketsApi.confirmTicketApi).mockResolvedValue(ticket(1))
-  await store.submitConfirmedOrManual('key')
-  expect(ticketsApi.confirmTicketApi).toHaveBeenCalledWith(1, expect.objectContaining({ description: null }), 'key', undefined)
+  vi.mocked(ticketsApi.confirmTicketApi).mockResolvedValue({ ...ticket(1), status: 'PENDING_DISPATCH' })
+  await store.submitConfirmedOrManual('confirm-key')
+  expect(apiClient.get).toHaveBeenCalledExactlyOnceWith('/tickets/1/operation-fence', expect.objectContaining({ sessionGeneration: useAuthStore().sessionGeneration }))
+  expect(ticketsApi.confirmTicketApi).toHaveBeenCalledExactlyOnceWith(1, expect.objectContaining({ description: null }), {
+    headers: expect.objectContaining({ 'Idempotency-Key': expect.stringMatching(/^[a-f0-9]{64}$/) }),
+    sessionGeneration: useAuthStore().sessionGeneration,
+  }, expect.any(Function))
 })
 
 it('invalidates an analysis when discarded without changing a newer loading state', async () => {

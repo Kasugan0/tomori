@@ -32,12 +32,25 @@ async def _snapshot(engine: AsyncEngine, *models: type[Any]) -> tuple[tuple[Any,
         return tuple(rows)
 
 
-def _assert_validation(response: Response, field: str) -> None:
+def _assert_validation(
+    response: Response, field: str, *, root: bool = False, error_type: str | None = None
+) -> None:
     assert response.status_code == 422, response.text
     error = response.json()["error"]
     assert error["code"] == "VALIDATION_ERROR"
     errors = error["details"]["errors"]
-    assert any(field in item["loc"] or field in item["msg"] for item in errors), errors
+    if root:
+        assert any(item["loc"] == ["body"] and field in item["msg"] for item in errors), errors
+    else:
+        loc = (
+            ["body", "materials", "0", field]
+            if field in {"quantity", "unit_price"}
+            else ["body", field]
+        )
+        assert any(
+            item["loc"] == loc and (error_type is None or item["type"] == error_type)
+            for item in errors
+        ), errors
 
 
 @pytest.mark.parametrize("valid_from", ["omitted", None])
@@ -57,7 +70,7 @@ async def test_scope_rejects_past_end_with_default_start(
         payload["valid_from"] = None
     before = await _snapshot(async_engine, ScopeAuthorization, AuditLog)
     response = await api_client.post("/api/v1/scope-authorizations", json=payload, headers=admin)
-    _assert_validation(response, "valid_to")
+    _assert_validation(response, "valid_to", root=True)
     assert await _snapshot(async_engine, ScopeAuthorization, AuditLog) == before
 
 
@@ -83,7 +96,9 @@ async def test_scope_rejects_naive_datetime(
     assert await _snapshot(async_engine, ScopeAuthorization, AuditLog) == before
 
 
-async def test_scope_accepts_aware_window(api_client: AsyncClient) -> None:
+async def test_scope_accepts_aware_window(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
     admin = await auth_headers_for(api_client, "admin")
     tech = await auth_headers_for(api_client, "tech1")
     me = (await api_client.get("/api/v1/auth/me", headers=tech)).json()
@@ -101,6 +116,12 @@ async def test_scope_accepts_aware_window(api_client: AsyncClient) -> None:
     )
     assert response.status_code == 201, response.text
     assert datetime.fromisoformat(response.json()["valid_from"]) == now
+    assert datetime.fromisoformat(response.json()["valid_to"]) == now + timedelta(days=1)
+    async with AsyncSession(async_engine) as session:
+        stored = await session.get(ScopeAuthorization, response.json()["id"])
+        assert stored is not None
+        assert stored.valid_from == now
+        assert stored.valid_to == now + timedelta(days=1)
 
 
 async def test_master_data_numeric_bounds(
@@ -113,11 +134,24 @@ async def test_master_data_numeric_bounds(
         headers=admin,
     )
     assert region.status_code == 201, region.text
+    region_id = region.json()["id"]
+    me = await api_client.get("/api/v1/auth/me", headers=admin)
+    assert me.status_code == 200, me.text
+    grant = await api_client.post(
+        "/api/v1/scope-authorizations",
+        json={
+            "account_id": me.json()["account"]["id"],
+            "region_id": region_id,
+            "scope_type": "MANAGE",
+        },
+        headers=admin,
+    )
+    assert grant.status_code == 201, grant.text
     point = await api_client.post(
         "/api/v1/lighting-points",
         json={
             "point_code": "TASK147-POINT",
-            "region_id": region.json()["id"],
+            "region_id": region_id,
             "name": "Boundary",
             "road_name": "Road",
             "road_level": "MAIN",
@@ -138,6 +172,43 @@ async def test_master_data_numeric_bounds(
         headers=admin,
     )
     assert asset.status_code == 201, asset.text
+    for url, payload, field, invalid, valid in (
+        (
+            "/api/v1/lighting-points",
+            {
+                "point_code": "TASK147-POINT-CREATE",
+                "region_id": region_id,
+                "name": "Boundary",
+                "road_name": "Road",
+                "road_level": "MAIN",
+                "longitude": 113,
+                "latitude": 34,
+            },
+            "lamp_count",
+            32768,
+            32767,
+        ),
+        (
+            "/api/v1/facility-assets",
+            {
+                "asset_code": "TASK147-ASSET-CREATE",
+                "lighting_point_id": point.json()["id"],
+                "asset_type": "LUMINAIRE",
+                "name": "Boundary",
+            },
+            "rated_power_w",
+            "1000000",
+            "999999.99",
+        ),
+    ):
+        before = await _snapshot(async_engine, LightingPoint, FacilityAsset, AuditLog)
+        rejected = await api_client.post(url, json={**payload, field: invalid}, headers=admin)
+        _assert_validation(rejected, field)
+        assert await _snapshot(async_engine, LightingPoint, FacilityAsset, AuditLog) == before
+        accepted = await api_client.post(url, json={**payload, field: valid}, headers=admin)
+        assert accepted.status_code == 201, accepted.text
+        assert str(accepted.json()[field]) == str(valid)
+
     for url, field, invalid, valid in (
         (f"/api/v1/lighting-points/{point.json()['id']}", "lamp_count", 32768, 32767),
         (
@@ -189,10 +260,10 @@ async def test_material_numeric_bounds(api_client: AsyncClient, async_engine: As
         AuditLog,
         NotificationTask,
     )
-    for field, value in (
-        ("quantity", "0.0001"),
-        ("quantity", "10000000"),
-        ("unit_price", "10000000000"),
+    for field, value, error_type in (
+        ("quantity", "0.0001", "decimal_max_places"),
+        ("quantity", "10000000", "decimal_whole_digits"),
+        ("unit_price", "10000000000", "decimal_whole_digits"),
     ):
         before = await _snapshot(async_engine, *models)
         rejected = await api_client.post(
@@ -200,7 +271,7 @@ async def test_material_numeric_bounds(api_client: AsyncClient, async_engine: As
             json={**payload, "materials": [{**material, field: value}]},
             headers={**technician, "Idempotency-Key": new_idem_key("task147-invalid")},
         )
-        _assert_validation(rejected, field)
+        _assert_validation(rejected, field, error_type=error_type)
         assert await _snapshot(async_engine, *models) == before
     completed = await api_client.post(
         f"/api/v1/dispatches/{dispatch_id}/complete",
@@ -212,9 +283,9 @@ async def test_material_numeric_bounds(api_client: AsyncClient, async_engine: As
     )
     assert completed.status_code == 200, completed.text
     async with AsyncSession(async_engine) as session:
-        stored = await session.scalar(
+        materials = await session.scalars(
             select(MaterialUsage).where(MaterialUsage.ticket_id == ticket["id"])
         )
-        assert stored is not None
+        stored = materials.one()
         assert str(stored.quantity) == "9999999.999"
         assert str(stored.unit_price) == "9999999999.99"

@@ -9,7 +9,7 @@ two nav families must never coexist. Horizontal overflow is measured from real
 from __future__ import annotations
 
 import pytest
-from playwright.sync_api import Page, ViewportSize
+from playwright.sync_api import Browser, Page, ViewportSize
 
 from integration.e2e.conftest import (
     _localhost_client,
@@ -209,39 +209,48 @@ def test_inspection_page_has_no_horizontal_overflow_across_breakpoints(
 
 
 def test_mobile_tabbar_navigation_works_with_touch_viewport(
-    page: Page,
+    browser: Browser,
     frontend_url: str,
 ) -> None:
-    """移动端底部 tab 真实可点击跳转，且跳转后页面无横向溢出."""
-    page.set_viewport_size(MOBILE)
-    login(page, frontend_url, "inspector1")
-    page.wait_for_url("**/inspection/new", timeout=20_000)
+    """移动触摸导航和表单选择可用，各状态均无横向溢出。"""
+    context = browser.new_context(viewport=MOBILE, is_mobile=True, has_touch=True)
+    try:
+        page = context.new_page()
+        login(page, frontend_url, "inspector1")
+        page.wait_for_url("**/inspection/new", timeout=20_000)
+        assert page.evaluate("() => navigator.maxTouchPoints") > 0
+        assert page.get_by_test_id("nav-mobile-inspection").is_visible()
+        assert page.get_by_test_id("nav-desktop-inspection").count() == 0
+        page.evaluate("""() => {
+            window.__touchStarts = 0;
+            document.addEventListener('touchstart', () => window.__touchStarts++, true);
+        }""")
 
-    page.get_by_test_id("nav-mobile-workorders").click()
-    page.wait_for_url("**/tickets", timeout=20_000)
-    page.wait_for_load_state("networkidle")
-    _assert_no_overflow(page, page.url)
+        page.get_by_test_id("nav-mobile-workorders").tap()
+        page.wait_for_url("**/tickets", timeout=20_000)
+        assert page.evaluate("() => window.__touchStarts") > 0
+        page.wait_for_load_state("networkidle")
+        _assert_no_overflow(page, page.url)
 
-    page.get_by_test_id("nav-mobile-notifications").click()
-    page.wait_for_url("**/notifications", timeout=20_000)
-    page.wait_for_load_state("networkidle")
-    _assert_no_overflow(page, page.url)
+        page.get_by_test_id("nav-mobile-notifications").tap()
+        page.wait_for_url("**/notifications", timeout=20_000)
+        page.wait_for_load_state("networkidle")
+        _assert_no_overflow(page, page.url)
 
-    page.get_by_test_id("nav-mobile-inspection").click()
-    page.wait_for_url("**/inspection/new", timeout=20_000)
-    assert page.get_by_test_id("inspection-pole-select").is_visible()
+        page.get_by_test_id("nav-mobile-inspection").tap()
+        page.wait_for_url("**/inspection/new", timeout=20_000)
+        assert page.get_by_test_id("inspection-pole-select").is_visible()
+        _assert_no_overflow(page, f"{page.url} [before-open]")
 
-    # 1) 未展开下拉时先测一次基线（<= 390）
-    _assert_no_overflow(page, f"{page.url} [before-open]")
+        page.get_by_test_id("inspection-pole-select").tap()
+        option = page.get_by_test_id("inspection-pole-option-SL-ZZ-JS-0001")
+        option.wait_for(state="visible", timeout=10_000)
+        open_scroll_w = int(page.evaluate("() => document.documentElement.scrollWidth"))
+        assert open_scroll_w <= 390, f"el-select 展开态 scrollWidth={open_scroll_w} > 390"
+        _assert_no_overflow(page, f"{page.url} [popper-open]")
 
-    # 2) 展开 `el-select` 弹层态：直接断言 `scrollWidth <= 390`（移除 Escape 隔离）
-    page.get_by_test_id("inspection-pole-select").click()
-    option = page.get_by_test_id("inspection-pole-option-SL-ZZ-JS-0001")
-    option.wait_for(state="visible", timeout=10_000)
-    open_scroll_w = int(page.evaluate("() => document.documentElement.scrollWidth"))
-    assert open_scroll_w <= 390, f"el-select 展开态 scrollWidth={open_scroll_w} > 390"
-    _assert_no_overflow(page, f"{page.url} [popper-open]")
-
-    # 3) 选中选项后（不再按 Escape）仍不得溢出
-    option.click()
-    _assert_no_overflow(page, f"{page.url} [after-select]")
+        option.tap()
+        option.wait_for(state="hidden", timeout=10_000)
+        _assert_no_overflow(page, f"{page.url} [after-select]")
+    finally:
+        context.close()

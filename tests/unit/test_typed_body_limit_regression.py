@@ -25,6 +25,7 @@ lifespan、不建 DB 连接。三类被测路径：
 """
 
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -36,6 +37,7 @@ import tomori.main as main
 from tomori.api.deps import CurrentPrincipal, get_current_principal
 from tomori.db.session import get_session
 from tomori.models.account import Account
+from tomori.models.maintenance_region import MaintenanceRegion
 from tomori.services.exceptions import IMAGE_SIZE_EXCEEDED, VALIDATION_ERROR
 from tomori.settings import MAX_FILES_PER_REQUEST
 
@@ -61,9 +63,9 @@ def app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     )
     app = main.create_app()
 
+    account = Account(id=1, username="inspector", status="ACTIVE", token_version=1)
     inspector = CurrentPrincipal(
-        account=Account(id=1, username="inspector", status="ACTIVE", token_version=1),
-        role_code="INSPECTOR",
+        account=account, role_code="INSPECTOR", authenticated_token_version=account.token_version
     )
     app.dependency_overrides[get_current_principal] = lambda: inspector
 
@@ -214,3 +216,65 @@ async def test_chunked_body_at_exact_limit_passes_middleware(
     envelope = _envelope(sent)
     assert envelope["_status"] == 422
     assert envelope["error"]["code"] == VALIDATION_ERROR
+
+
+async def test_typed_body_at_exact_limit_creates_and_commits_region(app: FastAPI) -> None:
+    """Exercise typed parsing and the real create route; persistence is an in-memory session spy."""
+    added: list[object] = []
+    committed: list[object] = []
+    events: list[str] = []
+    account = Account(id=2, username="admin", status="ACTIVE", token_version=1)
+    admin = CurrentPrincipal(
+        account=account, role_code="ADMIN", authenticated_token_version=account.token_version
+    )
+
+    class RegionSession:
+        async def execute(self, statement: object, params: dict[str, str] | None = None) -> None:
+            events.append(params["lock_name"] if params else "region lock")
+
+        async def scalar(self, statement: object) -> Account:
+            return account
+
+        async def scalars(self, statement: object) -> SimpleNamespace:
+            return SimpleNamespace(all=lambda: [admin.role_code])
+
+        def add(self, value: object) -> None:
+            added.append(value)
+
+        async def flush(self) -> None:
+            events.append("flush")
+            for value in added:
+                if isinstance(value, MaintenanceRegion):
+                    value.id = 42
+                    value.created_at = datetime(2026, 1, 1, tzinfo=UTC)
+
+        async def commit(self) -> None:
+            events.append("commit")
+            committed.extend(added)
+
+        async def refresh(self, value: object) -> None:
+            assert value in committed
+            events.append("refresh")
+
+    session = RegionSession()
+    app.dependency_overrides[get_current_principal] = lambda: admin
+    app.dependency_overrides[get_session] = lambda: session
+    payload = {"region_code": "LIMIT-REGION", "name": "Limit region", "level": 3}
+    body = _padded(json.dumps(payload).encode(), LIMIT)
+    chunks = [body[:-1], body[-1:]]
+    assert sum(map(len, chunks)) == LIMIT
+    sent = await _drive(app, _JSON, "/api/v1/regions", chunks)
+    envelope = _envelope(sent)
+    assert envelope["_status"] == 201
+    assert envelope["region_code"] == payload["region_code"]
+    assert envelope["name"] == payload["name"]
+    assert envelope["id"] == 42
+    assert events == ["tomori:actor-auth:2", "region lock", "flush", "commit", "refresh"]
+    regions = [value for value in committed if isinstance(value, MaintenanceRegion)]
+    assert len(regions) == 1
+    region = regions[0]
+    assert region.id == envelope["id"]
+    assert region.region_code == payload["region_code"]
+    assert region.name == payload["name"]
+    assert region.level == payload["level"]
+    assert region.is_active is True

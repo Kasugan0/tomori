@@ -65,18 +65,28 @@ async function load(targetPage = page.value): Promise<void> {
   const sequence = ++loadSequence
   loading.value = true
   try {
-    const res = await listFacilityAssetsApi({
+    const params = {
       lighting_point_id: filters.value.lighting_point_id,
       asset_type: filters.value.asset_type,
       importance: filters.value.importance,
-      page: page.value,
+      page: targetPage,
       page_size: pageSize.value,
-    })
-    if (sequence !== loadSequence) return
-    assets.value = res.items
-    total.value = res.total
-  } catch {
-    // 全局错误横幅已处理
+    }
+    while (true) {
+      const res = await listFacilityAssetsApi(params, true)
+      if (sequence !== loadSequence) return
+      const lastPage = Math.max(1, Math.ceil(res.total / params.page_size))
+      if (params.page > lastPage) {
+        params.page = lastPage
+        page.value = lastPage
+        continue
+      }
+      assets.value = res.items
+      total.value = res.total
+      break
+    }
+  } catch (err: unknown) {
+    if (sequence === loadSequence && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (sequence === loadSequence) loading.value = false
   }

@@ -7,7 +7,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, ticket_operation_headers
 from integration.test_api_state_machine import (
     _accept_and_complete,
     _create_manual_ticket,
@@ -146,7 +146,7 @@ async def test_repair_timeout_excludes_closed_and_pending_acceptance(
     response = await api_client.post(
         f"/api/v1/tickets/{ids[0]}/acceptance",
         json={"decision": "APPROVED", "comment": "验收通过"},
-        headers={**inspector, "Idempotency-Key": new_idem_key("sla-closed")},
+        headers=await ticket_operation_headers(api_client, inspector, ids[0], "acceptance"),
     )
     assert response.status_code == 200, response.text
     assert response.json()["ticket"]["status"] == "CLOSED"

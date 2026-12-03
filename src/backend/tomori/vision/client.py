@@ -44,6 +44,7 @@ from tomori.vision.errors import (
 
 if TYPE_CHECKING:
     from tomori.vision.baseline import RawDetection
+    from tomori.vision.trainer import PublishedArtifacts
 
 __all__ = [
     "ReadinessStatus",
@@ -98,7 +99,7 @@ def _coerce_settings(raw: Any, *, fallback: config.Settings | None = None) -> co
 
     return config.Settings(
         upload_dir=Path(upload_raw),
-        max_upload_bytes=int(max_bytes_raw),
+        max_upload_bytes=max_bytes_raw,
         yolo_weights_path=Path(weights_raw),
         yolo_inference_enabled=bool(
             getattr(raw, "yolo_inference_enabled", base.yolo_inference_enabled)
@@ -106,7 +107,7 @@ def _coerce_settings(raw: Any, *, fallback: config.Settings | None = None) -> co
         yolo_inference_mode=str(getattr(raw, "yolo_inference_mode", base.yolo_inference_mode))
         .strip()
         .lower(),
-        yolo_img_size=int(getattr(raw, "yolo_img_size", base.yolo_img_size)),
+        yolo_img_size=getattr(raw, "yolo_img_size", base.yolo_img_size),
         yolo_conf_threshold=float(getattr(raw, "yolo_conf_threshold", base.yolo_conf_threshold)),
         yolo_device=str(getattr(raw, "yolo_device", base.yolo_device)),
         yolo_fallback_model=str(
@@ -236,7 +237,7 @@ def _load_metrics_metadata(
     return None
 
 
-def _validate_metrics_names(names_obj: Any) -> None:
+def _validate_metrics_names(names_obj: Any) -> int:
     expected = list(config.RAW_CLASSES)
     parsed: list[str] | None = None
     if isinstance(names_obj, list):
@@ -286,6 +287,7 @@ def _validate_metrics_names(names_obj: Any) -> None:
                 "actual_names": parsed,
             },
         )
+    return len(parsed)
 
 
 def validate_onnx_session(
@@ -296,12 +298,25 @@ def validate_onnx_session(
     weights_path: Path | None = None,
     metrics_path: Path | None = None,
 ) -> tuple[str, str]:
-    """校验 ONNX Runtime `InferenceSession` 输入输出静态张量形状，返回 `(input_name, output_name)`.
+    """校验 ONNX 会话张量形状和指标元数据，返回输入与输出节点名称。"""
+    input_name, output_name, _ = _validated_onnx_contract(
+        session,
+        expected_imgsz=expected_imgsz,
+        max_det=max_det,
+        weights_path=weights_path,
+        metrics_path=metrics_path,
+    )
+    return input_name, output_name
 
-    校验 `sess.get_inputs()[0].shape == [1, 3, expected_imgsz, expected_imgsz]` 与
-    `sess.get_outputs()[0].shape == [1, max_det, 6]`，并核对 `metrics.json` 中的 `imgsz`；
-    若不符则抛出带 `INVALID_ARGUMENT` 诊断的异常（同时兼容 `VisionError(503)` 与 `ValueError`）。
-    """
+
+def _validated_onnx_contract(
+    session: Any,
+    *,
+    expected_imgsz: int,
+    max_det: int,
+    weights_path: Path | None,
+    metrics_path: Path | None,
+) -> tuple[str, str, int]:
     inputs = session.get_inputs()
     outputs = session.get_outputs()
     if not inputs or not outputs:
@@ -337,6 +352,7 @@ def validate_onnx_session(
         )
 
     metadata = _load_metrics_metadata(weights_path, metrics_path=metrics_path)
+    class_count = len(config.RAW_CLASSES)
     if metadata is not None:
         recorded_imgsz = metadata.get("imgsz")
         if "imgsz" in metadata:
@@ -369,9 +385,9 @@ def validate_onnx_session(
                     },
                 )
         if "names" in metadata:
-            _validate_metrics_names(metadata["names"])
+            class_count = _validate_metrics_names(metadata["names"])
 
-    return str(input_node.name), str(output_node.name)
+    return str(input_node.name), str(output_node.name), class_count
 
 
 def _letterbox_and_normalize(
@@ -505,8 +521,51 @@ class VisionClient:
     def __init__(self, settings: config.Settings | Any | None = None) -> None:
         self.settings: config.Settings = _resolve_settings(settings)
         self._lock = threading.Lock()
-        self._onnx_cache: dict[tuple[Any, ...], tuple[Any, str, str]] = {}
+        self._onnx_cache: dict[tuple[Any, ...], tuple[tuple[Any, str, str], int]] = {}
         self._pt_cache: dict[tuple[Any, ...], Any] = {}
+        self._published_metrics: dict[Path, Path] = {}
+        self._publication_cache: dict[
+            Path, tuple[tuple[tuple[int, ...], ...], PublishedArtifacts]
+        ] = {}
+
+    def _resolve_publication(self, pointer: Path) -> PublishedArtifacts:
+        from tomori.vision.trainer import resolve_published_artifacts
+
+        def identity(path: Path) -> tuple[int, ...]:
+            info = path.lstat()
+            return (
+                info.st_dev,
+                info.st_ino,
+                info.st_mode,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            )
+
+        def snapshot(artifacts: PublishedArtifacts) -> tuple[tuple[int, ...], ...]:
+            return tuple(
+                identity(path)
+                for path in (
+                    pointer,
+                    artifacts.best_pt,
+                    artifacts.best_e2e_onnx,
+                    artifacts.metrics_json,
+                    artifacts.sha256sums,
+                )
+            )
+
+        with self._lock:
+            before = identity(pointer)
+            cached = self._publication_cache.get(pointer)
+            if cached is not None and before == cached[0][0] and snapshot(cached[1]) == cached[0]:
+                return cached[1]
+            self._publication_cache.pop(pointer, None)
+            artifacts = resolve_published_artifacts(pointer)
+            after = snapshot(artifacts)
+            if before != after[0] or after != snapshot(artifacts):
+                raise ValueError("发布工件在校验期间改变")
+            self._publication_cache[pointer] = (after, artifacts)
+            return artifacts
 
     def _resolve_backend(
         self, *, require_custom: bool = False
@@ -528,6 +587,17 @@ class VisionClient:
             )
 
         weights_path = self.settings.yolo_weights_path
+        if weights_path.suffix.lower() == ".json":
+            try:
+                artifacts = self._resolve_publication(weights_path)
+            except (ValueError, OSError) as exc:
+                raise make_degraded_error(
+                    VISION_DISABLED,
+                    f"视觉发布指针无效: {exc}",
+                    analysis_stage="CONFIG_CHECK",
+                ) from exc
+            self._published_metrics[artifacts.best_e2e_onnx] = artifacts.metrics_json
+            return "yolo26_onnx_e2e", artifacts.best_e2e_onnx
         if weights_path.suffix.lower() == ".onnx" and weights_path.is_file():
             return "yolo26_onnx_e2e", weights_path
 
@@ -588,35 +658,45 @@ class VisionClient:
         ]
         return preferred or available or ["CPUExecutionProvider"]
 
-    def _get_validated_onnx_session(self, onnx_path: Path) -> tuple[Any, str, str]:
+    def _get_validated_onnx_session(self, onnx_path: Path) -> tuple[tuple[Any, str, str], int]:
         try:
             ort: Any = __import__("onnxruntime")
             stat = onnx_path.stat()
             providers = tuple(self._select_onnx_providers(ort))
+            metrics_path = getattr(self, "_published_metrics", {}).get(onnx_path)
+            metrics_stat = metrics_path.stat() if metrics_path is not None else None
             cache_key = (
                 str(onnx_path),
                 stat.st_mtime_ns,
                 stat.st_size,
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_ctime_ns,
                 self.settings.yolo_img_size,
                 providers,
                 id(ort.InferenceSession),
+                str(metrics_path),
+                metrics_stat.st_mtime_ns if metrics_stat is not None else None,
+                metrics_stat.st_size if metrics_stat is not None else None,
+                metrics_stat.st_ino if metrics_stat is not None else None,
+                metrics_stat.st_ctime_ns if metrics_stat is not None else None,
             )
             with self._lock:
                 cached = self._onnx_cache.get(cache_key)
                 if cached is not None:
                     return cached
-
-            sess = ort.InferenceSession(str(onnx_path), providers=list(providers))
-            input_name, output_name = validate_onnx_session(
-                sess,
-                expected_imgsz=self.settings.yolo_img_size,
-                max_det=config.ONNX_MAX_DET,
-                weights_path=onnx_path,
-            )
-            entry = (sess, input_name, output_name)
-            with self._lock:
+                sess = ort.InferenceSession(str(onnx_path), providers=list(providers))
+                input_name, output_name, class_count = _validated_onnx_contract(
+                    sess,
+                    expected_imgsz=self.settings.yolo_img_size,
+                    max_det=config.ONNX_MAX_DET,
+                    weights_path=onnx_path,
+                    metrics_path=metrics_path,
+                )
+                entry = ((sess, input_name, output_name), class_count)
+                self._onnx_cache.clear()
                 self._onnx_cache[cache_key] = entry
-            return entry
+                return entry
         except VisionError:
             raise
         except Exception as exc:
@@ -730,13 +810,16 @@ class VisionClient:
         pad_w: float,
         pad_h: float,
         onnx_path: Path,
+        *,
+        class_count: int = len(config.RAW_CLASSES),
+        gray: Any = None,
     ) -> tuple[list[RawDetection], str]:
         np: Any = __import__("numpy")
         from tomori.vision.baseline import RawDetection
         from tomori.vision.metrics import roi_metrics
 
         arr = np.asarray(raw_outputs[0], dtype=np.float32)
-        if arr.ndim == 3 and arr.shape[0] == 1:
+        if arr.ndim == 3 and arr.shape[0] == 1 and arr.shape[2] == 6:
             preds = arr[0]
         elif arr.ndim == 2 and arr.shape[1] == 6:
             preds = arr
@@ -755,12 +838,18 @@ class VisionClient:
                 float(row[5]),
             )
             if not all(math.isfinite(v) for v in (rx1, ry1, rx2, ry2, conf_raw, cls_raw)):
+                raise ValueError("ONNX 输出包含非有限数")
+            if not 0.0 <= conf_raw <= 1.0:
+                raise ValueError("ONNX 输出置信度超出 [0, 1]")
+            if not cls_raw.is_integer() or not 0 <= cls_raw < class_count:
+                raise ValueError("ONNX 输出类别非法")
+            if not any((rx1, ry1, rx2, ry2, conf_raw, cls_raw)):
                 continue
             if conf_raw < self.settings.yolo_conf_threshold:
                 continue
             cls_id = int(cls_raw)
-            if cls_id < 0 or cls_id >= len(config.RAW_CLASSES):
-                continue
+            if rx2 <= rx1 or ry2 <= ry1:
+                raise ValueError("ONNX 输出框不是正面积 xyxy")
 
             ox1 = int(round((rx1 - pad_w) / scale))
             oy1 = int(round((ry1 - pad_h) / scale))
@@ -780,7 +869,7 @@ class VisionClient:
                     box=box,
                     raw_class=config.RAW_CLASSES[cls_id],
                     detector_confidence=conf_raw,
-                    metrics=roi_metrics(bgr, hsv, box),
+                    metrics=roi_metrics(bgr, hsv, box, gray=gray),
                 )
             )
         return detections, f"yolo26s-onnx-{onnx_path.stem}"
@@ -809,53 +898,64 @@ class VisionClient:
         hsv: Any,
         raw_results: Any,
         pt_path: Path,
+        *,
+        gray: Any = None,
     ) -> tuple[list[RawDetection], str]:
         from tomori.vision.baseline import RawDetection
         from tomori.vision.metrics import roi_metrics
 
         detections: list[RawDetection] = []
         img_h, img_w = int(bgr.shape[0]), int(bgr.shape[1])
-        results_list = list(raw_results) if raw_results is not None else []
-        if results_list:
-            first_res = results_list[0]
-            boxes = getattr(first_res, "boxes", None)
-            if boxes is not None:
-                xyxy_list = _as_list(boxes.xyxy)
-                conf_list = _as_list(boxes.conf)
-                cls_list = _as_list(boxes.cls)
-                for coords, conf_val, cls_val in zip(xyxy_list, conf_list, cls_list, strict=True):
-                    conf_f = float(conf_val)
-                    cls_f = float(cls_val)
-                    if not (math.isfinite(conf_f) and math.isfinite(cls_f)):
-                        continue
-                    if conf_f < self.settings.yolo_conf_threshold:
-                        continue
-                    cls_id = int(cls_f)
-                    if cls_id < 0 or cls_id >= len(config.RAW_CLASSES):
-                        continue
-                    cx1, cy1, cx2, cy2 = (
-                        float(coords[0]),
-                        float(coords[1]),
-                        float(coords[2]),
-                        float(coords[3]),
-                    )
-                    if not all(math.isfinite(v) for v in (cx1, cy1, cx2, cy2)):
-                        continue
-                    x1 = max(0, min(int(round(cx1)), img_w))
-                    y1 = max(0, min(int(round(cy1)), img_h))
-                    x2 = max(0, min(int(round(cx2)), img_w))
-                    y2 = max(0, min(int(round(cy2)), img_h))
-                    if x2 <= x1 or y2 <= y1:
-                        continue
-                    box = (x1, y1, x2, y2)
-                    detections.append(
-                        RawDetection(
-                            box=box,
-                            raw_class=config.RAW_CLASSES[cls_id],
-                            detector_confidence=conf_f,
-                            metrics=roi_metrics(bgr, hsv, box),
-                        )
-                    )
+        if raw_results is None:
+            raise ValueError("PT 输出缺少 Results")
+        results_list = list(raw_results)
+        if len(results_list) != 1 or getattr(results_list[0], "boxes", None) is None:
+            raise ValueError("PT 输出必须包含单图 boxes")
+        boxes = results_list[0].boxes
+        xyxy_list = _as_list(boxes.xyxy)
+        conf_list = _as_list(boxes.conf)
+        cls_list = _as_list(boxes.cls)
+        for coords, conf_val, cls_val in zip(xyxy_list, conf_list, cls_list, strict=True):
+            conf_f = float(conf_val)
+            cls_f = float(cls_val)
+            if not (math.isfinite(conf_f) and math.isfinite(cls_f)):
+                raise ValueError("PT 输出包含非有限数")
+            if not 0.0 <= conf_f <= 1.0:
+                raise ValueError("PT 输出置信度超出 [0, 1]")
+            if not cls_f.is_integer() or not 0 <= cls_f < len(config.RAW_CLASSES):
+                raise ValueError("PT 输出类别非法")
+            if len(coords) != 4:
+                raise ValueError("PT 输出框必须包含四个坐标")
+            if not all(math.isfinite(float(v)) for v in coords):
+                raise ValueError("PT 输出坐标包含非有限数")
+            if conf_f < self.settings.yolo_conf_threshold:
+                continue
+            cls_id = int(cls_f)
+            cx1, cy1, cx2, cy2 = (
+                float(coords[0]),
+                float(coords[1]),
+                float(coords[2]),
+                float(coords[3]),
+            )
+            if cx2 < cx1 or cy2 < cy1:
+                raise ValueError("PT 输出框坐标逆序")
+            if (cx1 == cx2 and cx1 not in (0, img_w)) or (cy1 == cy2 and cy1 not in (0, img_h)):
+                raise ValueError("PT 输出框在图像内部退化")
+            x1 = max(0, min(int(round(cx1)), img_w))
+            y1 = max(0, min(int(round(cy1)), img_h))
+            x2 = max(0, min(int(round(cx2)), img_w))
+            y2 = max(0, min(int(round(cy2)), img_h))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            box = (x1, y1, x2, y2)
+            detections.append(
+                RawDetection(
+                    box=box,
+                    raw_class=config.RAW_CLASSES[cls_id],
+                    detector_confidence=conf_f,
+                    metrics=roi_metrics(bgr, hsv, box, gray=gray),
+                )
+            )
         return detections, f"yolo26s-pt-{pt_path.stem}"
 
     def _run_pipeline_on_bgr(
@@ -867,17 +967,25 @@ class VisionClient:
         save_annotated: bool,
         require_custom: bool = False,
         analysis_id: str | None = None,
+        resolved_backend: tuple[InferenceMode, Path | None] | None = None,
     ) -> FaultCandidateResult:
         from tomori.vision import baseline, mapping, metrics
 
-        mode, weight_file = self._resolve_backend(require_custom=require_custom)
+        mode, weight_file = (
+            resolved_backend
+            if resolved_backend is not None
+            else self._resolve_backend(require_custom=require_custom)
+        )
         onnx_bundle: tuple[Any, str, str] | None = None
+        onnx_class_count = len(config.RAW_CLASSES)
         if mode == "yolo26_onnx_e2e" and weight_file is not None:
-            onnx_bundle = self._get_validated_onnx_session(weight_file)
+            onnx_bundle, onnx_class_count = self._get_validated_onnx_session(weight_file)
 
         try:
+            cv2: Any = __import__("cv2")
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
             hsv = metrics.to_hsv(bgr)
-            quality = metrics.assess_quality(bgr, hsv)
+            quality = metrics.assess_quality(bgr, hsv, gray)
             if scene_lighting_hint in {"day", "night", "twilight"}:
                 quality = metrics.ImageQuality(
                     quality_grade=quality.quality_grade,
@@ -905,7 +1013,7 @@ class VisionClient:
                     return self._run_onnx_infer(bgr, onnx_bundle)
                 if mode == "yolo26_pt" and weight_file is not None:
                     return self._run_pt_infer(bgr, weight_file)
-                return baseline.detect(bgr, quality)
+                return baseline.detect(bgr, quality, gray)
             finally:
                 _INFER_SLOT.release()
 
@@ -921,19 +1029,20 @@ class VisionClient:
             _INFER_SLOT.release()
             raise
         future.add_done_callback(lambda done: _INFER_SLOT.release() if done.cancelled() else None)
-        try:
-            raw_infer_out = future.result(timeout=timeout_s)
-        except VisionError:
-            raise
-        except (concurrent.futures.TimeoutError, TimeoutError) as exc:
-            # 仍在排队则可移除出池；已在运行的推理在共享池内至多占 1 个槽位（界内可控）
+        _, pending = concurrent.futures.wait((future,), timeout=timeout_s)
+        if pending:
+            # 只取消排队中的任务，运行中的任务仍由工作线程释放槽位。
             future.cancel()
             raise make_degraded_error(
                 VISION_TIMEOUT,
                 f"视觉推理超过 {timeout_s:g} 秒上限",
                 analysis_stage="INFERENCE",
                 details={"timeout_seconds": timeout_s},
-            ) from exc
+            )
+        try:
+            raw_infer_out = future.result()
+        except VisionError:
+            raise
         except Exception as exc:
             raise make_degraded_error(
                 VISION_INFERENCE_FAILED,
@@ -947,11 +1056,19 @@ class VisionClient:
             if mode == "yolo26_onnx_e2e" and weight_file is not None:
                 raw_outputs, scale, pad_w, pad_h = raw_infer_out
                 detections, model_version = self._postprocess_onnx(
-                    bgr, hsv, raw_outputs, scale, pad_w, pad_h, weight_file
+                    bgr,
+                    hsv,
+                    raw_outputs,
+                    scale,
+                    pad_w,
+                    pad_h,
+                    weight_file,
+                    class_count=onnx_class_count,
+                    gray=gray,
                 )
             elif mode == "yolo26_pt" and weight_file is not None:
                 detections, model_version = self._postprocess_pt(
-                    bgr, hsv, raw_infer_out, weight_file
+                    bgr, hsv, raw_infer_out, weight_file, gray=gray
                 )
             else:
                 detections = list(raw_infer_out)
@@ -1036,7 +1153,7 @@ class VisionClient:
                 analysis_stage="DECODE",
             ) from exc
 
-        _ = self._resolve_backend(require_custom=require_custom)
+        resolved_backend = self._resolve_backend(require_custom=require_custom)
 
         try:
             from tomori.vision import image_io
@@ -1069,6 +1186,7 @@ class VisionClient:
 
         return self._run_pipeline_on_bgr(
             bgr,
+            resolved_backend=resolved_backend,
             original_image_url=original_image_url or validated.source_name,
             scene_lighting_hint=scene_lighting_hint,
             save_annotated=save_annotated,
@@ -1114,7 +1232,7 @@ class VisionClient:
                 analysis_stage="DECODE",
             ) from exc
 
-        _ = self._resolve_backend(require_custom=require_custom)
+        resolved_backend = self._resolve_backend(require_custom=require_custom)
 
         try:
             from tomori.vision import image_io
@@ -1147,6 +1265,7 @@ class VisionClient:
 
         return self._run_pipeline_on_bgr(
             bgr,
+            resolved_backend=resolved_backend,
             original_image_url=original_image_url or f"file://{validated.source_name}",
             scene_lighting_hint=scene_lighting_hint,
             save_annotated=save_annotated,

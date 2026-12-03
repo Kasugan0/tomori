@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import re
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.async_api import Browser, Page, Route, async_playwright
+from playwright.async_api import (
+    Browser,
+    JSHandle,
+    Locator,
+    Page,
+    Response,
+    Route,
+    async_playwright,
+    expect,
+)
 
 from integration.conftest import make_occluded_fault_png
 from integration.e2e.conftest import (
@@ -42,21 +51,84 @@ async def _authed_page(
     playwright: Any, frontend_url: str, *, token: str, role: str
 ) -> tuple[Browser, Page]:
     browser: Browser = await playwright.chromium.launch()
-    context = await browser.new_context()
-    page = await context.new_page()
-    await page.goto(frontend_url)
-    await page.evaluate(
-        "([tok, r]) => {"
-        " sessionStorage.setItem('tomori_access_token', tok);"
-        " sessionStorage.setItem('tomori_role_code', r); }",
-        [token, role],
-    )
+    try:
+        context = await browser.new_context()
+        page = await context.new_page()
+        await page.goto(frontend_url)
+        await page.evaluate(
+            "([tok, r]) => {"
+            " sessionStorage.setItem('tomori_access_token', tok);"
+            " sessionStorage.setItem('tomori_role_code', r); }",
+            [token, role],
+        )
+    except BaseException as failure:
+        try:
+            await browser.close()
+        except Exception as cleanup_error:
+            failure.add_note(f"关闭浏览器失败: {cleanup_error!r}")
+        raise
     return browser, page
 
 
 async def _snap(page: Page, e2e_artifacts: Path, nodeid: str) -> None:
-    with contextlib.suppress(Exception):
-        await page.screenshot(path=str(e2e_artifacts / _save_name(nodeid)), full_page=True)
+    await page.screenshot(path=str(e2e_artifacts / _save_name(nodeid)), full_page=True)
+
+
+async def _close_browser(browser: Browser) -> None:
+    failure = sys.exception()
+    try:
+        await browser.close()
+    except Exception as cleanup_error:
+        if failure is None:
+            raise
+        failure.add_note(f"关闭浏览器失败: {cleanup_error!r}")
+
+
+async def _click_and_capture_action(button: Locator) -> JSHandle:
+    # Vite's dev renderer exposes the Arco Button instance. Observe its real
+    # click handler because the stale action intentionally has no visible effect.
+    action = await button.evaluate_handle(
+        """element => {
+            const action = {};
+            element.addEventListener('click', () => {
+                const button = element.__vueParentComponent;
+                const props = button?.vnode.props;
+                const original = props?.onClick;
+                if (button?.type.name !== 'Button' || typeof original !== 'function') {
+                    action.error = 'Expected an Arco Button click handler';
+                    return;
+                }
+                props.onClick = (...args) => {
+                    props.onClick = original;
+                    const result = original(...args);
+                    if (!(result instanceof Promise)) {
+                        action.error = 'Expected the click handler to return its action promise';
+                        return result;
+                    }
+                    action.finished = result;
+                    action.nextTick = () => button.proxy.$nextTick();
+                    return result;
+                };
+            }, { capture: true, once: true });
+            return action;
+        }"""
+    )
+    await button.click()
+    started = await action.evaluate(
+        "action => action.error ?? (action.finished ? 'started' : 'Click did not start the action')"
+    )
+    assert started == "started"
+    return action
+
+
+async def _wait_for_action(action: JSHandle) -> None:
+    try:
+        await asyncio.wait_for(
+            action.evaluate("async action => { await action.finished; await action.nextTick(); }"),
+            timeout=10,
+        )
+    finally:
+        await action.dispose()
 
 
 def _create_draft_ticket(backend_url: str, inspector_token: str, point_id: int) -> int:
@@ -149,28 +221,25 @@ async def test_old_detail_cannot_unlock_after_write(
                     .click()
                 )
             assert (await info.value).status == 200
-            await page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).wait_for(
-                state="visible"
-            )
+            refresh_required = page.get_by_text("工单详情需要刷新", exact=False)
+            await expect(refresh_required).to_be_visible()
             assert failures and not delivered.is_set()
+            refresh = page.get_by_role("button", name="刷新详情")
+            await expect(refresh).to_be_disabled()
             release.set()
             await asyncio.wait_for(delivered.wait(), timeout=10)
-            await page.wait_for_timeout(200)
-            assert await page.get_by_text(
-                "操作已成功，但工单详情刷新失败", exact=False
-            ).is_visible()
+            await expect(refresh).to_be_enabled()
+            assert await refresh_required.is_visible()
             assert await page.get_by_test_id("workorder-cancel-btn").is_disabled()
             await page.unroute(f"**/api/v1/tickets/{tid}", control)
             async with page.expect_response(
                 lambda r: r.url.endswith(f"/tickets/{tid}") and r.status == 200
             ):
                 await page.get_by_role("button", name="重新加载详情").click()
-            await page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).wait_for(
-                state="hidden"
-            )
+            await expect(refresh_required).to_be_hidden()
             await _snap(page, e2e_artifacts, request.node.nodeid)
         finally:
-            await browser.close()
+            await _close_browser(browser)
 
     final = api_get(backend_server, inspector, f"/api/v1/tickets/{tid}")
     assert final.status_code == 200 and final.json()["status"] == "CANCELLED"
@@ -276,7 +345,7 @@ async def test_regrade_post_fail_does_not_fake_and_refresh_failure_unlocks(
             assert await page.get_by_test_id("workorder-cancel-btn").is_enabled()
             await _snap(page, e2e_artifacts, request.node.nodeid)
         finally:
-            await browser.close()
+            await _close_browser(browser)
 
     final = api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()
     assert final["priority"] == "P1" and final["status"] == "PENDING_DISPATCH"
@@ -347,7 +416,7 @@ async def test_draft_save_locks_on_refresh_failure_and_unlocks_to_resave(
             assert (await patch2.value).status == 200
             await _snap(page, e2e_artifacts, request.node.nodeid)
         finally:
-            await browser.close()
+            await _close_browser(browser)
 
     assert (
         api_get(backend_server, inspector, f"/api/v1/tickets/{tid}").json()["title"] == "草稿标题二"
@@ -399,7 +468,7 @@ async def test_ticket_switch_late_old_detail_get_cannot_overwrite_new_ticket(
                     await route.continue_()
 
             await page.route(f"**/api/v1/tickets/{tid_a}", control)
-            await page.get_by_role("button", name="刷新详情").click()
+            refresh_a = await _click_and_capture_action(page.get_by_role("button", name="刷新详情"))
             await asyncio.wait_for(held.wait(), timeout=10)
             assert len(hits) == 1 and not delivered.is_set()
 
@@ -411,14 +480,16 @@ async def test_ticket_switch_late_old_detail_get_cannot_overwrite_new_ticket(
                     ".router.push(`/tickets/${id}`)",
                     tid_b,
                 )
-            assert (await page.get_by_test_id("workorder-detail-no").inner_text()).strip() == no_b
+            detail_no = page.get_by_test_id("workorder-detail-no")
+            await expect(detail_no).to_have_text(no_b)
+            assert not delivered.is_set()
             release.set()
             await asyncio.wait_for(delivered.wait(), timeout=10)
-            await page.wait_for_timeout(200)
-            assert (await page.get_by_test_id("workorder-detail-no").inner_text()).strip() == no_b
+            await _wait_for_action(refresh_a)
+            assert (await detail_no.inner_text()).strip() == no_b
             await _snap(page, e2e_artifacts, request.node.nodeid)
         finally:
-            await browser.close()
+            await _close_browser(browser)
 
 
 async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket_isolated(
@@ -446,9 +517,7 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
 
     upload_held = asyncio.Event()
     upload_release = asyncio.Event()
-    upload_delivered = asyncio.Event()
     upload_hits_a: list[str] = []
-    uploaded_ids: list[int] = []
     posts: list[str] = []
     fail_get_a = False
     get_failures_a: list[str] = []
@@ -461,15 +530,10 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
                 lambda r: posts.append(f"{r.method}:{r.url}") if r.method == "POST" else None,
             )
 
-            async def capture_upload(resp: Any) -> None:
-                if (
-                    resp.request.method == "POST"
-                    and resp.url.endswith(f"/tickets/{tid_a}/evidences")
-                    and resp.status in {200, 201}
-                ):
-                    uploaded_ids.extend(int(item["id"]) for item in await resp.json())
-
-            page.on("response", capture_upload)
+            def is_upload_a(response: Response) -> bool:
+                return response.request.method == "POST" and response.url.endswith(
+                    f"/tickets/{tid_a}/evidences"
+                )
 
             async def route_a(route: Route) -> None:
                 req = route.request
@@ -479,8 +543,6 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
                         upload_held.set()
                         await upload_release.wait()
                     await route.continue_()
-                    if len(upload_hits_a) == 1:
-                        upload_delivered.set()
                 elif (
                     req.method == "GET"
                     and req.url.endswith(f"/api/v1/tickets/{tid_a}")
@@ -500,22 +562,36 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
             await page.locator("input[type=file][multiple]").set_input_files(
                 str(e2e_upload_files["acceptance_photo"])
             )
-            await page.get_by_role("button", name=re.compile(r"^立即上传")).click()
+            upload_a = await _click_and_capture_action(
+                page.get_by_role("button", name=re.compile(r"^立即上传"))
+            )
             await asyncio.wait_for(upload_held.wait(), timeout=10)
-            assert len(upload_hits_a) == 1 and not upload_delivered.is_set()
+            assert len(upload_hits_a) == 1
             assert await page.get_by_test_id("accept-submit-btn").count() == 0
 
             async with page.expect_response(
                 lambda r: r.url.endswith(f"/tickets/{tid_b}") and r.status == 200
-            ):
+            ) as detail_b:
                 await page.evaluate(
                     "async id => (await import('/src/router/index.ts'))"
                     ".router.push(`/tickets/${id}`)",
                     tid_b,
                 )
-            upload_release.set()
-            await asyncio.wait_for(upload_delivered.wait(), timeout=10)
-            await page.wait_for_timeout(300)
+            response_b = await detail_b.value
+            no_b = str((await response_b.json())["ticket_no"])
+            detail_no = page.get_by_test_id("workorder-detail-no")
+            await expect(detail_no).to_have_text(no_b)
+            await expect(page.get_by_test_id("accept-reject-btn")).to_be_visible()
+            assert len(upload_hits_a) == 1
+            async with page.expect_response(is_upload_a) as first_upload:
+                upload_release.set()
+            first_response = await first_upload.value
+            assert first_response.status in {200, 201}
+            uploaded_ids = [int(item["id"]) for item in await first_response.json()]
+            assert len(uploaded_ids) == 1
+            await _wait_for_action(upload_a)
+            assert (await detail_no.inner_text()).strip() == no_b
+            await expect(page.get_by_test_id("accept-reject-btn")).to_be_visible()
             assert await page.get_by_text("本会话已上传待绑定验收照片", exact=False).count() == 0
             assert not any(f"/tickets/{tid_b}/" in item for item in posts)
 
@@ -535,16 +611,12 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
             await page.locator("input[type=file][multiple]").set_input_files(
                 str(e2e_upload_files["repair_photo"])
             )
-            async with page.expect_response(
-                lambda r: (
-                    r.url.endswith(f"/tickets/{tid_a}/evidences") and r.request.method == "POST"
-                )
-            ) as second_upload:
+            async with page.expect_response(is_upload_a) as second_upload:
                 await page.get_by_role("button", name=re.compile(r"^立即上传")).click()
-            assert (await second_upload.value).status in {200, 201}
-            await page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).wait_for(
-                state="visible"
-            )
+            second_response = await second_upload.value
+            assert second_response.status in {200, 201}
+            uploaded_ids.extend(int(item["id"]) for item in await second_response.json())
+            await expect(page.get_by_text("工单详情需要刷新", exact=False)).to_be_visible()
             assert get_failures_a
             assert await page.get_by_test_id("accept-submit-btn").count() == 0
 
@@ -583,7 +655,7 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
             assert len(upload_hits_a) == 2
             await _snap(page, e2e_artifacts, request.node.nodeid)
         finally:
-            await browser.close()
+            await _close_browser(browser)
 
     final = api_get(backend_server, inspector, f"/api/v1/tickets/{tid_a}").json()
     assert final["status"] == "REWORK_PENDING_DISPATCH"
@@ -701,7 +773,7 @@ async def test_special_close_upload_success_refresh_failure_resumes_without_reup
             assert len(uploads) == 1
             await _snap(page, e2e_artifacts, request.node.nodeid)
         finally:
-            await browser.close()
+            await _close_browser(browser)
 
     assert api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["status"] == "CLOSED"
 
@@ -730,8 +802,6 @@ async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loadi
     release = asyncio.Event()
     delivered = asyncio.Event()
     old_hits: list[str] = []
-    new_failures: list[str] = []
-    failure_hit = asyncio.Event()
 
     async with async_playwright() as pw:
         browser, page = await _authed_page(pw, frontend_url, token=admin, role="ADMIN")
@@ -754,8 +824,6 @@ async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loadi
                         delivered.set()
                         return
                     if fail_new:
-                        new_failures.append(req.url)
-                        failure_hit.set()
                         await route.fulfill(
                             status=500,
                             content_type="application/json",
@@ -772,15 +840,28 @@ async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loadi
             await page.get_by_test_id("dispatch-confirm-btn").wait_for(state="visible")
 
             capture_old = True
-            await page.get_by_role("button", name="刷新队列").click()
+            refresh = page.get_by_role("button", name="刷新队列")
+            old_refresh = await _click_and_capture_action(refresh)
             await asyncio.wait_for(held.wait(), timeout=10)
             capture_old = False
             assert len(old_hits) == 1 and not delivered.is_set()
 
             fail_new = True
-            async with page.expect_response(
-                lambda r: r.url.endswith(f"/tickets/{tid}/dispatch") and r.request.method == "POST"
-            ) as disp_resp:
+            async with (
+                page.expect_response(
+                    lambda r: (
+                        r.url.endswith(f"/tickets/{tid}/dispatch") and r.request.method == "POST"
+                    )
+                ) as disp_resp,
+                page.expect_response(
+                    lambda r: (
+                        r.request.method == "GET"
+                        and "/api/v1/tickets?" in r.url
+                        and "status=PENDING_DISPATCH" in r.url
+                        and r.status == 500
+                    )
+                ) as failed_queue,
+            ):
                 await page.get_by_test_id("dispatch-confirm-btn").click()
                 await (
                     page.get_by_role("dialog", name="确认派工")
@@ -788,20 +869,17 @@ async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loadi
                     .click()
                 )
             assert (await disp_resp.value).status == 201
-            await page.get_by_text("操作已成功，但列表或详情刷新失败", exact=False).wait_for(
-                state="visible"
-            )
-            await asyncio.wait_for(failure_hit.wait(), timeout=10)
-            assert new_failures and not delivered.is_set()
+            assert (await failed_queue.value).status == 500
+            refresh_required = page.get_by_text("列表或工单详情需要刷新", exact=False)
+            await expect(refresh_required).to_be_visible()
+            assert not delivered.is_set()
+            await expect(refresh).to_be_enabled()
             assert await page.get_by_test_id("dispatch-open-btn").is_disabled()
-            assert await page.get_by_role("button", name="刷新队列").is_enabled()
 
             release.set()
             await asyncio.wait_for(delivered.wait(), timeout=10)
-            await page.wait_for_timeout(200)
-            assert await page.get_by_text(
-                "操作已成功，但列表或详情刷新失败", exact=False
-            ).is_visible()
+            await _wait_for_action(old_refresh)
+            assert await refresh_required.is_visible()
             assert await page.get_by_test_id("dispatch-open-btn").is_disabled()
 
             fail_new = False
@@ -813,15 +891,10 @@ async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loadi
                 )
             ):
                 await page.get_by_role("button", name="重新加载").click()
-            await page.get_by_text("操作已成功，但列表或详情刷新失败", exact=False).wait_for(
-                state="hidden"
-            )
-            assert (
-                "已派工待接单"
-                in await page.get_by_test_id(f"dispatch-queue-row-{ticket_no}").inner_text()
-            )
+            await expect(refresh_required).to_be_hidden()
+            await expect(row).to_contain_text("已派工待接单")
             await _snap(page, e2e_artifacts, request.node.nodeid)
         finally:
-            await browser.close()
+            await _close_browser(browser)
 
     assert api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["status"] == "DISPATCHED"

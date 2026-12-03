@@ -25,6 +25,7 @@ import logging
 import secrets
 import sys
 import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -238,9 +239,26 @@ def _load_isolated_settings_module(module_file: Path, module_name: str) -> Any:
     return mod
 
 
+@pytest.fixture
+def isolated_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    import os
+
+    conflict_dir = tmp_path / "conflicting-config"
+    conflict_dir.mkdir()
+    config_file = conflict_dir / "application.local.yml"
+    config_file.write_text("backend_port: 17777\n", encoding="utf-8")
+    monkeypatch.setenv("TOMORI_CONFIG_DIR", str(conflict_dir))
+    with monkeypatch.context() as isolated_env:
+        isolated_env.setenv("TOMORI_CONFIG_DIR", str(tmp_path / "empty-config"))
+        yield
+    assert os.environ["TOMORI_CONFIG_DIR"] == str(conflict_dir)
+    assert config_file.read_text(encoding="utf-8") == "backend_port: 17777\n"
+
+
 def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    isolated_config_dir: None,
 ) -> None:
     """`Settings` reads `<backend>/.env` regardless of cwd, and process env wins (task-72)."""
     import tomori.settings as real_settings_mod
@@ -271,6 +289,12 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
     monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
     monkeypatch.delenv("BACKEND_PORT", raising=False)
     monkeypatch.delenv("APP_ENV", raising=False)
+    with monkeypatch.context() as probe_env:
+        probe_env.setenv("JWT_SECRET_KEY", "synthetic-config-isolation-secret")
+        with monkeypatch.context() as conflict_env:
+            conflict_env.setenv("TOMORI_CONFIG_DIR", str(tmp_path / "conflicting-config"))
+            assert isolated_mod.Settings(_env_file=tmp_path / "missing.env").backend_port == 17777
+        assert isolated_mod.Settings(_env_file=tmp_path / "missing.env").backend_port != 17777
 
     for cwd in (tmp_path, fake_backend, other_cwd):
         monkeypatch.chdir(cwd)

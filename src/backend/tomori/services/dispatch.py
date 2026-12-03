@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Final
@@ -59,6 +60,7 @@ from tomori.services.exceptions import (
     AppError,
 )
 from tomori.services.grading import get_active_rule
+from tomori.services.scope_locks import ScopeKey, ScopeLocks, acquire_scope_locks
 from tomori.services.sla import compute_accept_deadline
 from tomori.services.state_machine import (
     build_audit_entry,
@@ -364,12 +366,15 @@ async def _resolve_locked_ticket(
     ticket_id: int | None,
     ticket: FaultTicket | None,
 ) -> FaultTicket:
-    if ticket is not None:
-        return ticket
     if ticket_id is None:
-        raise ValueError("Either ticket_id or ticket must be provided")
+        if ticket is None:
+            raise ValueError("Either ticket_id or ticket must be provided")
+        ticket_id = ticket.id
     loaded = await session.scalar(
-        select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
+        select(FaultTicket)
+        .where(FaultTicket.id == ticket_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if loaded is None:
         raise AppError(
@@ -386,6 +391,7 @@ async def _resolve_locked_dispatch_and_ticket(
     dispatch_id: int | None,
     dispatch: DispatchRecord | None,
     ticket: FaultTicket | None,
+    dispatch_no_key_update: bool = False,
 ) -> tuple[DispatchRecord, FaultTicket]:
     """按 ticket → dispatch 加锁，并在等待行锁后刷新 ORM 状态。"""
     target_id = dispatch_id
@@ -417,7 +423,7 @@ async def _resolve_locked_dispatch_and_ticket(
     locked_dispatch = await session.scalar(
         select(DispatchRecord)
         .where(DispatchRecord.id == target_id)
-        .with_for_update()
+        .with_for_update(key_share=dispatch_no_key_update)
         .execution_options(populate_existing=True)
     )
     if locked_dispatch is None or locked_dispatch.ticket_id != ticket_id:
@@ -629,27 +635,88 @@ async def compute_dispatch_candidates(
     )
 
 
+@dataclass(frozen=True)
+class SeedDispatchLocks:
+    scope_locks: ScopeLocks
+    account_ids: frozenset[int]
+    new_scope_ids: Mapping[ScopeKey, int]
+
+
+def _require_seed_scope(session: AsyncSession, seed: SeedDispatchLocks, key: ScopeKey) -> None:
+    seed.scope_locks.require_session(session)
+    if key not in seed.new_scope_ids:
+        seed.scope_locks.require(key)
+
+
+async def _clock_time(session: AsyncSession) -> datetime:
+    timestamp = await session.scalar(select(func.clock_timestamp()))
+    assert isinstance(timestamp, datetime)
+    return timestamp
+
+
+def _check_locked_region(ticket: FaultTicket, region_id: int) -> None:
+    if ticket.region_id != region_id:
+        raise AppError(
+            INVALID_STATE_TRANSITION,
+            "加锁期间工单所属区域已变更，请重新读取后重试",
+            {"entity": "fault_tickets", "ticket_id": ticket.id},
+        )
+
+
+async def _lock_dispatch_assignment(
+    session: AsyncSession,
+    *,
+    ticket_id: int | None,
+    ticket: FaultTicket | None,
+    actor_id: int,
+    technician_id: int,
+    seed_locks: SeedDispatchLocks | None,
+) -> tuple[FaultTicket, Account | None]:
+    target_id = ticket_id if ticket_id is not None else ticket.id if ticket is not None else None
+    if target_id is None:
+        raise ValueError("Either ticket_id or ticket must be provided")
+    region_id = await session.scalar(
+        select(FaultTicket.region_id).where(FaultTicket.id == target_id)
+    )
+    if region_id is None:
+        raise AppError(
+            RESOURCE_NOT_FOUND,
+            "故障工单不存在",
+            {"resource_type": "FAULT_TICKET", "resource_id": target_id},
+        )
+    keys = ((actor_id, region_id, "MANAGE"), (technician_id, region_id, "REPAIR"))
+    account_query = (
+        select(Account).where(Account.id == technician_id).execution_options(populate_existing=True)
+    )
+    if seed_locks is None:
+        # Seed acquires account capacity locks before its scope batch too.
+        account = await session.scalar(account_query.with_for_update(key_share=True))
+        await acquire_scope_locks(session, ((key, "shared") for key in keys))
+    else:
+        if technician_id not in seed_locks.account_ids:
+            raise RuntimeError(
+                "seed dispatch account was not locked or created in this transaction"
+            )
+        for key in keys:
+            _require_seed_scope(session, seed_locks, key)
+        account = await session.scalar(account_query)
+    target_ticket = await _resolve_locked_ticket(session, ticket_id=target_id, ticket=None)
+    _check_locked_region(target_ticket, region_id)
+    return target_ticket, account
+
+
 async def verify_technician_eligible(
     session: AsyncSession,
     *,
     ticket: FaultTicket,
     technician_account_id: int,
     scope_authorization_id: int,
-    now: datetime | None = None,
+    account: Account | None,
+    seed_locks: SeedDispatchLocks | None,
+    now: datetime,
 ) -> tuple[Account, ScopeAuthorization, int, int]:
-    """派工/改派时全量复核目标维修员资格。
-
-    返回 `(Account, ScopeAuthorization, active_dispatch_count, max_active_dispatch)`。
-    """
+    """持目标账号容量锁和区域授权后复核维修员资格。"""
     ts = ensure_utc(now)
-
-    # 保持容量校验串行，同时兼容通知外键对账号的 KEY SHARE 锁。
-    account = await session.scalar(
-        select(Account)
-        .where(Account.id == technician_account_id)
-        .with_for_update(key_share=True)
-        .execution_options(populate_existing=True)
-    )
     if account is None:
         raise AppError(
             RESOURCE_NOT_FOUND,
@@ -681,7 +748,9 @@ async def verify_technician_eligible(
         )
 
     provided = await session.scalar(
-        select(ScopeAuthorization).where(ScopeAuthorization.id == scope_authorization_id)
+        select(ScopeAuthorization)
+        .where(ScopeAuthorization.id == scope_authorization_id)
+        .execution_options(populate_existing=True)
     )
     # 调用方提交的授权 ID 必须精确匹配该维修员 + 本区 + REPAIR；
     # 不存在/张冠李戴/错类型一律 422，禁止静默替换为其他有效授权（反静默失败）
@@ -701,7 +770,11 @@ async def verify_technician_eligible(
                 "scope_authorization_id": scope_authorization_id,
             },
         )
-    if not _is_scope_valid_at(provided, ts):
+    key = (technician_account_id, ticket.region_id, "REPAIR")
+    seed_scope_id = seed_locks.new_scope_ids.get(key) if seed_locks is not None else None
+    if (seed_scope_id is not None and provided.id != seed_scope_id) or not _is_scope_valid_at(
+        provided, ts
+    ):
         raise AppError(
             DISPATCH_TECHNICIAN_NOT_ELIGIBLE,
             "目标维修人员在该运维区域的维修授权已停用或已过期",
@@ -730,6 +803,30 @@ async def verify_technician_eligible(
     return account, scope, active_count, account.max_active_dispatch
 
 
+async def _require_manage_scope(
+    session: AsyncSession,
+    *,
+    actor: Account,
+    ticket: FaultTicket,
+    at: datetime,
+    seed_locks: SeedDispatchLocks | None,
+    on_manage_denied: Callable[[FaultTicket], Awaitable[None]] | None,
+) -> None:
+    scope = await has_valid_region_scope(
+        session, account_id=actor.id, region_id=ticket.region_id, scope_type="MANAGE", at=at
+    )
+    key = (actor.id, ticket.region_id, "MANAGE")
+    seed_scope_id = seed_locks.new_scope_ids.get(key) if seed_locks is not None else None
+    if scope is None or (seed_scope_id is not None and scope.id != seed_scope_id):
+        if on_manage_denied is not None:
+            await on_manage_denied(ticket)
+        raise AppError(
+            FORBIDDEN_REGION_SCOPE,
+            "您没有该运维区域的对应业务范围授权",
+            {"region_id": ticket.region_id, "required_scope": "MANAGE"},
+        )
+
+
 async def dispatch_ticket(
     session: AsyncSession,
     *,
@@ -739,10 +836,46 @@ async def dispatch_ticket(
     actor: Account,
     actor_role_code: str,
     now: datetime | None = None,
+    seed_locks: SeedDispatchLocks | None = None,
+    on_manage_denied: Callable[[FaultTicket], Awaitable[None]] | None = None,
 ) -> tuple[DispatchRecord, FaultTicket, list[AuditLog]]:
     """执行工单派工（A6 / A14 + B1 + C3）。"""
-    ts = ensure_utc(now)
-    target_ticket = await _resolve_locked_ticket(session, ticket_id=ticket_id, ticket=ticket)
+    target_ticket, account = await _lock_dispatch_assignment(
+        session,
+        ticket_id=ticket_id,
+        ticket=ticket,
+        actor_id=actor.id,
+        technician_id=payload.technician_account_id,
+        seed_locks=seed_locks,
+    )
+    # 关联返修单以「票下存在 PENDING_DISPATCH 活跃返修单」为准：
+    # REWORK_PENDING_DISPATCH 票态必有关联，返修派工被拒/超时回收后票态回退
+    # PENDING_DISPATCH 但返修单仍待派，此处重新关联修复返修断链
+    rework = None
+    if target_ticket.confirmed_by_inspector and target_ticket.status in {
+        "PENDING_DISPATCH",
+        "REWORK_PENDING_DISPATCH",
+    }:
+        rework = await session.scalar(
+            select(ReworkOrder)
+            .where(
+                ReworkOrder.ticket_id == target_ticket.id,
+                ReworkOrder.status == "PENDING_DISPATCH",
+                ReworkOrder.requires_manual_review.is_(False),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    auth_time = await _clock_time(session)
+    ts = ensure_utc(now) if now is not None else auth_time
+    await _require_manage_scope(
+        session,
+        actor=actor,
+        ticket=target_ticket,
+        at=auth_time,
+        seed_locks=seed_locks,
+        on_manage_denied=on_manage_denied,
+    )
 
     if not target_ticket.confirmed_by_inspector:
         raise AppError(
@@ -768,7 +901,9 @@ async def dispatch_ticket(
         ticket=target_ticket,
         technician_account_id=payload.technician_account_id,
         scope_authorization_id=payload.scope_authorization_id,
-        now=ts,
+        account=account,
+        seed_locks=seed_locks,
+        now=auth_time,
     )
 
     existing_active = await session.scalar(
@@ -800,18 +935,6 @@ async def dispatch_ticket(
         extra={"remark": payload.remark} if payload.remark is not None else None,
     )
 
-    # 关联返修单以「票下存在 PENDING_DISPATCH 活跃返修单」为准：
-    # REWORK_PENDING_DISPATCH 票态必有关联，返修派工被拒/超时回收后票态回退
-    # PENDING_DISPATCH 但返修单仍待派，此处重新关联修复返修断链
-    rework = await session.scalar(
-        select(ReworkOrder)
-        .where(
-            ReworkOrder.ticket_id == target_ticket.id,
-            ReworkOrder.status == "PENDING_DISPATCH",
-            ReworkOrder.requires_manual_review.is_(False),
-        )
-        .with_for_update()
-    )
     if target_ticket.status == "REWORK_PENDING_DISPATCH" and rework is None:
         raise AppError(
             INVALID_STATE_TRANSITION,
@@ -862,6 +985,7 @@ async def dispatch_ticket(
     if rework_order_id is not None:
         snapshot_extra["rework_order_id"] = rework_order_id
 
+    from_status = target_ticket.status
     ticket_audit = await transition_ticket(
         session,
         target_ticket,
@@ -872,8 +996,22 @@ async def dispatch_ticket(
         action="TICKET_DISPATCHED",
         now=ts,
         snapshot_extra=snapshot_extra,
-        notify=[("TICKET_DISPATCHED", [tech_account.id])],
         persist_audit=False,
+    )
+    enqueue_notifications(
+        session,
+        [tech_account.id],
+        "TICKET_DISPATCHED",
+        title=f"工单 {target_ticket.ticket_no} 状态更新 ({target_ticket.status})",
+        body=f"工单 {target_ticket.ticket_no} 已由 {from_status} 流转至 {target_ticket.status}。",
+        related_ticket_id=target_ticket.id,
+        related_dispatch_id=dispatch.id,
+        payload_json={
+            "ticket_id": target_ticket.id,
+            "from_status": from_status,
+            "to_status": target_ticket.status,
+            "deep_link": ticket_deep_link(target_ticket.id),
+        },
     )
     return dispatch, target_ticket, [ticket_audit]
 
@@ -887,10 +1025,39 @@ async def reassign_ticket(
     actor: Account,
     actor_role_code: str,
     now: datetime | None = None,
+    seed_locks: SeedDispatchLocks | None = None,
+    on_manage_denied: Callable[[FaultTicket], Awaitable[None]] | None = None,
 ) -> tuple[DispatchRecord, FaultTicket, list[AuditLog]]:
     """管理员改派 / 升级改派（B6 / B7 + B1；保持工单处于 DISPATCHED 且不顺延法定 48h 时限）。"""
-    ts = ensure_utc(now)
-    target_ticket = await _resolve_locked_ticket(session, ticket_id=ticket_id, ticket=ticket)
+    target_ticket, account = await _lock_dispatch_assignment(
+        session,
+        ticket_id=ticket_id,
+        ticket=ticket,
+        actor_id=actor.id,
+        technician_id=payload.technician_account_id,
+        seed_locks=seed_locks,
+    )
+    old_dispatch = None
+    if target_ticket.status == "DISPATCHED":
+        old_dispatch = await session.scalar(
+            select(DispatchRecord)
+            .where(
+                DispatchRecord.ticket_id == target_ticket.id,
+                DispatchRecord.status.in_(("PENDING_ACCEPT", "ACCEPTED")),
+            )
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+    auth_time = await _clock_time(session)
+    ts = ensure_utc(now) if now is not None else auth_time
+    await _require_manage_scope(
+        session,
+        actor=actor,
+        ticket=target_ticket,
+        at=auth_time,
+        seed_locks=seed_locks,
+        on_manage_denied=on_manage_denied,
+    )
 
     if target_ticket.status != "DISPATCHED":
         raise AppError(
@@ -909,17 +1076,11 @@ async def reassign_ticket(
         ticket=target_ticket,
         technician_account_id=payload.technician_account_id,
         scope_authorization_id=payload.scope_authorization_id,
-        now=ts,
+        account=account,
+        seed_locks=seed_locks,
+        now=auth_time,
     )
 
-    old_dispatch = await session.scalar(
-        select(DispatchRecord)
-        .where(
-            DispatchRecord.ticket_id == target_ticket.id,
-            DispatchRecord.status.in_(("PENDING_ACCEPT", "ACCEPTED")),
-        )
-        .with_for_update()
-    )
     if old_dispatch is None:
         raise AppError(
             INVALID_STATE_TRANSITION,
@@ -973,23 +1134,26 @@ async def reassign_ticket(
         dispatched_at=ts,
     )
 
-    enqueue_notifications(
-        session,
-        notify=[
-            ("TICKET_DISPATCHED", [tech_account.id]),
-            ("DISPATCH_TIMEOUT_REASSIGNED", [old_tech_id]),
-        ],
-        title=f"工单 {target_ticket.ticket_no} 派工已改派",
-        body=f"工单 {target_ticket.ticket_no} 已改派：{payload.reason}",
-        related_ticket_id=target_ticket.id,
-        related_dispatch_id=new_dispatch.id,
-        payload_json={
-            "ticket_id": target_ticket.id,
-            "old_dispatch_id": old_dispatch.id,
-            "new_dispatch_id": new_dispatch.id,
-            "deep_link": ticket_deep_link(target_ticket.id),
-        },
-    )
+    notification_payload = {
+        "ticket_id": target_ticket.id,
+        "old_dispatch_id": old_dispatch.id,
+        "new_dispatch_id": new_dispatch.id,
+        "deep_link": ticket_deep_link(target_ticket.id),
+    }
+    for event_type, recipient_id, related_dispatch_id in (
+        ("TICKET_DISPATCHED", tech_account.id, new_dispatch.id),
+        ("DISPATCH_TIMEOUT_REASSIGNED", old_tech_id, old_dispatch.id),
+    ):
+        enqueue_notifications(
+            session,
+            [recipient_id],
+            event_type,
+            title=f"工单 {target_ticket.ticket_no} 派工已改派",
+            body=f"工单 {target_ticket.ticket_no} 已改派：{payload.reason}",
+            related_ticket_id=target_ticket.id,
+            related_dispatch_id=related_dispatch_id,
+            payload_json=notification_payload,
+        )
 
     ticket_audit = build_audit_entry(
         action="TICKET_REASSIGNED",
@@ -1023,15 +1187,61 @@ async def accept_dispatch(
     actor: Account,
     actor_role_code: str,
     now: datetime | None = None,
+    seed_locks: SeedDispatchLocks | None = None,
 ) -> tuple[DispatchRecord, FaultTicket, list[AuditLog]]:
     """维修员接单（A7 + B2 + C4，接单时再次强校验区域 REPAIR 授权与接单时限）。"""
-    ts = ensure_utc(now)
+    target_id = (
+        dispatch_id if dispatch_id is not None else dispatch.id if dispatch is not None else None
+    )
+    if target_id is None:
+        raise ValueError("Either dispatch_id or dispatch must be provided")
+    identity = (
+        await session.execute(
+            select(DispatchRecord.ticket_id, FaultTicket.region_id)
+            .join(FaultTicket, FaultTicket.id == DispatchRecord.ticket_id)
+            .where(DispatchRecord.id == target_id)
+        )
+    ).one_or_none()
+    if identity is None:
+        raise AppError(
+            RESOURCE_NOT_FOUND,
+            "派工记录不存在",
+            {"resource_type": "DISPATCH", "resource_id": target_id},
+        )
+    key = (actor.id, identity.region_id, "REPAIR")
+    if seed_locks is None:
+        await acquire_scope_locks(session, [(key, "shared")])
+    else:
+        _require_seed_scope(session, seed_locks, key)
     target_dispatch, target_ticket = await _resolve_locked_dispatch_and_ticket(
         session,
-        dispatch_id=dispatch_id,
+        dispatch_id=target_id,
         dispatch=dispatch,
         ticket=ticket,
+        dispatch_no_key_update=True,
     )
+
+    if target_ticket.id != identity.ticket_id:
+        raise AppError(
+            RESOURCE_NOT_FOUND,
+            "派工记录不存在或关联工单已变更",
+            {"resource_type": "DISPATCH", "resource_id": target_id},
+        )
+    _check_locked_region(target_ticket, identity.region_id)
+    rework = None
+    if (
+        target_dispatch.rework_order_id is not None
+        and target_dispatch.technician_account_id == actor.id
+        and target_dispatch.status == "PENDING_ACCEPT"
+    ):
+        rework = await session.scalar(
+            select(ReworkOrder)
+            .where(ReworkOrder.id == target_dispatch.rework_order_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    auth_time = await _clock_time(session)
+    ts = ensure_utc(now) if now is not None else auth_time
 
     if target_dispatch.technician_account_id != actor.id:
         raise AppError(
@@ -1049,9 +1259,10 @@ async def accept_dispatch(
         account_id=actor.id,
         region_id=target_ticket.region_id,
         scope_type="REPAIR",
-        at=ts,
+        at=auth_time,
     )
-    if valid_scope is None:
+    seed_scope_id = seed_locks.new_scope_ids.get(key) if seed_locks is not None else None
+    if valid_scope is None or (seed_scope_id is not None and valid_scope.id != seed_scope_id):
         raise AppError(
             FORBIDDEN_REGION_SCOPE,
             "您在该运维区域的维修授权已被停用或已过期，无法接单",
@@ -1098,22 +1309,16 @@ async def accept_dispatch(
         persist_audit=False,
     )
 
-    if target_dispatch.rework_order_id is not None:
-        rework = await session.scalar(
-            select(ReworkOrder)
-            .where(ReworkOrder.id == target_dispatch.rework_order_id)
-            .with_for_update()
+    if rework is not None and rework.status == "DISPATCHED":
+        await transition_rework(
+            session,
+            rework,
+            to_status="IN_REPAIR",
+            actor_account_id=actor.id,
+            action="DISPATCH_ACCEPTED",
+            now=ts,
+            persist_audit=False,
         )
-        if rework is not None and rework.status == "DISPATCHED":
-            await transition_rework(
-                session,
-                rework,
-                to_status="IN_REPAIR",
-                actor_account_id=actor.id,
-                action="DISPATCH_ACCEPTED",
-                now=ts,
-                persist_audit=False,
-            )
 
     region_admin_ids = await list_region_admin_ids(session, target_ticket.region_id)
     snapshot_extra: dict[str, Any] = {"dispatch_id": target_dispatch.id}
@@ -1438,16 +1643,6 @@ async def complete_dispatch(
             },
         )
 
-    await transition_dispatch(
-        session,
-        target_dispatch,
-        to_status="COMPLETED",
-        actor_account_id=actor.id,
-        action="REPAIR_COMPLETED",
-        now=ts,
-        persist_audit=False,
-    )
-
     repair_process = await session.scalar(
         select(RepairProcess)
         .where(RepairProcess.dispatch_record_id == target_dispatch.id)
@@ -1482,6 +1677,18 @@ async def complete_dispatch(
             delete(MaterialUsage).where(MaterialUsage.repair_process_id == repair_process.id)
         )
         await session.flush()
+
+    target_dispatch.completed_repair_id = repair_process.id
+    await transition_dispatch(
+        session,
+        target_dispatch,
+        to_status="COMPLETED",
+        actor_account_id=actor.id,
+        action="REPAIR_COMPLETED",
+        now=ts,
+        persist_audit=False,
+    )
+    await session.flush()
 
     material_usages: list[MaterialUsage] = []
     for item in payload.materials:

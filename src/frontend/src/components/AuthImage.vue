@@ -26,10 +26,18 @@ const objectUrl = ref<string | null>(null)
 const loadFailed = ref(false)
 const loading = ref(false)
 let ownedUrl: string | null = null
+let ownedToken: string | null = null
+let ownedSessionGeneration = 0
+let ownedEvidenceId: number | undefined
+let ownedVariant: 'raw' | 'annotated' = 'raw'
+const invalidatedUrls = new Set<string>()
 let generation = 0
 
 function revoke(): void {
-  if (ownedUrl) URL.revokeObjectURL(ownedUrl)
+  if (ownedUrl) {
+    invalidatedUrls.add(ownedUrl)
+    URL.revokeObjectURL(ownedUrl)
+  }
   ownedUrl = null
   objectUrl.value = null
 }
@@ -41,13 +49,27 @@ function handleImageError(): void {
 
 async function loadImage(): Promise<void> {
   const request = ++generation
+  if (ownedUrl && props.src === ownedUrl) {
+    const sameSession = ownedToken === auth.token && ownedSessionGeneration === auth.sessionGeneration
+    const sameSource = ownedEvidenceId === props.evidenceId &&
+      (props.evidenceId === undefined || ownedVariant === props.variant)
+    if (sameSession && sameSource) {
+      loadFailed.value = false
+      loading.value = false
+      return
+    }
+  }
   revoke()
   loadFailed.value = false
   loading.value = false
 
-  if (!props.evidenceId && !props.src) return
+  if (props.evidenceId === undefined && props.src && invalidatedUrls.has(props.src)) {
+    loadFailed.value = true
+    return
+  }
+  if (props.evidenceId === undefined && !props.src) return
 
-  if (props.src && (props.src.startsWith('blob:') || props.src.startsWith('data:'))) {
+  if (props.evidenceId === undefined && props.src && (props.src.startsWith('blob:') || props.src.startsWith('data:'))) {
     objectUrl.value = props.src
     return
   }
@@ -62,6 +84,10 @@ async function loadImage(): Promise<void> {
       return
     }
     ownedUrl = url
+    ownedToken = auth.token
+    ownedSessionGeneration = auth.sessionGeneration
+    ownedEvidenceId = props.evidenceId
+    ownedVariant = props.variant
     objectUrl.value = url
   } catch {
     if (request === generation) loadFailed.value = true

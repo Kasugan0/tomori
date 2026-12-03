@@ -230,13 +230,15 @@ def test_fallback_finds_multiclass_hard_solution() -> None:
         for i, c in enumerate(classes)
     ]
     info = split(items, enumeration_limit=0)
-    assert info["objective"]["result"]["fallback_combos_evaluated"] > 0
-    assert info["objective"]["result"]["hard_ok"]
+    result = info["objective"]["result"]
+    assert result["fallback_combos_evaluated"] == 0
+    assert result["hard_ok"]
+    assert result["hard_constraint_solver"]["status"] in {"FEASIBLE", "FEASIBLE_LIMIT"}
     for sp in ("train", "val", "test"):
         assert {box[0] for item in items if item.split == sp for box in item.boxes} == {0, 1, 2}
 
 
-def test_more_than_ten_groups_reports_search_failure() -> None:
+def test_more_than_ten_groups_finds_hard_solution() -> None:
     classes = [[2], [0, 2], [2, 1], [1, 0], [2], [1], [2, 0]] + [[], [], [], []]
     items = [
         sample(str(i), boxes=[(cid, 0.5, 0.5, 0.2, 0.2) for cid in c])
@@ -245,14 +247,27 @@ def test_more_than_ten_groups_reports_search_failure() -> None:
     feasible_groups = ((1, 2), (0, 3), (5, 6))
     for group in feasible_groups:
         assert {cid for idx in group for cid in classes[idx]} == {0, 1, 2}
-    with pytest.raises(RuntimeError, match="搜索未找到满足硬约束"):
-        split(items, enumeration_limit=0)
-    assert all(item.split == "" for item in items)
+    info = split(items, enumeration_limit=0)
+    result = info["objective"]["result"]
+    assert result["hard_ok"]
+    assert result["fallback_combos_evaluated"] == 0
+    assert result["hard_constraint_solver"]["status"] in {"FEASIBLE", "FEASIBLE_LIMIT"}
+    partitions = [
+        {i for i, item in enumerate(items) if item.split == sp} for sp in ("train", "val", "test")
+    ]
+    assert len(items) == 11
+    assert set.union(*partitions) == set(range(11))
+    assert all(
+        not left & right for i, left in enumerate(partitions) for right in partitions[i + 1 :]
+    )
+    for partition in partitions:
+        assert {cid for idx in partition for cid in classes[idx]} == {0, 1, 2}
 
 
 def test_hard_constraints_rejected_without_split_assignment() -> None:
     items = [sample("only", phash=1)]
-    with pytest.raises(RuntimeError, match="硬约束"):
+    assert len(items) == 1 and {box[0] for box in items[0].boxes} == {0}
+    with pytest.raises(RuntimeError, match="INFEASIBLE"):
         split(items)
     assert items[0].split == ""
 

@@ -7,8 +7,10 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -59,10 +61,10 @@ def _materialize_file(src: Path, dst: Path, link_mode: str) -> None:
         shutil.copy2(src, dst)
 
 
-def _write_data_yaml(output_dir: Path, *, names: dict[int, str]) -> Path:
+def _write_data_yaml(output_dir: Path, *, names: dict[int, str], published_dir: Path) -> Path:
     yaml_path = output_dir / "data.yaml"
     lines = [
-        f"path: {output_dir.resolve()}",
+        f"path: {json.dumps(str(published_dir.resolve()))}",
         "train: images/train",
         "val: images/val",
         "test: images/test",
@@ -75,8 +77,86 @@ def _write_data_yaml(output_dir: Path, *, names: dict[int, str]) -> Path:
     return yaml_path
 
 
+def _discard_stage(
+    version_dir: Path, root_fd: int, root_identity: os.stat_result, identity: os.stat_result
+) -> None:
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise RuntimeError("当前平台不支持抗符号链接的目录清理")
+    current_root = version_dir.parent.lstat()
+    current_version = os.stat(version_dir.name, dir_fd=root_fd, follow_symlinks=False)
+    if not os.path.samestat(current_root, root_identity) or not os.path.samestat(
+        current_version, identity
+    ):
+        raise RuntimeError("暂存目录或父目录身份已变化，拒绝清理")
+    # dir_fd 固定父目录；不合作写者在校验后替换普通目录的竞态仍需由目录权限隔离。
+    shutil.rmtree(version_dir.name, dir_fd=root_fd)
+
+
 def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
-    """执行多源异构数据 ETL、归一化、去重合并、防泄漏分层切分与落盘."""
+    """生成独立版本，返回已发布版本的路径。"""
+    output_root = cfg.output_dir.resolve()
+    names: set[str] = set()
+    for spec in cfg.sources:
+        if (
+            not spec.name
+            or "\x00" in spec.name
+            or spec.name in {".", ".."}
+            or "/" in spec.name
+            or "\\" in spec.name
+            or Path(spec.name).name != spec.name
+        ):
+            raise ValueError(f"非法来源名: {spec.name!r}")
+        if spec.name in names:
+            raise ValueError(f"来源名重复: {spec.name!r}")
+        names.add(spec.name)
+        source_root = spec.root_dir.resolve()
+        if source_root.is_relative_to(output_root) or output_root.is_relative_to(source_root):
+            raise ValueError(f"输入与输出目录重叠: {source_root}, {output_root}")
+        for path in spec.root_dir.rglob("*"):
+            if path.is_symlink() and path.resolve().is_relative_to(output_root):
+                raise ValueError(f"来源路径指向输出目录: {path}")
+    output_root.mkdir(parents=True, exist_ok=True)
+    root_fd = os.open(output_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        root_identity = os.fstat(root_fd)
+        version_dir = Path(tempfile.mkdtemp(prefix=".dataset-", dir=output_root))
+        identity = version_dir.lstat()
+        stage = version_dir / "stage"
+        published = version_dir / "dataset"
+        try:
+            result = _prepare_dataset_staged(replace(cfg, output_dir=stage), published)
+            for split, expected in result.split_image_counts.items():
+                images = list((stage / "images" / split).iterdir())
+                labels = list((stage / "labels" / split).iterdir())
+                if len(images) != expected or {p.stem for p in images} != {p.stem for p in labels}:
+                    raise RuntimeError(f"暂存数据集不完整: {split}")
+                if any(not p.is_file() for p in (*images, *labels)):
+                    raise RuntimeError(f"暂存数据集包含不可读文件: {split}")
+            if not result.data_yaml_path.is_file() or not result.manifest_path.is_file():
+                raise RuntimeError("暂存数据集缺少元数据")
+        except BaseException as error:
+            try:
+                _discard_stage(version_dir, root_fd, root_identity, identity)
+            except BaseException as cleanup_error:
+                error.add_note(f"暂存清理失败，保留路径 {version_dir}: {cleanup_error!r}")
+            raise
+    finally:
+        os.close(root_fd)
+    try:
+        stage.rename(published)
+    except BaseException as error:
+        error.add_note(f"发布结果未确认，保留版本路径: {version_dir}")
+        raise
+    return replace(
+        result,
+        output_dir=published,
+        data_yaml_path=published / "data.yaml",
+        manifest_path=published / "prep_manifest.json",
+    )
+
+
+def _prepare_dataset_staged(cfg: DatasetPrepConfig, published_dir: Path) -> PrepResult:
+    """执行多源数据准备并写入独占暂存目录。"""
     output_root = cfg.output_dir.resolve()
     names: set[str] = set()
     for spec in cfg.sources:
@@ -323,6 +403,7 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
         seed=cfg.seed,
         allow_small_groups=cfg.allow_small_groups,
         forbid_preaug_in_val_test=cfg.forbid_preaug_in_val_test,
+        search_budget_seconds=cfg.search_budget_seconds,
     )
 
     # 切分后硬校验：video_id / rf_orig_stem / phash_cluster / content_sha256 跨分片交集必须严格为 0
@@ -358,66 +439,10 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
     if any(v != 0 for v in leakage_checks.values()):
         raise RuntimeError(f"检测到跨 split 数据泄漏或预增广污染: {leakage_checks}")
 
-    # 落盘输出目录：先清空六个 split 目录既有文件再写本批，
-    # 防止换分组/种子复用输出目录时旧 split 残留样本造成跨 split 污染
-    # （内存校验只覆盖本批样本，盘上残留不参与 leakage_checks）
     out_dir = cfg.output_dir
-    split_dirs = [
-        out_dir / sub / split_name
-        for split_name in ("train", "val", "test")
-        for sub in ("images", "labels")
-    ]
-    # fail-fast 预检 1/3：output_dir 根允许为符号链接（用户显式选定的输出根），
-    # 但必须指向目录；其下 images/labels、六个 split 目录、data.yaml 与
-    # prep_manifest.json 一律禁止符号链接或已存在的非预期类型，
-    # 否则 is_dir()/iterdir()/write_text 会跟随链接把 unlink/覆写落到输出根外，
-    # 或 split 路径是普通文件时在先前 split 清完后 mkdir 失败造成部分清理
-    if out_dir.exists() and not out_dir.is_dir():
-        raise RuntimeError(f"输出根不是目录，拒绝继续: {out_dir}")
-    dir_paths = [out_dir / "images", out_dir / "labels", *split_dirs]
-    file_paths = [out_dir / "data.yaml", out_dir / "prep_manifest.json"]
-    blocked = [
-        str(path)
-        for path in dir_paths
-        if path.is_symlink() or (path.exists() and not path.is_dir())
-    ]
-    blocked += [
-        str(path)
-        for path in file_paths
-        if path.is_symlink() or (path.exists() and not path.is_file())
-    ]
-    if blocked:
-        raise RuntimeError(f"输出路径存在符号链接或非预期类型，拒绝继续: {blocked}")
-    linked_metadata = [
-        str(path) for path in file_paths if path.is_file() and path.stat().st_nlink > 1
-    ]
-    if linked_metadata:
-        raise RuntimeError(f"输出元数据存在多个硬链接，拒绝覆盖: {linked_metadata}")
-    # fail-fast 预检 2/3：任何嵌套子目录（含空目录与目录符号链接）都可能是
-    # 旧数据残留或用户文件，统一报路径拒绝自动清理——不得逐 split 清一半才发现问题
-    nested_dirs = [
-        str(child)
-        for split_dir in split_dirs
-        if split_dir.is_dir()
-        for child in split_dir.iterdir()
-        if child.is_dir()
-    ]
-    if nested_dirs:
-        raise RuntimeError(
-            f"输出目录存在嵌套子目录，拒绝自动清理以免误删或残留旧数据: {nested_dirs}"
-        )
-    for sample in kept_samples:
-        for sub, suffix in (("images", sample.image_path.suffix.lower()), ("labels", ".txt")):
-            destination = out_dir / sub / sample.split / f"{sample.sample_id}{suffix}"
-            if not destination.resolve().is_relative_to(output_root):
-                raise ValueError(f"样本输出路径超出输出根: {destination}")
-
-    for split_dir in split_dirs:
-        if split_dir.is_dir():
-            for stale in split_dir.iterdir():
-                if stale.is_file() or stale.is_symlink():
-                    stale.unlink()
-        split_dir.mkdir(parents=True, exist_ok=True)
+    for split_name in ("train", "val", "test"):
+        for sub in ("images", "labels"):
+            (out_dir / sub / split_name).mkdir(parents=True)
 
     split_image_counts: Counter[str] = Counter()
     split_box_counts: Counter[str] = Counter()
@@ -469,10 +494,10 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
             }
         class_proportion_deviation[cname] = entry
 
-    data_yaml_path = _write_data_yaml(out_dir, names=out_names)
+    data_yaml_path = _write_data_yaml(out_dir, names=out_names, published_dir=published_dir)
     manifest_payload: dict[str, Any] = {
         "generated_at": datetime.now(tz=UTC).isoformat(),
-        "output_dir": str(out_dir.resolve()),
+        "output_dir": str(published_dir.resolve()),
         "target_names": out_names,
         "config": {
             "train_ratio": cfg.train_ratio,
@@ -494,6 +519,7 @@ def prepare_dataset(cfg: DatasetPrepConfig) -> PrepResult:
                 str(cfg.clean_damaged_lamp_model) if cfg.clean_damaged_lamp_model else None
             ),
             "allow_small_groups": cfg.allow_small_groups,
+            "search_budget_seconds": cfg.search_budget_seconds,
         },
         "etl_funnel_totals": {
             "raw_images_found": sum(st.raw_images_found for st in stats_by_source.values()),
@@ -703,7 +729,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--output-dir",
         type=Path,
         required=True,
-        help="清洗切分后标准 YOLO 数据集输出目录",
+        help="数据集版本的容器目录；实际版本路径见输出 JSON",
     )
     parser.add_argument("--train-ratio", type=float, default=0.70)
     parser.add_argument("--val-ratio", type=float, default=0.15)
@@ -719,6 +745,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--min-box-px", type=float, default=2.0)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--search-budget-seconds",
+        type=float,
+        default=30.0,
+        help="切分求解器的协作式搜索预算（秒），必须是有限正数",
+    )
     parser.add_argument(
         "--link-mode",
         choices=("hardlink", "copy", "symlink"),
@@ -772,6 +804,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         link_mode=args.link_mode,
         allow_small_groups=args.allow_small_groups,
+        search_budget_seconds=args.search_budget_seconds,
         clean_day_mean_v_max=args.clean_day_mean_v_max,
         clean_occluded_model=args.clean_occluded_model,
         clean_drop_occluded=args.clean_drop_occluded,

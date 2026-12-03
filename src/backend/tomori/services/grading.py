@@ -241,7 +241,7 @@ def _default_priorities() -> list[PriorityCode]:
 class _StrictSlaPolicyPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    statutory_deadline_hours: StrictInt = Field(gt=0)
+    statutory_deadline_hours: StrictInt = Field(ge=48, le=48)
     response_minutes: StrictInt | None = Field(default=None, gt=0)
     emergency_notice_hours: StrictInt = Field(default=24, gt=0)
     applies_to_priorities: list[PriorityCode] = Field(default_factory=_default_priorities)

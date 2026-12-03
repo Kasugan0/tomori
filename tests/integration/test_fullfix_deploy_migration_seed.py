@@ -9,22 +9,36 @@ The caller creates and removes the databases and sets their identity comments.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi import Response
+from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from integration.conftest import verify_disposable_database
+from tomori.api.deps import CurrentPrincipal, RequestContext
+from tomori.api.v1.master_data import create_business_rule
+from tomori.models.account import Account
+from tomori.models.account_role import AccountRole
+from tomori.models.role import Role
+from tomori.schemas.master_data import BusinessRuleCreateIn
 
 ROOT = Path(__file__).resolve().parents[2]
 REV3 = "0003_circular_fk_scheme_b"
 REV4 = "0004_business_rules_seed"
+RULE_ROWS = "SELECT to_jsonb(rule) FROM business_rules AS rule ORDER BY id"
+REFUSAL = "Cannot downgrade: later business rule versions exist"
 
 
 def _url(kind: str) -> str:
@@ -96,39 +110,97 @@ def _migrate(raw: str, kind: str, direction: str, revision: str) -> None:
     getattr(command, direction)(config, revision)
 
 
+async def _publish_with_pending_downgrade(raw: str, kind: str) -> list[tuple[object, ...]]:
+    engine = create_async_engine(raw, connect_args={"connect_timeout": 5})
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            async with (
+                engine.begin() as publisher,
+                # Hold the publication's writes until PostgreSQL reports the downgrade waiting.
+                AsyncSession(bind=publisher, join_transaction_mode="rollback_only") as session,
+            ):
+                actor = Account(
+                    username="rule-publisher", password_hash="unused", full_name="Admin"
+                )
+                session.add(actor)
+                await session.flush()
+                role_id = await session.scalar(select(Role.id).where(Role.code == "ADMIN"))
+                assert role_id is not None
+                session.add(AccountRole(account_id=actor.id, role_id=role_id))
+                await session.flush()
+                published = await create_business_rule(
+                    BusinessRuleCreateIn(
+                        rule_code="ai_candidate_ttl_hours", rule_value={"ttl_hours": 48}
+                    ),
+                    Response(),
+                    principal=CurrentPrincipal(actor, "ADMIN", actor.token_version),
+                    session=session,
+                    ctx=RequestContext(
+                        str(uuid.uuid4()), "POST", "/api/v1/business-rules", None, None
+                    ),
+                )
+                assert published.version == 2 and published.is_active
+                before = [tuple(row) for row in await publisher.execute(text(RULE_ROWS))]
+                assert len(before) == 6
+                publisher_pid = await publisher.scalar(text("SELECT pg_backend_pid()"))
+                assert isinstance(publisher_pid, int)
+                downgrade = worker.submit(_migrate, raw, kind, "downgrade", REV3)
+                async with engine.connect() as observer, asyncio.timeout(15):
+                    waiter_query = text("""
+                        SELECT locks.pid FROM pg_locks AS locks
+                        WHERE locks.locktype = 'relation' AND locks.mode = 'ExclusiveLock'
+                          AND NOT locks.granted AND locks.relation = 'business_rules'::regclass
+                          AND locks.database = (SELECT oid FROM pg_database
+                                                WHERE datname = current_database())
+                          AND :publisher_pid = ANY(pg_blocking_pids(locks.pid))
+                    """)
+                    while True:
+                        waiter_pid = await observer.scalar(
+                            waiter_query, {"publisher_pid": publisher_pid}
+                        )
+                        if waiter_pid is not None:
+                            break
+                        assert not downgrade.done(), "downgrade finished without the expected wait"
+                        await asyncio.sleep(0.02)
+                    assert waiter_pid != publisher_pid
+                    assert await observer.scalar(text("SELECT count(*) FROM business_rules")) == 5
+            with pytest.raises(DBAPIError, match=REFUSAL):
+                await asyncio.wait_for(asyncio.wrap_future(downgrade), timeout=15)
+    finally:
+        await engine.dispose()
+    return before
+
+
 @pytest.mark.parametrize(("kind", "active"), [("active", True), ("inactive", False)])
 def test_0004_rejects_later_rule_versions(kind: str, active: bool) -> None:
     raw = _url(kind)
     with _connect(raw, kind) as connection:
         _ensure_empty(connection)
     _migrate(raw, kind, "upgrade", REV4)
-    with _connect(raw, kind) as connection:
-        if active:
+    if active:
+        rule_code = "ai_candidate_ttl_hours"
+        before = asyncio.run(_publish_with_pending_downgrade(raw, kind))
+    else:
+        rule_code = "grading_rules"
+        with _connect(raw, kind) as connection:
             connection.execute(
-                "UPDATE business_rules SET is_active=false WHERE rule_code='grading_rules'"
+                "INSERT INTO business_rules (rule_code, version, rule_value, is_active) "
+                "VALUES (%s, 2, '{\"test\": true}'::jsonb, false)",
+                (rule_code,),
             )
-        connection.execute(
-            "INSERT INTO business_rules (rule_code, version, rule_value, is_active) "
-            "VALUES ('grading_rules', 2, '{\"test\": true}'::jsonb, %s)",
-            (active,),
-        )
-        before = connection.execute(
-            "SELECT id, rule_code, version, rule_value, is_active FROM business_rules ORDER BY id"
-        ).fetchall()
-        assert len(before) == 6
-    with pytest.raises(Exception, match="Cannot downgrade: later business rule versions exist"):
-        _migrate(raw, kind, "downgrade", REV3)
+            before = connection.execute(RULE_ROWS).fetchall()
+            assert len(before) == 6
+        with pytest.raises(DBAPIError, match=REFUSAL):
+            _migrate(raw, kind, "downgrade", REV3)
     with _connect(raw, kind) as connection:
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (REV4,)
-        assert (
-            connection.execute(
-                "SELECT id, rule_code, version, rule_value, is_active "
-                "FROM business_rules ORDER BY id"
-            ).fetchall()
-            == before
-        )
+        assert connection.execute(RULE_ROWS).fetchall() == before
+        assert connection.execute(
+            "SELECT version, is_active FROM business_rules WHERE rule_code=%s ORDER BY version",
+            (rule_code,),
+        ).fetchall() == [(1, not active), (2, active)]
         connection.execute(
-            "DELETE FROM business_rules WHERE rule_code='grading_rules' AND version=2"
+            "DELETE FROM business_rules WHERE rule_code=%s AND version=2", (rule_code,)
         )
     _migrate(raw, kind, "downgrade", REV3)
     with _connect(raw, kind) as connection:

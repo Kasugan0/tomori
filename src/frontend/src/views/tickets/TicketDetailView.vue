@@ -6,10 +6,12 @@ import AccessibleModal from '@/components/AccessibleModal.vue'
 import { confirmAction } from '@/shared/confirm'
 import { getDispatchCandidatesApi } from '@/api/dispatches'
 import type { ReviewResolvePayload } from '@/api/operations'
+import { getTicketDetailApi } from '@/api/tickets'
 import AuthImage from '@/components/AuthImage.vue'
 import PriorityTag from '@/components/PriorityTag.vue'
 import StatusTag from '@/components/StatusTag.vue'
-import { can } from '@/features/tickets/actions'
+import TicketOperationRecovery from '@/components/TicketOperationRecovery.vue'
+import { useTicketActions, type TicketAction } from '@/features/tickets/actions'
 import {
   FAULT_TYPE_LABELS,
   getNotEligibleReasonText,
@@ -29,7 +31,6 @@ import {
   formatResponseDeadline,
   isDeadlinePast,
 } from '@/shared/format'
-import { handleIdempotentError, useIdempotentSubmit } from '@/shared/idempotency'
 import type {
   AcceptanceDecision,
   DispatchCandidateItem,
@@ -81,25 +82,61 @@ const ticket = computed<FaultTicketDetailOut | null>(() => {
   return ticketsStore.detail.id === ticketId.value ? ticketsStore.detail : null
 })
 
-const currentUser = computed(() =>
-  authStore.account
-    ? { id: authStore.account.id, role_code: authStore.roleCode, scope_authorizations: authStore.scopeAuthorizations }
-    : null,
-)
+const allowsTicketAction = useTicketActions(authStore)
 
 const loadError = ref<string | null>(null)
 const actionSuccessMessage = ref<string | null>(null)
 
 // 权限裁决统一走 actions.ts can()
 const detailStale = computed(() => ticketsStore.staleTicketIds.includes(ticketId.value))
-const ticketWriteBlocked = computed(() => detailStale.value || ticketsStore.writingTicketIds.includes(ticketId.value))
-const canConfirmDraft = computed(() => !ticketWriteBlocked.value && can('confirm', ticket.value, currentUser.value))
-const canCancelTicket = computed(() => !ticketWriteBlocked.value && can('cancel', ticket.value, currentUser.value))
-const canRegradeTicket = computed(() => !ticketWriteBlocked.value && can('regrade', ticket.value, currentUser.value))
-const canDispatchTicket = computed(() => !ticketWriteBlocked.value && can('dispatch', ticket.value, currentUser.value))
-const canReassignTicket = computed(() => !ticketWriteBlocked.value && can('reassign', ticket.value, currentUser.value))
-const canAcceptTicket = computed(() => !ticketWriteBlocked.value && can('acceptance', ticket.value, currentUser.value))
-const canReviewResolve = computed(() => !ticketWriteBlocked.value && can('review-resolve', ticket.value, currentUser.value))
+const ticketIntent = computed(() => ticketsStore.ticketIntents[ticketId.value])
+const recoverableOperation = computed(() => ticketsStore.recoverableOperations[ticketId.value])
+const recoveryChecking = computed(() => ticketsStore.checkingOperationIds.includes(ticketId.value))
+const canRetryTicketIntent = computed(() => ticketIntent.value?.phase === 'unknown' &&
+  Boolean(recoverableOperation.value) && !recoveryChecking.value && !ticketsStore.operationStorageError)
+const intentLabels = { confirm: '确认工单', cancel: '撤销误报', regrade: '调整优先级', dispatch: '派工', reassign: '改派', acceptance: '验收', reviewResolve: '人工复核裁决' } as const
+function unreachableIntent(intent: never): never {
+  throw new Error(`未知工单操作：${String(intent)}`)
+}
+const intentSummary = computed((): string[] => {
+  const intent = ticketIntent.value
+  if (!intent) return []
+  const empty = (value: string | null | undefined) => value || '未填写'
+  const ids = (values: readonly number[] | undefined) => values?.join('、') || '无'
+  switch (intent.kind) {
+    case 'dispatch':
+      return [`维修员账号 ID：${intent.payload.technician_account_id}；授权 ID：${intent.payload.scope_authorization_id}`, `派工方式：${intent.payload.dispatch_mode ?? '未指定'}；备注：${empty(intent.payload.remark)}`]
+    case 'reassign':
+      return [`维修员账号 ID：${intent.payload.technician_account_id}；授权 ID：${intent.payload.scope_authorization_id}`, `升级改派：${intent.payload.escalate ? '是' : '否'}；原因：${intent.payload.reason}`]
+    case 'acceptance':
+      return [`验收结论：${intent.payload.decision}；意见：${empty(intent.payload.comment)}`, `证据 ID：${ids(intent.payload.evidence_ids)}`]
+    case 'cancel':
+      return [`撤销原因：${intent.payload}`]
+    case 'regrade':
+      return [`目标优先级：${intent.payload.priority}；原因：${intent.payload.reason}`]
+    case 'reviewResolve':
+      return [`裁决：${intent.payload.resolution}；原因：${intent.payload.reason}`, `督促时间：${empty(intent.payload.urged_at)}；督促单位：${empty(intent.payload.urged_unit)}；证据 ID：${ids(intent.payload.urge_evidence_ids)}`]
+    case 'confirm':
+      return [`故障类型：${intent.payload.fault_type}；优先级覆盖：${empty(intent.payload.priority_override)}；安全标记：${intent.payload.safety_flag ? '是' : '否'}`, `标题：${empty(intent.payload.title)}；描述：${empty(intent.payload.description)}；人工说明：${empty(intent.payload.manual_note)}`, ...intent.payload.candidate_decisions.map((item) => `证据 ID：${item.evidence_id}；候选 ID：${item.candidate_id}；处置：${item.decision}；故障类型：${empty(item.fault_type)}；人工说明：${empty(item.manual_note)}`)]
+  }
+  return unreachableIntent(intent)
+})
+function isTicketWriteBlocked(id: number): boolean {
+  return ticketsStore.operationStorageError || ticketsStore.staleTicketIds.includes(id) ||
+    Boolean(ticketsStore.ticketIntents[id] || ticketsStore.recoverableOperations[id]) ||
+    ticketsStore.checkingOperationIds.includes(id) || ticketsStore.writingTicketIds.includes(id)
+}
+const ticketWriteBlocked = computed(() => isTicketWriteBlocked(ticketId.value))
+function canStartTicketAction(action: TicketAction, now?: number): boolean {
+  return !ticketWriteBlocked.value && allowsTicketAction(action, ticket.value, now)
+}
+const canConfirmDraft = computed(() => canStartTicketAction('confirm'))
+const canCancelTicket = computed(() => canStartTicketAction('cancel'))
+const canRegradeTicket = computed(() => canStartTicketAction('regrade'))
+const canDispatchTicket = computed(() => canStartTicketAction('dispatch'))
+const canReassignTicket = computed(() => canStartTicketAction('reassign'))
+const canAcceptTicket = computed(() => canStartTicketAction('acceptance'))
+const canReviewResolve = computed(() => canStartTicketAction('review-resolve'))
 
 const isSlaOverdue = computed(() => {
   const t = ticket.value
@@ -131,7 +168,7 @@ const hasReworkThresholdAlert = computed(() => {
 })
 
 // AI 候选草稿编辑 / 确认
-const confirmSubmit = useIdempotentSubmit()
+const confirmSubmit = { isSubmitting: computed(() => ticketIntent.value?.kind === 'confirm' && ticketIntent.value.phase === 'inFlight') }
 const draftSaving = ref(false)
 const draftUnavailableVisible = ref(false)
 function handleModalError(error: unknown): void { console.error('打开工单弹窗失败', error); Message.error('弹窗打开失败，请重试') }
@@ -148,34 +185,38 @@ const draftRequiresManualNote = computed(() =>
 
 
 // 撤销误报
-const cancelSubmit = useIdempotentSubmit()
+const cancelSubmit = { isSubmitting: computed(() => ticketIntent.value?.kind === 'cancel' && ticketIntent.value.phase === 'inFlight') }
 const cancelReason = ref('')
 const cancelReasonInputRef = ref<{ focus: () => void } | null>(null)
 
 // 管理员调级
-const regradeSubmit = useIdempotentSubmit()
+const regradeSubmit = { isSubmitting: computed(() => ticketIntent.value?.kind === 'regrade' && ticketIntent.value.phase === 'inFlight') }
 const regradeDialogVisible = ref(false)
 const regradePriority = ref<PriorityCode>('P2')
 const regradeReason = ref('')
 
 // 派工 / 改派候选
-const dispatchSubmit = useIdempotentSubmit()
+const dispatchSubmit = { isSubmitting: computed(() => ticketIntent.value?.kind === 'dispatch' && ticketIntent.value.phase === 'inFlight') }
 const dispatchDialogVisible = ref(false)
 const dispatchCandidateId = ref<number | null>(null)
 const dispatchRemark = ref('')
+const dispatchOutcomeUnknown = computed(() => ticketIntent.value?.kind === 'dispatch' && ticketIntent.value.phase === 'unknown')
 
-const reassignSubmit = useIdempotentSubmit()
+const reassignSubmit = { isSubmitting: computed(() => ticketIntent.value?.kind === 'reassign' && ticketIntent.value.phase === 'inFlight') }
 const reassignDialogVisible = ref(false)
 const reassignCandidateId = ref<number | null>(null)
 const reassignReason = ref('')
 const reassignEscalate = ref(false)
+const writeDialogOpen = computed(() => regradeDialogVisible.value || dispatchDialogVisible.value || reassignDialogVisible.value)
+const reassignOutcomeUnknown = computed(() => ticketIntent.value?.kind === 'reassign' && ticketIntent.value.phase === 'unknown')
 
 const loadingCandidates = ref(false)
 const candidateList = ref<DispatchCandidateItem[]>([])
 const excludedList = ref<DispatchExcludedItem[]>([])
 
 // 人工复核裁决
-const resolveSubmit = useIdempotentSubmit()
+const resolvePreparing = ref(false)
+const resolveSubmit = { isSubmitting: computed(() => resolvePreparing.value || (ticketIntent.value?.kind === 'reviewResolve' && ticketIntent.value.phase === 'inFlight')) }
 const resolveResolution = ref<ReviewResolution | null>(null)
 const resolveReason = ref('')
 const resolveReasonInputRef = ref<{ focus: () => void } | null>(null)
@@ -236,6 +277,7 @@ function clearUrgeFields(): void {
 }
 
 async function onUrgeFilesChange(event: Event): Promise<void> {
+  if (!canReviewResolve.value || resolvePreparing.value) return
   const input = event.target as HTMLInputElement | null
   const files = input?.files ? Array.from(input.files) : []
   urgeEvidenceError.value = null
@@ -249,14 +291,14 @@ async function onUrgeFilesChange(event: Event): Promise<void> {
   const limitError = uploadLimitError(combined)
   if (limitError) { urgeEvidenceError.value = limitError; if (input) input.value = ''; return }
   const validation = await validateStaticImageFiles(combined)
-  if (!isSameContext(generation, expectedTicketId) || session !== authStore.sessionGeneration || selectionSeq !== urgeFileSelectionSeq) return
+  if (!isSameContext(generation, expectedTicketId) || session !== authStore.sessionGeneration || selectionSeq !== urgeFileSelectionSeq || !canReviewResolve.value) return
   if (!validation.valid) {
     urgeEvidenceError.value = validation.message || '图片校验未通过'
     if (input) input.value = ''
     return
   }
 
-  pendingUrgeFiles.value = combined
+  pendingUrgeFiles.value = [...pendingUrgeFiles.value, ...files]
   if (input) input.value = ''
 }
 
@@ -266,42 +308,9 @@ function removePendingUrgeFile(idx: number): void {
   urgeEvidenceError.value = null
 }
 
-async function uploadPendingUrgeEvidences(): Promise<number[]> {
-  const t = ticket.value
-  if (!t || pendingUrgeFiles.value.length === 0) return []
-  const expectedTicketId = t.id
-  const generation = viewGeneration
-  const selection = urgeFileSelectionSeq
-  const files = [...pendingUrgeFiles.value]
-  const current = () => isSameContext(generation, expectedTicketId) && selection === urgeFileSelectionSeq
-  urgeEvidenceUploading.value = true
-  try {
-    const validation = await validateStaticImageFiles(files)
-    if (!current()) throw new Error('STALE_TICKET_CONTEXT')
-    if (!validation.valid) {
-      urgeEvidenceError.value = validation.message || '图片校验未通过'
-      throw new Error(validation.code || 'VALIDATION_ERROR')
-    }
-    const uploaded = await ticketsStore.uploadEvidence(
-      expectedTicketId,
-      files,
-      'ACCEPTANCE_PHOTO',
-      'urge',
-    )
-    const ids = uploaded.map((ev) => ev.id)
-    if (!current()) throw new Error('STALE_TICKET_CONTEXT')
-    pendingUrgeFiles.value = []
-    if (urgeFileInputRef.value) {
-      urgeFileInputRef.value.value = ''
-    }
-    return ids
-  } finally {
-    if (isSameContext(generation, expectedTicketId)) urgeEvidenceUploading.value = false
-  }
-}
-
 // 验收 & 返修
-const acceptSubmit = useIdempotentSubmit()
+const acceptPreparing = ref(false)
+const acceptSubmit = { isSubmitting: computed(() => acceptPreparing.value || (ticketIntent.value?.kind === 'acceptance' && ticketIntent.value.phase === 'inFlight')) }
 const acceptDecision = ref<AcceptanceDecision | null>(null)
 const acceptComment = ref('')
 const lastReworkCreated = ref<ReworkOrderOut | null>(null)
@@ -350,8 +359,9 @@ async function confirmDialog(
   message: string,
   title: string,
   confirmButtonText = '确认',
+  preserveAcceptedOnNavigation = false,
 ): Promise<boolean> {
-  return confirmAction({ title, content: message, okText: confirmButtonText, cancelText: '取消' })
+  return confirmAction({ title, content: message, okText: confirmButtonText, cancelText: '取消', ...(preserveAcceptedOnNavigation ? { preserveAcceptedOnNavigation } : {}) })
 }
 
 function syncDraftFromTicket(detail: FaultTicketOut): void {
@@ -367,29 +377,24 @@ function resetTransientForms(): void {
   acceptFileSelectionSeq++
   loadDetailSeq++
   draftUnavailableVisible.value = false
+  draftSaving.value = false
   loadError.value = null
   actionSuccessMessage.value = null
   cancelReason.value = ''
-  cancelSubmit.resetKey()
-  confirmSubmit.resetKey()
   regradeDialogVisible.value = false
   regradeReason.value = ''
-  regradeSubmit.resetKey()
   dispatchDialogVisible.value = false
   loadingCandidates.value = false
   candidateList.value = []
   excludedList.value = []
   dispatchCandidateId.value = null
   dispatchRemark.value = ''
-  dispatchSubmit.resetKey()
   reassignDialogVisible.value = false
   reassignCandidateId.value = null
   reassignReason.value = ''
   reassignEscalate.value = false
-  reassignSubmit.resetKey()
   resolveResolution.value = null
   resolveReason.value = ''
-  resolveSubmit.resetKey()
   acceptDecision.value = null
   acceptComment.value = ''
   lastReworkCreated.value = null
@@ -397,7 +402,8 @@ function resetTransientForms(): void {
   acceptPhotoError.value = null
   acceptPhotoUploading.value = false
   urgeEvidenceUploading.value = false
-  acceptSubmit.resetKey()
+  acceptPreparing.value = false
+  resolvePreparing.value = false
 }
 
 async function loadDetail(): Promise<void> {
@@ -425,27 +431,12 @@ async function loadDetail(): Promise<void> {
   }
 }
 
-// 表单修改时重置幂等键，防止同键异体
-watch([draftTitle, draftFaultType, draftDescription, draftManualNote, draftSafetyFlag, draftPriorityOverride], () => {
-  if (!confirmSubmit.isSubmitting.value) confirmSubmit.resetKey()
-})
-watch(cancelReason, () => {
-  if (!cancelSubmit.isSubmitting.value) cancelSubmit.resetKey()
-})
-watch([regradePriority, regradeReason], () => {
-  if (!regradeSubmit.isSubmitting.value) regradeSubmit.resetKey()
-})
-watch([dispatchCandidateId, dispatchRemark], () => {
-  if (!dispatchSubmit.isSubmitting.value) dispatchSubmit.resetKey()
-})
-watch([reassignCandidateId, reassignReason, reassignEscalate], () => {
-  if (!reassignSubmit.isSubmitting.value) reassignSubmit.resetKey()
-})
-watch([resolveResolution, resolveReason, resolveUrgedAt, resolveUrgedUnit, uploadedUrgeEvidenceIds], () => {
-  if (!resolveSubmit.isSubmitting.value) resolveSubmit.resetKey()
-})
-watch([acceptDecision, acceptComment], () => {
-  if (!acceptSubmit.isSubmitting.value) acceptSubmit.resetKey()
+watch([ticketId, recoveryChecking], ([id, checking], [previousId]) => {
+  if (id !== previousId || checking || recoverableOperation.value || !ticketsStore.operationNotices[id]) return
+  regradeDialogVisible.value = false
+  dispatchDialogVisible.value = false
+  reassignDialogVisible.value = false
+  if (ticket.value && !detailStale.value) syncDraftFromTicket(ticket.value)
 })
 
 watch(() => authStore.sessionGeneration, () => {
@@ -467,7 +458,7 @@ watch(
 
 async function handleSaveDraft(): Promise<void> {
   const t = ticket.value
-  if (!t || !canConfirmDraft.value) return
+  if (!t || !canStartTicketAction('confirm', Date.now()) || draftSaving.value || draftTitle.value.trim().length === 0) return
   if (draftRequiresManualNote.value && draftManualNote.value.trim().length === 0) return
   const expectedTicketId = t.id
   const generation = viewGeneration
@@ -487,13 +478,13 @@ async function handleSaveDraft(): Promise<void> {
   } catch {
     // 全局错误横幅处理
   } finally {
-    draftSaving.value = false
+    if (isSameContext(generation, expectedTicketId)) draftSaving.value = false
   }
 }
 
 async function handleConfirmDraft(): Promise<void> {
   const t = ticket.value
-  if (!t || !canConfirmDraft.value) return
+  if (!t || !canStartTicketAction('confirm', Date.now())) return
   const evidences = t.evidences.filter((ev) => ev.ai_result_json !== null)
   if (t.evidences.some((ev) => ev.analysis_id !== null && !ev.ai_result_json) ||
       !evidences.some((ev) => (ev.ai_result_json?.candidates.length ?? 0) > 0)) {
@@ -504,14 +495,14 @@ async function handleConfirmDraft(): Promise<void> {
   const generation = viewGeneration
   if (inspection.files.length || inspection.hasAnalyzed || inspection.description.trim()) {
     const ok = await confirmDialog('继续将替换巡查页面当前未提交的内容，是否继续？', '恢复草稿')
-    if (!ok || !isSameContext(generation, t.id) || !canConfirmDraft.value) return
+    if (!ok || !isSameContext(generation, t.id) || !canStartTicketAction('confirm', Date.now())) return
   }
   inspection.resumeDraft(t, evidences)
   await router.push('/inspection/new')
 }
 
 function focusCancelReason(): void {
-  if (!canCancelTicket.value) return
+  if (!canStartTicketAction('cancel', Date.now())) return
   void nextTick(() => {
     cancelReasonInputRef.value?.focus()
   })
@@ -519,32 +510,31 @@ function focusCancelReason(): void {
 
 async function handleCancelConfirm(): Promise<void> {
   const t = ticket.value
-  if (!t || !canCancelTicket.value || cancelReason.value.trim().length === 0) return
+  if (!t || !canStartTicketAction('cancel', Date.now()) || cancelReason.value.trim().length === 0) return
   const expectedTicketId = t.id
   const generation = viewGeneration
+  const reason = cancelReason.value.trim()
   const ok = await confirmDialog(
     '撤销后该点位释放重复报障限制，可重新报障。确认撤销本工单？',
     '确认撤销误报',
     '确认撤销',
   )
-  if (!ok || !isSameContext(generation, expectedTicketId)) return
+  if (!ok || !isSameContext(generation, expectedTicketId) || !canStartTicketAction('cancel', Date.now())) return
 
   bannerStore.clear()
   actionSuccessMessage.value = null
   try {
-    await cancelSubmit.run((key, onReplay) =>
-      ticketsStore.cancel(expectedTicketId, cancelReason.value.trim(), key, onReplay),
-    )
+    await ticketsStore.cancel(expectedTicketId, reason)
     if (!isSameContext(generation, expectedTicketId)) return
     cancelReason.value = ''
     actionSuccessMessage.value = '工单已撤销（CANCELLED），点位防重限制已释放'
-  } catch (err: unknown) {
-    handleIdempotentError(err, cancelSubmit)
+  } catch {
+    // 全局错误横幅及共享恢复提示处理
   }
 }
 
 function openRegradeDialog(): void {
-  if (!ticket.value || !canRegradeTicket.value) return
+  if (!ticket.value || !canRegradeTicket.value || writeDialogOpen.value) return
   regradePriority.value = ticket.value.priority ?? 'P2'
   regradeReason.value = ''
   regradeDialogVisible.value = true
@@ -558,20 +548,16 @@ async function handleRegradeSubmit(): Promise<void> {
   bannerStore.clear()
   actionSuccessMessage.value = null
   try {
-    await regradeSubmit.run((key, onReplay) =>
-      ticketsStore.regrade(
-        expectedTicketId,
-        { priority: regradePriority.value, reason: regradeReason.value.trim() },
-        key,
-        onReplay,
-      ),
+    await ticketsStore.regrade(
+      expectedTicketId,
+      { priority: regradePriority.value, reason: regradeReason.value.trim() },
     )
     if (!isSameContext(generation, expectedTicketId)) return
     regradeDialogVisible.value = false
     regradeReason.value = ''
     actionSuccessMessage.value = `优先级已调整为 ${regradePriority.value}（维修截止时间不变）`
-  } catch (err: unknown) {
-    handleIdempotentError(err, regradeSubmit)
+  } catch {
+    // 全局错误横幅及共享恢复提示处理
   }
 }
 
@@ -589,7 +575,7 @@ async function loadDispatchCandidates(id: number): Promise<void> {
     candidateList.value = res.candidates
     excludedList.value = res.excluded
   } catch (err: unknown) {
-    if (isCurrent() && isApiError(err)) bannerStore.showFromApiError(err)
+    if (isCurrent() && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (isCurrent()) loadingCandidates.value = false
   }
@@ -597,7 +583,7 @@ async function loadDispatchCandidates(id: number): Promise<void> {
 
 function openDispatchDialog(): void {
   const t = ticket.value
-  if (!t || !canDispatchTicket.value) return
+  if (!t || !canStartTicketAction('dispatch', Date.now()) || writeDialogOpen.value) return
   dispatchCandidateId.value = null
   dispatchRemark.value = ''
   dispatchDialogVisible.value = true
@@ -606,7 +592,7 @@ function openDispatchDialog(): void {
 
 async function handleDispatchSubmit(): Promise<void> {
   const t = ticket.value
-  if (!t || !canDispatchTicket.value || dispatchCandidateId.value === null) return
+  if (!t || !canStartTicketAction('dispatch', Date.now()) || dispatchCandidateId.value === null) return
   const expectedTicketId = t.id
   const generation = viewGeneration
   const candidate = candidateList.value.find((c) => c.account_id === dispatchCandidateId.value)
@@ -615,30 +601,66 @@ async function handleDispatchSubmit(): Promise<void> {
   bannerStore.clear()
   actionSuccessMessage.value = null
   try {
-    await dispatchSubmit.run((key, onReplay) =>
-      ticketsStore.dispatch(
-        expectedTicketId,
-        {
-          technician_account_id: candidate.account_id,
-          scope_authorization_id: candidate.scope_authorization_id,
-          dispatch_mode: 'MANUAL',
-          remark: dispatchRemark.value.trim() || null,
-        },
-        key,
-        onReplay,
-      ),
+    await ticketsStore.dispatch(
+      expectedTicketId,
+      {
+        technician_account_id: candidate.account_id,
+        scope_authorization_id: candidate.scope_authorization_id,
+        dispatch_mode: 'MANUAL',
+        remark: dispatchRemark.value.trim() || null,
+      },
     )
     if (!isSameContext(generation, expectedTicketId)) return
     dispatchDialogVisible.value = false
     actionSuccessMessage.value = `已派工给 ${candidate.full_name}（${candidate.username}）`
-  } catch (err: unknown) {
-    handleIdempotentError(err, dispatchSubmit)
+  } catch {
+    // 全局错误横幅及共享恢复提示处理
+  }
+}
+
+async function retryTicketIntent(): Promise<void> {
+  const intent = ticketIntent.value
+  if (!intent || !canRetryTicketIntent.value) return
+  const expectedTicketId = ticketId.value
+  const generation = viewGeneration
+  const kind = intent.kind
+  bannerStore.clear()
+  actionSuccessMessage.value = null
+  try {
+    const result = await ticketsStore.retryTicketIntent(expectedTicketId)
+    if (!isSameContext(generation, expectedTicketId)) return
+    dispatchDialogVisible.value = false
+    reassignDialogVisible.value = false
+    dispatchCandidateId.value = null
+    dispatchRemark.value = ''
+    reassignCandidateId.value = null
+    reassignReason.value = ''
+    reassignEscalate.value = false
+    if (kind === 'cancel') cancelReason.value = ''
+    if (kind === 'regrade') {
+      regradeDialogVisible.value = false
+      regradeReason.value = ''
+    }
+    if (kind === 'reviewResolve') {
+      resolveResolution.value = null
+      resolveReason.value = ''
+      clearUrgeFields()
+    }
+    if (kind === 'acceptance' && result && 'rework_order' in result) {
+      lastReworkCreated.value = result.rework_order ?? null
+      acceptDecision.value = null
+      acceptComment.value = ''
+      pendingAcceptFiles.value = []
+    }
+    actionSuccessMessage.value = '原操作已确认完成，请核对工单详情'
+  } catch {
+    // 保留共享意图，由原 payload 和 key 继续重试。
   }
 }
 
 function openReassignDialog(): void {
   const t = ticket.value
-  if (!t || !canReassignTicket.value) return
+  if (!t || !canStartTicketAction('reassign', Date.now()) || writeDialogOpen.value) return
   reassignCandidateId.value = null
   reassignReason.value = ''
   reassignEscalate.value = isSlaOverdue.value
@@ -648,7 +670,7 @@ function openReassignDialog(): void {
 
 async function handleReassignSubmit(): Promise<void> {
   const t = ticket.value
-  if (!t || !canReassignTicket.value) return
+  if (!t || !canStartTicketAction('reassign', Date.now())) return
   if (reassignCandidateId.value === null || reassignReason.value.trim().length === 0) return
   const expectedTicketId = t.id
   const generation = viewGeneration
@@ -658,25 +680,21 @@ async function handleReassignSubmit(): Promise<void> {
   bannerStore.clear()
   actionSuccessMessage.value = null
   try {
-    await reassignSubmit.run((key, onReplay) =>
-      ticketsStore.reassign(
-        expectedTicketId,
-        {
-          technician_account_id: candidate.account_id,
-          scope_authorization_id: candidate.scope_authorization_id,
-          reason: reassignReason.value.trim(),
-          escalate: reassignEscalate.value,
-        },
-        key,
-        onReplay,
-      ),
+    await ticketsStore.reassign(
+      expectedTicketId,
+      {
+        technician_account_id: candidate.account_id,
+        scope_authorization_id: candidate.scope_authorization_id,
+        reason: reassignReason.value.trim(),
+        escalate: reassignEscalate.value,
+      },
     )
     if (!isSameContext(generation, expectedTicketId)) return
     reassignDialogVisible.value = false
     reassignReason.value = ''
     actionSuccessMessage.value = `已改派给 ${candidate.full_name}（${candidate.username}）`
-  } catch (err: unknown) {
-    handleIdempotentError(err, reassignSubmit)
+  } catch {
+    // 全局错误横幅及共享恢复提示处理
   }
 }
 
@@ -690,31 +708,36 @@ function focusResolveSection(): void {
 async function handleReviewResolve(): Promise<void> {
   const t = ticket.value
   if (!t || !canSubmitResolve.value || resolveResolution.value === null) return
-  const expectedTicketId = t.id
-  const generation = viewGeneration
+  const submission = captureEvidenceSubmission(t)
+  const files = [...pendingUrgeFiles.value]
   const chosen = resolveResolution.value
+  const uploadsEvidence = chosen === 'SPECIAL_CLOSE' && files.length > 0
   const reasonText = resolveReason.value.trim()
   const urgedAtValue = resolveUrgedAt.value
   const urgedUnitValue = resolveUrgedUnit.value.trim()
   const existingUrgeIds = [...uploadedUrgeEvidenceIds.value]
 
-  const ok = await confirmDialog(
-    `确认执行人工复核裁决「${REVIEW_RESOLUTION_LABELS[chosen]}」？`,
-    '确认复核裁决',
-    '确认裁决',
-  )
-  if (!ok || !isSameContext(generation, expectedTicketId)) return
-
-  bannerStore.clear()
-  actionSuccessMessage.value = null
+  resolvePreparing.value = true
   try {
+    const ok = await confirmDialog(
+      `确认执行人工复核裁决「${REVIEW_RESOLUTION_LABELS[chosen]}」？`,
+      '确认复核裁决',
+      '确认裁决',
+      uploadsEvidence,
+    )
+    if (!ok || !submission.sessionCurrent() || (!uploadsEvidence && !submission.viewCurrent())) return
+
+    if (submission.viewCurrent()) {
+      bannerStore.clear()
+      actionSuccessMessage.value = null
+    }
     let urgeIds = existingUrgeIds
-    if (chosen === 'SPECIAL_CLOSE' && pendingUrgeFiles.value.length > 0) {
-      const uploadedIds = await uploadPendingUrgeEvidences()
-      if (!isSameContext(generation, expectedTicketId)) return
+    if (uploadsEvidence) {
+      const uploadedIds = await uploadEvidenceFiles(submission, files, 'urge')
+      if (uploadedIds.length === 0) return
       urgeIds = [...existingUrgeIds, ...uploadedIds]
-      if (ticketsStore.staleTicketIds.includes(expectedTicketId)) {
-        actionSuccessMessage.value = '证据上传成功，请重新加载后继续提交复核裁决'
+      if (ticketsStore.staleTicketIds.includes(submission.id)) {
+        if (submission.viewCurrent()) actionSuccessMessage.value = '证据上传成功，请重新加载后继续提交复核裁决'
         return
       }
     }
@@ -725,25 +748,30 @@ async function handleReviewResolve(): Promise<void> {
       payload.urged_unit = urgedUnitValue
       payload.urge_evidence_ids = urgeIds
     }
-    await resolveSubmit.run((key, onReplay) =>
-      ticketsStore.reviewResolve(expectedTicketId, payload, key, onReplay),
-    )
-    if (!isSameContext(generation, expectedTicketId)) return
+    if (uploadsEvidence) {
+      const original = await readSubmissionTicket(submission)
+      if (!allowsEvidenceSubmission('review-resolve', submission, original)) return
+    } else if (!canStartTicketAction('review-resolve', Date.now())) return
+    await ticketsStore.reviewResolve(submission.id, payload)
+    if (!submission.viewCurrent()) return
     resolveResolution.value = null
     resolveReason.value = ''
     clearUrgeFields()
     actionSuccessMessage.value = '管理员人工复核裁决已完成'
-  } catch (err: unknown) {
-    handleIdempotentError(err, resolveSubmit)
+  } catch {
+    // 全局错误横幅及共享恢复提示处理
+  } finally {
+    if (submission.viewCurrent()) resolvePreparing.value = false
   }
 }
 
 function selectAcceptDecision(decision: AcceptanceDecision): void {
-  if (!canAcceptTicket.value) return
+  if (!canStartTicketAction('acceptance', Date.now()) || acceptPreparing.value) return
   acceptDecision.value = decision
 }
 
 async function onAcceptanceFilesChange(event: Event): Promise<void> {
+  if (!canStartTicketAction('acceptance', Date.now()) || acceptPreparing.value) return
   const input = event.target as HTMLInputElement | null
   const files = input?.files ? Array.from(input.files) : []
   acceptPhotoError.value = null
@@ -757,14 +785,14 @@ async function onAcceptanceFilesChange(event: Event): Promise<void> {
   const limitError = uploadLimitError(combined)
   if (limitError) { acceptPhotoError.value = limitError; if (input) input.value = ''; return }
   const validation = await validateStaticImageFiles(combined)
-  if (!isSameContext(generation, expectedTicketId) || session !== authStore.sessionGeneration || selectionSeq !== acceptFileSelectionSeq) return
+  if (!isSameContext(generation, expectedTicketId) || session !== authStore.sessionGeneration || selectionSeq !== acceptFileSelectionSeq || !canStartTicketAction('acceptance', Date.now())) return
   if (!validation.valid) {
     acceptPhotoError.value = validation.message || '图片校验未通过'
     if (input) input.value = ''
     return
   }
 
-  pendingAcceptFiles.value = combined
+  pendingAcceptFiles.value = [...pendingAcceptFiles.value, ...files]
   if (input) input.value = ''
 }
 
@@ -774,49 +802,75 @@ function removePendingAcceptFile(idx: number): void {
   acceptPhotoError.value = null
 }
 
-async function uploadPendingAcceptPhotos(): Promise<number[]> {
-  const t = ticket.value
-  if (!t || pendingAcceptFiles.value.length === 0) return []
-  const expectedTicketId = t.id
+function captureEvidenceSubmission(source: FaultTicketDetailOut) {
+  const id = source.id
   const generation = viewGeneration
-  const selection = acceptFileSelectionSeq
-  const files = [...pendingAcceptFiles.value]
-  const current = () => isSameContext(generation, expectedTicketId) && selection === acceptFileSelectionSeq
-  acceptPhotoUploading.value = true
+  const session = authStore.sessionGeneration
+  return {
+    id,
+    sessionCurrent: () => session === authStore.sessionGeneration,
+    viewCurrent: () => session === authStore.sessionGeneration && isSameContext(generation, id),
+  }
+}
+
+type EvidenceSubmission = ReturnType<typeof captureEvidenceSubmission>
+
+async function readSubmissionTicket(submission: EvidenceSubmission): Promise<FaultTicketDetailOut | null> {
+  if (!submission.sessionCurrent() || isTicketWriteBlocked(submission.id)) return null
+  if (submission.viewCurrent() && ticket.value) return ticket.value
+  return getTicketDetailApi(submission.id, { metaFlags: { skipGlobalErrorBanner: true } })
+}
+
+function allowsEvidenceSubmission(action: 'acceptance' | 'review-resolve', submission: EvidenceSubmission, original: FaultTicketDetailOut | null): boolean {
+  return submission.sessionCurrent() && original?.id === submission.id && !isTicketWriteBlocked(submission.id) &&
+    allowsTicketAction(action, original, Date.now())
+}
+
+async function uploadEvidenceFiles(submission: EvidenceSubmission, files: File[], purpose: 'acceptance' | 'urge'): Promise<number[]> {
+  const acceptance = purpose === 'acceptance'
+  const action = acceptance ? 'acceptance' : 'review-resolve'
+  const error = acceptance ? acceptPhotoError : urgeEvidenceError
+  const uploading = acceptance ? acceptPhotoUploading : urgeEvidenceUploading
+  const pending = acceptance ? pendingAcceptFiles : pendingUrgeFiles
+  const input = acceptance ? acceptFileInputRef : urgeFileInputRef
+  const getSelectionVersion = () => acceptance ? acceptFileSelectionSeq : urgeFileSelectionSeq
+  const selection = getSelectionVersion()
+  const ownsSelection = () => submission.viewCurrent() && selection === getSelectionVersion()
+  if (submission.viewCurrent()) uploading.value = true
   try {
     const validation = await validateStaticImageFiles(files)
-    if (!current()) throw new Error('STALE_TICKET_CONTEXT')
     if (!validation.valid) {
-      acceptPhotoError.value = validation.message || '图片校验未通过'
-      throw new Error(validation.code || 'VALIDATION_ERROR')
+      if (ownsSelection()) error.value = validation.message || '图片校验未通过'
+      return []
     }
-    const uploaded = await ticketsStore.uploadEvidence(
-      expectedTicketId,
-      files,
-      'ACCEPTANCE_PHOTO',
-      'acceptance',
-    )
-    const ids = uploaded.map((ev) => ev.id)
-    if (!current()) throw new Error('STALE_TICKET_CONTEXT')
-    pendingAcceptFiles.value = []
-    if (acceptFileInputRef.value) {
-      acceptFileInputRef.value.value = ''
+    const original = await readSubmissionTicket(submission)
+    if (!allowsEvidenceSubmission(action, submission, original)) return []
+    const uploaded = await ticketsStore.uploadEvidence(submission.id, files, 'ACCEPTANCE_PHOTO', purpose)
+    if (!submission.sessionCurrent()) return []
+    if (submission.viewCurrent()) {
+      pending.value = pending.value.filter((file) => !files.includes(file))
+      if (ownsSelection() && input.value) input.value.value = ''
     }
-    return ids
+    return uploaded.map((ev) => ev.id)
+  } catch (failure) {
+    if (submission.viewCurrent() && isApiError(failure) && failure.httpStatus !== 401) {
+      bannerStore.showFromApiError(failure)
+    }
+    return []
   } finally {
-    if (isSameContext(generation, expectedTicketId)) acceptPhotoUploading.value = false
+    if (submission.viewCurrent()) uploading.value = false
   }
 }
 
 async function handleManualUploadAcceptPhotos(): Promise<void> {
   const t = ticket.value
-  if (!t || ticketWriteBlocked.value || pendingAcceptFiles.value.length === 0) return
-  const expectedTicketId = t.id
-  const generation = viewGeneration
+  if (!t || !canStartTicketAction('acceptance', Date.now()) || acceptPreparing.value || acceptPhotoUploading.value || pendingAcceptFiles.value.length === 0) return
+  const submission = captureEvidenceSubmission(t)
+  const files = [...pendingAcceptFiles.value]
   bannerStore.clear()
   try {
-    await uploadPendingAcceptPhotos()
-    if (!isSameContext(generation, expectedTicketId)) return
+    const uploadedIds = await uploadEvidenceFiles(submission, files, 'acceptance')
+    if (!submission.viewCurrent() || uploadedIds.length === 0) return
     actionSuccessMessage.value = '验收照片上传成功'
   } catch {
     // 校验提示或全局错误横幅处理
@@ -825,59 +879,61 @@ async function handleManualUploadAcceptPhotos(): Promise<void> {
 
 async function handleSubmitAcceptance(): Promise<void> {
   const t = ticket.value
-  if (!t || !canSubmitAcceptance.value || acceptDecision.value === null) return
-  const expectedTicketId = t.id
-  const generation = viewGeneration
+  if (!t || !canSubmitAcceptance.value || !canStartTicketAction('acceptance', Date.now()) || acceptDecision.value === null) return
+  const submission = captureEvidenceSubmission(t)
+  const files = [...pendingAcceptFiles.value]
   const decision = acceptDecision.value
-
+  const comment = acceptComment.value.trim() || null
   const existingAcceptIds = [...uploadedAcceptEvidenceIds.value]
-  if (decision === 'APPROVED') {
-    const ok = await confirmDialog(
-      '通过后工单将关闭，不可再次返修，是否确认验收通过？',
-      '确认验收通过',
-      '确认通过',
-    )
-    if (!ok || !isSameContext(generation, expectedTicketId)) return
-  }
-
-  bannerStore.clear()
-  actionSuccessMessage.value = null
-  lastReworkCreated.value = null
+  acceptPreparing.value = true
 
   try {
+    if (decision === 'APPROVED') {
+      const ok = await confirmDialog(
+        '通过后工单将关闭，不可再次返修，是否确认验收通过？',
+        '确认验收通过',
+        '确认通过',
+        files.length > 0,
+      )
+      if (!ok || !submission.sessionCurrent() || (files.length === 0 && !submission.viewCurrent())) return
+    }
+
+    if (submission.viewCurrent()) {
+      bannerStore.clear()
+      actionSuccessMessage.value = null
+      lastReworkCreated.value = null
+    }
     let acceptIds = existingAcceptIds
-    if (pendingAcceptFiles.value.length > 0) {
-      const uploadedIds = await uploadPendingAcceptPhotos()
-      if (!isSameContext(generation, expectedTicketId)) return
+    if (files.length > 0) {
+      const uploadedIds = await uploadEvidenceFiles(submission, files, 'acceptance')
+      if (uploadedIds.length === 0) return
       acceptIds = [...existingAcceptIds, ...uploadedIds]
-      if (ticketsStore.staleTicketIds.includes(expectedTicketId)) {
-        actionSuccessMessage.value = '照片上传成功，请重新加载后继续提交验收'
+      if (ticketsStore.staleTicketIds.includes(submission.id)) {
+        if (submission.viewCurrent()) actionSuccessMessage.value = '照片上传成功，请重新加载后继续提交验收'
         return
       }
     }
-    const evidenceIds = acceptIds.length > 0 ? acceptIds : undefined
-    const res = await acceptSubmit.run((key, onReplay) =>
-      ticketsStore.submitAcceptance(
-        expectedTicketId,
-        {
-          decision,
-          comment: acceptComment.value.trim() || null,
-          evidence_ids: evidenceIds,
-        },
-        key,
-        onReplay,
-      ),
-    )
-    if (!isSameContext(generation, expectedTicketId)) return
+    if (files.length > 0) {
+      const original = await readSubmissionTicket(submission)
+      if (!allowsEvidenceSubmission('acceptance', submission, original)) return
+    } else if (!canStartTicketAction('acceptance', Date.now())) return
+    const res = await ticketsStore.submitAcceptance(submission.id, {
+      decision,
+      comment,
+      evidence_ids: acceptIds.length > 0 ? acceptIds : undefined,
+    })
+    if (!submission.viewCurrent()) return
     if (res.decision === 'REJECTED' && res.rework_order) {
       lastReworkCreated.value = res.rework_order
     }
     acceptDecision.value = null
     acceptComment.value = ''
-      actionSuccessMessage.value =
+    actionSuccessMessage.value =
       decision === 'APPROVED' ? '验收已通过，工单已关闭（CLOSED）' : '已驳回返修'
-  } catch (err: unknown) {
-    handleIdempotentError(err, acceptSubmit)
+  } catch {
+    // 全局错误横幅及共享恢复提示处理
+  } finally {
+    if (submission.viewCurrent()) acceptPreparing.value = false
   }
 }
 </script>
@@ -888,13 +944,29 @@ async function handleSubmitAcceptance(): Promise<void> {
       无法获取图片上传限制，请重试后上传。
       <a-button @click="loadUploadLimits">重试</a-button>
     </a-alert>
+    <a-alert v-if="ticketsStore.operationStorageError" type="warning" :closable="false" show-icon>
+      无法访问或更新会话中的工单操作记录，工单写入已暂停。请检查浏览器的会话存储设置。
+    </a-alert>
+    <TicketOperationRecovery v-if="!writeDialogOpen && Number.isSafeInteger(ticketId) && ticketId > 0" :key="ticketId" :ticket-id="ticketId" />
     <a-alert v-if="detailStale && !ticketsStore.writingTicketIds.includes(ticketId)" type="warning" :closable="false" show-icon>
-      操作已成功，但工单详情刷新失败；下方历史记录和关联数据可能不是最新。请重新加载详情后再操作。
-      <a-button   @click="loadDetail">重新加载详情</a-button>
+      工单详情需要刷新。请重新加载并核对最新状态后再操作。
+      <a-button :disabled="ticketsStore.loadingDetail || recoveryChecking" @click="loadDetail">重新加载详情</a-button>
+    </a-alert>
+    <a-alert v-if="ticketIntent" type="warning" :closable="false" show-icon>
+      <template v-if="ticketIntent.phase === 'inFlight'">
+        此工单的「{{ intentLabels[ticketIntent.kind] }}」正在提交，暂不可执行其他写操作。离开页面后操作仍会继续，返回本工单可查看结果。
+      </template>
+      <template v-else>
+        此工单的「{{ intentLabels[ticketIntent.kind] }}」结果未知。你可以查询结果或主动弃用，也可以核对下方原始内容后原样重试。
+        <div data-testid="ticket-intent-summary">
+          <div v-for="(line, index) in intentSummary" :key="index">{{ line }}</div>
+        </div>
+        <a-button :disabled="!canRetryTicketIntent" @click="retryTicketIntent">原样重试</a-button>
+      </template>
     </a-alert>
     <div class="tomori-page-header">
       <div class="page-heading-group">
-        <a-button   @click="router.push('/tickets')">
+        <a-button @click="router.push('/tickets')">
           返回工单列表
         </a-button>
         <h1 class="tomori-page-title">工单详情</h1>
@@ -902,7 +974,7 @@ async function handleSubmitAcceptance(): Promise<void> {
       <a-button
         
         
-        :disabled="ticketsStore.loadingDetail"
+        :disabled="ticketsStore.loadingDetail || recoveryChecking"
         @click="loadDetail"
       >
         刷新详情
@@ -923,7 +995,7 @@ async function handleSubmitAcceptance(): Promise<void> {
 
     <a-card v-else-if="loadError && !ticket" class="state-box">
       <div style="margin-bottom: 12px">{{ loadError }}</div>
-      <a-button @click="loadDetail">重新加载</a-button>
+      <a-button :disabled="recoveryChecking" @click="loadDetail">重新加载</a-button>
     </a-card>
 
     <template v-else-if="ticket">
@@ -1023,7 +1095,7 @@ async function handleSubmitAcceptance(): Promise<void> {
               >
                 {{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}
                 <span
-                  v-if="isSlaOverdue && ticket.repair_deadline_at"
+                  v-if="isSlaOverdue && overdueStage === 'REPAIR' && ticket.repair_deadline_at"
                   class="is-overdue-text"
                   style="margin-left: 6px; font-size: 12px"
                 >
@@ -1106,7 +1178,7 @@ async function handleSubmitAcceptance(): Promise<void> {
               <a-button
                 
                 
-                :disabled="draftSaving || confirmSubmit.isSubmitting.value || draftTitle.trim().length === 0 || (draftRequiresManualNote && draftManualNote.trim().length === 0)"
+                :disabled="!canConfirmDraft || draftSaving || confirmSubmit.isSubmitting.value || draftTitle.trim().length === 0 || (draftRequiresManualNote && draftManualNote.trim().length === 0)"
                 @click="handleSaveDraft"
               >
                 {{ draftSaving ? '保存中...' : '保存草稿修改' }}
@@ -1114,6 +1186,7 @@ async function handleSubmitAcceptance(): Promise<void> {
               <a-button
                 
                 type="primary"
+                :disabled="!canConfirmDraft"
                 @click="handleConfirmDraft"
               >
                 逐条处置候选
@@ -1175,14 +1248,14 @@ async function handleSubmitAcceptance(): Promise<void> {
                     type="file"
                     multiple
                     accept="image/jpeg,image/png,image/webp"
-                    :disabled="!uploadLimits.canUpload || ticketWriteBlocked"
+                    :disabled="!uploadLimits.canUpload || ticketWriteBlocked || acceptPreparing"
                     @change="onAcceptanceFilesChange"
                   />
                   <a-button
                     v-if="pendingAcceptFiles.length > 0"
                     
                     
-                    :disabled="acceptPhotoUploading || ticketWriteBlocked || !uploadLimits.canUpload"
+                    :disabled="acceptPhotoUploading || ticketWriteBlocked || acceptPreparing || !uploadLimits.canUpload"
                     @click="handleManualUploadAcceptPhotos"
                   >
                     {{ acceptPhotoUploading ? '上传中...' : `立即上传 (${pendingAcceptFiles.length} 张)` }}
@@ -1195,7 +1268,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <ul v-if="pendingAcceptFiles.length > 0" class="pending-file-list">
                   <li v-for="(file, idx) in pendingAcceptFiles" :key="`${file.name}-${idx}`" class="pending-file-item">
                     <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
-                    <a-button   style="padding: 2px 8px; font-size: 12px" @click="removePendingAcceptFile(idx)">
+                    <a-button :disabled="acceptPreparing" style="padding: 2px 8px; font-size: 12px" @click="removePendingAcceptFile(idx)">
                       移除
                     </a-button>
                   </li>
@@ -1206,6 +1279,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <a-button
                   
                   data-testid="accept-pass-btn"
+                  :disabled="acceptPreparing"
                   
                   :type="acceptDecision === 'APPROVED' ? 'primary' : 'secondary'" status="success" :aria-pressed="acceptDecision === 'APPROVED'"
                   @click="selectAcceptDecision('APPROVED')"
@@ -1215,6 +1289,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <a-button
                   
                   data-testid="accept-reject-btn"
+                  :disabled="acceptPreparing"
                   
                   :type="acceptDecision === 'REJECTED' ? 'primary' : 'secondary'" status="danger" :aria-pressed="acceptDecision === 'REJECTED'"
                   @click="selectAcceptDecision('REJECTED')"
@@ -1233,7 +1308,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 通过后工单将关闭，不可再次返修
               </a-alert>
 
-              <label class="form-field" style="margin-top: 10px"><span class="filter-label">验收意见（驳回返修时必填）</span><a-textarea v-model="acceptComment" :textarea-attrs="{ 'data-testid': 'accept-comment-input' }" placeholder="验收意见（驳回返修时必填）" /></label>
+              <label class="form-field" style="margin-top: 10px"><span class="filter-label">验收意见（驳回返修时必填）</span><a-textarea v-model="acceptComment" :disabled="acceptPreparing" :textarea-attrs="{ 'data-testid': 'accept-comment-input' }" placeholder="验收意见（驳回返修时必填）" /></label>
 
               <div class="form-actions-row">
                 <a-button
@@ -1293,7 +1368,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 
                 data-testid="escalation-manual-review-btn"
                 
-                :disabled="ticket.status !== 'MANUAL_REVIEW'"
+                :disabled="!canReviewResolve"
                 @click="focusResolveSection"
               >
                 进入人工复核裁决
@@ -1304,12 +1379,12 @@ async function handleSubmitAcceptance(): Promise<void> {
               <div class="filter-label" style="margin-bottom: 8px">
                 复核裁决选项（仅 MANUAL_REVIEW 状态可提交，不提供默认选中，须显式选择）
               </div>
-              <a-radio-group :model-value="resolveResolution ?? ''" class="radio-group-vertical" direction="vertical" name="review-resolution" :disabled="!canReviewResolve" @change="(value) => { resolveResolution = value ? value as ReviewResolution : null }">
+              <a-radio-group :model-value="resolveResolution ?? ''" class="radio-group-vertical" direction="vertical" name="review-resolution" :disabled="!canReviewResolve || resolvePreparing" @change="(value) => { resolveResolution = value ? value as ReviewResolution : null }">
                 <a-radio v-for="opt in resolutionOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-radio>
               </a-radio-group>
 
               <div class="form-field" style="margin-top: 10px">
-                <label><span class="filter-label">复核裁决理由（必填；选择 SPECIAL_CLOSE 时至少 10 个字）</span><a-textarea ref="resolveReasonInputRef" v-model="resolveReason" :textarea-attrs="{ 'data-testid': 'escalation-resolve-reason-input' }" :disabled="!canReviewResolve" placeholder="请填写人工复核裁决理由" /></label>
+                <label><span class="filter-label">复核裁决理由（必填；选择 SPECIAL_CLOSE 时至少 10 个字）</span><a-textarea ref="resolveReasonInputRef" v-model="resolveReason" :textarea-attrs="{ 'data-testid': 'escalation-resolve-reason-input' }" :disabled="!canReviewResolve || resolvePreparing" placeholder="请填写人工复核裁决理由" /></label>
                 <div
                   v-if="resolveResolution === 'SPECIAL_CLOSE' && resolveReason.trim().length > 0 && resolveReason.trim().length < 10"
                   class="tomori-field-error"
@@ -1319,9 +1394,9 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
 
               <div v-if="isSpecialClose" class="urge-fields-block">
-                <label class="form-field"><span class="filter-label">督促时间（必填；本地时间，提交时转为 UTC）</span><a-input v-model="resolveUrgedAt" :input-attrs="{ type: 'datetime-local', 'data-testid': 'escalation-urged-at-input' }" :disabled="!canReviewResolve" /></label>
+                <label class="form-field"><span class="filter-label">督促时间（必填；本地时间，提交时转为 UTC）</span><a-input v-model="resolveUrgedAt" :input-attrs="{ type: 'datetime-local', 'data-testid': 'escalation-urged-at-input' }" :disabled="!canReviewResolve || resolvePreparing" /></label>
 
-                <label class="form-field"><span class="filter-label">受督促单位（必填，不超过 128 字）</span><a-input v-model="resolveUrgedUnit" :input-attrs="{ maxlength: 128, 'data-testid': 'escalation-urged-unit-input' }" :disabled="!canReviewResolve" placeholder="填写受督促单位名称" /></label>
+                <label class="form-field"><span class="filter-label">受督促单位（必填，不超过 128 字）</span><a-input v-model="resolveUrgedUnit" :input-attrs="{ maxlength: 128, 'data-testid': 'escalation-urged-unit-input' }" :disabled="!canReviewResolve || resolvePreparing" placeholder="填写受督促单位名称" /></label>
 
                 <div class="form-field">
                   <label for="urge-evidence-file-input" class="filter-label">督促凭证附件（必填，{{ uploadLimits.limits ? `最多 ${uploadLimits.limits.max_files} 张，单张不超过 ${formatFileSize(uploadLimits.limits.max_file_bytes)}` : '正在获取上传限制' }}）</label>
@@ -1332,7 +1407,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                     multiple
                     accept="image/jpeg,image/png,image/webp"
                     data-testid="escalation-urge-evidence-input"
-                    :disabled="!canReviewResolve || urgeEvidenceUploading || !uploadLimits.canUpload"
+                    :disabled="!canReviewResolve || resolvePreparing || urgeEvidenceUploading || !uploadLimits.canUpload"
                     @change="onUrgeFilesChange"
                   />
                   <ul v-if="pendingUrgeFiles.length > 0" class="pending-file-list">
@@ -1346,7 +1421,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                         
                         
                         style="padding: 2px 8px; font-size: 12px"
-                        @click="removePendingUrgeFile(idx)"
+                        :disabled="resolvePreparing" @click="removePendingUrgeFile(idx)"
                       >
                         移除
                       </a-button>
@@ -1547,18 +1622,24 @@ async function handleSubmitAcceptance(): Promise<void> {
       <!-- 手工调级弹窗 (:teleported="false") -->
       <AccessibleModal v-model:visible="regradeDialogVisible" title="手工调整工单优先级" width="440px" :render-to-body="false" :mask-closable="!regradeSubmit.isSubmitting.value" :esc-to-close="!regradeSubmit.isSubmitting.value" :closable="!regradeSubmit.isSubmitting.value" @error="handleModalError">
         <template #default="{ popupContainer }">
-        <a-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
-          郑州市令第 152 号规定 48 小时修复基线；本单以已记录的维修截止时间为准，调整优先级不会重置或顺延。
-        </a-alert>
-        <label class="form-field"><span class="filter-label">目标优先级</span><a-select v-model="regradePriority" :popup-container="popupContainer" :disabled="regradeSubmit.isSubmitting.value"><a-option v-for="opt in priorityOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select></label>
-        <label class="form-field" style="margin-top: 12px"><span class="filter-label">调级原因（必填）</span><a-textarea v-model="regradeReason" :disabled="regradeSubmit.isSubmitting.value" placeholder="请填写优先级调整理由" /></label>
+          <TicketOperationRecovery v-if="regradeDialogVisible" :key="ticketId" :ticket-id="ticketId" />
+          <a-alert v-if="ticketIntent?.kind === 'regrade' && ticketIntent.phase === 'unknown'" type="warning" :closable="false">
+            调级结果未知。你也可以核对原始内容后原样重试。
+            <div><div v-for="(line, index) in intentSummary" :key="index">{{ line }}</div></div>
+            <a-button :disabled="!canRetryTicketIntent" @click="retryTicketIntent">原样重试</a-button>
+          </a-alert>
+          <a-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
+            郑州市令第 152 号规定 48 小时修复基线；本单以已记录的维修截止时间为准，调整优先级不会重置或顺延。
+          </a-alert>
+          <label class="form-field"><span class="filter-label">目标优先级</span><a-select v-model="regradePriority" :popup-container="popupContainer" :disabled="!canRegradeTicket"><a-option v-for="opt in priorityOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select></label>
+          <label class="form-field" style="margin-top: 12px"><span class="filter-label">调级原因（必填）</span><a-textarea v-model="regradeReason" :disabled="!canRegradeTicket" placeholder="请填写优先级调整理由" /></label>
         </template>
         <template #footer>
           <a-button :disabled="regradeSubmit.isSubmitting.value" @click="regradeDialogVisible = false">取消</a-button>
           <a-button
             
             type="primary"
-            :disabled="regradeReason.trim().length === 0 || regradeSubmit.isSubmitting.value"
+            :disabled="regradeReason.trim().length === 0 || !canRegradeTicket"
             @click="handleRegradeSubmit"
           >
             {{ regradeSubmit.isSubmitting.value ? '提交中...' : '确认调级' }}
@@ -1569,23 +1650,30 @@ async function handleSubmitAcceptance(): Promise<void> {
       <!-- 派工弹窗 (:teleported="false") -->
       <AccessibleModal v-model:visible="dispatchDialogVisible" title="指派区域授权维修员" width="480px" :render-to-body="false" :mask-closable="!dispatchSubmit.isSubmitting.value" :esc-to-close="!dispatchSubmit.isSubmitting.value" :closable="!dispatchSubmit.isSubmitting.value" @error="handleModalError">
         <template #default="{ popupContainer }">
-        <div v-if="loadingCandidates" class="evidence-empty">正在查询本区域合规维修员...</div>
-        <template v-else>
-          <label class="form-field"><span class="filter-label">选择维修员</span>
-            <a-select :model-value="dispatchCandidateId ?? ''" :popup-container="popupContainer" :disabled="dispatchSubmit.isSubmitting.value" placeholder="请选择接单维修员" @change="(value) => { dispatchCandidateId = typeof value === 'number' ? value : null }">
-              <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} ({{ c.username }}) · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }} · 得分 {{ c.recommend_score.toFixed(2) }}</a-option>
-              <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} ({{ ex.username }}) · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
-            </a-select>
-          </label>
-          <label class="form-field" style="margin-top: 12px"><span class="filter-label">派工备注（可选）</span><a-textarea v-model="dispatchRemark" :disabled="dispatchSubmit.isSubmitting.value" placeholder="可填写现场注意事项" /></label>
-        </template>
+          <TicketOperationRecovery v-if="dispatchDialogVisible" :key="ticketId" :ticket-id="ticketId" />
+          <a-alert v-if="dispatchOutcomeUnknown" type="warning" :closable="false">
+            派工结果未知。你也可以核对原始内容后原样重试。
+            <div><div v-for="(line, index) in intentSummary" :key="index">{{ line }}</div></div>
+            <a-button :disabled="!canRetryTicketIntent" @click="retryTicketIntent">原样重试</a-button>
+            <a-button :disabled="ticketsStore.loadingDetail || recoveryChecking" @click="loadDetail">刷新核对</a-button>
+          </a-alert>
+          <div v-if="loadingCandidates" class="evidence-empty">正在查询本区域合规维修员...</div>
+          <template v-else>
+            <label class="form-field"><span class="filter-label">选择维修员</span>
+              <a-select :model-value="dispatchCandidateId ?? ''" :popup-container="popupContainer" :disabled="!canDispatchTicket" placeholder="请选择接单维修员" @change="(value) => { dispatchCandidateId = typeof value === 'number' ? value : null }">
+                <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} ({{ c.username }}) · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }} · 得分 {{ c.recommend_score.toFixed(2) }}</a-option>
+                <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} ({{ ex.username }}) · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
+              </a-select>
+            </label>
+            <label class="form-field" style="margin-top: 12px"><span class="filter-label">派工备注（可选）</span><a-textarea v-model="dispatchRemark" :disabled="!canDispatchTicket" placeholder="可填写现场注意事项" /></label>
+          </template>
         </template>
         <template #footer>
           <a-button :disabled="dispatchSubmit.isSubmitting.value" @click="dispatchDialogVisible = false">取消</a-button>
           <a-button
             
             type="primary"
-            :disabled="dispatchCandidateId === null || dispatchSubmit.isSubmitting.value"
+            :disabled="dispatchCandidateId === null || !canDispatchTicket"
             @click="handleDispatchSubmit"
           >
             {{ dispatchSubmit.isSubmitting.value ? '派工中...' : '确认派工' }}
@@ -1596,24 +1684,31 @@ async function handleSubmitAcceptance(): Promise<void> {
       <!-- 改派 / 超时升级改派弹窗 (:teleported="false") -->
       <AccessibleModal v-model:visible="reassignDialogVisible" title="改派 / 超时升级改派" width="480px" :render-to-body="false" :mask-closable="!reassignSubmit.isSubmitting.value" :esc-to-close="!reassignSubmit.isSubmitting.value" :closable="!reassignSubmit.isSubmitting.value" @error="handleModalError">
         <template #default="{ popupContainer }">
-        <div v-if="loadingCandidates" class="evidence-empty">正在查询本区域合规维修员...</div>
-        <template v-else>
-          <label class="form-field"><span class="filter-label">选择新接单维修员</span>
-            <a-select :model-value="reassignCandidateId ?? ''" :popup-container="popupContainer" :disabled="reassignSubmit.isSubmitting.value" placeholder="请选择接单维修员" @change="(value) => { reassignCandidateId = typeof value === 'number' ? value : null }">
-              <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} ({{ c.username }}) · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }}</a-option>
-              <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} ({{ ex.username }}) · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
-            </a-select>
-          </label>
-          <a-checkbox v-model="reassignEscalate" :disabled="reassignSubmit.isSubmitting.value" style="margin-top: 12px">标记为超时/异常升级改派（旧派工置为 ESCALATED）</a-checkbox>
-          <label class="form-field" style="margin-top: 12px"><span class="filter-label">改派原因（必填）</span><a-textarea v-model="reassignReason" :disabled="reassignSubmit.isSubmitting.value" placeholder="请填写改派或超时升级改派原因" /></label>
-        </template>
+          <TicketOperationRecovery v-if="reassignDialogVisible" :key="ticketId" :ticket-id="ticketId" />
+          <a-alert v-if="reassignOutcomeUnknown" type="warning" :closable="false">
+            改派结果未知。你也可以核对原始内容后原样重试。
+            <div><div v-for="(line, index) in intentSummary" :key="index">{{ line }}</div></div>
+            <a-button :disabled="!canRetryTicketIntent" @click="retryTicketIntent">原样重试</a-button>
+            <a-button :disabled="ticketsStore.loadingDetail || recoveryChecking" @click="loadDetail">刷新核对</a-button>
+          </a-alert>
+          <div v-if="loadingCandidates" class="evidence-empty">正在查询本区域合规维修员...</div>
+          <template v-else>
+            <label class="form-field"><span class="filter-label">选择新接单维修员</span>
+              <a-select :model-value="reassignCandidateId ?? ''" :popup-container="popupContainer" :disabled="!canReassignTicket" placeholder="请选择接单维修员" @change="(value) => { reassignCandidateId = typeof value === 'number' ? value : null }">
+                <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} ({{ c.username }}) · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }}</a-option>
+                <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} ({{ ex.username }}) · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
+              </a-select>
+            </label>
+            <a-checkbox v-model="reassignEscalate" :disabled="!canReassignTicket" style="margin-top: 12px">标记为超时/异常升级改派（旧派工置为 ESCALATED）</a-checkbox>
+            <label class="form-field" style="margin-top: 12px"><span class="filter-label">改派原因（必填）</span><a-textarea v-model="reassignReason" :disabled="!canReassignTicket" placeholder="请填写改派或超时升级改派原因" /></label>
+          </template>
         </template>
         <template #footer>
           <a-button :disabled="reassignSubmit.isSubmitting.value" @click="reassignDialogVisible = false">取消</a-button>
           <a-button
             
             status="warning"
-            :disabled="reassignCandidateId === null || reassignReason.trim().length === 0 || reassignSubmit.isSubmitting.value"
+            :disabled="reassignCandidateId === null || reassignReason.trim().length === 0 || !canReassignTicket"
             @click="handleReassignSubmit"
           >
             {{ reassignSubmit.isSubmitting.value ? '改派中...' : '确认改派' }}

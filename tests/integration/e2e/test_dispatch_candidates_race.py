@@ -66,6 +66,8 @@ async def test_candidate_aba_old_response_does_not_clear_new_loading(
             assert statuses == [200, 200] and not delivered[1].is_set()
             release[0].set()
             await asyncio.wait_for(delivered[0].wait(), 10)
+            assert not delivered[1].is_set()
+            # Component-level ABA tests await the old handler's Promise settlement.
             await expect(page.get_by_test_id("dispatch-open-btn")).to_be_disabled()
             assert "查询区域候选人中" in await page.get_by_test_id("dispatch-open-btn").inner_text()
             assert await page.get_by_text("旧候选标记", exact=False).count() == 0

@@ -19,9 +19,11 @@ from integration.conftest import (
     make_occluded_fault_png,
     make_static_image,
     new_idem_key,
+    ticket_operation_headers,
 )
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_ticket import FaultTicket
+from tomori.services.request_identity import canonical_audit_request_id
 
 
 async def _assert_idempotent_json_cycle(
@@ -33,29 +35,41 @@ async def _assert_idempotent_json_cycle(
     payload: dict[str, Any] | None,
     mismatch_payload: dict[str, Any] | None,
     expected_status: int,
+    operation: tuple[int, str] | None = None,
 ) -> dict[str, Any]:
     """Verify missing/invalid key -> first 2xx -> replay -> payload mismatch for one POST."""
-    # 1. Missing Idempotency-Key -> 400 IDEMPOTENCY_KEY_REQUIRED
-    r_req = await client.post(path, json=payload, headers=headers)
-    assert r_req.status_code == 400, f"{path} missing key -> {r_req.status_code}: {r_req.text}"
-    assert r_req.json()["error"]["code"] == "IDEMPOTENCY_KEY_REQUIRED"
+    if operation is None:
+        request_headers = {**headers, "Idempotency-Key": new_idem_key("idem-ok")}
+        missing_code = "IDEMPOTENCY_KEY_REQUIRED"
+        invalid_code = "IDEMPOTENCY_KEY_INVALID"
+    else:
+        ticket_id, kind = operation
+        request_headers = await ticket_operation_headers(client, headers, ticket_id, kind)
+        missing_code = invalid_code = "OPERATION_IDENTITY_INVALID"
+    key = request_headers["Idempotency-Key"]
 
-    # 2. Invalid Idempotency-Key -> 400 IDEMPOTENCY_KEY_INVALID
+    # 1. Missing Idempotency-Key -> 400
+    missing_key_headers = request_headers.copy()
+    del missing_key_headers["Idempotency-Key"]
+    r_req = await client.post(path, json=payload, headers=missing_key_headers)
+    assert r_req.status_code == 400, f"{path} missing key -> {r_req.status_code}: {r_req.text}"
+    assert r_req.json()["error"]["code"] == missing_code
+
+    # 2. Invalid Idempotency-Key -> 400
     for bad_key in ("short", "bad key with spaces!"):
         r_inv = await client.post(
             path,
             json=payload,
-            headers={**headers, "Idempotency-Key": bad_key},
+            headers={**request_headers, "Idempotency-Key": bad_key},
         )
         assert r_inv.status_code == 400, f"{path} invalid key -> {r_inv.status_code}: {r_inv.text}"
-        assert r_inv.json()["error"]["code"] == "IDEMPOTENCY_KEY_INVALID"
+        assert r_inv.json()["error"]["code"] == invalid_code
 
     # 3. Valid request -> expected 2xx (no X-Idempotent-Replay)
-    key = new_idem_key("idem-ok")
     r_ok = await client.post(
         path,
         json=payload,
-        headers={**headers, "Idempotency-Key": key},
+        headers=request_headers,
     )
     assert r_ok.status_code == expected_status, f"{path} ok -> {r_ok.status_code}: {r_ok.text}"
     assert r_ok.headers.get("x-idempotent-replay") is None
@@ -65,7 +79,7 @@ async def _assert_idempotent_json_cycle(
     r_rep = await client.post(
         path,
         json=payload,
-        headers={**headers, "Idempotency-Key": key},
+        headers=request_headers,
     )
     assert r_rep.status_code == expected_status
     assert r_rep.headers.get("x-idempotent-replay") == "true"
@@ -76,7 +90,7 @@ async def _assert_idempotent_json_cycle(
         r_mis = await client.post(
             path,
             json=mismatch_payload,
-            headers={**headers, "Idempotency-Key": key},
+            headers=request_headers,
         )
         assert r_mis.status_code == 422, f"{path} mismatch -> {r_mis.status_code}: {r_mis.text}"
         assert r_mis.json()["error"]["code"] == "IDEMPOTENCY_PAYLOAD_MISMATCH"
@@ -181,6 +195,7 @@ async def test_all_12_idempotent_posts_cycle(
         api_client,
         async_engine,
         path=f"/api/v1/tickets/{ai_ticket_id}/confirm",
+        operation=(ai_ticket_id, "confirm"),
         headers=insp_hdr,
         payload=build_confirm_payload(confirm_evidences),
         mismatch_payload=build_confirm_payload(confirm_evidences, safety_flag=True),
@@ -192,6 +207,7 @@ async def test_all_12_idempotent_posts_cycle(
         api_client,
         async_engine,
         path=f"/api/v1/tickets/{ai_ticket_id}/cancel",
+        operation=(ai_ticket_id, "cancel"),
         headers=insp_hdr,
         payload={"cancel_reason": "误报撤销"},
         mismatch_payload={"cancel_reason": "另一个理由"},
@@ -203,6 +219,7 @@ async def test_all_12_idempotent_posts_cycle(
         api_client,
         async_engine,
         path=f"/api/v1/tickets/{manual_tid}/regrade",
+        operation=(manual_tid, "regrade"),
         headers=admin_hdr,
         payload={"priority": "P1", "reason": "重点路段升级"},
         mismatch_payload={"priority": "P3", "reason": "降级"},
@@ -219,6 +236,7 @@ async def test_all_12_idempotent_posts_cycle(
         api_client,
         async_engine,
         path=f"/api/v1/tickets/{manual_tid}/dispatch",
+        operation=(manual_tid, "dispatch"),
         headers=admin_hdr,
         payload={
             "technician_account_id": t1_c["account_id"],
@@ -236,6 +254,7 @@ async def test_all_12_idempotent_posts_cycle(
         api_client,
         async_engine,
         path=f"/api/v1/tickets/{manual_tid}/reassign",
+        operation=(manual_tid, "reassign"),
         headers=admin_hdr,
         payload={
             "technician_account_id": t1_c["account_id"],
@@ -271,7 +290,7 @@ async def test_all_12_idempotent_posts_cycle(
             "technician_account_id": t1_c["account_id"],
             "scope_authorization_id": t1_c["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("idem-d3")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, manual_tid, "dispatch"),
     )
     assert r_d3.status_code == 201
     d3_id = int(r_d3.json()["id"])
@@ -314,25 +333,36 @@ async def test_all_12_idempotent_posts_cycle(
     )
 
     # ── #11: POST /tickets/{id}/acceptance (with 4xx-no-consume check first) ──
-    reuse_key = new_idem_key("idem-4xx-free")
+    acceptance_headers = await ticket_operation_headers(
+        api_client, insp_hdr, manual_tid, "acceptance"
+    )
+    acceptance_path = f"/api/v1/tickets/{manual_tid}/acceptance"
     r_4xx = await api_client.post(
-        f"/api/v1/tickets/{manual_tid}/acceptance",
+        acceptance_path,
         json={"decision": "REJECTED", "comment": ""},
-        headers={**insp_hdr, "Idempotency-Key": reuse_key},
+        headers=acceptance_headers,
     )
     assert r_4xx.status_code == 422
 
     # Failed 4xx MUST NOT consume Idempotency-Key: same key now succeeds with APPROVED
+    approval_payload = {"decision": "APPROVED", "comment": "合格关闭"}
     r_after_4xx = await api_client.post(
-        f"/api/v1/tickets/{manual_tid}/acceptance",
-        json={"decision": "APPROVED", "comment": "合格关闭"},
-        headers={**insp_hdr, "Idempotency-Key": reuse_key},
+        acceptance_path, json=approval_payload, headers=acceptance_headers
     )
-    assert r_after_4xx.status_code == 200
+    assert r_after_4xx.status_code == 200, r_after_4xx.text
+    assert r_after_4xx.headers.get("x-idempotent-replay") is None
+
+    r_acc_replay = await api_client.post(
+        acceptance_path, json=approval_payload, headers=acceptance_headers
+    )
+    assert r_acc_replay.status_code == 200, r_acc_replay.text
+    assert r_acc_replay.headers.get("x-idempotent-replay") == "true"
+    assert r_acc_replay.json() == r_after_4xx.json()
+
     r_acc_mis = await api_client.post(
-        f"/api/v1/tickets/{manual_tid}/acceptance",
-        json={"decision": "APPROVED", "comment": "换个备注"},
-        headers={**insp_hdr, "Idempotency-Key": reuse_key},
+        acceptance_path,
+        json={**approval_payload, "comment": "换个备注"},
+        headers=acceptance_headers,
     )
     assert r_acc_mis.status_code == 422
     assert r_acc_mis.json()["error"]["code"] == "IDEMPOTENCY_PAYLOAD_MISMATCH"
@@ -356,7 +386,7 @@ async def test_all_12_idempotent_posts_cycle(
             "technician_account_id": t1_c["account_id"],
             "scope_authorization_id": t1_c["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("idem-rev-d")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, rev_tid, "dispatch"),
     )
     dr_id = int(r_dr.json()["id"])
     await api_client.post(
@@ -372,11 +402,80 @@ async def test_all_12_idempotent_posts_cycle(
         api_client,
         async_engine,
         path=f"/api/v1/tickets/{rev_tid}/review-resolve",
+        operation=(rev_tid, "review_resolve"),
         headers=admin_hdr,
         payload={"resolution": "APPROVE_REASSIGN", "reason": "同意改派"},
         mismatch_payload={"resolution": "TERMINATE_CANCEL", "reason": "直接终止"},
         expected_status=200,
     )
+
+
+async def test_ordinary_idempotent_replay_preserves_request_id_contract(
+    api_client: AsyncClient,
+    async_engine: AsyncEngine,
+) -> None:
+    """Audit the original opaque ID on every business row and echo the replay's own ID."""
+    inspector_headers = await auth_headers_for(api_client, "inspector1")
+    points = await api_client.get("/api/v1/lighting-points", headers=inspector_headers)
+    assert points.status_code == 200, points.text
+    point = next(p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001")
+    path = "/api/v1/tickets"
+    key = new_idem_key("request-id")
+    headers = {**inspector_headers, "Idempotency-Key": key}
+    payload = {
+        "lighting_point_id": point["id"],
+        "fault_type": "LAMP_OUT",
+        "title": "Idempotent request identity",
+        "safety_flag": False,
+    }
+    first_request_id = "report-request:first"
+    replay_request_id = "report-request:replay"
+
+    first = await api_client.post(
+        path, json=payload, headers={**headers, "X-Request-ID": first_request_id}
+    )
+    assert first.status_code == 201, first.text
+    assert first.headers["X-Request-ID"] == first_request_id
+    assert first.headers.get("X-Idempotent-Replay") is None
+    body = first.json()
+
+    audit_query = (
+        select(
+            AuditLog.id,
+            AuditLog.ticket_id,
+            AuditLog.action,
+            AuditLog.request_id,
+            AuditLog.idempotency_key,
+            AuditLog.response_status,
+            AuditLog.business_snapshot_json,
+        )
+        .where(AuditLog.path == path, AuditLog.method == "POST")
+        .order_by(AuditLog.id)
+    )
+    async with AsyncSession(async_engine) as session:
+        first_audits = (await session.execute(audit_query)).all()
+    assert len(first_audits) == 2
+    assert {row.action: row.idempotency_key for row in first_audits} == {
+        "TICKET_CREATED": key,
+        "TICKET_GRADED": None,
+    }
+    expected_request_id = canonical_audit_request_id(first_request_id)
+    assert expected_request_id.version == 5
+    for row in first_audits:
+        assert row.ticket_id == body["id"]
+        assert row.response_status == 201
+        assert row.request_id == expected_request_id
+        assert (row.business_snapshot_json or {})["raw_request_id"] == first_request_id
+
+    replay = await api_client.post(
+        path, json=payload, headers={**headers, "X-Request-ID": replay_request_id}
+    )
+    assert replay.status_code == 201, replay.text
+    assert replay.headers["X-Request-ID"] == replay_request_id
+    assert replay.headers["X-Idempotent-Replay"] == "true"
+    assert replay.json() == body
+    async with AsyncSession(async_engine) as session:
+        assert (await session.execute(audit_query)).all() == first_audits
 
 
 async def test_concurrent_gather_invariants_without_artificial_delay(

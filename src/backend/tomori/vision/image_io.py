@@ -24,6 +24,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from tomori.vision import config
 from tomori.vision.errors import (
     IMAGE_PIXEL_LIMIT_EXCEEDED,
+    IMAGE_SIZE_EXCEEDED,
     UNSUPPORTED_IMAGE_FORMAT,
     VALIDATION_ERROR,
     VisionError,
@@ -153,7 +154,8 @@ def decode_bytes_to_bgr(raw: bytes) -> _U8:
 def decode_to_bgr(path: Path) -> _U8:
     """读取文件字节并委托 `decode_bytes_to_bgr` 解码为 EXIF 转正后的 BGR `np.ndarray`。"""
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as fh:
+            raw = fh.read(config.MAX_UPLOAD_BYTES + 1)
     except OSError as exc:
         raise VisionError(
             UNSUPPORTED_IMAGE_FORMAT,
@@ -164,4 +166,10 @@ def decode_to_bgr(path: Path) -> _U8:
                 "expected": sorted(config.ALLOWED_EXTENSIONS),
             },
         ) from exc
+    if len(raw) > config.MAX_UPLOAD_BYTES:
+        raise VisionError(
+            IMAGE_SIZE_EXCEEDED,
+            f"单张图片超过上限 {config.MAX_UPLOAD_BYTES} 字节",
+            {"file_index": 0, "size_bytes": len(raw), "max_bytes": config.MAX_UPLOAD_BYTES},
+        )
     return decode_bytes_to_bgr(raw)

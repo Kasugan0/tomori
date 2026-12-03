@@ -14,7 +14,7 @@ docker compose -f src/backend/compose.yaml up -d
 
 服务就绪后访问 `http://127.0.0.1:15173/login`，在线接口文档可直接经统一入口访问 `http://127.0.0.1:15173/api/docs`（如需等待全部健康检查完成再返回，可执行 `docker compose -f src/backend/compose.yaml up -d --wait`；首次构建需下载基础镜像与依赖，耗时取决于网络）。默认演示初始化使用 `src/backend/assets/demo/` 中的测试集实景样例图创建模拟工单，不运行模型推理；素材来源、演示数据与恢复边界见[数据设计](docs/05-数据设计.md#演示图片与模拟工单)。完整的演示账号、宿主机开发方式、自定义 ONNX 权重热挂载、端口自定义、停止及数据保留方法见 [部署与使用说明](docs/08-部署与使用说明.md)。这套配置面向本机演示与开发，不是生产部署方案。
 
-演示种子默认使用 `rich` 档，亦可选择 `basic`；若已有同名记录缺少来源标记，播种会拒绝复用，处理前应核对目标库与备份。档位和历史数据边界见[数据设计](docs/05-数据设计.md#演示图片与模拟工单)，覆盖率与独立测试入口见[测试说明](docs/07-测试说明.md)。
+演示种子默认使用 `rich` 档，也可选择 `basic`。已有同名记录缺少来源标记时，播种会拒绝复用。档位与历史数据见[数据设计](docs/05-数据设计.md#演示图片与模拟工单)。隔离备份恢复及人工切换步骤见[部署与使用说明](docs/08-部署与使用说明.md#52-统一备份与恢复流程)。测试入口见[测试运行指南](tests/README.md)，验证结果见[测试说明](docs/07-测试说明.md#3-执行与结果记录)。
 
 默认配置由顶层 [config/application.example.yml](config/application.example.yml) 提供，运行时按 `Settings 显式参数 > 进程环境变量 > src/backend/.env > config/application.local.yml > config/application.yml > file secrets（显式启用时）> config/application.example.yml` 依次覆盖（配置目录可通过 `TOMORI_CONFIG_DIR` 指定，宿主机环境变量覆盖参考 [src/backend/.env.example](src/backend/.env.example)）。Compose 的 `init` 默认注入 `SEED_DEMO=true`；生产环境须通过 Compose 环境显式设置 `SEED_DEMO=false`，仅在 YAML 中设置不足以覆盖该值。内置数据库模式只接受与 `db:5432` 及 `TOMORI_PG_*` 一致的连接串，不支持直接切换外部 DSN。初始演示口令（`DEMO_ADMIN_PASSWORD`、`DEMO_INSPECTOR_PASSWORD`、`DEMO_TECHNICIAN_PASSWORD`）、本地开发数据库密码与开发占位 `JWT_SECRET_KEY` 统一在 `config/application.example.yml` 声明，应用运行时、`compose.yaml` 与集成测试默认凭据均从配置模板读取，不嵌入上述模板默认凭据；单元测试可保留公开占位串与弱口令等负向拒绝样例，独立测试样例亦可使用测试专用构造口令；`APP_ENV=production` 下拒绝回退读取 `application.example.yml` 中的敏感密钥与密码，并强制拦截弱密钥。
 
@@ -35,7 +35,7 @@ docker compose -f src/backend/compose.yaml up -d
 - **N1**：只处理静态巡查图片，不接入实时视频监控。
 - **N2**：不远程开关或控制照明设备。
 - **N3**：不做能耗或电量预测。
-- **N4**：AI 故障候选须经人工确认，不能自动替代人工判断；当前接口也允许管理员确认，角色约束差异见 [需求追踪表](docs/09-需求追踪表.md)。
+- **N4**：AI 故障候选须由持有工单区域有效 `INSPECT` 授权的巡查员确认。权限与重放规则见[接口设计](docs/06-接口设计.md)。
 - **N5**：AI 不能替代维修现场的电气安全检查。
 
 应用使用 FastAPI、PostgreSQL 和 Vue 单页应用。视觉结果取决于配置和模型；未提供定制权重时可使用基线模式或按配置转为人工报障。历史模型产物的身份问题及测试范围见 [测试说明](docs/07-测试说明.md)。

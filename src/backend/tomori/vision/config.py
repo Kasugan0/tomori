@@ -140,6 +140,12 @@ class Settings:
             raise ValueError("max_upload_bytes 必须为正整数")
         if self.max_upload_bytes <= 0:
             raise ValueError("max_upload_bytes 必须为正整数")
+        if (
+            isinstance(self.yolo_img_size, bool)
+            or not isinstance(self.yolo_img_size, int)
+            or self.yolo_img_size <= 0
+        ):
+            raise ValueError("yolo_img_size 必须为正整数")
         for name in ("yolo_conf_threshold", "yolo_iou_threshold"):
             value = getattr(self, name)
             if not math.isfinite(value) or not 0.0 <= value <= 1.0:

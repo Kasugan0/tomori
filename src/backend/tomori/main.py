@@ -44,7 +44,14 @@ class RequestIdMiddleware:
 
         request = Request(scope, receive=receive)
         incoming = request.headers.get("x-request-id")
-        request_id = incoming.strip() if incoming and incoming.strip() else str(uuid.uuid4())
+        request_id = (
+            incoming
+            if incoming
+            and incoming.strip()
+            and len(incoming) <= 256
+            and all(32 <= ord(char) < 127 or ord(char) >= 160 for char in incoming)
+            else str(uuid.uuid4())
+        )
         scope.setdefault("state", {})
         state = scope["state"]
         assert isinstance(state, dict)

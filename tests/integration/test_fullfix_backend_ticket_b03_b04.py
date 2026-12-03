@@ -64,6 +64,8 @@ async def test_draft_updates_record_submitted_fields_in_audit(
     transaction = session.begin_nested.return_value
     transaction.__aenter__ = AsyncMock()
     transaction.__aexit__ = AsyncMock(return_value=False)
+    actor_guard = AsyncMock()
+    monkeypatch.setattr(tickets, "guard_actor_write", actor_guard)
     monkeypatch.setattr(tickets, "ensure_region_scope", AsyncMock())
     monkeypatch.setattr(tickets, "_enrich_ticket_out", AsyncMock(return_value=ticket))
     monkeypatch.setattr(
@@ -72,10 +74,12 @@ async def test_draft_updates_record_submitted_fields_in_audit(
     ticket.lighting_point_id = 11
     ticket.report_source = "AI_CANDIDATE"
 
+    principal = _principal("INSPECTOR")
     await tickets.patch_ticket_draft(
-        7, TicketUpdateDraftIn(**changes), _principal("INSPECTOR"), session, _context()
+        7, TicketUpdateDraftIn(**changes), principal, session, _context()
     )
 
+    actor_guard.assert_awaited_once_with(session, principal)
     audit = session.add.call_args.args[0]
     assert session.add.call_count == 1
     assert audit.action == "TICKET_DRAFT_UPDATED"

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
 from tomori.models.account import Account
 from tomori.models.account_role import AccountRole
 from tomori.models.audit_log import AuditLog
@@ -69,9 +70,10 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
         acc_inactive = _mk_acc("tech_inactive", status="DISABLED")
         acc_wrong_role = _mk_acc("insp_with_repair_scope")
         acc_overloaded = _mk_acc("tech_overloaded", max_disp=1)
+        acc_lower_score = _mk_acc("tech_lower_score")
         await s.flush()
 
-        for acc in (acc_no_scope, acc_expired, acc_inactive, acc_overloaded):
+        for acc in (acc_no_scope, acc_expired, acc_inactive, acc_overloaded, acc_lower_score):
             s.add(AccountRole(account_id=acc.id, role_id=role_tech.id))
         s.add(AccountRole(account_id=acc_wrong_role.id, role_id=role_insp.id))
 
@@ -99,7 +101,14 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
             is_active=True,
             valid_from=datetime.now(UTC) - timedelta(days=1),
         )
-        s.add_all([expired_scope, wrong_role_scope, overloaded_scope])
+        lower_score_scope = ScopeAuthorization(
+            account_id=acc_lower_score.id,
+            region_id=region_id,
+            scope_type="REPAIR",
+            is_active=True,
+            valid_from=datetime.now(UTC) - timedelta(days=1),
+        )
+        s.add_all([expired_scope, wrong_role_scope, overloaded_scope, lower_score_scope])
         await s.flush()
         exp_sid = expired_scope.id
         wr_sid = wrong_role_scope.id
@@ -123,10 +132,11 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
         headers={**insp_hdr, "Idempotency-Key": new_idem_key("disp-load")},
     )
     assert r_t2.status_code == 201
+    load_ticket_id = int(r_t2.json()["id"])
     r_d_load = await api_client.post(
-        f"/api/v1/tickets/{r_t2.json()['id']}/dispatch",
+        f"/api/v1/tickets/{load_ticket_id}/dispatch",
         json={"technician_account_id": overloaded_id, "scope_authorization_id": ov_sid},
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("disp-ov")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, load_ticket_id, "dispatch"),
     )
     assert r_d_load.status_code == 201
 
@@ -142,6 +152,10 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
     assert cands[0]["recommend_score"] >= cands[1]["recommend_score"]
     # Both tech1 and tech2 have LAMP_OUT in seed skills and 0 active -> deterministic tie-break
     assert {c["username"] for c in cands}.issuperset({"tech1", "tech2"})
+    assert [c["username"] for c in cands] == ["tech1", "tech2", "tech_lower_score"]
+    assert [c["recommend_score"] for c in cands] == [0.875, 0.875, 0.525]
+    assert cands[0]["account_id"] < cands[1]["account_id"]
+    assert [c["active_dispatch_count"] for c in cands] == [0, 0, 0]
 
     excl_by_user = {e["username"]: e["reason"] for e in body["excluded"]}
     assert excl_by_user["tech_no_scope"] == "NO_REGION_SCOPE"
@@ -168,12 +182,145 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
         r_rej = await api_client.post(
             f"/api/v1/tickets/{tid}/dispatch",
             json={"technician_account_id": bad_uid, "scope_authorization_id": bad_sid},
-            headers={**admin_hdr, "Idempotency-Key": new_idem_key("disp-bad")},
+            headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
         )
         assert r_rej.status_code == 422
         err = r_rej.json()["error"]
         assert err["code"] == exp_code
         assert err["details"]["reason"] == exp_reason
+
+
+async def _ranking_fixture(
+    api_client: AsyncClient,
+    async_engine: AsyncEngine,
+    counts: dict[str, int],
+    last_times: dict[str, datetime],
+) -> tuple[int, dict[str, int], dict[str, str]]:
+    admin_hdr = await auth_headers_for(api_client, "admin")
+    insp_hdr = await auth_headers_for(api_client, "inspector1")
+    points = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    region_id = next(p["region_id"] for p in points if p["point_code"] == "SL-ZZ-JS-0001")
+
+    async with AsyncSession(async_engine, expire_on_commit=False) as session:
+        accounts = list(
+            (await session.scalars(select(Account).where(Account.username.in_(counts)))).all()
+        )
+        assert {account.username for account in accounts} == set(counts)
+        ids = {account.username: account.id for account in accounts}
+        for account in accounts:
+            account.max_active_dispatch = counts[account.username] * 2
+        await session.commit()
+
+    ticket_ids = []
+    for index in range(sum(counts.values()) + 1):
+        point = await api_client.post(
+            "/api/v1/lighting-points",
+            json={
+                "point_code": f"RANKING-{index}",
+                "region_id": region_id,
+                "name": f"Ranking point {index}",
+                "road_name": "Ranking road",
+                "road_level": "BRANCH",
+                "longitude": 113.0,
+                "latitude": 34.0,
+            },
+            headers=admin_hdr,
+        )
+        assert point.status_code == 201, point.text
+        ticket = await api_client.post(
+            "/api/v1/tickets",
+            json={
+                "lighting_point_id": point.json()["id"],
+                "fault_type": "LAMP_OUT",
+                "title": f"Ranking ticket {index}",
+                "safety_flag": False,
+            },
+            headers={**insp_hdr, "Idempotency-Key": new_idem_key("rank-ticket")},
+        )
+        assert ticket.status_code == 201, ticket.text
+        ticket_ids.append(int(ticket.json()["id"]))
+
+    target_id = ticket_ids.pop()
+    response = await api_client.get(
+        f"/api/v1/tickets/{target_id}/dispatch-candidates", headers=admin_hdr
+    )
+    assert response.status_code == 200
+    scopes = {c["username"]: c["scope_authorization_id"] for c in response.json()["candidates"]}
+    dispatch_ids: dict[str, list[int]] = {username: [] for username in counts}
+    for username, count in counts.items():
+        for _ in range(count):
+            ticket_id = ticket_ids.pop()
+            response = await api_client.post(
+                f"/api/v1/tickets/{ticket_id}/dispatch",
+                json={
+                    "technician_account_id": ids[username],
+                    "scope_authorization_id": scopes[username],
+                },
+                headers=await ticket_operation_headers(
+                    api_client, admin_hdr, ticket_id, "dispatch"
+                ),
+            )
+            assert response.status_code == 201, response.text
+            dispatch_ids[username].append(response.json()["id"])
+
+    async with AsyncSession(async_engine, expire_on_commit=False) as session:
+        for username, ids_for_user in dispatch_ids.items():
+            records = (
+                await session.scalars(
+                    select(DispatchRecord).where(DispatchRecord.id.in_(ids_for_user))
+                )
+            ).all()
+            assert len(records) == counts[username]
+            for record in records:
+                record.dispatched_at = last_times[username]
+        await session.commit()
+    return target_id, ids, admin_hdr
+
+
+@pytest.mark.parametrize("lower_load", ["tech1", "tech2"])
+async def test_equal_score_prefers_lower_active_load(
+    api_client: AsyncClient, async_engine: AsyncEngine, lower_load: str
+) -> None:
+    higher_load = "tech2" if lower_load == "tech1" else "tech1"
+    now = datetime.now(UTC)
+    target_id, ids, headers = await _ranking_fixture(
+        api_client,
+        async_engine,
+        {lower_load: 1, higher_load: 2},
+        {lower_load: now - timedelta(hours=1), higher_load: now - timedelta(hours=2)},
+    )
+    assert ids["tech1"] < ids["tech2"]
+    response = await api_client.get(
+        f"/api/v1/tickets/{target_id}/dispatch-candidates", headers=headers
+    )
+    assert response.status_code == 200
+    candidates = response.json()["candidates"]
+    assert [c["username"] for c in candidates] == [lower_load, higher_load]
+    assert [c["recommend_score"] for c in candidates] == [0.675, 0.675]
+    assert [c["active_dispatch_count"] for c in candidates] == [1, 2]
+
+
+@pytest.mark.parametrize("older", ["tech1", "tech2"])
+async def test_equal_score_and_load_prefers_older_dispatch(
+    api_client: AsyncClient, async_engine: AsyncEngine, older: str
+) -> None:
+    newer = "tech2" if older == "tech1" else "tech1"
+    now = datetime.now(UTC)
+    target_id, ids, headers = await _ranking_fixture(
+        api_client,
+        async_engine,
+        {"tech1": 1, "tech2": 1},
+        {older: now - timedelta(hours=2), newer: now - timedelta(hours=1)},
+    )
+    assert ids["tech1"] < ids["tech2"]
+    response = await api_client.get(
+        f"/api/v1/tickets/{target_id}/dispatch-candidates", headers=headers
+    )
+    assert response.status_code == 200
+    candidates = response.json()["candidates"]
+    assert [c["username"] for c in candidates] == [older, newer]
+    assert [c["recommend_score"] for c in candidates] == [0.675, 0.675]
+    assert [c["active_dispatch_count"] for c in candidates] == [1, 1]
 
 
 async def test_electrical_safety_six_piece_collects_all_missing_items(
@@ -197,7 +344,7 @@ async def test_electrical_safety_six_piece_collects_all_missing_items(
         },
         headers={**insp_hdr, "Idempotency-Key": new_idem_key("safe-t")},
     )
-    tid = r_t.json()["id"]
+    tid = int(r_t.json()["id"])
     cands = (
         await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
     ).json()["candidates"]
@@ -208,7 +355,7 @@ async def test_electrical_safety_six_piece_collects_all_missing_items(
             "technician_account_id": t1["account_id"],
             "scope_authorization_id": t1["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("safe-d")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
     )
     did = r_d.json()["id"]
     await api_client.post(
@@ -268,6 +415,7 @@ async def test_48h_sla_p4_coverage_regrade_no_extension_and_scan_idempotency(
     )
     assert r_p4.status_code == 201
     t = r_p4.json()
+    tid = int(t["id"])
     assert t["priority"] == "P4"
     assert t["response_deadline_at"] is None
     assert t["repair_deadline_at"] is not None
@@ -277,9 +425,9 @@ async def test_48h_sla_p4_coverage_regrade_no_extension_and_scan_idempotency(
 
     # Regrade P4 -> P1 must NOT change repair_deadline_at (MUT-17)
     r_regrade = await api_client.post(
-        f"/api/v1/tickets/{t['id']}/regrade",
+        f"/api/v1/tickets/{tid}/regrade",
         json={"priority": "P1", "reason": "人工加急但法定时限不顺延"},
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("sla-reg")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "regrade"),
     )
     assert r_regrade.status_code == 200
     assert r_regrade.json()["priority"] == "P1"
@@ -287,16 +435,16 @@ async def test_48h_sla_p4_coverage_regrade_no_extension_and_scan_idempotency(
 
     # Dispatch to tech2 (has REPAIR on ZZ-ZD-01) and backdate both repair_deadline & accept_deadline
     cands = (
-        await api_client.get(f"/api/v1/tickets/{t['id']}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
     ).json()["candidates"]
     t2 = next(c for c in cands if c["username"] == "tech2")
     r_d = await api_client.post(
-        f"/api/v1/tickets/{t['id']}/dispatch",
+        f"/api/v1/tickets/{tid}/dispatch",
         json={
             "technician_account_id": t2["account_id"],
             "scope_authorization_id": t2["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("sla-d")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
     )
     assert r_d.status_code == 201
     did = r_d.json()["id"]

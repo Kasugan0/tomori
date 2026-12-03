@@ -13,7 +13,7 @@ FR-13: 巡查员逐条确认/修改/剔除 AI 候选（改判 FLICKERING/ELECTRI
 - `modified` 决策的 fault_type 依据（`FLICKERING`/`ELECTRIC_HAZARD` 强制 manual_note，
   最终类型落入视觉禁产类型时 report_source 翻转为 MANUAL_INSPECT）；
 - 幂等：`request_payload_hash` 规范化 SHA-256 落库、原样重放、载荷不一致拒绝；
-- 事务回滚：确认中途触发部分唯一索引 -> 500 且草稿/审计/幂等键全部回滚可重试。
+- 活跃类型冲突：顺序预查和并发唯一索引兜底均返回 409，草稿及审计回滚。
 
 合成图（经本地 `baseline.detect + mapping.build_result` 验证确定性输出）：
 绿块 -> `streetlight_occluded`(OCCLUDED)；高频棋盘 -> `streetlight_damaged`(FIXTURE_DAMAGED)。
@@ -24,10 +24,12 @@ from __future__ import annotations
 import asyncio
 import io
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from httpx import AsyncClient, Response
 from PIL import Image, ImageDraw
 from sqlalchemy import func, null, select, text
@@ -38,8 +40,10 @@ from integration.conftest import (
     build_confirm_payload,
     make_occluded_fault_png,
     new_idem_key,
+    ticket_operation_headers,
 )
 from tomori.api.idempotency import hash_json_payload
+from tomori.db.session import get_async_sessionmaker, get_session
 from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_evidence import FaultEvidence
@@ -216,7 +220,7 @@ async def test_mixed_candidates_reject_a_confirm_b_final_type_not_a(
     # 并列最高置信度时 cand-001（OCCLUDED）胜出成为草稿初判类型
     assert draft["fault_type"] == "OCCLUDED"
 
-    key = new_idem_key("conf-mix")
+    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
     decisions = [
         _decision(occ_key[0], occ_key[1], "rejected"),
         _decision(dmg_key[0], dmg_key[1], "confirmed"),
@@ -225,7 +229,7 @@ async def test_mixed_candidates_reject_a_confirm_b_final_type_not_a(
     # 被剔除候选的 OCCLUDED 不得成为最终类型（retained_types 只剩 FIXTURE_DAMAGED）
     r_bad_type = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": key},
+        confirm_headers,
         draft["id"],
         {"fault_type": "OCCLUDED", "safety_flag": False, "candidate_decisions": decisions},
     )
@@ -238,7 +242,7 @@ async def test_mixed_candidates_reject_a_confirm_b_final_type_not_a(
     # 422 不占幂等键：同键重试保留类型 FIXTURE_DAMAGED -> 200
     r_ok = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": key},
+        confirm_headers,
         draft["id"],
         {
             "fault_type": "FIXTURE_DAMAGED",
@@ -285,14 +289,15 @@ async def test_timeline_audit_persists_each_candidate_decision(
     occ_key = next(k for k, c in cands.items() if c["candidate_fault_type"] == "OCCLUDED")
     dmg_key = next(k for k, c in cands.items() if c["candidate_fault_type"] == "FIXTURE_DAMAGED")
 
-    key = new_idem_key("conf-tl")
+    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    key = confirm_headers["Idempotency-Key"]
     decisions = [
         _decision(occ_key[0], occ_key[1], "rejected"),
         _decision(dmg_key[0], dmg_key[1], "confirmed"),
     ]
     r_ok = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": key},
+        confirm_headers,
         draft["id"],
         {
             "fault_type": "FIXTURE_DAMAGED",
@@ -382,7 +387,7 @@ async def test_duplicate_decision_entry_rejected_atomically(
     dup = _decision(only_key[0], only_key[1], "confirmed")
     r = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-dup")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": "OCCLUDED",
@@ -420,7 +425,7 @@ async def test_missing_or_phantom_decision_rejected_atomically(
     # 遗漏：只为 key1 提交处置 -> key2 仍欠处置
     r_missing = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-miss")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": cands[key1]["candidate_fault_type"],
@@ -437,7 +442,7 @@ async def test_missing_or_phantom_decision_rejected_atomically(
     # 幻影键：全部真候选 + 一个不存在于任何证据的 candidate_id -> 键集不匹配
     r_phantom = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-phantom")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": cands[key1]["candidate_fault_type"],
@@ -484,7 +489,7 @@ async def test_cross_ticket_evidence_decision_rejected(
 
     r = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-x")},
+        await ticket_operation_headers(api_client, insp_hdr, draft_a["id"], "confirm"),
         draft_a["id"],
         {
             "fault_type": "OCCLUDED",
@@ -505,7 +510,7 @@ async def test_cross_ticket_evidence_decision_rejected(
     # 票 A 用自身完整决策集仍可确认 -> 跨票噪声未被吞进本票
     r_ok = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-xa")},
+        await ticket_operation_headers(api_client, insp_hdr, draft_a["id"], "confirm"),
         draft_a["id"],
         {
             "fault_type": "OCCLUDED",
@@ -536,7 +541,7 @@ async def test_all_candidates_rejected_blocks_confirm(
 
     r = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-rej")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": "OCCLUDED",
@@ -585,7 +590,7 @@ async def test_same_candidate_id_across_images_keyed_by_evidence(
     # 只为 ev1/cand-001 决策 -> ev2 的同名候选仍欠处置
     r_partial = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-partial")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": "OCCLUDED",
@@ -601,7 +606,7 @@ async def test_same_candidate_id_across_images_keyed_by_evidence(
     # 同名但不同证据：剔除 ev1/cand-001、确认 ev2/cand-001 -> 200
     r_ok = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-ximg")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": "OCCLUDED",
@@ -650,7 +655,7 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     # schema 守卫（进不了服务层）：modified 缺 fault_type
     r_no_type = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-mod1")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": "OTHER",
@@ -672,7 +677,7 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     # schema 守卫：modified->FLICKERING 缺 manual_note
     r_no_note = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-mod2")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": "FLICKERING",
@@ -698,7 +703,7 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     ):
         r_bad = await _confirm(
             api_client,
-            {**insp_hdr, "Idempotency-Key": new_idem_key("conf-modx")},
+            await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
             draft["id"],
             {
                 "fault_type": "OCCLUDED",
@@ -720,7 +725,7 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     # modified 依据取代 AI 原类型：retained={OTHER}，提交 OCCLUDED -> 422
     r_wrong_type = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-mod3")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": "OCCLUDED",
@@ -752,7 +757,7 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     # modified->OTHER：终类型以 decision.fault_type 为依据而非 AI 的 OCCLUDED
     r_mod = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-mod4")},
+        await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
         draft["id"],
         {
             "fault_type": "OTHER",
@@ -797,7 +802,7 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     assert r_patch2.status_code == 200, r_patch2.text
     r_modf = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-modf")},
+        await ticket_operation_headers(api_client, insp_hdr, draft2["id"], "confirm"),
         draft2["id"],
         {
             "fault_type": "FLICKERING",
@@ -854,21 +859,22 @@ async def test_confirm_idempotency_replay_and_payload_hash_persisted(
     payload = build_confirm_payload(body["evidences"])
     path = f"/api/v1/tickets/{draft['id']}/confirm"
 
-    # 缺幂等键 -> 400
-    r_nokey = await api_client.post(path, json=payload, headers=insp_hdr)
-    assert r_nokey.status_code == 400
-    assert r_nokey.json()["error"]["code"] == "IDEMPOTENCY_KEY_REQUIRED"
+    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    key = confirm_headers["Idempotency-Key"]
 
-    key = new_idem_key("conf-idem")
-    r_ok = await api_client.post(path, json=payload, headers={**insp_hdr, "Idempotency-Key": key})
+    # 缺幂等键 -> 400
+    missing_key_headers = confirm_headers.copy()
+    del missing_key_headers["Idempotency-Key"]
+    r_nokey = await api_client.post(path, json=payload, headers=missing_key_headers)
+    assert r_nokey.status_code == 400
+    assert r_nokey.json()["error"]["code"] == "OPERATION_IDENTITY_INVALID"
+    r_ok = await api_client.post(path, json=payload, headers=confirm_headers)
     assert r_ok.status_code == 200, r_ok.text
     first_body: dict[str, Any] = r_ok.json()
     assert r_ok.headers.get("x-idempotent-replay") is None
 
     # 同键同载荷 -> 原样重放（不重执行、不写第二行）
-    r_replay = await api_client.post(
-        path, json=payload, headers={**insp_hdr, "Idempotency-Key": key}
-    )
+    r_replay = await api_client.post(path, json=payload, headers=confirm_headers)
     assert r_replay.status_code == 200
     assert r_replay.headers.get("x-idempotent-replay") == "true"
     assert r_replay.json() == first_body
@@ -892,7 +898,7 @@ async def test_confirm_idempotency_replay_and_payload_hash_persisted(
     r_mis = await api_client.post(
         path,
         json=build_confirm_payload(body["evidences"], safety_flag=True),
-        headers={**insp_hdr, "Idempotency-Key": key},
+        headers=confirm_headers,
     )
     assert r_mis.status_code == 422
     err = r_mis.json()["error"]
@@ -904,14 +910,14 @@ async def test_confirm_idempotency_replay_and_payload_hash_persisted(
     r_again = await api_client.post(
         path,
         json=payload,
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("conf-again")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
     )
     assert r_again.status_code == 422
     assert r_again.json()["error"]["code"] == "INVALID_STATE_TRANSITION"
 
 
 # ──────────────────────────────────────────────────────────────────────
-# 10. 事务回滚：终类型撞活跃单部分唯一索引 -> 500 全回滚、键可复用
+# 10. 顺序预查：终类型撞活跃单 -> 409，草稿不变、键可复用
 # ──────────────────────────────────────────────────────────────────────
 
 
@@ -947,10 +953,11 @@ async def test_confirm_rollback_on_active_type_collision(
     (only_key,) = _fault_candidates(body["evidences"]).keys()
     assert draft["fault_type"] == "OCCLUDED"
 
-    key = new_idem_key("conf-rb")
+    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    key = confirm_headers["Idempotency-Key"]
     r_conflict = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": key},
+        confirm_headers,
         draft["id"],
         {
             "fault_type": "OTHER",
@@ -977,7 +984,7 @@ async def test_confirm_rollback_on_active_type_collision(
     # 同事务级咨询锁随回滚释放：同键改用合法决策可重新执行成功
     r_retry = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": key},
+        confirm_headers,
         draft["id"],
         build_confirm_payload(body["evidences"]),
     )
@@ -994,6 +1001,7 @@ async def test_confirm_rollback_on_active_type_collision(
 async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
+    asgi_app: FastAPI,
 ) -> None:
     """强制两事务经预查后竞态唯一约束（区别于顺序预查分支）：
 
@@ -1013,10 +1021,22 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
     )
     draft = body["ticket"]
     (only_key,) = _fault_candidates(body["evidences"]).keys()
+    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    key = confirm_headers["Idempotency-Key"]
 
     # T1：未提交插入占住 (point, OTHER) 活跃唯一位，独占期间不提交
     holder = AsyncSession(async_engine, expire_on_commit=False)
     confirm_task: asyncio.Task[Response] | None = None
+    waiter_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def capture_session() -> AsyncIterator[AsyncSession]:
+        async with get_async_sessionmaker()() as session:
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert pid is not None
+            waiter_pid.set_result(pid)
+            yield session
+
+    asgi_app.dependency_overrides[get_session] = capture_session
     try:
         insp = await holder.scalar(select(Account).where(Account.username == "inspector1"))
         point = await holder.scalar(select(LightingPoint).where(LightingPoint.id == pt_id))
@@ -1041,11 +1061,10 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
         assert holder_pid is not None
 
         # T2：confirm modified->OTHER —— 预查看不见 T1，flush 时被索引阻塞
-        key = new_idem_key("conf-race")
         confirm_task = asyncio.create_task(
             _confirm(
                 api_client,
-                {**insp_hdr, "Idempotency-Key": key},
+                confirm_headers,
                 draft["id"],
                 {
                     "fault_type": "OTHER",
@@ -1057,16 +1076,20 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
             )
         )
         # 等 T2 真正阻塞在唯一索引上再释放 T1，确保走 savepoint 兜底
+        request_pid = await asyncio.wait_for(waiter_pid, timeout=10)
+        assert request_pid != holder_pid
         for _ in range(50):
             await asyncio.sleep(0.1)
+            await holder.execute(text("SELECT pg_stat_clear_snapshot()"))
             blocked = await holder.scalar(
                 text(
                     "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a"
                     " ON a.pid = l.pid WHERE NOT l.granted"
+                    " AND a.pid = :request_pid"
                     " AND :holder_pid = ANY(pg_blocking_pids(a.pid))"
                     " AND a.query LIKE '%UPDATE fault_tickets%'"
                 ),
-                {"holder_pid": holder_pid},
+                {"holder_pid": holder_pid, "request_pid": request_pid},
             )
             if blocked:
                 break
@@ -1074,6 +1097,7 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
         await holder.commit()
         r = await asyncio.wait_for(confirm_task, timeout=30)
     finally:
+        asgi_app.dependency_overrides.pop(get_session, None)
         await holder.close()
         if confirm_task is not None:
             if not confirm_task.done():
@@ -1232,7 +1256,7 @@ async def test_legacy_draft_without_fault_candidates_cannot_confirm(
     # 参考候选使用真实决策键，空候选场景则验证服务层守卫。
     r = await _confirm(
         api_client,
-        {**insp_hdr, "Idempotency-Key": new_idem_key("conf-legacy")},
+        await ticket_operation_headers(api_client, insp_hdr, legacy_id, "confirm"),
         legacy_id,
         {
             "fault_type": "OCCLUDED",

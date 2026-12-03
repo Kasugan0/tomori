@@ -47,7 +47,7 @@ class MaterialUsage(Base):
     )
 
     __table_args__ = (
-        CheckConstraint("quantity > 0", name="quantity_positive"),
+        CheckConstraint("quantity >= 0", name="quantity_non_negative"),
         CheckConstraint("unit IN ('PCS','M','KG','SET')", name="unit_enum"),
         CheckConstraint(
             "unit_price IS NULL OR unit_price >= 0",

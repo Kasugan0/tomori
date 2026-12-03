@@ -54,6 +54,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function login(username: string, secret: string): Promise<void> {
+    meLoaded.value = false
     const generation = ++sessionGeneration.value
     const res = await loginApi({ username, password: secret })
     if (generation !== sessionGeneration.value) throw new Error('STALE_SESSION')
@@ -75,11 +76,11 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function clearSession(): void {
+    meLoaded.value = false
     sessionGeneration.value++
     persistToken(null, null)
     account.value = null
     scopeAuthorizations.value = []
-    meLoaded.value = false
     Message.clear()
   }
 

@@ -186,5 +186,13 @@ describe('accessible modal with real Arco components', () => {
     wrapper.unmount()
     await flushPromises()
     expect(document.querySelector('[role="dialog"][aria-label="区域设置"]')).toBeNull()
+    const outside = document.createElement('button')
+    document.body.appendChild(outside)
+    try {
+      outside.focus()
+      expect(document.activeElement).toBe(outside)
+    } finally {
+      outside.remove()
+    }
   })
 })

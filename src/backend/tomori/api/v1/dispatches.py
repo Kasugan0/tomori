@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import cast
 
 from fastapi import APIRouter, Depends, Header, Query
@@ -13,11 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tomori.api.deps import (
     CurrentPrincipal,
     RequestContext,
-    ensure_region_scope,
+    audit_forbidden_attempt,
     get_request_context,
     require_roles,
 )
 from tomori.api.idempotency import IdempotentOutcome, hash_json_payload, run_idempotent
+from tomori.api.operation_fence import run_fenced
+from tomori.api.operation_preflight import OperationRequest, operation_preflight
 from tomori.db.session import get_session
 from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
@@ -45,6 +46,7 @@ from tomori.schemas.dispatch import (
     RepairProcessPatchIn,
     TicketReassignIn,
 )
+from tomori.services.authorization import guard_actor_write
 from tomori.services.dispatch import (
     accept_dispatch,
     complete_dispatch,
@@ -53,7 +55,16 @@ from tomori.services.dispatch import (
     reassign_ticket,
     reject_dispatch,
 )
-from tomori.services.exceptions import FORBIDDEN_ROLE, RESOURCE_NOT_FOUND, AppError
+from tomori.services.exceptions import (
+    FORBIDDEN_REGION_SCOPE,
+    FORBIDDEN_ROLE,
+    RESOURCE_NOT_FOUND,
+    AppError,
+)
+from tomori.services.request_identity import (
+    audit_snapshot_with_raw_request_id,
+    canonical_audit_request_id,
+)
 from tomori.services.ticket_service import ticket_to_out
 
 router = APIRouter(tags=["dispatches"])
@@ -137,38 +148,32 @@ async def _build_repair_process_out(
 async def reassign_ticket_route(
     ticket_id: int,
     payload: TicketReassignIn,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008
+    operation: OperationRequest = Depends(operation_preflight("reassign", ("ADMIN",))),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
-    async def _handler(tx: AsyncSession) -> IdempotentOutcome:
-        ticket = await tx.scalar(
-            select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
-        )
-        if ticket is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "故障工单不存在",
-                {"resource_type": "FAULT_TICKET", "resource_id": ticket_id},
-            )
-        await ensure_region_scope(
-            tx,
-            ctx=ctx,
-            principal=principal,
-            region_id=ticket.region_id,
-            scope_type="MANAGE",
-            allow_admin_bypass=True,
+    principal = operation.principal
+
+    async def on_manage_denied(ticket: FaultTicket) -> None:
+        await audit_forbidden_attempt(
+            ctx,
+            account=principal.account,
+            role_code=principal.role_code,
+            error_code=FORBIDDEN_REGION_SCOPE,
             resource_type="FAULT_TICKET",
             resource_id=ticket.id,
             ticket_id=ticket.id,
+            reason=f"missing MANAGE scope for region_id={ticket.region_id}",
         )
+
+    async def _handler(tx: AsyncSession) -> IdempotentOutcome:
         new_disp, updated_ticket, audits = await reassign_ticket(
             tx,
-            ticket=ticket,
+            ticket_id=ticket_id,
             payload=payload,
             actor=principal.account,
             actor_role_code=principal.role_code,
+            on_manage_denied=on_manage_denied,
         )
         d_out = await _enrich_dispatch_out(tx, new_disp, ticket=updated_ticket)
         primary_audit = audits[0]
@@ -184,17 +189,13 @@ async def reassign_ticket_route(
             extra_audits=audits[1:],
         )
 
-    return await run_idempotent(
+    return await run_fenced(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        method=ctx.method,
-        path=ctx.path,
-        idempotency_key=idempotency_key,
+        operation.identity,
+        principal,
+        ctx,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
+        allowed_roles=operation.allowed_roles,
         handler=_handler,
     )
 
@@ -279,6 +280,7 @@ async def accept_dispatch_route(
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
+        await guard_actor_write(tx, principal)
         # 锁序统一由服务层保证（ticket -> dispatch），路由不再先行加锁
         updated_disp, updated_ticket, audits = await accept_dispatch(
             tx,
@@ -304,6 +306,7 @@ async def accept_dispatch_route(
         session,
         actor=principal.account,
         actor_role_code=principal.role_code,
+        authenticated_token_version=principal.authenticated_token_version,
         method=ctx.method,
         path=ctx.path,
         idempotency_key=idempotency_key,
@@ -330,6 +333,7 @@ async def reject_dispatch_route(
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
+        await guard_actor_write(tx, principal)
         updated_disp, updated_ticket, audits = await reject_dispatch(
             tx,
             dispatch_id=dispatch_id,
@@ -355,6 +359,7 @@ async def reject_dispatch_route(
         session,
         actor=principal.account,
         actor_role_code=principal.role_code,
+        authenticated_token_version=principal.authenticated_token_version,
         method=ctx.method,
         path=ctx.path,
         idempotency_key=idempotency_key,
@@ -378,6 +383,7 @@ async def escalate_dispatch_route(
     principal: CurrentPrincipal = Depends(require_roles("TECHNICIAN")),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> DispatchRecordOut:
+    await guard_actor_write(session, principal)
     updated_disp, updated_ticket = await escalate_dispatch(
         session,
         dispatch_id=dispatch_id,
@@ -405,6 +411,7 @@ async def complete_dispatch_route(
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
+        await guard_actor_write(tx, principal)
         updated_disp, updated_ticket, repair, mats, audits = await complete_dispatch(
             tx,
             dispatch_id=dispatch_id,
@@ -441,6 +448,7 @@ async def complete_dispatch_route(
         session,
         actor=principal.account,
         actor_role_code=principal.role_code,
+        authenticated_token_version=principal.authenticated_token_version,
         method=ctx.method,
         path=ctx.path,
         idempotency_key=idempotency_key,
@@ -522,6 +530,7 @@ async def patch_repair_process_route(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> RepairProcessOut:
+    await guard_actor_write(session, principal)
     before: dict[str, object] = {}
 
     async def capture_before(repair: RepairProcess) -> None:
@@ -536,10 +545,7 @@ async def patch_repair_process_route(
         before_update=capture_before,
     )
     after = await _build_repair_process_out(session, updated)
-    try:
-        req_uuid = uuid.UUID(ctx.request_id)
-    except ValueError:
-        req_uuid = uuid.uuid4()
+    req_uuid = canonical_audit_request_id(ctx.request_id)
     session.add(
         AuditLog(
             request_id=req_uuid,
@@ -553,7 +559,9 @@ async def patch_repair_process_route(
             method=ctx.method,
             path=ctx.path[:256],
             response_status=200,
-            business_snapshot_json={"before": before, "after": after.model_dump(mode="json")},
+            business_snapshot_json=audit_snapshot_with_raw_request_id(
+                {"before": before, "after": after.model_dump(mode="json")}, ctx.request_id
+            ),
             client_ip=ctx.client_ip,
             user_agent=ctx.user_agent[:256] if ctx.user_agent else None,
         )

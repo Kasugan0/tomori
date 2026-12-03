@@ -11,6 +11,8 @@ import type { BusinessRuleOut, RuleCode } from '@/shared/types'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 
 type Value = Record<string, unknown>
+const statutoryRepairHours = 48
+const fixedRepairHoursMessage = `维修截止时间固定为 ${statutoryRepairHours} 小时。`
 const information: Record<RuleCode, { title: string; subtitle: string; impact: string }> = {
   grading_rules: { title: '故障优先级', subtitle: '决定工单如何分级', impact: '报障和确认工单时用于自动分级；管理员手动调整优先级不会重新匹配此规则，已有工单也不会自动重新分级。' },
   sla_policy: { title: '响应与维修时限', subtitle: '决定工单的截止时间', impact: '工单确认时计算截止时间；派工接单时也会参考响应时限。已记录的维修截止时间不会自动重算。' },
@@ -24,7 +26,7 @@ const defaults: Record<RuleCode, Value> = {
     { rule_id: 'R2_EXPRESS_OR_MAIN_CORE_OR_CRITICAL_ASSET', priority: 'P2', any: [{ road_level: 'EXPRESS' }, { road_level: 'MAIN', fault_type_in: ['FIXTURE_DAMAGED', 'LAMP_OUT'] }, { asset_importance_in: ['CRITICAL', 'HIGH'] }] },
     { rule_id: 'R3_BRANCH_OR_MAIN_MINOR', priority: 'P3', any: [{ road_level: 'BRANCH', fault_type_in: ['LAMP_OUT', 'OCCLUDED', 'FLICKERING', 'FIXTURE_DAMAGED'] }, { road_level: 'MAIN', fault_type_in: ['OCCLUDED', 'FLICKERING', 'OTHER'] }] },
   ], default_priority: 'P4', default_rule_id: 'R4_FALLBACK_OBSERVATION' },
-  sla_policy: { statutory_deadline_hours: 48, response_minutes: null, emergency_notice_hours: 24, applies_to_priorities: ['P1', 'P2', 'P3', 'P4'] },
+  sla_policy: { statutory_deadline_hours: statutoryRepairHours, response_minutes: null, emergency_notice_hours: 24, applies_to_priorities: ['P1', 'P2', 'P3', 'P4'] },
   dispatch_scoring_weights: { weights: { workload: 0.4, skill: 0.35, on_time_rate: 0.25 }, max_recommendations: 10, overload_penalty_factor: 0 },
   rework_policy: { max_rework_rounds: 2, on_exceed_action: 'FORCE_ADMIN_REVIEW' },
   ai_candidate_ttl_hours: { ttl_hours: 72 },
@@ -97,13 +99,44 @@ async function load(): Promise<void> {
     rules.value = all
   } catch { if (seq === loadSequence) loadError.value = true } finally { if (seq === loadSequence) loading.value = false }
 }
-function openVersion(rule: BusinessRuleOut | null = current.value): void { base.value = rule; mode.value = 'version'; draft.value = clone(rule?.rule_value ?? defaults[selected.value]); description.value = rule?.description ?? ''; rawEditing.value = false; error.value = ''; dialog.value = true }
+function hasLegacyRepairHours(rule: BusinessRuleOut | null): boolean {
+  return rule?.rule_code === 'sla_policy' && rule.rule_value.statutory_deadline_hours !== statutoryRepairHours
+}
+function openVersion(rule: BusinessRuleOut | null = current.value): void {
+  base.value = rule
+  mode.value = 'version'
+  const value = clone(rule?.rule_value ?? defaults[selected.value])
+  if (selected.value === 'sla_policy') value.statutory_deadline_hours = statutoryRepairHours
+  draft.value = value
+  description.value = rule?.description ?? ''
+  rawEditing.value = false
+  error.value = ''
+  dialog.value = true
+}
 function openMeta(rule: BusinessRuleOut): void { base.value = rule; mode.value = 'meta'; description.value = rule.description ?? ''; active.value = rule.is_active; error.value = ''; dialog.value = true }
-function applyRaw(): boolean { try { const v: unknown = JSON.parse(rawText.value); if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(); draft.value = v as Value; rawEditing.value = false; error.value = ''; return true } catch { error.value = '内容格式有误，请输入完整的 JSON 对象。'; return false } }
+function applyRaw(): boolean {
+  let value: Value
+  try {
+    const parsed: unknown = JSON.parse(rawText.value)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error()
+    value = parsed as Value
+  } catch {
+    error.value = '内容格式有误，请输入完整的 JSON 对象。'
+    return false
+  }
+  if (selected.value === 'sla_policy' && value.statutory_deadline_hours !== statutoryRepairHours) {
+    error.value = fixedRepairHoursMessage
+    return false
+  }
+  draft.value = value
+  rawEditing.value = false
+  error.value = ''
+  return true
+}
 function confirmAction(message: string, title: string): Promise<boolean> { return confirmModal({ title, content: message, okText: '确认', cancelText: '取消' }) }
 function handleModalError(error: unknown): void { console.error('打开规则弹窗失败', error); Message.error('弹窗打开失败，请重试') }
 async function toggleVersion(rule: BusinessRuleOut): Promise<void> {
-  if (saving.value || loading.value) return
+  if (saving.value || loading.value || (!rule.is_active && hasLegacyRepairHours(rule))) return
   const message = rule.is_active ? `停用版本 ${rule.version} 后，系统将使用默认规则，功能不会关闭。` : `启用版本 ${rule.version} 后，同类当前启用版本将被停用。`
   saving.value = true
   try { if (!await confirmAction(message, rule.is_active ? '停用当前版本' : '启用历史版本')) return; await patchBusinessRuleMetaApi(rule.id, { is_active: !rule.is_active }); Message.success(rule.is_active ? '已停用，系统将使用默认规则' : `版本 ${rule.version} 已启用`); await load() } catch (err: unknown) { if (isApiError(err)) banner.showFromApiError(err); else { console.error('切换规则版本失败', err); Message.error('切换规则版本失败，请重试') } } finally { saving.value = false }
@@ -132,7 +165,7 @@ function validateDraft(): string {
     if (value.default_priority !== 'P4') return '未命中时的优先级必须为 P4 观察。'
   }
   if (selected.value === 'sla_policy') {
-    if (!positiveInt(value.statutory_deadline_hours)) return '维修截止时间须为正整数小时。'
+    if (value.statutory_deadline_hours !== statutoryRepairHours) return fixedRepairHoursMessage
     if (value.response_minutes != null && !positiveInt(value.response_minutes)) return '响应截止时间须为正整数分钟，或留空表示不单独设置。'
   }
   if (selected.value === 'dispatch_scoring_weights') {
@@ -166,12 +199,23 @@ async function save(): Promise<void> {
   }
   saving.value = true
   try {
+    const savedDescription = description.value.trim() || null
     if (mode.value === 'version') {
+      const payload = { rule_code: selected.value, rule_value: clone(draft.value), description: savedDescription }
       if (!await confirmAction('发布后新版本立即生效，同类当前启用版本将被停用。请确认内容与影响。', '确认发布新版本')) return
-      await createBusinessRuleVersionApi({ rule_code: selected.value, rule_value: clone(draft.value), description: description.value.trim() || null }); Message.success('新版本已发布并启用')
+      await createBusinessRuleVersionApi(payload)
+      Message.success('新版本已发布并启用')
     } else if (base.value) {
-      if (active.value !== base.value.is_active && !await confirmAction(active.value ? '启用此版本会停用同类当前启用版本。' : '停用后系统将使用默认规则。', '确认更改启用状态')) return
-      await patchBusinessRuleMetaApi(base.value.id, { is_active: active.value, description: description.value.trim() || null }); Message.success('版本信息已保存')
+      const rule = base.value
+      const nextActive = active.value
+      const changed = nextActive !== rule.is_active
+      if (changed && nextActive && hasLegacyRepairHours(rule)) {
+        error.value = fixedRepairHoursMessage
+        return
+      }
+      if (changed && !await confirmAction(nextActive ? '启用此版本会停用同类当前启用版本。' : '停用后系统将使用默认规则。', '确认更改启用状态')) return
+      await patchBusinessRuleMetaApi(rule.id, { description: savedDescription, ...(changed ? { is_active: nextActive } : {}) })
+      Message.success('版本信息已保存')
     }
     dialog.value = false; await load()
   } catch (err: unknown) { error.value = serverError(err) } finally { saving.value = false }
@@ -192,12 +236,39 @@ onMounted(() => { banner.clear(); void load() })
         <section class="effective">
           <h3>当前规则</h3><p class="section-sub">以下内容{{ current ? '来自当前启用版本' : '为系统内置默认值' }}。</p>
           <template v-if="selected === 'grading_rules'"><p class="explain">从上到下依次判断，命中第一条即确定优先级。同一条内满足任一情形即可；每个情形中列出的条件须同时满足。</p><ol class="grading-list"><li v-for="(branch, index) in list(effective.rules)" :key="index"><span class="grade-number">{{ index + 1 }}</span><div><strong>{{ text(obj(branch).priority) }} {{ priority[String(obj(branch).priority)] || '' }}</strong><small>规则标识：{{ text(obj(branch).rule_id) }}</small><ul><li v-for="(condition, ci) in list(obj(branch).any)" :key="ci">{{ conditionText(condition) }}</li></ul></div></li></ol><div class="fallback-grade">以上均未命中时：{{ text(effective.default_priority) }} {{ priority[String(effective.default_priority)] || '' }} <small>规则标识：{{ text(effective.default_rule_id) }}</small></div><p class="fine">电气安全隐患或安全标志仍会单独触发安全处置标志。等级显示名称仅保存为配置，不会自动修改页面文案。</p></template>
-          <div v-else-if="selected === 'sla_policy'" class="facts"><div><span>维修截止时间</span><strong>{{ text(effective.statutory_deadline_hours) }} 小时</strong><p>从确认工单开始计算，适用于全部优先级。</p></div><div><span>响应截止时间</span><strong>{{ effective.response_minutes == null ? '不单独设置' : `${text(effective.response_minutes)} 分钟` }}</strong><p>设置时从工单确认开始计算，派工接单期限也参考此值。</p></div><div><span>紧急告知时间</span><strong>{{ text(effective.emergency_notice_hours ?? 24) }} 小时</strong><p>此字段已保存；当前运行逻辑未读取。</p></div></div>
+          <div v-else-if="selected === 'sla_policy'" class="facts">
+            <div>
+              <span>{{ hasLegacyRepairHours(current) ? '旧版保存的维修截止时间' : '维修截止时间' }}</span>
+              <strong>{{ effective.statutory_deadline_hours == null ? '未设置' : `${text(effective.statutory_deadline_hours)} 小时` }}</strong>
+              <p v-if="hasLegacyRepairHours(current)">{{ fixedRepairHoursMessage }}请发布新版本替代此旧规则。</p>
+              <p v-else>从确认工单开始计算，适用于全部优先级。</p>
+            </div>
+            <div><span>响应截止时间</span><strong>{{ effective.response_minutes == null ? '不单独设置' : `${text(effective.response_minutes)} 分钟` }}</strong><p>设置时从工单确认开始计算，派工接单期限也参考此值。</p></div>
+            <div><span>紧急告知时间</span><strong>{{ text(effective.emergency_notice_hours ?? 24) }} 小时</strong><p>当前运行逻辑未读取此字段。</p></div>
+          </div>
           <div v-else-if="selected === 'dispatch_scoring_weights'" class="facts"><div><span>工作负载</span><strong>{{ percentage(obj(effective.weights).workload) }}</strong><p>在途任务越少，负载得分越高。</p></div><div><span>技能匹配</span><strong>{{ percentage(obj(effective.weights).skill) }}</strong><p>维修人员技能是否匹配故障类型。</p></div><div><span>按时完成率</span><strong>{{ percentage(obj(effective.weights).on_time_rate) }}</strong><p>无历史记录时按 50% 计算。</p></div><div><span>最多推荐人数</span><strong>{{ text(effective.max_recommendations ?? 10) }} 人</strong><p>仅限制推荐列表数量。</p></div><div><span>超载惩罚系数</span><strong>{{ text(effective.overload_penalty_factor ?? 0) }}</strong><p>当前推荐计算未读取此字段；超出在途上限的人员会被排除。</p></div></div>
           <div v-else-if="selected === 'rework_policy'" class="statement"><strong>最多正常返修 {{ text(effective.max_rework_rounds) }} 轮</strong><p>验收驳回时，若返修轮次超过此值，工单进入人工复核。</p></div><div v-else class="statement"><strong>超过 {{ text(effective.ttl_hours) }} 小时未确认</strong><p>后台下次扫描时将撤销仍待确认的候选单，并通知报障人。</p></div>
           <details class="raw"><summary>查看完整规则数据</summary><pre>{{ JSON.stringify(effective, null, 2) }}</pre></details>
         </section>
-        <section class="versions"><div class="section-header"><div><h3>版本记录</h3><p class="section-sub">发布会生成新版本；原有版本保留，可查看或重新启用。</p></div><a-button type="text"  :aria-expanded="historyOpen" @click="historyOpen = !historyOpen">{{ historyOpen ? '收起版本' : `查看版本（${versions.length}）` }}</a-button></div><p v-if="!versions.length" class="fine">暂无已保存版本。系统当前使用内置默认值。</p><div v-else-if="historyOpen"><article v-for="version in versions" :key="version.id" class="history-row" :data-testid="`rule-version-${version.id}`"><div><strong>版本 {{ version.version }}</strong><span class="pill" :class="{ 'is-inactive': !version.is_active }">{{ version.is_active ? '启用中' : '已停用' }}</span><p>{{ formatDateTime(version.created_at) }}<template v-if="version.description"> · {{ version.description }}</template></p></div><div class="history-actions"><a-button  type="text" :disabled="saving || loading" @click="openVersion(version)">基于此版本调整</a-button><a-button  type="text" :disabled="saving || loading" @click="openMeta(version)">编辑说明</a-button><a-button  type="text" :disabled="saving || loading" @click="toggleVersion(version)">{{ version.is_active ? '停用' : '启用' }}</a-button></div><details><summary>查看此版本内容</summary><pre>{{ JSON.stringify(version.rule_value, null, 2) }}</pre></details></article></div></section>
+        <section class="versions">
+          <div class="section-header"><div><h3>版本记录</h3><p class="section-sub">发布会生成新版本。原有版本可查看，符合现行要求的版本可重新启用。</p></div><a-button type="text" :aria-expanded="historyOpen" @click="historyOpen = !historyOpen">{{ historyOpen ? '收起版本' : `查看版本（${versions.length}）` }}</a-button></div>
+          <p v-if="!versions.length" class="fine">暂无已保存版本。系统当前使用内置默认值。</p>
+          <div v-else-if="historyOpen">
+            <article v-for="version in versions" :key="version.id" class="history-row" :data-testid="`rule-version-${version.id}`">
+              <div>
+                <strong>版本 {{ version.version }}</strong><span class="pill" :class="{ 'is-inactive': !version.is_active }">{{ version.is_active ? '启用中' : '已停用' }}</span>
+                <p>{{ formatDateTime(version.created_at) }}<template v-if="version.description"> · {{ version.description }}</template></p>
+                <p v-if="hasLegacyRepairHours(version)">旧版维修截止时间记录为 {{ version.rule_value.statutory_deadline_hours == null ? '未设置' : `${text(version.rule_value.statutory_deadline_hours)} 小时` }}。可基于此版本发布符合 {{ statutoryRepairHours }} 小时要求的新规则。</p>
+              </div>
+              <div class="history-actions">
+                <a-button type="text" :disabled="saving || loading" @click="openVersion(version)">基于此版本调整</a-button>
+                <a-button type="text" :disabled="saving || loading" @click="openMeta(version)">编辑说明</a-button>
+                <a-button type="text" :disabled="saving || loading || (!version.is_active && hasLegacyRepairHours(version))" @click="toggleVersion(version)">{{ version.is_active ? '停用' : '启用' }}</a-button>
+              </div>
+              <details><summary>查看此版本内容</summary><pre>{{ JSON.stringify(version.rule_value, null, 2) }}</pre></details>
+            </article>
+          </div>
+        </section>
       </section>
     </div>
     <AccessibleModal v-model:visible="dialog" :title="mode === 'version' ? `调整${information[selected].title}` : `编辑版本 ${base?.version}`" width="min(760px, 94vw)" :mask-closable="!saving" :esc-to-close="!saving" :closable="!saving" :render-to-body="false" @error="handleModalError">
@@ -210,12 +281,35 @@ onMounted(() => { banner.clear(); void load() })
               <div v-for="(condition, ci) in list(obj(branch).any)" :key="ci" class="condition"><div class="branch-head"><strong>情形 {{ ci + 1 }}</strong><a-button type="text"  @click="editBranch(bi, 'any', list(obj(branch).any).filter((_, i) => i !== ci))">删除情形</a-button></div><div class="fields"><label>故障类型<a-select :model-value="String(obj(condition).fault_type ?? '')" :popup-container="popupContainer" :disabled="saving" @change="(value) => editCondition(bi, ci, 'fault_type', value)"><a-option value="">不限</a-option><a-option v-for="(label, code) in FAULT_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label><label>道路等级<a-select :model-value="String(obj(condition).road_level ?? '')" :popup-container="popupContainer" :disabled="saving" @change="(value) => editCondition(bi, ci, 'road_level', value)"><a-option value="">不限</a-option><a-option v-for="(label, code) in ROAD_LEVEL_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label><label>安全隐患<a-select :model-value="obj(condition).safety_flag === true ? 'true' : obj(condition).safety_flag === false ? 'false' : ''" :popup-container="popupContainer" :disabled="saving" @change="(value) => editCondition(bi, ci, 'safety_flag', value === '' ? '' : value === 'true')"><a-option value="">不限</a-option><a-option value="true">有</a-option><a-option value="false">无</a-option></a-select></label></div><fieldset v-for="group in [{ key: 'fault_type_in', title: '故障类型属于', options: FAULT_TYPE_LABELS }, { key: 'road_level_in', title: '道路等级属于', options: ROAD_LEVEL_LABELS }, { key: 'asset_importance_in', title: '设施重要度属于', options: { CRITICAL: '关键', HIGH: '重要', NORMAL: '普通' } }]" :key="group.key" class="check-group"><legend>{{ group.title }}（不选表示不限）</legend><a-checkbox v-for="(label, code) in group.options" :key="code" :model-value="list(obj(condition)[group.key]).includes(code)" :disabled="saving" @change="(checked) => toggleCondition(bi, ci, group.key, String(code), checked === true)">{{ label }}</a-checkbox></fieldset></div><a-button  type="text" @click="editBranch(bi, 'any', [...list(obj(branch).any), {}])">＋ 添加一种情形</a-button>
             </article><a-button   @click="setField('rules', [...list(draft.rules), { rule_id: '', priority: 'P3', any: [{}] }])">添加分级规则</a-button><div class="fields"><label>未命中时的优先级<a-input model-value="P4 观察" disabled /></label><label>未命中时的规则标识<a-input :model-value="String(draft.default_rule_id ?? '')" :disabled="saving" @input="(value: string) => setField('default_rule_id', value)" /></label></div><p class="fine">规则标识用于记录命中结果，必须各不相同。其他字段会随原内容保留。</p>
           </template>
-          <div v-else-if="selected === 'sla_policy'" class="fields"><label>维修截止时间（小时）<a-input :model-value="String(numberValue(draft.statutory_deadline_hours))" :input-attrs="{ type: 'number', min: 1, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('statutory_deadline_hours', value)" /><small>从确认工单起算，适用于全部优先级。</small></label><label>响应截止时间（分钟）<a-input :model-value="String(numberValue(draft.response_minutes))" :input-attrs="{ type: 'number', min: 1, step: 1 }" placeholder="留空表示不单独设置" :disabled="saving" @input="(value: string) => setNumber('response_minutes', value, true)" /><small>留空为不单独设置，不要填写 0。</small></label><p class="fine">紧急告知时间等其他字段会原样保留；当前运行逻辑未读取该字段。</p></div>
+          <div v-else-if="selected === 'sla_policy'" class="fields">
+            <div class="fixed-field">
+              <span>维修截止时间</span>
+              <strong data-testid="sla-repair-hours">{{ statutoryRepairHours }} 小时</strong>
+              <small>法定时限，从确认工单起算，适用于全部优先级。</small>
+              <small v-if="hasLegacyRepairHours(base)">此时限用于新版本，旧版仍保留原值。</small>
+            </div>
+            <label>响应截止时间（分钟）<a-input :model-value="String(numberValue(draft.response_minutes))" :input-attrs="{ type: 'number', min: 1, step: 1, 'data-testid': 'sla-response-minutes' }" placeholder="留空表示不单独设置" :disabled="saving" @input="(value: string) => setNumber('response_minutes', value, true)" /><small>留空为不单独设置，不要填写 0。</small></label>
+            <p class="fine">紧急告知时间等其他字段会原样保留。当前运行逻辑未读取紧急告知时间。</p>
+          </div>
           <div v-else-if="selected === 'dispatch_scoring_weights'" class="fields"><label v-for="item in [{ key: 'workload', label: '工作负载权重' }, { key: 'skill', label: '技能匹配权重' }, { key: 'on_time_rate', label: '按时完成率权重' }]" :key="item.key">{{ item.label }}（%）<a-input :model-value="String(percentInput(obj(draft.weights)[item.key]))" :input-attrs="{ type: 'number', min: 0, max: 100, step: 0.01 }" :disabled="saving" @input="(value: string) => setWeight(item.key, value)" /></label><label>最多推荐人数<a-input :model-value="String(numberValue(draft.max_recommendations ?? 10))" :input-attrs="{ type: 'number', min: 1, max: 50, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('max_recommendations', value)" /><small>1 至 50 人；三个权重合计须为 100%。</small></label><p class="fine">超载惩罚系数会原样保留，当前推荐计算未读取该字段。</p></div>
           <div v-else-if="selected === 'rework_policy'" class="fields"><label>最多正常返修轮次<a-input :model-value="String(numberValue(draft.max_rework_rounds))" :input-attrs="{ type: 'number', min: 1, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('max_rework_rounds', value)" /><small>超过此轮次后进入人工复核。</small></label></div><div v-else class="fields"><label>候选单未确认时限（小时）<a-input :model-value="String(numberValue(draft.ttl_hours))" :input-attrs="{ type: 'number', min: 1, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('ttl_hours', value)" /><small>超过时限后由后台扫描撤销。</small></label></div>
         </template>
-        <details v-if="mode === 'version'" class="raw"><summary>查看或编辑完整规则数据</summary><p class="fine">表单未展示的字段会保留。直接编辑数据适合熟悉规则结构的管理员。</p><a-button v-if="!rawEditing"   @click="rawText = JSON.stringify(draft, null, 2); rawEditing = true">编辑完整数据</a-button><template v-else><a-textarea v-model="rawText" class="json-input" :disabled="saving" :textarea-attrs="{ 'aria-label': '完整规则数据' }" /><a-button   @click="applyRaw">应用数据到表单</a-button></template><pre v-if="!rawEditing">{{ JSON.stringify(draft, null, 2) }}</pre></details>
-        <a-checkbox v-if="mode === 'meta'" v-model="active" :disabled="saving">启用此版本</a-checkbox><label class="description">{{ mode === 'version' ? '变更说明' : '版本说明' }}<a-input v-model="description" :input-attrs="{ maxlength: 512 }" :disabled="saving" placeholder="例如：调整维修人员推荐权重" /></label>
+        <details v-if="mode === 'version'" class="raw">
+          <summary>查看或编辑完整规则数据</summary>
+          <p class="fine">表单未展示的字段会保留。直接编辑数据适合熟悉规则结构的管理员。<template v-if="selected === 'sla_policy'">{{ fixedRepairHoursMessage }}</template></p>
+          <a-button v-if="!rawEditing" @click="rawText = JSON.stringify(draft, null, 2); rawEditing = true">编辑完整数据</a-button>
+          <template v-else>
+            <a-textarea v-model="rawText" class="json-input" :disabled="saving" :textarea-attrs="{ 'aria-label': '完整规则数据' }" />
+            <a-button @click="applyRaw">应用数据到表单</a-button>
+            <a-button v-if="selected === 'sla_policy'" type="text" @click="rawEditing = false; error = ''">放弃完整数据编辑</a-button>
+          </template>
+          <pre v-if="!rawEditing">{{ JSON.stringify(draft, null, 2) }}</pre>
+        </details>
+        <template v-if="mode === 'meta'">
+          <a-checkbox v-model="active" :disabled="saving || (!base?.is_active && hasLegacyRepairHours(base))">启用此版本</a-checkbox>
+          <p v-if="hasLegacyRepairHours(base)" class="fine">{{ fixedRepairHoursMessage }}停用后，此旧版本不能再启用。</p>
+        </template>
+        <label class="description">{{ mode === 'version' ? '变更说明' : '版本说明' }}<a-input v-model="description" :input-attrs="{ maxlength: 512 }" :disabled="saving" placeholder="例如：调整维修人员推荐权重" /></label>
       </fieldset></template><template #footer><a-button :disabled="saving" @click="dialog = false">取消</a-button> <a-button type="primary" :loading="saving" :disabled="saving" @click="save">{{ saving ? '正在保存…' : mode === 'version' ? '发布新版本' : '保存说明和状态' }}</a-button></template>
     </AccessibleModal>
   </main>
@@ -281,7 +375,7 @@ pre { overflow: auto; max-height: 300px; padding: 14px; background: var(--tomori
 .editor { max-height: 65vh; overflow-y: auto; padding: 0 4px; border: 0; min-width: 0; margin: 0; }
 .dialog-error { white-space: pre-line; color: var(--tomori-danger); background: #ffece8; padding: 10px 12px; margin-bottom: 14px; }
 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 15px 0; }
-.fields label, .description { display: flex; flex-direction: column; gap: 6px; color: var(--tomori-text); font-size: 13px; font-weight: 500; }
+.fields label, .fixed-field, .description { display: flex; flex-direction: column; gap: 6px; color: var(--tomori-text); font-size: 13px; font-weight: 500; }
 .fields small { font-weight: 400; color: var(--tomori-text-secondary); font-size: 12px; line-height: 1.6; }
 .description { margin: 20px 0 4px; }
 .check-line { display: flex; gap: 8px; align-items: center; }

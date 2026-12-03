@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
-from datetime import datetime
-from typing import Any, Final
+from typing import Any, Final, Never
 
-from fastapi import APIRouter, Depends, Header, Query, Request, status
+from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
@@ -20,6 +20,7 @@ from tomori.api.access import check_ticket_read_access as _check_ticket_read_acc
 from tomori.api.deps import (
     CurrentPrincipal,
     RequestContext,
+    audit_forbidden_attempt,
     ensure_region_scope,
     get_current_principal,
     get_request_context,
@@ -27,10 +28,23 @@ from tomori.api.deps import (
 )
 from tomori.api.idempotency import (
     IdempotentOutcome,
+    _await_rollback,
     hash_json_payload,
     hash_multipart_payload,
     run_idempotent,
 )
+from tomori.api.operation_fence import (
+    MAX_GENERATION,
+    OperationIdentity,
+    current_epoch,
+    generation,
+    lock_ticket_fence,
+    operation_result,
+    parse_decimal,
+    parse_uuid,
+    run_fenced,
+)
+from tomori.api.operation_preflight import OperationRequest, operation_preflight
 from tomori.db.session import get_session
 from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.fault_evidence import FaultEvidence
@@ -55,11 +69,14 @@ from tomori.schemas.ticket import (
     TicketUpdateDraftIn,
 )
 from tomori.services.auth import get_authorized_region_ids
+from tomori.services.authorization import guard_actor_write
 from tomori.services.dispatch import compute_dispatch_candidates, dispatch_ticket
 from tomori.services.exceptions import (
     EVIDENCE_NOT_ANNOTATED,
+    FORBIDDEN_REGION_SCOPE,
     FORBIDDEN_ROLE,
     IMAGE_SIZE_EXCEEDED,
+    OPERATION_IDENTITY_INVALID,
     RESOURCE_NOT_FOUND,
     VALIDATION_ERROR,
     AppError,
@@ -71,6 +88,7 @@ from tomori.services.media import (
     validate_and_normalize_image,
     validate_upload_count,
 )
+from tomori.services.media_journal import FileJournal
 from tomori.services.state_machine import build_audit_entry
 from tomori.services.ticket_service import (
     analyze_ai_candidates_flow,
@@ -174,41 +192,41 @@ async def create_ai_candidates(
 ) -> JSONResponse:
     settings = get_settings()
     _reject_oversized_body(request, max_upload_bytes=settings.max_upload_size_bytes)
-    form = await request.form()
-    reject_stream_fields(form)
+    async with request.form() as form:
+        reject_stream_fields(form)
 
-    file_items = form.getlist("files")
-    validate_upload_count(len(file_items), min_count=1, max_count=MAX_FILES_PER_REQUEST)
-    raw_files: list[tuple[bytes, str | None, str | None]] = []
-    file_digests: list[tuple[str, str, int]] = []
-    for item in file_items:
-        if isinstance(item, str):
-            reject_stream_fields({"files": item})
-            raise AppError(VALIDATION_ERROR, "files 字段必须为文件上传项")
-        raw = await _read_capped_file(item, max_upload_bytes=settings.max_upload_size_bytes)
-        fname = item.filename
-        ctype = item.content_type
-        raw_files.append((raw, fname, ctype))
-        file_digests.append((fname or "upload", hashlib.sha256(raw).hexdigest(), len(raw)))
+        file_items = form.getlist("files")
+        validate_upload_count(len(file_items), min_count=1, max_count=MAX_FILES_PER_REQUEST)
+        raw_files: list[tuple[bytes, str | None, str | None]] = []
+        file_digests: list[tuple[str, str, int]] = []
+        for item in file_items:
+            if isinstance(item, str):
+                reject_stream_fields({"files": item})
+                raise AppError(VALIDATION_ERROR, "files 字段必须为文件上传项")
+            raw = await _read_capped_file(item, max_upload_bytes=settings.max_upload_size_bytes)
+            fname = item.filename
+            ctype = item.content_type
+            raw_files.append((raw, fname, ctype))
+            file_digests.append((fname or "upload", hashlib.sha256(raw).hexdigest(), len(raw)))
 
-    # 先执行 Step 2–6 纯内存白名单校验（不落盘、不依赖视觉），再进咨询锁与推理
-    for idx, (raw, fname, ctype) in enumerate(raw_files):
-        validate_and_normalize_image(
-            raw,
-            filename=fname,
-            content_type=ctype,
-            file_index=idx,
-            max_bytes=settings.max_upload_size_bytes,
+        # 先执行 Step 2–6 纯内存白名单校验（不落盘、不依赖视觉），再进咨询锁与推理
+        for idx, (raw, fname, ctype) in enumerate(raw_files):
+            validate_and_normalize_image(
+                raw,
+                filename=fname,
+                content_type=ctype,
+                file_index=idx,
+                max_bytes=settings.max_upload_size_bytes,
+            )
+
+        lighting_point_id = await _parse_optional_int(
+            form.get("lighting_point_id"), "lighting_point_id"
         )
-
-    lighting_point_id = await _parse_optional_int(
-        form.get("lighting_point_id"), "lighting_point_id"
-    )
-    facility_asset_id = await _parse_optional_int(
-        form.get("facility_asset_id"), "facility_asset_id"
-    )
-    region_id = await _parse_optional_int(form.get("region_id"), "region_id")
-    scene_hint = str(form.get("scene_lighting_hint") or "auto").strip() or "auto"
+        facility_asset_id = await _parse_optional_int(
+            form.get("facility_asset_id"), "facility_asset_id"
+        )
+        region_id = await _parse_optional_int(form.get("region_id"), "region_id")
+        scene_hint = str(form.get("scene_lighting_hint") or "auto").strip() or "auto"
     if scene_hint not in {"auto", "day", "night", "twilight"}:
         raise AppError(
             VALIDATION_ERROR,
@@ -226,6 +244,8 @@ async def create_ai_candidates(
         file_digests=file_digests,
     )
 
+    journal = FileJournal()
+
     async def _ensure_inspect(target_region_id: int) -> None:
         await ensure_region_scope(
             session,
@@ -237,7 +257,25 @@ async def create_ai_candidates(
             resource_type="FAULT_TICKET",
         )
 
+    async def _deny_inspect(target_region_id: int) -> Never:
+        await audit_forbidden_attempt(
+            ctx,
+            account=principal.account,
+            role_code=principal.role_code,
+            error_code=FORBIDDEN_REGION_SCOPE,
+            resource_type="FAULT_TICKET",
+            reason=f"missing INSPECT scope for region_id={target_region_id}",
+        )
+        raise AppError(
+            FORBIDDEN_REGION_SCOPE,
+            "您没有该运维区域的对应业务范围授权",
+            {"region_id": target_region_id, "required_scope": "INSPECT"},
+        )
+
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
+        async def _guard_actor() -> None:
+            await guard_actor_write(tx, principal)
+
         ticket, evidences, audits = await analyze_ai_candidates_flow(
             tx,
             raw_files=raw_files,
@@ -248,8 +286,11 @@ async def create_ai_candidates(
             actor=principal.account,
             actor_role_code=principal.role_code,
             has_inspect_scope_fn=_ensure_inspect,
+            deny_inspect_scope_fn=_deny_inspect,
+            guard_actor_write_fn=_guard_actor,
             upload_dir=settings.upload_dir,
             max_upload_bytes=settings.max_upload_size_bytes,
+            journal=journal,
         )
         ticket_out = await _enrich_ticket_out(tx, ticket) if ticket is not None else None
         evs_out = [build_ai_evidence_out(ev, settings.upload_dir) for ev in evidences]
@@ -279,6 +320,7 @@ async def create_ai_candidates(
         session,
         actor=principal.account,
         actor_role_code=principal.role_code,
+        authenticated_token_version=principal.authenticated_token_version,
         method=ctx.method,
         path=ctx.path,
         idempotency_key=idempotency_key,
@@ -287,6 +329,7 @@ async def create_ai_candidates(
         client_ip=ctx.client_ip,
         user_agent=ctx.user_agent,
         handler=_handler,
+        media_journal=journal,
     )
 
 
@@ -311,100 +354,103 @@ async def create_manual_ticket(
 
     if "multipart/form-data" in ctype:
         _reject_oversized_body(request, max_upload_bytes=settings.max_upload_size_bytes)
-        form = await request.form()
-        reject_stream_fields(form)
-        file_items = form.getlist("files")
-        validate_upload_count(len(file_items), min_count=0, max_count=MAX_FILES_PER_REQUEST)
-        for item in file_items:
-            if isinstance(item, str):
-                reject_stream_fields({"files": item})
-                raise AppError(VALIDATION_ERROR, "files 字段必须为文件上传项")
-            raw = await _read_capped_file(item, max_upload_bytes=settings.max_upload_size_bytes)
-            raw_files.append((raw, item.filename, item.content_type))
-            file_digests.append(
-                (item.filename or "upload", hashlib.sha256(raw).hexdigest(), len(raw))
-            )
+        async with request.form() as form:
+            reject_stream_fields(form)
+            file_items = form.getlist("files")
+            validate_upload_count(len(file_items), min_count=0, max_count=MAX_FILES_PER_REQUEST)
+            for item in file_items:
+                if isinstance(item, str):
+                    reject_stream_fields({"files": item})
+                    raise AppError(VALIDATION_ERROR, "files 字段必须为文件上传项")
+                raw = await _read_capped_file(item, max_upload_bytes=settings.max_upload_size_bytes)
+                raw_files.append((raw, item.filename, item.content_type))
+                file_digests.append(
+                    (item.filename or "upload", hashlib.sha256(raw).hexdigest(), len(raw))
+                )
 
-        def _strict_evidence_id(value: object) -> int:
-            if isinstance(value, bool):
-                raise ValueError("bool")
-            if isinstance(value, int):
-                item = value
-            elif isinstance(value, str) and value.strip().isdigit():
-                item = int(value.strip())
-            else:
-                raise ValueError("not int")
-            if item <= 0:
-                raise ValueError("not positive")
-            return item
-
-        ev_ids_raw = form.getlist("evidence_ids")
-        parsed_ev_ids: list[int] = []
-        try:
-            for entry in ev_ids_raw:
-                s = str(entry).strip()
-                if not s:
-                    continue
-                if s.startswith("["):
-                    loaded = json.loads(s)
-                    if not isinstance(loaded, list):
-                        raise ValueError("not a list")
-                    parsed_ev_ids.extend(_strict_evidence_id(x) for x in loaded)
+            def _strict_evidence_id(value: object) -> int:
+                if isinstance(value, bool):
+                    raise ValueError("bool")
+                if isinstance(value, int):
+                    item = value
+                elif isinstance(value, str) and value.strip().isdigit():
+                    item = int(value.strip())
                 else:
-                    parsed_ev_ids.extend(
-                        _strict_evidence_id(part) for part in s.split(",") if part.strip()
-                    )
-        except (json.JSONDecodeError, TypeError, ValueError, OverflowError) as exc:
-            raise AppError(
-                VALIDATION_ERROR,
-                "evidence_ids 必须为正整数或正整数数组",
-                {"field": "evidence_ids"},
-            ) from exc
+                    raise ValueError("not int")
+                if item <= 0:
+                    raise ValueError("not positive")
+                return item
 
-        decisions_raw = form.get("candidate_decisions")
-        parsed_decisions: Any = None
-        if decisions_raw:
+            ev_ids_raw = form.getlist("evidence_ids")
+            parsed_ev_ids: list[int] = []
             try:
-                parsed_decisions = json.loads(str(decisions_raw))
-            except (json.JSONDecodeError, TypeError) as exc:
+                for entry in ev_ids_raw:
+                    s = str(entry).strip()
+                    if not s:
+                        continue
+                    if s.startswith("["):
+                        loaded = json.loads(s)
+                        if not isinstance(loaded, list):
+                            raise ValueError("not a list")
+                        parsed_ev_ids.extend(_strict_evidence_id(x) for x in loaded)
+                    else:
+                        parsed_ev_ids.extend(
+                            _strict_evidence_id(part) for part in s.split(",") if part.strip()
+                        )
+            except (json.JSONDecodeError, TypeError, ValueError, OverflowError) as exc:
                 raise AppError(
                     VALIDATION_ERROR,
-                    "candidate_decisions 必须为合法 JSON 数组",
-                    {"field": "candidate_decisions"},
+                    "evidence_ids 必须为正整数或正整数数组",
+                    {"field": "evidence_ids"},
                 ) from exc
 
-        raw_body: dict[str, Any] = {
-            "lighting_point_id": await _parse_optional_int(
-                form.get("lighting_point_id"), "lighting_point_id"
-            ),
-            "facility_asset_id": await _parse_optional_int(
-                form.get("facility_asset_id"), "facility_asset_id"
-            ),
-            "fault_type": form.get("fault_type"),
-            "title": form.get("title"),
-            "description": form.get("description"),
-            "safety_flag": str(form.get("safety_flag") or "false").lower() == "true",
-            "manual_note": form.get("manual_note"),
-            "evidence_ids": parsed_ev_ids,
-            "candidate_decisions": parsed_decisions,
-        }
-        try:
-            payload = TicketCreateJsonIn.model_validate(raw_body)
-        except ValidationError as exc:
-            raise AppError(
-                VALIDATION_ERROR,
-                "人工报障参数校验失败",
-                {
-                    "errors": [
-                        {"loc": [str(p) for p in e.get("loc", ())], "msg": str(e.get("msg", ""))}
-                        for e in exc.errors()
-                    ]
-                },
-            ) from exc
-        payload_hash = hash_multipart_payload(
-            fields=payload.model_dump(mode="json"),
-            file_digests=file_digests,
-        )
+            decisions_raw = form.get("candidate_decisions")
+            parsed_decisions: Any = None
+            if decisions_raw:
+                try:
+                    parsed_decisions = json.loads(str(decisions_raw))
+                except (json.JSONDecodeError, TypeError) as exc:
+                    raise AppError(
+                        VALIDATION_ERROR,
+                        "candidate_decisions 必须为合法 JSON 数组",
+                        {"field": "candidate_decisions"},
+                    ) from exc
+
+            raw_body: dict[str, Any] = {
+                "lighting_point_id": await _parse_optional_int(
+                    form.get("lighting_point_id"), "lighting_point_id"
+                ),
+                "facility_asset_id": await _parse_optional_int(
+                    form.get("facility_asset_id"), "facility_asset_id"
+                ),
+                "fault_type": form.get("fault_type"),
+                "title": form.get("title"),
+                "description": form.get("description"),
+                "safety_flag": str(form.get("safety_flag") or "false").lower() == "true",
+                "manual_note": form.get("manual_note"),
+                "evidence_ids": parsed_ev_ids,
+                "candidate_decisions": parsed_decisions,
+            }
+            try:
+                payload = TicketCreateJsonIn.model_validate(raw_body)
+            except ValidationError as exc:
+                raise AppError(
+                    VALIDATION_ERROR,
+                    "人工报障参数校验失败",
+                    {
+                        "errors": [
+                            {
+                                "loc": [str(p) for p in e.get("loc", ())],
+                                "msg": str(e.get("msg", "")),
+                            }
+                            for e in exc.errors()
+                        ]
+                    },
+                ) from exc
+            payload_hash = hash_multipart_payload(
+                fields=payload.model_dump(mode="json"),
+                file_digests=file_digests,
+            )
     else:
         try:
             body_json = await request.json()
@@ -429,7 +475,10 @@ async def create_manual_ticket(
             ) from exc
         payload_hash = hash_json_payload(payload.model_dump(mode="json"))
 
+    journal = FileJournal()
+
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
+        await guard_actor_write(tx, principal)
         pt_region_id = await tx.scalar(
             select(LightingPoint.region_id)
             .where(LightingPoint.id == payload.lighting_point_id)
@@ -466,6 +515,7 @@ async def create_manual_ticket(
             actor_role_code=principal.role_code,
             upload_dir=settings.upload_dir,
             max_upload_bytes=settings.max_upload_size_bytes,
+            journal=journal,
         )
         out = await _enrich_ticket_out(tx, ticket)
         primary_audit = audits[0]
@@ -486,6 +536,7 @@ async def create_manual_ticket(
         session,
         actor=principal.account,
         actor_role_code=principal.role_code,
+        authenticated_token_version=principal.authenticated_token_version,
         method=ctx.method,
         path=ctx.path,
         idempotency_key=idempotency_key,
@@ -494,6 +545,7 @@ async def create_manual_ticket(
         client_ip=ctx.client_ip,
         user_agent=ctx.user_agent,
         handler=_handler,
+        media_journal=journal,
     )
 
 
@@ -513,8 +565,8 @@ async def list_tickets(
     technician_account_id: int | None = Query(default=None, gt=0),
     is_sla_overdue: bool | None = Query(default=None),
     keyword: str | None = Query(default=None),
-    created_from: datetime | None = Query(default=None),
-    created_to: datetime | None = Query(default=None),
+    created_from: AwareDatetime | None = Query(default=None),
+    created_to: AwareDatetime | None = Query(default=None),
     sort: str = Query(default="created_at"),
     order: str = Query(default="desc"),
     page: int = Query(default=1, ge=1),
@@ -649,6 +701,7 @@ async def patch_ticket_draft(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> FaultTicketOut:
+    await guard_actor_write(session, principal)
     ticket = await session.scalar(
         select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
     )
@@ -711,11 +764,12 @@ async def patch_ticket_draft(
 async def confirm_ticket(
     ticket_id: int,
     payload: TicketConfirmIn,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    principal: CurrentPrincipal = Depends(require_roles("INSPECTOR", "ADMIN")),  # noqa: B008
+    operation: OperationRequest = Depends(operation_preflight("confirm", ("INSPECTOR",))),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
+    principal = operation.principal
+
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
         ticket = await tx.scalar(
             select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
@@ -758,17 +812,13 @@ async def confirm_ticket(
             extra_audits=audits[1:],
         )
 
-    return await run_idempotent(
+    return await run_fenced(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        method=ctx.method,
-        path=ctx.path,
-        idempotency_key=idempotency_key,
+        operation.identity,
+        principal,
+        ctx,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
+        allowed_roles=operation.allowed_roles,
         handler=_handler,
     )
 
@@ -782,11 +832,12 @@ async def confirm_ticket(
 async def cancel_ticket(
     ticket_id: int,
     payload: TicketCancelIn,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    principal: CurrentPrincipal = Depends(require_roles("INSPECTOR", "ADMIN")),  # noqa: B008
+    operation: OperationRequest = Depends(operation_preflight("cancel", ("INSPECTOR", "ADMIN"))),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
+    principal = operation.principal
+
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
         ticket = await tx.scalar(
             select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
@@ -829,17 +880,13 @@ async def cancel_ticket(
             extra_audits=audits[1:],
         )
 
-    return await run_idempotent(
+    return await run_fenced(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        method=ctx.method,
-        path=ctx.path,
-        idempotency_key=idempotency_key,
+        operation.identity,
+        principal,
+        ctx,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
+        allowed_roles=operation.allowed_roles,
         handler=_handler,
     )
 
@@ -853,11 +900,12 @@ async def cancel_ticket(
 async def regrade_ticket(
     ticket_id: int,
     payload: TicketRegradeIn,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008
+    operation: OperationRequest = Depends(operation_preflight("regrade", ("ADMIN",))),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
+    principal = operation.principal
+
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
         ticket = await tx.scalar(
             select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
@@ -889,17 +937,13 @@ async def regrade_ticket(
             extra_audits=audits[1:],
         )
 
-    return await run_idempotent(
+    return await run_fenced(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        method=ctx.method,
-        path=ctx.path,
-        idempotency_key=idempotency_key,
+        operation.identity,
+        principal,
+        ctx,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
+        allowed_roles=operation.allowed_roles,
         handler=_handler,
     )
 
@@ -996,9 +1040,35 @@ async def upload_ticket_evidences(
     principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
-) -> list[FaultEvidenceOut]:
+) -> JSONResponse:
+    settings = get_settings()
+    _reject_oversized_body(request, max_upload_bytes=settings.max_upload_size_bytes)
+    raw_files: list[tuple[bytes, str | None, str | None]] = []
+    async with request.form() as form:
+        reject_stream_fields(form)
+        ev_type = str(form.get("evidence_type") or "REPAIR_PHOTO").strip()
+        if ev_type not in {
+            "INSPECTION_PHOTO",
+            "ANNOTATED_PHOTO",
+            "REPAIR_PHOTO",
+            "ACCEPTANCE_PHOTO",
+        }:
+            raise AppError(VALIDATION_ERROR, "evidence_type 不合法", {"field": "evidence_type"})
+        file_items = form.getlist("files")
+        validate_upload_count(len(file_items), min_count=1, max_count=MAX_FILES_PER_REQUEST)
+        for item in file_items:
+            if isinstance(item, str):
+                reject_stream_fields({"files": item})
+                raise AppError(VALIDATION_ERROR, "files 字段必须为文件上传项")
+            raw = await _read_capped_file(item, max_upload_bytes=settings.max_upload_size_bytes)
+            raw_files.append((raw, item.filename, item.content_type))
+
+    await guard_actor_write(session, principal)
     ticket = await session.scalar(
-        select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
+        select(FaultTicket)
+        .where(FaultTicket.id == ticket_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if ticket is None:
         raise AppError(
@@ -1006,44 +1076,35 @@ async def upload_ticket_evidences(
             "故障工单不存在",
             {"resource_type": "FAULT_TICKET", "resource_id": ticket_id},
         )
-    settings = get_settings()
-    _reject_oversized_body(request, max_upload_bytes=settings.max_upload_size_bytes)
-    form = await request.form()
-    reject_stream_fields(form)
-    ev_type = str(form.get("evidence_type") or "REPAIR_PHOTO").strip()
-    if ev_type not in {
-        "INSPECTION_PHOTO",
-        "ANNOTATED_PHOTO",
-        "REPAIR_PHOTO",
-        "ACCEPTANCE_PHOTO",
-    }:
-        raise AppError(VALIDATION_ERROR, "evidence_type 不合法", {"field": "evidence_type"})
     await _check_evidence_write_access(
         session, ctx=ctx, principal=principal, ticket=ticket, evidence_type=ev_type
     )
-
-    file_items = form.getlist("files")
-    validate_upload_count(len(file_items), min_count=1, max_count=MAX_FILES_PER_REQUEST)
-    raw_files: list[tuple[bytes, str | None, str | None]] = []
-    for item in file_items:
-        if isinstance(item, str):
-            reject_stream_fields({"files": item})
-            raise AppError(VALIDATION_ERROR, "files 字段必须为文件上传项")
-        raw = await _read_capped_file(item, max_upload_bytes=settings.max_upload_size_bytes)
-        raw_files.append((raw, item.filename, item.content_type))
-
-    evs = await upload_ticket_evidences_flow(
-        session,
-        ticket=ticket,
-        raw_files=raw_files,
-        evidence_type=ev_type,
-        actor=principal.account,
-        upload_dir=settings.upload_dir,
-        max_upload_bytes=settings.max_upload_size_bytes,
-    )
-    out = [evidence_to_out(ev, settings.upload_dir) for ev in evs]
-    await session.commit()
-    return out
+    journal = FileJournal()
+    try:
+        evs = await upload_ticket_evidences_flow(
+            session,
+            ticket=ticket,
+            raw_files=raw_files,
+            evidence_type=ev_type,
+            actor=principal.account,
+            upload_dir=settings.upload_dir,
+            max_upload_bytes=settings.max_upload_size_bytes,
+            journal=journal,
+        )
+        response = JSONResponse(
+            status_code=status.HTTP_201_CREATED,
+            content=[
+                evidence_to_out(ev, settings.upload_dir).model_dump(mode="json") for ev in evs
+            ],
+        )
+        await journal.commit(session)
+        return response
+    except BaseException as exc:
+        try:
+            await journal.rollback_and_cleanup(session)
+        except BaseException as cleanup_error:
+            exc.add_note(f"媒体事务清理失败: {cleanup_error!r}")
+        raise
 
 
 async def _serve_evidence_file(
@@ -1162,7 +1223,6 @@ async def get_dispatch_candidates(
         principal=principal,
         region_id=ticket.region_id,
         scope_type="MANAGE",
-        allow_admin_bypass=True,
         resource_type="FAULT_TICKET",
         resource_id=ticket.id,
         ticket_id=ticket.id,
@@ -1180,38 +1240,32 @@ async def get_dispatch_candidates(
 async def create_dispatch(
     ticket_id: int,
     payload: TicketDispatchIn,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008
+    operation: OperationRequest = Depends(operation_preflight("dispatch", ("ADMIN",))),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
-    async def _handler(tx: AsyncSession) -> IdempotentOutcome:
-        ticket = await tx.scalar(
-            select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
-        )
-        if ticket is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "故障工单不存在",
-                {"resource_type": "FAULT_TICKET", "resource_id": ticket_id},
-            )
-        await ensure_region_scope(
-            tx,
-            ctx=ctx,
-            principal=principal,
-            region_id=ticket.region_id,
-            scope_type="MANAGE",
-            allow_admin_bypass=True,
+    principal = operation.principal
+
+    async def on_manage_denied(ticket: FaultTicket) -> None:
+        await audit_forbidden_attempt(
+            ctx,
+            account=principal.account,
+            role_code=principal.role_code,
+            error_code=FORBIDDEN_REGION_SCOPE,
             resource_type="FAULT_TICKET",
             resource_id=ticket.id,
             ticket_id=ticket.id,
+            reason=f"missing MANAGE scope for region_id={ticket.region_id}",
         )
+
+    async def _handler(tx: AsyncSession) -> IdempotentOutcome:
         dispatch, updated_ticket, audits = await dispatch_ticket(
             tx,
-            ticket=ticket,
+            ticket_id=ticket_id,
             payload=payload,
             actor=principal.account,
             actor_role_code=principal.role_code,
+            on_manage_denied=on_manage_denied,
         )
         d_out = DispatchRecordOut.model_validate(dispatch)
         d_out.ticket_no = updated_ticket.ticket_no
@@ -1234,16 +1288,112 @@ async def create_dispatch(
             extra_audits=audits[1:],
         )
 
-    return await run_idempotent(
+    return await run_fenced(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        method=ctx.method,
-        path=ctx.path,
-        idempotency_key=idempotency_key,
+        operation.identity,
+        principal,
+        ctx,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
+        allowed_roles=operation.allowed_roles,
         handler=_handler,
     )
+
+
+class OperationQuery(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    version: int
+    epoch: str
+    kind: str
+    base_generation: str
+
+
+def _operation_identity(
+    ticket_id: int, operation_id: str, data: OperationQuery, principal: CurrentPrincipal
+) -> OperationIdentity:
+    if data.version != 1:
+        raise AppError(OPERATION_IDENTITY_INVALID, "操作版本无效")
+    return OperationIdentity(
+        epoch=parse_uuid(data.epoch),
+        owner_account_id=principal.account.id,
+        ticket_id=ticket_id,
+        kind=data.kind,
+        operation_id=parse_uuid(operation_id),
+        base_generation=parse_decimal(data.base_generation, maximum=MAX_GENERATION - 1),
+    )
+
+
+@router.get("/tickets/{ticket_id}/operation-fence")
+async def get_ticket_operation_fence(
+    ticket_id: str,
+    response: Response,
+    principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+    ctx: RequestContext = Depends(get_request_context),  # noqa: B008
+) -> dict[str, object]:
+    canonical_ticket_id = parse_decimal(ticket_id, maximum=MAX_GENERATION, minimum=1)
+    try:
+        epoch = await current_epoch(session)
+        await lock_ticket_fence(session, epoch, principal, canonical_ticket_id)
+        ticket = await session.scalar(
+            select(FaultTicket).where(FaultTicket.id == canonical_ticket_id)
+        )
+        if ticket is None:
+            raise AppError(RESOURCE_NOT_FOUND, "故障工单不存在")
+        await _check_ticket_read_access(session, ctx=ctx, principal=principal, ticket=ticket)
+        current = await generation(session, epoch, principal.account.id, canonical_ticket_id)
+        await session.commit()
+        response.headers["Cache-Control"] = "no-store"
+        return {"version": 1, "epoch": str(epoch), "generation": str(current)}
+    except BaseException as original:
+        try:
+            await _await_rollback(asyncio.create_task(session.rollback()))
+        except BaseException as rollback_error:
+            original.add_note(f"rollback failed: {rollback_error!r}")
+        raise
+
+
+@router.get("/tickets/{ticket_id}/operations/{operation_id}")
+async def query_ticket_operation(
+    ticket_id: str,
+    operation_id: str,
+    request: Request,
+    response: Response,
+    principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+    ctx: RequestContext = Depends(get_request_context),  # noqa: B008
+) -> dict[str, Any]:
+    params = request.query_params
+    if set(params) != set(OperationQuery.model_fields) or len(params.multi_items()) != 4:
+        raise AppError(OPERATION_IDENTITY_INVALID, "操作查询参数无效")
+    if params["version"] != "1":
+        raise AppError(OPERATION_IDENTITY_INVALID, "操作版本无效")
+    data = OperationQuery(
+        version=1,
+        epoch=params["epoch"],
+        kind=params["kind"],
+        base_generation=params["base_generation"],
+    )
+    canonical_ticket_id = parse_decimal(ticket_id, maximum=MAX_GENERATION, minimum=1)
+    identity = _operation_identity(canonical_ticket_id, operation_id, data, principal)
+    result = await operation_result(session, identity, principal, ctx, abandon=False)
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@router.post("/tickets/{ticket_id}/operations/{operation_id}/abandon")
+async def abandon_ticket_operation(
+    ticket_id: str,
+    operation_id: str,
+    payload: Any = Body(default=None),
+    principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+    ctx: RequestContext = Depends(get_request_context),  # noqa: B008
+) -> dict[str, Any]:
+    canonical_ticket_id = parse_decimal(ticket_id, maximum=MAX_GENERATION, minimum=1)
+    try:
+        data = OperationQuery.model_validate(payload)
+    except ValidationError as exc:
+        raise AppError(OPERATION_IDENTITY_INVALID, "操作弃用参数无效") from exc
+    identity = _operation_identity(canonical_ticket_id, operation_id, data, principal)
+    return await operation_result(session, identity, principal, ctx, abandon=True)

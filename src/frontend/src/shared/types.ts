@@ -158,6 +158,7 @@ export interface ApiErrorPayload {
 export interface ApiError {
   httpStatus: number
   error: ApiErrorPayload
+  standardResponse?: boolean
 }
 
 export interface RoleOut {
@@ -229,6 +230,7 @@ export interface MaintenanceRegionOut {
 export interface LightingPointOut {
   id: number
   point_code: string
+  pole_number: string | null
   region_id: number
   region_name?: string
   name: string

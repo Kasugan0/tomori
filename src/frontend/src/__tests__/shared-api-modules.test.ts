@@ -1,3 +1,4 @@
+import type { AxiosRequestConfig } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { can } from '../features/tickets/actions'
 import { fetchAllPages } from '../shared/pagination'
@@ -16,7 +17,7 @@ const client = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), patch: vi.fn(), 
 vi.mock('@/shared/api', () => ({ apiClient: client }))
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
-beforeEach(() => { vi.clearAllMocks(); useAuthStore(pinia).sessionGeneration++ })
+beforeEach(() => { vi.resetAllMocks(); useAuthStore(pinia).sessionGeneration++ })
 
 describe('idempotency', () => {
   it('generates a valid UUID when randomUUID is unavailable', () => {
@@ -105,11 +106,28 @@ describe('pagination, formatting and actions', () => {
   })
 
   it('requires the proper role and status, including inspector ownership for cancellation', () => {
-    const ticket = { status: 'PENDING_DISPATCH' as const, reporter_account_id: 7 }
-    expect(can('cancel', ticket, { id: 7, role_code: 'INSPECTOR' })).toBe(true)
-    expect(can('cancel', ticket, { id: 8, role_code: 'INSPECTOR' })).toBe(false)
+    const ticket = { status: 'PENDING_DISPATCH' as const, reporter_account_id: 7, region_id: 3 }
+    const inspector = (id: number) => ({
+      id,
+      role_code: 'INSPECTOR' as const,
+      scope_authorizations: [{
+        id,
+        account_id: id,
+        region_id: 3,
+        scope_type: 'INSPECT' as const,
+        is_active: true,
+        valid_from: '2025-01-01T00:00:00Z',
+        valid_to: null,
+        granted_by_account_id: null,
+        remark: null,
+        created_at: '2025-01-01T00:00:00Z',
+      }],
+    })
+    const now = Date.parse('2025-01-02T00:00:00Z')
+    expect(can('cancel', ticket, inspector(7), now)).toBe(true)
+    expect(can('cancel', ticket, inspector(8), now)).toBe(false)
     expect(can('cancel', ticket, { id: 8, role_code: 'ADMIN' })).toBe(true)
-    expect(can('dispatch', ticket, { id: 7, role_code: 'INSPECTOR' })).toBe(false)
+    expect(can('dispatch', ticket, inspector(7), now)).toBe(false)
     expect(can('accept', ticket, { id: 7, role_code: 'TECHNICIAN' })).toBe(false)
     expect(can('cancel', null, { id: 7, role_code: 'ADMIN' })).toBe(false)
   })
@@ -213,44 +231,54 @@ describe('image validation', () => {
 })
 
 describe('API request modules', () => {
+  const writeConfig = (key: string): AxiosRequestConfig => ({
+    headers: { 'Idempotency-Key': key },
+    sessionGeneration: useAuthStore(pinia).sessionGeneration,
+  })
   const health = { data: { upload_limits: { max_file_bytes: 15 * 1024 * 1024, max_files: 10, ai_request_timeout_ms: 120000 } } }
 
   it('reports replayed ticket creation, confirmation, cancellation and regrading', async () => {
     const replay = vi.fn()
-    client.post.mockResolvedValue({ data: { id: 5 }, headers: { 'x-idempotent-replay': 'true' } })
+    client.post.mockResolvedValue({ data: { id: 5, status: 'PENDING_DISPATCH' }, status: 200, headers: { 'x-idempotent-replay': 'true' } })
     const create = { lighting_point_id: 2, fault_type: 'LAMP_OUT' as const, title: '路灯不亮' }
     await createManualTicketJsonApi(create, 'create-key', replay)
     expect(client.post).toHaveBeenLastCalledWith('/tickets', create, { headers: { 'Idempotency-Key': 'create-key' } })
     const confirm = { candidate_decisions: [], fault_type: 'LAMP_OUT' as const }
-    await confirmTicketApi(5, confirm, 'confirm-key', replay)
-    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/confirm', confirm, { headers: { 'Idempotency-Key': 'confirm-key' } })
-    await cancelTicketApi(5, '重复上报', 'cancel-key', replay)
-    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/cancel', { cancel_reason: '重复上报' }, { headers: { 'Idempotency-Key': 'cancel-key' } })
-    await regradeTicketApi(5, { priority: 'P1', reason: '影响交通' }, 'regrade-key', replay)
-    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/regrade', { priority: 'P1', reason: '影响交通' }, { headers: { 'Idempotency-Key': 'regrade-key' } })
+    await confirmTicketApi(5, confirm, writeConfig('confirm-key'), replay)
+    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/confirm', confirm, writeConfig('confirm-key'))
+    client.post.mockResolvedValueOnce({ data: { id: 5, status: 'CANCELLED' }, status: 200, headers: { 'x-idempotent-replay': 'true' } })
+    await cancelTicketApi(5, '重复上报', writeConfig('cancel-key'), replay)
+    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/cancel', { cancel_reason: '重复上报' }, writeConfig('cancel-key'))
+    await regradeTicketApi(5, { priority: 'P1', reason: '影响交通' }, writeConfig('regrade-key'), replay)
+    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/regrade', { priority: 'P1', reason: '影响交通' }, writeConfig('regrade-key'))
     expect(replay).toHaveBeenCalledTimes(4)
   })
 
   it('reports replayed acceptance and manual-review requests', async () => {
     const replay = vi.fn()
-    client.post.mockResolvedValue({ data: { id: 5 }, headers: { 'x-idempotent-replay': 'true' } })
-    await submitAcceptanceApi(5, { decision: 'APPROVED', evidence_ids: [9] }, 'accept-key', replay)
-    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/acceptance', { decision: 'APPROVED', evidence_ids: [9] }, { headers: { 'Idempotency-Key': 'accept-key' } })
-    await reviewResolveTicketApi(5, { resolution: 'APPROVE_REASSIGN', reason: '需继续处理' }, 'review-key', replay)
-    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/review-resolve', { resolution: 'APPROVE_REASSIGN', reason: '需继续处理' }, { headers: { 'Idempotency-Key': 'review-key' } })
+    const ticket = { id: 5, status: 'CLOSED' }
+    client.post
+      .mockResolvedValueOnce({ data: { ticket }, status: 200, headers: { 'x-idempotent-replay': 'true' } })
+      .mockResolvedValueOnce({ data: { id: 5, status: 'PENDING_DISPATCH' }, status: 200, headers: { 'x-idempotent-replay': 'true' } })
+    await submitAcceptanceApi(5, { decision: 'APPROVED', evidence_ids: [9] }, writeConfig('accept-key'), replay)
+    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/acceptance', { decision: 'APPROVED', evidence_ids: [9] }, writeConfig('accept-key'))
+    await reviewResolveTicketApi(5, { resolution: 'APPROVE_REASSIGN', reason: '需继续处理' }, writeConfig('review-key'), replay)
+    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/review-resolve', { resolution: 'APPROVE_REASSIGN', reason: '需继续处理' }, writeConfig('review-key'))
     expect(replay).toHaveBeenCalledTimes(2)
   })
 
   it('reports idempotent dispatch and reassignment replays while preserving the key and payload', async () => {
     const replay = vi.fn()
-    const data = { id: 7 }
-    client.post.mockResolvedValue({ data, headers: { 'x-idempotent-replay': 'TRUE' } })
+    const data = { id: 7, ticket_id: 5, ticket_status: 'DISPATCHED' }
+    client.post
+      .mockResolvedValueOnce({ data, status: 201, headers: { 'x-idempotent-replay': 'TRUE' } })
+      .mockResolvedValueOnce({ data, status: 200, headers: { 'x-idempotent-replay': 'TRUE' } })
     const dispatch = { technician_account_id: 2, scope_authorization_id: 3, dispatch_mode: 'MANUAL' as const }
-    await expect(dispatchTicketApi(5, dispatch, 'dispatch-key', replay)).resolves.toEqual(data)
-    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/dispatch', dispatch, { headers: { 'Idempotency-Key': 'dispatch-key' } })
+    await expect(dispatchTicketApi(5, dispatch, writeConfig('dispatch-key'), replay)).resolves.toEqual(data)
+    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/dispatch', dispatch, writeConfig('dispatch-key'))
     const reassignment = { technician_account_id: 4, scope_authorization_id: 6, reason: '改派', escalate: true }
-    await expect(reassignTicketApi(5, reassignment, 'reassign-key', replay)).resolves.toEqual(data)
-    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/reassign', reassignment, { headers: { 'Idempotency-Key': 'reassign-key' } })
+    await expect(reassignTicketApi(5, reassignment, writeConfig('reassign-key'), replay)).resolves.toEqual(data)
+    expect(client.post).toHaveBeenLastCalledWith('/tickets/5/reassign', reassignment, writeConfig('reassign-key'))
     expect(replay).toHaveBeenCalledTimes(2)
   })
 
@@ -318,21 +346,25 @@ describe('API request modules', () => {
 
   it('passes action payloads and idempotency keys and propagates failures', async () => {
     const failure = new Error('offline')
-    client.post.mockResolvedValueOnce({ data: { id: 1 }, headers: {} }).mockResolvedValueOnce({ data: { id: 2 }, headers: {} }).mockRejectedValueOnce(failure)
-    await cancelTicketApi(5, 'reason', 'key-1234')
-    expect(client.post).toHaveBeenNthCalledWith(1, '/tickets/5/cancel', { cancel_reason: 'reason' }, { headers: { 'Idempotency-Key': 'key-1234' } })
+    client.post
+      .mockResolvedValueOnce({ data: { id: 5, status: 'CANCELLED' }, status: 200, headers: {} })
+      .mockResolvedValueOnce({ data: { id: 2 }, headers: {} })
+    await cancelTicketApi(5, 'reason', writeConfig('key-1234'))
+    expect(client.post).toHaveBeenNthCalledWith(1, '/tickets/5/cancel', { cancel_reason: 'reason' }, writeConfig('key-1234'))
     await acceptDispatchApi(6, 'key-5678')
     expect(client.post).toHaveBeenNthCalledWith(2, '/dispatches/6/accept', {}, { headers: { 'Idempotency-Key': 'key-5678' } })
-    await expect(rejectDispatchApi(6, 'busy', 'key-5678')).rejects.toBe(failure)
-    expect(client.post).toHaveBeenNthCalledWith(3, '/dispatches/6/reject', { reject_reason: 'busy' }, { headers: { 'Idempotency-Key': 'key-5678' } })
+    client.post.mockRejectedValueOnce(failure)
+    await expect(rejectDispatchApi(7, 'busy', 'reject-key')).rejects.toBe(failure)
+    expect(client.post).toHaveBeenNthCalledWith(3, '/dispatches/7/reject', { reject_reason: 'busy' }, { headers: { 'Idempotency-Key': 'reject-key' } })
+    expect(client.post).toHaveBeenCalledTimes(3)
   })
 
   it('preserves special review evidence and dispatch error-banner options', async () => {
-    client.post.mockResolvedValue({ data: { id: 1 }, headers: {} })
+    client.post.mockResolvedValue({ data: { id: 2, status: 'CLOSED' }, status: 200, headers: {} })
     client.get.mockResolvedValue({ data: { candidates: [] } })
     const payload = { resolution: 'SPECIAL_CLOSE' as const, reason: 'reason', urged_at: '2025-01-01T00:00:00Z', urged_unit: 'unit', urge_evidence_ids: [3] }
-    await reviewResolveTicketApi(2, payload, 'key-1234')
-    expect(client.post).toHaveBeenCalledWith('/tickets/2/review-resolve', payload, { headers: { 'Idempotency-Key': 'key-1234' } })
+    await reviewResolveTicketApi(2, payload, writeConfig('key-1234'))
+    expect(client.post).toHaveBeenCalledWith('/tickets/2/review-resolve', payload, writeConfig('key-1234'))
     await getDispatchCandidatesApi(2, true)
     expect(client.get).toHaveBeenCalledWith('/tickets/2/dispatch-candidates', { metaFlags: { skipGlobalErrorBanner: true } })
   })

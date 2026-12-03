@@ -30,6 +30,7 @@ class LightingPoint(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     point_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    pole_number: Mapped[str | None] = mapped_column(String(64), nullable=True)
     region_id: Mapped[int] = mapped_column(
         BigInteger,
         ForeignKey("maintenance_regions.id", ondelete="RESTRICT"),

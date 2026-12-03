@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
@@ -19,11 +21,16 @@ from integration.conftest import (
     make_occluded_fault_png,
     make_static_image,
     new_idem_key,
+    ticket_operation_headers,
 )
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
 from tomori.models.notification_task import NotificationTask
+
+
+def _upload_files(upload_dir: Path) -> set[Path]:
+    return {p.relative_to(upload_dir) for p in upload_dir.rglob("*") if p.is_file()}
 
 
 async def _point_by_code(client: AsyncClient, headers: dict[str, str], code: str) -> dict[str, int]:
@@ -145,6 +152,8 @@ async def test_manual_ticket_cross_region_inspector_must_return_403_region_scope
 
 async def test_ai_candidates_steps_1_to_6_media_order_and_errors(
     api_client: AsyncClient,
+    async_engine: AsyncEngine,
+    isolated_upload_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify docs/API.md §5 steps 1-6 media validation, priority order, and 503 VISION_DISABLED."""
@@ -253,6 +262,12 @@ async def test_ai_candidates_steps_1_to_6_media_order_and_errors(
     # Step 9 fallback: YOLO_INFERENCE_ENABLED=false -> 503 VISION_DISABLED (no evidences/tickets)
     monkeypatch.setenv("YOLO_INFERENCE_ENABLED", "false")
     clear_settings_cache()
+    async with AsyncSession(async_engine) as session:
+        tickets_before = set((await session.scalars(select(FaultTicket.id))).all())
+        evidence_before = set((await session.scalars(select(FaultEvidence.id))).all())
+        audits_before = set((await session.scalars(select(AuditLog.id))).all())
+        notifications_before = set((await session.scalars(select(NotificationTask.id))).all())
+    files_before = await asyncio.to_thread(_upload_files, isolated_upload_dir)
     r_503 = await api_client.post(
         "/api/v1/tickets/ai-candidates",
         data={"lighting_point_id": str(js_pt["id"])},
@@ -266,6 +281,14 @@ async def test_ai_candidates_steps_1_to_6_media_order_and_errors(
     assert err_503["details"]["fallback"]["action"] == "MANUAL_REPORT"
     assert err_503["details"]["fallback"]["resubmit_required"] is True
     assert "evidence_ids" not in err_503["details"]
+    async with AsyncSession(async_engine) as session:
+        assert set((await session.scalars(select(FaultTicket.id))).all()) == tickets_before
+        assert set((await session.scalars(select(FaultEvidence.id))).all()) == evidence_before
+        assert set((await session.scalars(select(AuditLog.id))).all()) == audits_before
+        assert (
+            set((await session.scalars(select(NotificationTask.id))).all()) == notifications_before
+        )
+    assert await asyncio.to_thread(_upload_files, isolated_upload_dir) == files_before
 
     # Manual fallback POST /tickets MUST succeed 201 even while YOLO_INFERENCE_ENABLED=false (D1)
     r_fallback_manual = await api_client.post(
@@ -354,10 +377,11 @@ async def test_ai_candidates_step10_zero_fault_d30_orphan_and_step11_draft_ticke
     assert r_ann.headers["content-type"].startswith("image/")
 
     # Confirm draft -> PENDING_DISPATCH + 48h SLA (task-25: per-candidate decisions)
+    ticket_id = int(draft["id"])
     r_conf = await api_client.post(
-        f"/api/v1/tickets/{draft['id']}/confirm",
+        f"/api/v1/tickets/{ticket_id}/confirm",
         json=build_confirm_payload(b11["evidences"]),
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("ai-conf")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, ticket_id, "confirm"),
     )
     assert r_conf.status_code == 200
     confirmed = r_conf.json()

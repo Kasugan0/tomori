@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page, expect
 
+from integration.conftest import build_ticket_operation_headers
 from integration.e2e.conftest import (
     BACKEND_ROOT,
     REPO_ROOT,
@@ -373,18 +374,33 @@ def test_terminal_seed_tickets_reject_cancel_without_state_change(
     page.goto(f"{frontend_url}/tickets/{original['id']}")
     expect(page.get_by_test_id("workorder-detail-no")).to_have_text(number, timeout=30_000)
     expect(page.get_by_test_id("workorder-cancel-btn")).to_be_disabled()
+    ticket_id = original["id"]
+    browser_token = page.evaluate("() => sessionStorage.getItem('tomori_access_token')")
+    assert isinstance(browser_token, str) and browser_token
+    me = api_get(backend_server, browser_token, "/api/v1/auth/me")
+    assert me.status_code == 200, me.text
+    fence = api_get(backend_server, browser_token, f"/api/v1/tickets/{ticket_id}/operation-fence")
+    assert fence.status_code == 200, fence.text
+    snapshot = fence.json()
+    assert snapshot["version"] == 1
+    headers = build_ticket_operation_headers(
+        {"Authorization": f"Bearer {browser_token}", "Content-Type": "application/json"},
+        ticket_id,
+        "cancel",
+        epoch=snapshot["epoch"],
+        owner_id=me.json()["account"]["id"],
+        generation=int(snapshot["generation"]),
+    )
     result = page.evaluate(
-        """async (id) => {
-      const token = sessionStorage.getItem('tomori_access_token');
+        """async ({id, headers}) => {
       const response = await fetch(`/api/v1/tickets/${id}/cancel`, {
         method: 'POST',
-        headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json',
-                  'Idempotency-Key': `terminal-cancel-${id}`},
+        headers,
         body: JSON.stringify({cancel_reason: '终态不得修改'})
       });
       return {status: response.status, body: await response.json()};
     }""",
-        original["id"],
+        {"id": ticket_id, "headers": headers},
     )
     assert result["status"] == 422
     assert result["body"]["error"]["code"] == "INVALID_STATE_TRANSITION"

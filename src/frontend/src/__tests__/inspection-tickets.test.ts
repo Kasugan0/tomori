@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createPinia, defineStore, setActivePinia } from 'pinia'
-import { ref } from 'vue'
+import { webcrypto } from 'node:crypto'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import type { AiCandidatesResponseOut, FaultEvidenceOut, FaultTicketDetailOut, FaultTicketOut } from '@/shared/types'
 
 vi.mock('@/api/tickets', () => ({
@@ -11,10 +11,8 @@ vi.mock('@/api/tickets', () => ({
 }))
 vi.mock('@/api/operations', () => ({ submitAcceptanceApi: vi.fn(), reviewResolveTicketApi: vi.fn() }))
 vi.mock('@/api/dispatches', () => ({ dispatchTicketApi: vi.fn(), reassignTicketApi: vi.fn() }))
-vi.mock('@/stores/auth', () => ({
-  useAuthStore: defineStore('test-auth', () => ({ sessionGeneration: ref(0) })),
-}))
 vi.mock('@/shared/api', () => ({
+  apiClient: { get: vi.fn() },
   isApiError: (value: unknown) => typeof value === 'object' && value !== null && 'httpStatus' in value && 'error' in value,
 }))
 
@@ -22,8 +20,9 @@ import * as api from '@/api/tickets'
 import { useInspectionStore } from '@/stores/inspection'
 import { useTicketsStore } from '@/stores/tickets'
 import { useAuthStore } from '@/stores/auth'
+import { apiClient } from '@/shared/api'
 
-const ticket = (id = 1, title = 'draft') => ({ id, title, fault_type: 'LAMP_OUT', description: 'old', lighting_point_id: 12, region_id: 2, facility_asset_id: null } as FaultTicketOut)
+const ticket = (id = 1, title = 'draft') => ({ id, title, fault_type: 'LAMP_OUT', status: 'AI_CANDIDATE_PENDING', description: 'old', lighting_point_id: 12, region_id: 2, facility_asset_id: null } as FaultTicketOut)
 const evidence = (id: number, candidates: object[]) => ({ id, analysis_id: `analysis-${id}`, ai_result_json: { analysis_id: `analysis-${id}`, candidates } } as unknown as FaultEvidenceOut)
 const candidate = (candidate_id: string, is_fault_candidate: boolean, candidate_fault_type = 'LAMP_OUT') => ({ candidate_id, is_fault_candidate, candidate_fault_type })
 const detail = (id: number, title: string) => ({ ...ticket(id, title), evidences: [] } as unknown as FaultTicketDetailOut)
@@ -37,6 +36,18 @@ function deferred<T>() {
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.resetAllMocks()
+  sessionStorage.clear()
+  vi.stubGlobal('crypto', webcrypto)
+  const auth = useAuthStore()
+  auth.token = 'token'
+  auth.account = { id: 37 } as NonNullable<typeof auth.account>
+  auth.meLoaded = true
+  vi.mocked(apiClient.get).mockResolvedValue({ status: 200, data: { version: 1, epoch: '3e3520dc-50a8-4736-a6c6-0f987e283865', generation: '7' } })
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  sessionStorage.clear()
 })
 
 describe('inspection store', () => {
@@ -56,9 +67,18 @@ describe('inspection store', () => {
     store.decideCandidate(10, 'a', 'confirmed')
     store.selectedMainFaultType = 'LAMP_OUT'
     store.title = '  '
-    vi.mocked(api.confirmTicketApi).mockResolvedValue(ticket())
-    await store.submitConfirmedOrManual('confirm')
-    expect(api.confirmTicketApi).toHaveBeenCalledExactlyOnceWith(1, expect.objectContaining({ fault_type: 'LAMP_OUT', title: undefined, candidate_decisions: [{ evidence_id: 10, candidate_id: 'a', decision: 'confirmed' }] }), 'confirm', undefined)
+    vi.mocked(api.confirmTicketApi).mockResolvedValue({ ...ticket(), status: 'PENDING_DISPATCH' })
+    vi.mocked(api.getTicketDetailApi).mockResolvedValue(detail(1, 'fresh'))
+    await store.submitConfirmedOrManual('confirm-key')
+    expect(apiClient.get).toHaveBeenCalledExactlyOnceWith('/tickets/1/operation-fence', expect.objectContaining({ sessionGeneration: useAuthStore().sessionGeneration }))
+    const call = vi.mocked(api.confirmTicketApi).mock.calls[0]
+    expect(api.confirmTicketApi).toHaveBeenCalledTimes(1)
+    expect(call.slice(0, 2)).toEqual([1, expect.objectContaining({ fault_type: 'LAMP_OUT', title: undefined, candidate_decisions: [{ evidence_id: 10, candidate_id: 'a', decision: 'confirmed' }] })])
+    expect(call[2]).toEqual({
+      headers: expect.objectContaining({ 'Idempotency-Key': expect.stringMatching(/^[a-f0-9]{64}$/) }),
+      sessionGeneration: useAuthStore().sessionGeneration,
+    })
+    expect(api.getTicketDetailApi).toHaveBeenCalledExactlyOnceWith(1, { metaFlags: { skipGlobalErrorBanner: true } })
   })
 
   it.each(['UNSUPPORTED_IMAGE_FORMAT', 'MEDIA_VIDEO_STREAM_FORBIDDEN', 'IMAGE_SIZE_EXCEEDED', 'IMAGE_PIXEL_LIMIT_EXCEEDED', 'TOO_MANY_FILES', 'NO_FILES'])('reports upload error %s when the server omits its message', async code => {
@@ -151,16 +171,48 @@ describe('inspection store', () => {
     store.selectedMainFaultType = 'FIXTURE_DAMAGED'
     store.manualNote = ' note '
     store.title = ' title '
-    vi.mocked(api.confirmTicketApi).mockResolvedValue(ticket())
+    const pending = deferred<FaultTicketOut>()
+    vi.mocked(api.confirmTicketApi).mockReturnValue(pending.promise)
+    vi.mocked(api.getTicketDetailApi).mockResolvedValue(detail(1, 'fresh'))
     const replay = vi.fn()
-    await store.submitConfirmedOrManual('key', replay)
-    expect(api.confirmTicketApi).toHaveBeenCalledExactlyOnceWith(1, {
+    const submission = store.submitConfirmedOrManual('confirm-key', replay)
+    await vi.waitFor(() => expect(api.confirmTicketApi).toHaveBeenCalledTimes(1))
+    const call = vi.mocked(api.confirmTicketApi).mock.calls[0]
+    expect(call.slice(0, 2)).toEqual([1, {
       candidate_decisions: [
         { evidence_id: 10, candidate_id: 'a', decision: 'confirmed' },
         { evidence_id: 10, candidate_id: 'b', decision: 'modified', fault_type: 'FIXTURE_DAMAGED', manual_note: 'changed' },
         { evidence_id: 10, candidate_id: 'ref', decision: 'rejected' },
       ], fault_type: 'FIXTURE_DAMAGED', safety_flag: false, manual_note: 'note', title: 'title', description: 'old',
-    }, 'key', replay)
+    }])
+    call[3]?.()
+    expect(replay).toHaveBeenCalledTimes(1)
+    pending.resolve({ ...ticket(), status: 'PENDING_DISPATCH' })
+    await submission
+    expect(api.getTicketDetailApi).toHaveBeenCalledExactlyOnceWith(1, { metaFlags: { skipGlobalErrorBanner: true } })
+  })
+
+  it('ignores replay callbacks from an invalidated session', async () => {
+    const store = useInspectionStore()
+    const auth = useAuthStore()
+    const tickets = useTicketsStore()
+    store.resumeDraft(ticket(), [evidence(10, [candidate('a', true)])])
+    store.decideCandidate(10, 'a', 'confirmed')
+    store.selectedMainFaultType = 'LAMP_OUT'
+    const pending = deferred<FaultTicketOut>()
+    vi.mocked(api.confirmTicketApi).mockReturnValue(pending.promise)
+    const replay = vi.fn()
+    const submission = store.submitConfirmedOrManual('confirm-key', replay)
+    await vi.waitFor(() => expect(api.confirmTicketApi).toHaveBeenCalledTimes(1))
+    const callback = vi.mocked(api.confirmTicketApi).mock.calls[0][3]
+    auth.sessionGeneration++
+    callback?.()
+    expect(replay).not.toHaveBeenCalled()
+    pending.resolve({ ...ticket(), status: 'PENDING_DISPATCH' })
+    await expect(submission).rejects.toThrow('STALE_SESSION')
+    expect(tickets.detail).toBeNull()
+    expect(tickets.writeRevision).toBe(0)
+    expect(api.getTicketDetailApi).not.toHaveBeenCalled()
   })
 
   it('handles vision fallback and photo errors while rethrowing', async () => {

@@ -31,6 +31,9 @@ class Session:
             repair_started_at=None,
             repair_finished_at=None,
         )
+        self.account = SimpleNamespace(
+            id=4, username="technician", status="ACTIVE", token_version=1
+        )
         self.ticket = SimpleNamespace(id=1, status="IN_REPAIR")
         self.dispatch = SimpleNamespace(id=2, ticket_id=1)
         self.accepted = accepted
@@ -46,6 +49,8 @@ class Session:
         table: str = cast(Any, statement.get_final_froms()[0]).name
         if statement._for_update_arg is not None:
             self.locks.append(table)
+        if table == "accounts":
+            return self.account
         if table == "repair_processes":
             return self.repair
         if table == "fault_tickets":
@@ -57,6 +62,11 @@ class Session:
         if table == "acceptance_records":
             return 9 if self.accepted else None
         raise AssertionError(f"unexpected query: {statement}")
+
+    async def scalars(self, statement: Select[Any]) -> Any:
+        query = str(statement)
+        assert "roles" in query and "account_roles" in query
+        return SimpleNamespace(all=lambda: ["TECHNICIAN"])
 
     def add(self, value: object) -> None:
         self.added.append(value)
@@ -117,7 +127,7 @@ def test_unaccepted_repair_is_editable_and_locks_in_order() -> None:
 def test_route_audit_contains_before_and_after_snapshots(monkeypatch: pytest.MonkeyPatch) -> None:
     session = Session()
     principal = SimpleNamespace(
-        account=SimpleNamespace(id=4, username="technician"), role_code="TECHNICIAN"
+        account=session.account, role_code="TECHNICIAN", authenticated_token_version=1
     )
     ctx = SimpleNamespace(
         request_id="invalid",
@@ -142,7 +152,21 @@ def test_route_audit_contains_before_and_after_snapshots(monkeypatch: pytest.Mon
         )
     )
     (audit,) = [item for item in session.added if isinstance(item, AuditLog)]
+    lock_call = session.execute.await_args_list[0]
+    assert "pg_advisory_xact_lock_shared" in str(lock_call.args[0])
+    assert lock_call.args[1] == {"lock_name": "tomori:actor-auth:4"}
+    assert audit.actor_account_id == 4
+    assert audit.actor_username == "technician"
+    assert audit.actor_role_code == "TECHNICIAN"
+    assert audit.action == "REPAIR_COMPLETED"
+    assert audit.resource_type == "REPAIR"
+    assert audit.resource_id == 3
+    assert audit.ticket_id == 1
+    assert audit.method == "PATCH"
+    assert audit.path == "/repair-processes/3"
+    assert audit.response_status == 200
     assert audit.business_snapshot_json is not None
+    assert audit.business_snapshot_json["raw_request_id"] == "invalid"
     assert audit.business_snapshot_json["before"]["repair_summary"] == "old summary"
     assert audit.business_snapshot_json["after"]["repair_summary"] == "new summary"
     assert audit.business_snapshot_json["before"]["materials"] == [{"material_code": "M1"}]

@@ -1,3 +1,5 @@
+/// <reference types="node" />
+import { webcrypto } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ArcoVue from '@arco-design/web-vue'
@@ -10,9 +12,40 @@ import { pinia } from '@/stores/pinia'
 import { useAuthStore } from '@/stores/auth'
 import { useMetadataStore } from '@/stores/metadata'
 import { useErrorBannerStore } from '@/stores/errorBanner'
+import type { AuthMeOut, DispatchStatus, ScopeAuthorizationOut, TicketStatus } from '@/shared/types'
 
 const originalAdapter = apiClient.defaults.adapter
-let status = 'PENDING_DISPATCH'
+const validManageScope: ScopeAuthorizationOut = {
+  id: 21,
+  account_id: 1,
+  region_id: 1,
+  scope_type: 'MANAGE',
+  is_active: true,
+  valid_from: '2025-01-01T00:00:00Z',
+  valid_to: null,
+  granted_by_account_id: null,
+  remark: null,
+  created_at: '2025-01-01T00:00:00Z',
+}
+const adminAccount: AuthMeOut['account'] = {
+  id: 1,
+  username: 'admin',
+  full_name: '调度管理员',
+  employee_no: null,
+  phone: null,
+  email: null,
+  status: 'ACTIVE',
+  role_code: 'ADMIN',
+  skills: [],
+  max_active_dispatch: 5,
+  token_version: 1,
+  manager_account_id: null,
+  last_login_at: null,
+  created_at: '2025-01-01T00:00:00Z',
+}
+let scopes: ScopeAuthorizationOut[]
+let status: TicketStatus
+let dispatchStatus: DispatchStatus | undefined
 let failDetail = false
 let emptyCandidates = false
 let multipleTickets = false
@@ -20,16 +53,19 @@ let calls: Array<{ url: string, method: string | undefined, body: unknown, param
 
 enableAutoUnmount(afterEach)
 beforeEach(() => {
+  vi.stubGlobal('crypto', webcrypto)
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
   vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
+  scopes = [validManageScope]
   status = 'PENDING_DISPATCH'
+  dispatchStatus = undefined
   failDetail = false
   emptyCandidates = false
   multipleTickets = false
   calls = []
-  useAuthStore(pinia).clearSession()
-  useAuthStore(pinia).token = 'token'
-  useAuthStore(pinia).roleCode = 'ADMIN'
+  const auth = useAuthStore(pinia)
+  auth.clearSession()
+  auth.token = 'token'
   useMetadataStore(pinia).regions = []
   apiClient.defaults.adapter = async config => {
     const url = config.url ?? ''
@@ -39,8 +75,17 @@ beforeEach(() => {
       const response: AxiosResponse = { data: { error: { code: 'SERVER_ERROR', message: '读取失败' } }, status: 500, statusText: 'Error', headers: new AxiosHeaders(), config }
       throw new AxiosError('failed', undefined, config, undefined, response)
     }
-    const ticket = { id: 5, ticket_no: 'T-5', title: '路灯损坏', status, priority: 'P2', fault_type: 'LAMP_OUT', region_id: 1, region_name: '东区', lighting_point_id: 2, evidences: [], rework_orders: [], repair_processes: [], dispatches: [], acceptances: [], timeline: [], created_at: '2026-01-01T00:00:00Z' }
+    const ticket = { id: 5, ticket_no: 'T-5', title: '路灯损坏', status, priority: 'P2', fault_type: 'LAMP_OUT', region_id: 1, region_name: '东区', lighting_point_id: 2, evidences: [], rework_orders: [], repair_processes: [], dispatches: dispatchStatus ? [{ id: 10, status: dispatchStatus }] : [], acceptances: [], timeline: [], created_at: '2026-01-01T00:00:00Z' }
     let data: unknown = ticket
+    if (url === '/auth/me') {
+      // The configured grants model stored records. /auth/me returns only grants valid at request time.
+      const now = Date.now()
+      const activeScopes = scopes.filter(scope =>
+        scope.account_id === adminAccount.id && scope.is_active && Date.parse(scope.valid_from) <= now &&
+        (scope.valid_to === null || Date.parse(scope.valid_to) > now),
+      )
+      data = { account: adminAccount, role_code: adminAccount.role_code, scope_authorizations: activeScopes } satisfies AuthMeOut
+    }
     if (url === '/sla/scan') data = { marked_overdue: 2, timeout_reassigned: 1, notifications_created: 3 }
     if (url === '/regions') data = [{ id: 1, name: '东区', is_active: true }]
     const second = { ...ticket, id: 6, ticket_no: 'T-6', title: '桥头故障', priority: 'P1', region_name: null, is_sla_overdue: true }
@@ -54,12 +99,14 @@ beforeEach(() => {
       status = 'DISPATCHED'
       data = { id: 12, ticket_id: 5, ticket_status: status, ticket_priority: 'P2' }
     }
-    return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    if (url === '/tickets/5/operation-fence' && config.method === 'get') data = { version: 1, epoch: '11111111-1111-4111-8111-111111111111', generation: '7' }
+    return { data, status: url === '/tickets/5/dispatch' && config.method === 'post' ? 201 : 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
 afterEach(() => { useAuthStore(pinia).clearSession(); apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks(); vi.unstubAllGlobals(); useErrorBannerStore(pinia).clear() })
 
 async function openBoard(initialRoute = '/dispatch') {
+  await useAuthStore(pinia).loadMe()
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/dispatch', component: DispatchBoardView },
     { path: '/tickets/:ticketId', component: { template: '<div />' } },
@@ -92,10 +139,67 @@ async function respond(text: '确认' | '取消') {
   expect(button).toBeDefined()
   button!.click()
   await vi.waitFor(() => expect(dialog.isConnected).toBe(false))
+  if (text === '确认') {
+    const action = dialog.getAttribute('aria-label') === '确认派工' ? 'dispatch' : 'reassign'
+    await vi.waitFor(() => expect(calls.filter(call => call.method === 'post' && call.url === `/tickets/5/${action}`)).toHaveLength(1))
+  }
   await flushPromises()
 }
 
 describe('dispatch board', () => {
+  const scopeCases = [
+    { name: 'same region at valid_from', scope: {}, allowed: true },
+    { name: 'other region during the same window', scope: { region_id: 2 }, allowed: false },
+    { name: 'same region before valid_from', scope: { valid_from: '2026-01-01T12:00:01Z' }, allowed: false },
+    { name: 'same region at valid_to', scope: { valid_from: '2026-01-01T11:45:00Z', valid_to: '2026-01-01T12:00:00Z' }, allowed: false },
+    { name: 'same region during an inactive grant', scope: { is_active: false }, allowed: false },
+  ] satisfies Array<{ name: string, scope: Partial<ScopeAuthorizationOut>, allowed: boolean }>
+
+  it.each(scopeCases)('F09 checks dispatch candidate clicks for ADMIN with $name', async ({ scope, allowed }) => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-01-01T12:00:00Z'))
+    scopes = [{
+      ...validManageScope,
+      valid_from: '2026-01-01T12:00:00Z',
+      valid_to: '2026-01-01T12:15:00Z',
+      ...scope,
+    }]
+    const wrapper = await openBoard()
+    const open = wrapper.get<HTMLButtonElement>('[data-testid="dispatch-open-btn"]')
+    expect(calls).toContainEqual(expect.objectContaining({ url: '/auth/me', method: 'get' }))
+    expect(calls).toContainEqual(expect.objectContaining({ url: '/tickets/5', method: 'get' }))
+    expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
+    open.element.click()
+    await flushPromises()
+    expect(calls.filter(call => call.url === '/tickets/5/dispatch-candidates')).toEqual(allowed
+      ? [expect.objectContaining({ method: 'get' })]
+      : [])
+    expect(open.element.disabled).toBe(!allowed)
+    if (allowed) {
+      await choose(wrapper, '选择维修人员', '维修员 (tech)')
+      expect(wrapper.get('[data-testid="dispatch-assignee-select"]').text()).toContain('维修员 (tech)')
+    } else {
+      expect(wrapper.find('[data-testid="dispatch-assignee-select"]').exists()).toBe(false)
+    }
+    expect(calls.filter(call => call.method !== 'get')).toEqual([])
+  })
+
+  it.each([
+    ['DISPATCHED', 'REJECTED'],
+    ['IN_REPAIR', 'ACCEPTED'],
+  ] as const)('F09 blocks candidate clicks for %s when the dispatch is %s', async (ticketStatus, previousDispatchStatus) => {
+    status = ticketStatus
+    dispatchStatus = previousDispatchStatus
+    const wrapper = await openBoard()
+    const open = wrapper.get<HTMLButtonElement>('[data-testid="dispatch-open-btn"]')
+    expect(calls).toContainEqual(expect.objectContaining({ url: '/tickets/5', method: 'get' }))
+    expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
+    open.element.click()
+    await flushPromises()
+    expect(calls.filter(call => call.url === '/tickets/5/dispatch-candidates' || call.method !== 'get')).toEqual([])
+    expect(open.element.disabled).toBe(true)
+    expect(wrapper.find('[data-testid="dispatch-assignee-select"]').exists()).toBe(false)
+  })
+
   it('clears all filter selects on reset and omits them from the queue request', async () => {
     const wrapper = await openBoard()
     await choose(wrapper, '区域', '东区')
@@ -367,9 +471,9 @@ describe('dispatch board', () => {
   })
 
   it.each([
-    ['RESPONSE', 'SLA 超时 (RESPONSE) 已超时 15 分钟'],
-    ['REPAIR', 'SLA 超时 (REPAIR) 已超时 1 小时 30 分'],
-  ])('shows the overdue duration for the %s deadline', async (stage, expected) => {
+    ['RESPONSE', '2026-01-01T11:45:00Z', '2026-01-01T13:00:00Z', 'SLA 超时 (RESPONSE) 已超时 15 分钟'],
+    ['REPAIR', '2026-01-01T11:45:00Z', '2026-01-01T10:30:00Z', 'SLA 超时 (REPAIR) 已超时 1 小时 30 分'],
+  ])('F14 shows the exact overdue duration for the %s deadline', async (stage, responseDeadline, repairDeadline, expected) => {
     vi.spyOn(Date, 'now').mockReturnValue(new Date('2026-01-01T12:00:00Z').getTime())
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
@@ -379,8 +483,8 @@ describe('dispatch board', () => {
         Object.assign(response.data, {
           is_sla_overdue: true,
           overdue_stage: stage,
-          response_deadline_at: '2026-01-01T11:45:00Z',
-          repair_deadline_at: '2026-01-01T10:30:00Z',
+          response_deadline_at: responseDeadline,
+          repair_deadline_at: repairDeadline,
         })
       }
       return response
@@ -426,7 +530,8 @@ describe('dispatch board', () => {
   })
 
   it('submits an explicitly escalated reassignment', async () => {
-    status = 'IN_REPAIR'
+    status = 'DISPATCHED'
+    dispatchStatus = 'PENDING_ACCEPT'
     const wrapper = await openBoard()
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
@@ -475,7 +580,7 @@ describe('dispatch board', () => {
     apiClient.defaults.adapter = async config => {
       if (config.url === '/tickets/5/dispatch') {
         calls.push({ url: config.url, method: config.method, body: JSON.parse(String(config.data)) })
-        const response: AxiosResponse = { data: { error: { code: 'DISPATCH_TECHNICIAN_NOT_ELIGIBLE', message: '维修员不再可用' } }, status: 409, statusText: 'Conflict', headers: new AxiosHeaders(), config }
+        const response: AxiosResponse = { data: { error: { code: 'DISPATCH_TECHNICIAN_NOT_ELIGIBLE', message: '维修员不再可用', message_key: 'error.dispatch_technician_not_eligible', details: null, request_id: 'req-1', timestamp: '2026-01-01T00:00:00Z' } }, status: 422, statusText: 'Unprocessable Entity', headers: new AxiosHeaders({ 'X-Request-Id': 'req-1' }), config }
         throw new AxiosError('conflict', undefined, config, undefined, response)
       }
       return next(config)
@@ -486,7 +591,7 @@ describe('dispatch board', () => {
     await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
     await respond('确认')
     expect(calls.filter(call => call.url === '/tickets/5/dispatch' && call.method === 'post')).toHaveLength(1)
-    expect(calls.filter(call => call.url.endsWith('/dispatch-candidates'))).toHaveLength(2)
+    await vi.waitFor(() => expect(calls.filter(call => call.url.endsWith('/dispatch-candidates'))).toHaveLength(2))
     expect(wrapper.find('[data-testid="dispatch-confirm-btn"]').exists()).toBe(true)
     wrapper.unmount()
   })
@@ -532,10 +637,18 @@ describe('dispatch board', () => {
   })
 
   it('requires a reason to reassign an active dispatch', async () => {
-    status = 'IN_REPAIR'
+    status = 'DISPATCHED'
+    dispatchStatus = 'ACCEPTED'
     const wrapper = await openBoard()
-    await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
+    const open = wrapper.get<HTMLButtonElement>('[data-testid="dispatch-open-btn"]')
+    expect(open.text()).toBe('加载改派候选维修员')
+    expect(open.element.disabled).toBe(false)
+    open.element.click()
     await flushPromises()
+    expect(calls.filter(call => call.url === '/tickets/5/dispatch-candidates')).toEqual([
+      expect.objectContaining({ method: 'get' }),
+    ])
+    expect(calls.filter(call => call.method !== 'get')).toEqual([])
     const submit = wrapper.get('[data-testid="dispatch-confirm-btn"]')
     expect(submit.attributes('disabled')).toBeDefined()
     await wrapper.get('textarea[placeholder="请输入改派原因"]').setValue('原维修员无法继续')

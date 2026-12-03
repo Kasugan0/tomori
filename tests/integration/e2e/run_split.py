@@ -1,4 +1,4 @@
-"""Run the complete browser suite in isolated synchronous and asynchronous processes.
+"""Run the browser sync, async, and seed suites in isolated processes.
 
 Usage:
   uv run --no-sync --project src/backend python tests/integration/e2e/run_split.py --log-dir logs
@@ -127,7 +127,7 @@ def _child(mode: str, log_dir: Path, expected: dict[str, str] | None) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Split E2E runner (sync + async) with built-in 4-port and tomori_test guard",
+        description="Split E2E runner (sync, async, seed) with 4-port and tomori_test guard",
     )
     parser.add_argument("--log-dir", type=Path, help="New directory for split E2E logs/artifacts")
     parser.add_argument("--child", choices=("collect", "run"))

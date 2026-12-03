@@ -5,8 +5,10 @@ Exact-code assertions (never just `status_code`):
 - corrupt JPEG bytes -> `415 UNSUPPORTED_IMAGE_FORMAT`
 - SVG text as `.png` -> `415 UNSUPPORTED_IMAGE_FORMAT`
 - real MP4 magic disguised as `.jpg` + `image/jpeg` MIME -> `415 MEDIA_VIDEO_STREAM_FORBIDDEN`
-- exactly `15 MiB` random bytes -> passes size -> fails format -> `415` (NOT `413`)
-- `>15 MiB` -> `413 IMAGE_SIZE_EXCEEDED`
+- exactly `15 MiB` PNG -> `201` with committed evidence and a normalized PNG on disk
+- exactly `15 MiB` invalid bytes -> `415 UNSUPPORTED_IMAGE_FORMAT`
+- `15 MiB + 1` -> `413 IMAGE_SIZE_EXCEEDED` without new rows or files
+- injected pre-commit evidence failure -> flushed row and file rolled back, retry succeeds
 - `>40MP` IHDR-crafted PNG -> `422 IMAGE_PIXEL_LIMIT_EXCEEDED`
 - duplicate evidence sha256 -> `422 VALIDATION_ERROR` (`reason: DUPLICATE_EVIDENCE`)
 - bad `evidence_type` -> `422 VALIDATION_ERROR`
@@ -17,12 +19,29 @@ Exact-code assertions (never just `status_code`):
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
+import zlib
 from pathlib import Path
 from typing import Any
 
-from httpx import AsyncClient
+import pytest
+from httpx import AsyncClient, Response
+from PIL import Image
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, make_static_image, new_idem_key
+from integration.conftest import (
+    auth_headers_for,
+    make_occluded_fault_png,
+    make_static_image,
+    new_idem_key,
+    ticket_operation_headers,
+)
+from integration.test_api_state_machine import _create_manual_ticket
+from tomori.models.fault_evidence import FaultEvidence
+from tomori.models.fault_ticket import FaultTicket
+from tomori.services.media_journal import FileJournal
 
 
 def _err(resp: Any) -> dict[str, Any]:
@@ -73,7 +92,11 @@ async def test_zero_byte_and_corrupt_jpeg_and_svg_and_mp4_disguise_return_exact_
         files=[
             (
                 "files",
-                ("fake.png", b'<svg xmlns="http://www.w3.org/2000/svg"></svg>', "image/png"),
+                (
+                    "fake.png",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+                    "image/png",
+                ),
             )
         ],
         headers={**insp_hdr, "Idempotency-Key": new_idem_key("p04-svg")},
@@ -90,6 +113,89 @@ async def test_zero_byte_and_corrupt_jpeg_and_svg_and_mp4_disguise_return_exact_
     )
     assert r_mp4.status_code == 415
     assert _err(r_mp4)["code"] == "MEDIA_VIDEO_STREAM_FORBIDDEN"
+
+
+def _pad_png(png: bytes, size: int) -> bytes:
+    # Insert one private ancillary chunk immediately before IEND, including its CRC.
+    padding = bytes(size - len(png) - 12)
+    chunk = b"paDd" + padding
+    return (
+        png[:-12]
+        + len(padding).to_bytes(4, "big")
+        + chunk
+        + zlib.crc32(chunk).to_bytes(4, "big")
+        + png[-12:]
+    )
+
+
+def _file_snapshot(root: Path) -> dict[Path, str]:
+    return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()}
+
+
+async def test_single_png_at_15mib_persists_normalized_evidence(
+    api_client: AsyncClient, async_engine: AsyncEngine, isolated_upload_dir: Path
+) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    points = await api_client.get("/api/v1/lighting-points", headers=inspector)
+    assert points.status_code == 200, points.text
+    point = next(p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001")
+    source = make_occluded_fault_png()
+    limit = 15 * 1024 * 1024
+
+    async def submit(size: int) -> Response:
+        image = _pad_png(source, size)
+        assert len(image) == size
+        return await api_client.post(
+            "/api/v1/tickets/ai-candidates",
+            data={
+                "lighting_point_id": str(point["id"]),
+                "scene_lighting_hint": "night",
+            },
+            files={"files": ("boundary.png", image, "image/png")},
+            headers={
+                **inspector,
+                "Idempotency-Key": new_idem_key("p04-valid-boundary"),
+            },
+        )
+
+    created = await submit(limit)
+    assert created.status_code == 201, created.text
+    ticket_id = created.json()["ticket"]["id"]
+    (evidence,) = created.json()["evidences"]
+    async with AsyncSession(async_engine) as observer:
+        ticket = await observer.get(FaultTicket, ticket_id)
+        assert ticket is not None and ticket.status == "AI_CANDIDATE_PENDING"
+        assert ticket.lighting_point_id == point["id"]
+        row = (
+            await observer.scalars(
+                select(FaultEvidence).where(FaultEvidence.ticket_id == ticket_id)
+            )
+        ).one()
+        assert row.id == evidence["id"]
+        assert row.media_mime == evidence["media_mime"] == "image/png"
+        assert row.storage_path == evidence["storage_path"]
+        assert row.ai_result_json is not None and row.ai_result_json["candidates"]
+        stored = await asyncio.to_thread((isolated_upload_dir / row.storage_path).read_bytes)
+        assert row.file_size_bytes == evidence["file_size_bytes"] == len(stored) < limit
+        assert row.sha256 == evidence["sha256"] == hashlib.sha256(stored).hexdigest()
+        with (
+            Image.open(io.BytesIO(stored)) as actual,
+            Image.open(io.BytesIO(source)) as expected,
+        ):
+            assert actual.format == "PNG"
+            assert actual.size == expected.size == (row.image_width, row.image_height)
+            assert actual.convert("RGB").tobytes() == expected.convert("RGB").tobytes()
+        ticket_ids = set(await observer.scalars(select(FaultTicket.id)))
+        evidence_ids = set(await observer.scalars(select(FaultEvidence.id)))
+    files_before = await asyncio.to_thread(_file_snapshot, isolated_upload_dir)
+    rejected = await submit(limit + 1)
+    assert rejected.status_code == 413, rejected.text
+    assert _err(rejected)["code"] == "IMAGE_SIZE_EXCEEDED"
+    assert _err(rejected)["details"]["max_bytes"] == limit
+    async with AsyncSession(async_engine) as observer:
+        assert set(await observer.scalars(select(FaultTicket.id))) == ticket_ids
+        assert set(await observer.scalars(select(FaultEvidence.id))) == evidence_ids
+    assert await asyncio.to_thread(_file_snapshot, isolated_upload_dir) == files_before
 
 
 async def test_exact_15mib_boundary_and_over_15mib_and_over_40mp_boundaries(
@@ -149,6 +255,58 @@ async def test_exact_15mib_boundary_and_over_15mib_and_over_40mp_boundaries(
     )
     assert r_40mp.status_code == 422
     assert _err(r_40mp)["code"] == "IMAGE_PIXEL_LIMIT_EXCEEDED"
+
+
+async def test_evidence_upload_rolls_back_flushed_row_and_file_before_retry(
+    api_client: AsyncClient,
+    async_engine: AsyncEngine,
+    isolated_upload_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inspector = await auth_headers_for(api_client, "inspector1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = ticket["id"]
+    rows = select(FaultEvidence).where(FaultEvidence.ticket_id == ticket_id)
+
+    async def upload(content: bytes) -> Response:
+        return await api_client.post(
+            f"/api/v1/tickets/{ticket_id}/evidences",
+            data={"evidence_type": "INSPECTION_PHOTO"},
+            files={"files": ("inspection.png", content, "image/png")},
+            headers=inspector,
+        )
+
+    baseline = await upload(make_static_image("PNG"))
+    assert baseline.status_code == 201, baseline.text
+    baseline_id = baseline.json()[0]["id"]
+    files_before = await asyncio.to_thread(_file_snapshot, isolated_upload_dir)
+    image = make_occluded_fault_png()
+
+    async def fail_before_commit(journal: FileJournal, session: AsyncSession) -> None:
+        with session.no_autoflush:
+            row = (await session.scalars(rows.where(FaultEvidence.id != baseline_id))).one()
+        written = isolated_upload_dir / row.storage_path
+        assert written not in files_before
+        assert hashlib.sha256(await asyncio.to_thread(written.read_bytes)).hexdigest() == row.sha256
+        raise RuntimeError("injected before evidence commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FileJournal, "commit", fail_before_commit)
+        with pytest.raises(RuntimeError, match="injected before evidence commit"):
+            await upload(image)
+    async with AsyncSession(async_engine) as observer:
+        assert [row.id for row in await observer.scalars(rows)] == [baseline_id]
+    assert await asyncio.to_thread(_file_snapshot, isolated_upload_dir) == files_before
+
+    retry = await upload(image)
+    assert retry.status_code == 201, retry.text
+    async with AsyncSession(async_engine) as observer:
+        persisted = (await observer.scalars(rows)).all()
+        assert {row.id for row in persisted} == {baseline_id, retry.json()[0]["id"]}
+        assert len(persisted) == 2
+        for row in persisted:
+            written = await asyncio.to_thread((isolated_upload_dir / row.storage_path).read_bytes)
+            assert hashlib.sha256(written).hexdigest() == row.sha256
 
 
 async def test_evidence_upload_duplicate_and_invalid_type_and_cross_region_guard(
@@ -277,7 +435,7 @@ async def test_closed_ticket_rejects_inspector_and_admin_evidence_uploads(
             "technician_account_id": cand["account_id"],
             "scope_authorization_id": cand["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p04-td")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
     )
     did = int(r_d.json()["id"])
     await api_client.post(
@@ -306,7 +464,7 @@ async def test_closed_ticket_rejects_inspector_and_admin_evidence_uploads(
     r_close = await api_client.post(
         f"/api/v1/tickets/{tid}/acceptance",
         json={"decision": "APPROVED", "comment": "验收通过关闭"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p04-tx")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "acceptance"),
     )
     assert r_close.status_code == 200
     assert r_close.json()["ticket"]["status"] == "CLOSED"
@@ -381,7 +539,7 @@ async def test_admin_evidence_upload_on_cancelled_ticket_is_rejected(
     cancelled = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/cancel",
         json={"cancel_reason": "现场复核撤销"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p04-cancel")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, ticket_id, "cancel"),
     )
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["status"] == "CANCELLED"

@@ -172,6 +172,7 @@ class DatasetPrepConfig:
     seed: int = 42
     link_mode: str = "hardlink"  # "hardlink" | "copy" | "symlink"
     allow_small_groups: bool = False
+    search_budget_seconds: float = 30.0
     # merged_v6 清洗开关（`task-161` 实测依据；默认全关保持 merged_v5 兼容）
     clean_day_mean_v_max: float = 0.0  # >0：剔除「`mean_v` 超阈值且全 `on`」白天帧
     clean_occluded_model: Path | None = (
@@ -187,6 +188,8 @@ class DatasetPrepConfig:
     def __post_init__(self) -> None:
         if not self.sources:
             raise ValueError("至少需要提供一个数据集来源")
+        if not math.isfinite(self.search_budget_seconds) or self.search_budget_seconds <= 0:
+            raise ValueError("search_budget_seconds 必须是有限正数")
         total = self.train_ratio + self.val_ratio + self.test_ratio
         if abs(total - 1.0) > 1e-6:
             raise ValueError(f"train/val/test 比例之和必须为 1.0，当前 {total:.6f}")
@@ -1191,6 +1194,34 @@ def _out_names(cfg: DatasetPrepConfig) -> dict[int, str]:
     return TARGET_NAMES
 
 
+def _load_clean_model(path: Path, *, role: str, weight_inputs: list[dict[str, str]]) -> Any:
+    before = path.stat()
+    digest = _sha256_file(path)
+    os.environ["YOLO_AUTOINSTALL"] = "False"
+    ultralytics_mod: Any = __import__("ultralytics")
+    model = ultralytics_mod.YOLO(str(path))
+    after_digest = _sha256_file(path)
+    after = path.stat()
+    if (
+        not os.path.samestat(before, after)
+        or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        or digest != after_digest
+    ):
+        raise RuntimeError(f"清洗模型加载前后文件身份变化: {path}")
+    weight_inputs.append(
+        {
+            "role": role,
+            "source_name": path.name,
+            "sha256": digest,
+            "verification": "unverified",
+            "verification_scope": "file_identity_only",
+            "identity_observation": "before_and_after_model_load",
+        }
+    )
+    return model
+
+
 def _clean_samples(
     samples: list[_ImageSample],
     *,
@@ -1220,6 +1251,7 @@ def _clean_samples(
         "damaged_dropped_nonlamp_boxes": 0,
         "damaged_kept_lamp_overlap": 0,
         "empty_frames_dropped": 0,
+        "weight_inputs": [],
     }
     cv2: Any = __import__("cv2")
 
@@ -1227,13 +1259,6 @@ def _clean_samples(
     # `damaged` 灯头区过滤模型（`best.pt`，`conf>=0.25` 检出灯具框）共用懒加载
     occl_model = None
     lamp_model = None
-    if cfg.clean_occluded_model is not None or cfg.clean_damaged_lamp_model is not None:
-        os.environ["YOLO_AUTOINSTALL"] = "False"
-        ultralytics_mod: Any = __import__("ultralytics")
-        if cfg.clean_occluded_model is not None:
-            occl_model = ultralytics_mod.YOLO(str(cfg.clean_occluded_model))
-        if cfg.clean_damaged_lamp_model is not None:
-            lamp_model = ultralytics_mod.YOLO(str(cfg.clean_damaged_lamp_model))
 
     def _n2x(c: Sequence[float]) -> tuple[float, float, float, float]:
         xc, yc, w, h = c
@@ -1255,7 +1280,7 @@ def _clean_samples(
         # 夜间过滤：`mean_v` 超过阈值的帧整帧剔除（`off`/`on` 白天混入为污染根因）
         img = cv2.imread(str(s.image_path))
         if img is None:
-            continue
+            raise RuntimeError(f"清洗时无法读取图片: {s.image_path}")
         if cfg.clean_day_mean_v_max > 0.0:
             # 夜滤：仅删「`mean_v` 超阈值 **且** 全为 `on` 框」的帧——白天亮招牌误标的 `on` 该删，
             # 但白天含 `off`/`damaged`/`occluded` 的帧是合法样本（灭灯外观/损坏/遮挡不因白天失效）
@@ -1276,7 +1301,13 @@ def _clean_samples(
         dropped_lamp_boxes = 0
         new_boxes: list[tuple[int, float, float, float, float]] = []
         for cid, xc, yc, bw, bh in s.boxes:
-            if cid == 3 and occl_model is not None:
+            if cid == 3 and cfg.clean_occluded_model is not None:
+                if occl_model is None:
+                    occl_model = _load_clean_model(
+                        cfg.clean_occluded_model,
+                        role="clean_occluded_model",
+                        weight_inputs=stats["weight_inputs"],
+                    )
                 # `occluded` 自证重标：框区判 `on`(cid=0) 且 `conf>=0.65` → `3`→`0`，否则删框
                 if occl_results is None:
                     occl_results = occl_model.predict(
@@ -1307,7 +1338,13 @@ def _clean_samples(
                 # `task-165`：`occluded` 弃用——无自证模型时兜底删 `cid==3`（`nc=3` 输出）
                 stats["occluded_deleted"] += 1
                 continue
-            if cid == 2 and lamp_model is not None:
+            if cid == 2 and cfg.clean_damaged_lamp_model is not None:
+                if lamp_model is None:
+                    lamp_model = _load_clean_model(
+                        cfg.clean_damaged_lamp_model,
+                        role="clean_damaged_lamp_model",
+                        weight_inputs=stats["weight_inputs"],
+                    )
                 # `task-204`：`d3` `damaged` 灯头区过滤——`damaged` GT 框须与任一灯具
                 # 检测框 `IoU>=0.1` 或 `GT` 中心点落在灯具框内，否则剔除（`d3` 杆体/
                 # 基座/地坪误标 `damaged` `~82%` 实测，`task-199` 抽检依据）

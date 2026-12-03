@@ -6,19 +6,24 @@ update (a timestamp field, not a status field) exactly like existing SLA tests.
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
 from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
 from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.fault_ticket import FaultTicket
 from tomori.models.notification_task import NotificationTask
+from tomori.services.dispatch import accept_dispatch
+from tomori.services.exceptions import AppError
 
 SAFETY_OK: dict[str, Any] = {
     "electrical_safety_checked": True,
@@ -48,6 +53,18 @@ async def _create_ticket_and_dispatch(
 ) -> tuple[int, int]:
     """Create manual ticket -> dispatch to `username`. Returns (ticket_id, dispatch_id)."""
     admin_hdr = await auth_headers_for(api_client, "admin")
+    tid = await _create_ticket(api_client, admin_hdr, point_code, title, fault_type)
+    did = await _dispatch_ticket(api_client, admin_hdr, tid, username)
+    return tid, did
+
+
+async def _create_ticket(
+    api_client: AsyncClient,
+    admin_hdr: dict[str, str],
+    point_code: str = "SL-ZZ-JS-0001",
+    title: str = "P0-3 边界工单",
+    fault_type: str = "LAMP_OUT",
+) -> int:
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
     pt = next(p for p in pts if p["point_code"] == point_code)
@@ -62,7 +79,12 @@ async def _create_ticket_and_dispatch(
         headers={**insp_hdr, "Idempotency-Key": new_idem_key("p03t")},
     )
     assert r_t.status_code == 201, r_t.text
-    tid = r_t.json()["id"]
+    return int(r_t.json()["id"])
+
+
+async def _dispatch_ticket(
+    api_client: AsyncClient, admin_hdr: dict[str, str], tid: int, username: str
+) -> int:
     cands = (
         await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
     ).json()["candidates"]
@@ -73,10 +95,27 @@ async def _create_ticket_and_dispatch(
             "technician_account_id": cand["account_id"],
             "scope_authorization_id": cand["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p03d")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
     )
     assert r_d.status_code == 201, r_d.text
-    return tid, int(r_d.json()["id"])
+    return int(r_d.json()["id"])
+
+
+async def _ticket_notifications(async_engine: AsyncEngine, tid: int) -> Sequence[NotificationTask]:
+    async with AsyncSession(async_engine) as session:
+        return (
+            await session.scalars(
+                select(NotificationTask).where(NotificationTask.related_ticket_id == tid)
+            )
+        ).all()
+
+
+def _notification_counts(
+    notifications: Sequence[NotificationTask],
+) -> Counter[tuple[str, int, int | None]]:
+    return Counter(
+        (n.event_type, n.recipient_account_id, n.related_dispatch_id) for n in notifications
+    )
 
 
 async def test_dispatch_accept_after_accept_deadline_returns_422_exact_code(
@@ -106,6 +145,40 @@ async def test_dispatch_accept_after_accept_deadline_returns_422_exact_code(
     assert err["details"]["accept_deadline_at"] is not None
 
 
+@pytest.mark.parametrize("late", [False, True])
+async def test_accept_deadline_exact_and_one_microsecond_late(
+    api_client: AsyncClient, async_engine: AsyncEngine, late: bool
+) -> None:
+    ticket_id, dispatch_id = await _create_ticket_and_dispatch(api_client, title="精确接单边界")
+    async with AsyncSession(async_engine, expire_on_commit=False) as session, session.begin():
+        dispatch = await session.get(DispatchRecord, dispatch_id)
+        actor = await session.scalar(select(Account).where(Account.username == "tech1"))
+        assert dispatch is not None and actor is not None
+        deadline = dispatch.accept_deadline_at
+        now = deadline + timedelta(microseconds=int(late))
+        if late:
+            with pytest.raises(AppError) as error:
+                await accept_dispatch(
+                    session,
+                    dispatch_id=dispatch_id,
+                    actor=actor,
+                    actor_role_code="TECHNICIAN",
+                    now=now,
+                )
+            assert error.value.code == "INVALID_STATE_TRANSITION"
+        else:
+            accepted, ticket, _ = await accept_dispatch(
+                session, dispatch_id=dispatch_id, actor=actor, actor_role_code="TECHNICIAN", now=now
+            )
+            assert accepted.status == "ACCEPTED"
+            assert accepted.accepted_at == deadline
+            assert ticket.id == ticket_id and ticket.status == "IN_REPAIR"
+    async with AsyncSession(async_engine) as session:
+        persisted = await session.get(DispatchRecord, dispatch_id)
+        assert persisted is not None
+        assert persisted.status == ("PENDING_ACCEPT" if late else "ACCEPTED")
+
+
 async def test_dispatch_reject_count_three_escalates_to_manual_review(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
@@ -131,7 +204,7 @@ async def test_dispatch_reject_count_three_escalates_to_manual_review(
                     "technician_account_id": cand["account_id"],
                     "scope_authorization_id": cand["scope_authorization_id"],
                 },
-                headers={**admin_hdr, "Idempotency-Key": new_idem_key(f"p03-r{round_no}")},
+                headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
             )
             did = int(r_d.json()["id"])
         # Reject is only legal from PENDING_ACCEPT (dispatch state machine B edges) — do NOT accept.
@@ -230,10 +303,24 @@ async def test_dispatch_complete_timing_fields_and_material_rows(
     r_rp = await api_client.get(f"/api/v1/repair-processes/{rp_id}", headers=admin_hdr)
     assert r_rp.status_code == 200, r_rp.text
     rp = r_rp.json()
-    assert rp["arrived_at"] is not None
+    assert datetime.fromisoformat(rp["arrived_at"]) == now - timedelta(minutes=45)
+    assert datetime.fromisoformat(rp["repair_started_at"]) == now - timedelta(minutes=40)
+    assert datetime.fromisoformat(rp["repair_finished_at"]) == now
     assert rp["root_cause"] == "驱动电源烧毁"
+    assert rp["repair_summary"] == "更换驱动电源并复测正常"
+    assert rp["electrical_safety_checked"] is True
+    assert rp["safety_checklist_json"] == SAFETY_OK["safety_checklist"]
+    assert rp["safety_note"] == SAFETY_OK["safety_note"]
     assert len(rp["materials"]) == 2
-    assert {m["material_code"] for m in rp["materials"]} == {"MAT-DRV-150", "MAT-CABLE-5M"}
+    assert {
+        (m["material_code"], m["material_name"], m["quantity"], m["unit"], m["unit_price"])
+        for m in rp["materials"]
+    } == {
+        ("MAT-DRV-150", "150W 恒流驱动", 1, "PCS", 120.0),
+        ("MAT-CABLE-5M", "5米耐温电缆", 2, "M", 15.5),
+    }
+    assert {m["id"] for m in rp["materials"]} == set(body["material_usage_ids"])
+    assert all(m["repair_process_id"] == rp_id and m["ticket_id"] == tid for m in rp["materials"])
 
 
 async def test_reassign_creates_new_dispatch_escalates_old_and_notifies_with_deep_link(
@@ -242,8 +329,21 @@ async def test_reassign_creates_new_dispatch_escalates_old_and_notifies_with_dee
 ) -> None:
     """reassign tech1->tech2 escalate=True: old ESCALATED, new dispatch, deep_link notif."""
     admin_hdr = await auth_headers_for(api_client, "admin")
-    tid, did = await _create_ticket_and_dispatch(api_client, title="P0-3 改派")
-    # NOTE: reassign is only legal in DISPATCHED (not ACCEPTED/IN_REPAIR) — escalate directly.
+    tid = await _create_ticket(api_client, admin_hdr, title="P0-3 改派")
+    async with AsyncSession(async_engine) as session:
+        accounts = await session.scalars(
+            select(Account).where(Account.username.in_(("admin", "tech1", "tech2")))
+        )
+        account_ids = {account.username: account.id for account in accounts}
+
+    expected = Counter[tuple[str, int, int | None]](
+        {("TICKET_CONFIRMED", account_ids["admin"], None): 1}
+    )
+    assert _notification_counts(await _ticket_notifications(async_engine, tid)) == expected
+
+    did = await _dispatch_ticket(api_client, admin_hdr, tid, "tech1")
+    expected[("TICKET_DISPATCHED", account_ids["tech1"], did)] = 1
+    assert _notification_counts(await _ticket_notifications(async_engine, tid)) == expected
 
     cands = (
         await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
@@ -258,9 +358,9 @@ async def test_reassign_creates_new_dispatch_escalates_old_and_notifies_with_dee
             "reason": "原维修员请病假，紧急改派",
             "escalate": True,
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p03-rs")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "reassign"),
     )
-    assert r_reassign.status_code in {200, 201}, r_reassign.text
+    assert r_reassign.status_code == 200, r_reassign.text
     new_did = int(r_reassign.json()["id"])
     assert new_did != did
 
@@ -271,27 +371,26 @@ async def test_reassign_creates_new_dispatch_escalates_old_and_notifies_with_dee
         assert new_d is not None and new_d.status == "PENDING_ACCEPT"
         assert new_d.ticket_id == tid
 
-        # Notifications: TICKET_DISPATCHED to tech2 + DISPATCH_TIMEOUT_REASSIGNED to tech1
-        notifs = (
-            await s.scalars(
-                select(NotificationTask).where(NotificationTask.related_ticket_id == tid)
-            )
-        ).all()
-        tech1 = await s.scalar(select(Account).where(Account.username == "tech1"))
-        tech2 = await s.scalar(select(Account).where(Account.username == "tech2"))
-        assert tech1 is not None and tech2 is not None
-        by_type = {n.event_type: n for n in notifs}
-        assert "TICKET_DISPATCHED" in by_type
-        assert "DISPATCH_TIMEOUT_REASSIGNED" in by_type
-        t_disp = by_type["TICKET_DISPATCHED"]
-        t_rea = by_type["DISPATCH_TIMEOUT_REASSIGNED"]
-        assert t_disp.recipient_account_id == tech2.id
-        assert t_rea.recipient_account_id == tech1.id
-        # Side-effect assertions: payload_json contains deep_link and both dispatch ids
-        payload = t_rea.payload_json or {}
-        assert payload.get("deep_link") is not None
-        assert payload.get("new_dispatch_id") == new_did
-        assert payload.get("old_dispatch_id") == did
+    notifs = await _ticket_notifications(async_engine, tid)
+    expected[("TICKET_DISPATCHED", account_ids["tech2"], new_did)] = 1
+    expected[("DISPATCH_TIMEOUT_REASSIGNED", account_ids["tech1"], did)] = 1
+    assert _notification_counts(notifs) == expected
+    t_rea = next(n for n in notifs if n.event_type == "DISPATCH_TIMEOUT_REASSIGNED")
+    assert t_rea.payload_json == {
+        "ticket_id": tid,
+        "old_dispatch_id": did,
+        "new_dispatch_id": new_did,
+        "deep_link": f"/tickets/{tid}",
+    }
+
+    for username, expected_dispatch_id in (("tech1", did), ("tech2", new_did)):
+        dispatches = await api_client.get(
+            "/api/v1/dispatches",
+            params={"ticket_id": tid},
+            headers=await auth_headers_for(api_client, username),
+        )
+        assert dispatches.status_code == 200, dispatches.text
+        assert [item["id"] for item in dispatches.json()["items"]] == [expected_dispatch_id]
 
 
 async def test_sla_scan_covers_rework_pending_dispatch_and_manual_review_branches(
@@ -323,7 +422,7 @@ async def test_sla_scan_covers_rework_pending_dispatch_and_manual_review_branche
     r_rej = await api_client.post(
         f"/api/v1/tickets/{tid_rework}/acceptance",
         json={"decision": "REJECTED", "comment": "验收不合格返修"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p03s-r")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid_rework, "acceptance"),
     )
     assert r_rej.status_code == 200
     assert r_rej.json()["ticket"]["status"] == "REWORK_PENDING_DISPATCH"
@@ -347,7 +446,7 @@ async def test_sla_scan_covers_rework_pending_dispatch_and_manual_review_branche
                     "technician_account_id": cand["account_id"],
                     "scope_authorization_id": cand["scope_authorization_id"],
                 },
-                headers={**admin_hdr, "Idempotency-Key": new_idem_key(f"p03m-d{i}")},
+                headers=await ticket_operation_headers(api_client, admin_hdr, tid_mrv, "dispatch"),
             )
             did_i = int(r_d.json()["id"])
         await api_client.post(

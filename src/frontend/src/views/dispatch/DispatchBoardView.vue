@@ -8,6 +8,8 @@ import { triggerSlaScanApi } from '@/api/operations'
 import { listTicketsApi } from '@/api/tickets'
 import PriorityTag from '@/components/PriorityTag.vue'
 import StatusTag from '@/components/StatusTag.vue'
+import TicketOperationRecovery from '@/components/TicketOperationRecovery.vue'
+import { useTicketActions } from '@/features/tickets/actions'
 import { isApiError } from '@/shared/api'
 import { fetchAllPages } from '@/shared/pagination'
 import {
@@ -23,7 +25,6 @@ import {
   formatRepairDeadline,
   formatResponseDeadline,
 } from '@/shared/format'
-import { useIdempotentSubmit } from '@/shared/idempotency'
 import type {
   DispatchCandidateItem,
   DispatchCandidatesResponseOut,
@@ -58,6 +59,16 @@ const STATUS_TIER: Record<TicketStatus, number> = {
   CANCELLED: 8,
 }
 
+const INTENT_LABELS = {
+  dispatch: '派工',
+  reassign: '改派',
+  acceptance: '验收',
+  regrade: '调级',
+  reviewResolve: '人工复核裁决',
+  confirm: '确认',
+  cancel: '取消',
+} as const
+
 const PRIORITY_RANK: Record<PriorityCode, number> = {
   P1: 1,
   P2: 2,
@@ -70,7 +81,7 @@ const bannerStore = useErrorBannerStore()
 const metadataStore = useMetadataStore()
 const ticketsStore = useTicketsStore()
 const authStore = useAuthStore()
-const dispatchSubmit = useIdempotentSubmit()
+const allowsTicketAction = useTicketActions(authStore)
 
 const queue = ref<FaultTicketOut[]>([])
 const loadingQueue = ref(false)
@@ -119,21 +130,27 @@ const selectedTicket = computed<FaultTicketOut | null>(() => {
   return queue.value.find((t) => t.id === selectedTicketId.value) ?? queue.value[0] ?? null
 })
 
-const isReassignMode = computed(() => {
-  const st = selectedTicket.value?.status
-  return st === 'DISPATCHED' || st === 'IN_REPAIR'
-})
+const isReassignMode = computed(() => selectedDetail.value?.status === 'DISPATCHED')
 
-const canOpenDispatch = computed(() => {
-  const st = selectedTicket.value?.status
-  if (queueStale.value || loadingDetail.value || detailLoadFailed.value || !selectedDetail.value || selectedDetail.value.id !== selectedTicketId.value || (selectedTicket.value && (ticketsStore.staleTicketIds.includes(selectedTicket.value.id) || ticketsStore.writingTicketIds.includes(selectedTicket.value.id)))) return false
-  return (
-    st === 'PENDING_DISPATCH' ||
-    st === 'REWORK_PENDING_DISPATCH' ||
-    st === 'DISPATCHED' ||
-    st === 'IN_REPAIR'
-  )
-})
+const recoveryTicketIds = computed(() => [...new Set([
+  ...Object.keys(ticketsStore.recoverableOperations),
+  ...Object.keys(ticketsStore.operationNotices),
+])].map(Number))
+
+function canStartDispatch(now?: number): boolean {
+  const detail = selectedDetail.value
+  if (!detail || detail.id !== selectedTicketId.value || queueStale.value || loadingDetail.value || detailLoadFailed.value) return false
+  if (
+    ticketsStore.operationStorageError ||
+    ticketsStore.ticketIntents[detail.id] ||
+    ticketsStore.recoverableOperations[detail.id] ||
+    ticketsStore.checkingOperationIds.includes(detail.id) ||
+    ticketsStore.staleTicketIds.includes(detail.id) ||
+    ticketsStore.writingTicketIds.includes(detail.id)
+  ) return false
+  return allowsTicketAction(isReassignMode.value ? 'reassign' : 'dispatch', detail, now)
+}
+const canOpenDispatch = computed(() => canStartDispatch())
 
 const selectedRegionDisplay = computed(() => {
   const t = selectedTicket.value
@@ -148,7 +165,7 @@ const selectedEligibleCandidate = computed<DispatchCandidateItem | null>(
 )
 
 const canDispatch = computed(() => {
-  if (dispatchSubmit.isSubmitting.value || loadingCandidates.value) return false
+  if (loadingCandidates.value) return false
   if (!selectedTicket.value || !canOpenDispatch.value || !selectedEligibleCandidate.value) return false
   if (isReassignMode.value && reassignReason.value.trim().length === 0) return false
   return true
@@ -279,7 +296,7 @@ async function loadQueue(): Promise<void> {
 }
 
 async function openCandidateDrawer(): Promise<void> {
-  if (!selectedTicket.value || !canOpenDispatch.value) return
+  if (!selectedTicket.value || !canStartDispatch(Date.now())) return
   const token = authStore.sessionGeneration
   const ticketId = selectedTicket.value.id
   const selection = selectionGeneration
@@ -289,7 +306,6 @@ async function openCandidateDrawer(): Promise<void> {
   candidatesOpen.value = true
   candidatesData.value = null
   selectedTechAccountId.value = undefined
-  dispatchSubmit.resetKey()
   try {
     const res = await getDispatchCandidatesApi(ticketId, true)
     if (!isCurrent()) return
@@ -298,7 +314,7 @@ async function openCandidateDrawer(): Promise<void> {
       selectedTechAccountId.value = res.candidates[0].account_id
     }
   } catch (err: unknown) {
-    if (isCurrent() && isApiError(err)) bannerStore.showFromApiError(err)
+    if (isCurrent() && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (isCurrent()) loadingCandidates.value = false
   }
@@ -312,12 +328,11 @@ async function handleSelectTicket(ticket: FaultTicketOut): Promise<void> {
   dispatchRemark.value = ''
   reassignReason.value = ''
   reassignEscalate.value = false
-  dispatchSubmit.resetKey()
   await loadSelectedDetail(ticket.id)
 }
 
 async function handleConfirmDispatch(): Promise<void> {
-  if (!selectedTicket.value || !selectedEligibleCandidate.value) return
+  if (!selectedTicket.value || !selectedEligibleCandidate.value || !canStartDispatch(Date.now())) return
   const ticket = selectedTicket.value
   const token = authStore.sessionGeneration
   const selection = selectionGeneration
@@ -336,38 +351,23 @@ async function handleConfirmDispatch(): Promise<void> {
   const confirmed = await confirmAction({ title: reassignMode ? '确认改派工单' : '确认派工', content: summary, okText: '确认', cancelText: '取消' })
   if (!confirmed) return
 
-  if (token !== authStore.sessionGeneration || selection !== selectionGeneration || selectedTicketId.value !== ticket.id || !canDispatch.value) return
+  if (token !== authStore.sessionGeneration || selection !== selectionGeneration || selectedTicketId.value !== ticket.id || reassignMode !== isReassignMode.value || !canDispatch.value || !canStartDispatch(Date.now())) return
   try {
-    await dispatchSubmit.run(async (key, markReplayed) => {
-      if (reassignMode) {
-        await ticketsStore.reassign(
-          ticket.id,
-          {
-            technician_account_id: tech.account_id,
-            scope_authorization_id: tech.scope_authorization_id,
-            reason: reassignReason.value.trim(),
-            escalate: reassignEscalate.value,
-          },
-          key,
-          markReplayed,
-        )
-      } else {
-        await ticketsStore.dispatch(
-          ticket.id,
-          {
-            technician_account_id: tech.account_id,
-            scope_authorization_id: tech.scope_authorization_id,
-            dispatch_mode:
-              candidatesData.value?.candidates[0]?.account_id === tech.account_id
-                ? 'AUTO_RECOMMENDED'
-                : 'MANUAL',
-            remark: dispatchRemark.value.trim() || null,
-          },
-          key,
-          markReplayed,
-        )
-      }
-    })
+    if (reassignMode) {
+      await ticketsStore.reassign(ticket.id, {
+        technician_account_id: tech.account_id,
+        scope_authorization_id: tech.scope_authorization_id,
+        reason: reassignReason.value.trim(),
+        escalate: reassignEscalate.value,
+      })
+    } else {
+      await ticketsStore.dispatch(ticket.id, {
+        technician_account_id: tech.account_id,
+        scope_authorization_id: tech.scope_authorization_id,
+        dispatch_mode: candidatesData.value?.candidates[0]?.account_id === tech.account_id ? 'AUTO_RECOMMENDED' : 'MANUAL',
+        remark: dispatchRemark.value.trim() || null,
+      })
+    }
     if (token !== authStore.sessionGeneration) return
     Message.success(`${ticket.ticket_no} ${reassignMode ? '改派成功' : '派工成功'}`)
     if (selection !== selectionGeneration || selectedTicketId.value !== ticket.id) return
@@ -381,17 +381,64 @@ async function handleConfirmDispatch(): Promise<void> {
     selectedTechAccountId.value = undefined
     await loadQueue()
   } catch (err: unknown) {
-    if (token !== authStore.sessionGeneration || selection !== selectionGeneration || selectedTicketId.value !== ticket.id) return
+    if (token !== authStore.sessionGeneration) return
+    if (hasFencedReceipt(ticket.id, err)) {
+      await refreshRecoveredTicket(ticket.id)
+      return
+    }
+    if (selection !== selectionGeneration || selectedTicketId.value !== ticket.id) return
     if (isApiError(err)) {
       bannerStore.showFromApiError(err)
       if (err.error.code === 'DISPATCH_TECHNICIAN_NOT_ELIGIBLE') {
         await openCandidateDrawer()
       }
+    } else {
+      Message.error('派工操作未完成，请查看未决操作提示。')
     }
   }
 }
 
+function hasFencedReceipt(ticketId: number, error: unknown): boolean {
+  if (!isApiError(error) || !error.standardResponse || error.httpStatus !== 409) return false
+  const receipt = ticketsStore.operationNotices[ticketId]
+  return (error.error.code === 'OPERATION_FENCED' && receipt === 'FENCED_RESULT_UNKNOWN') ||
+    (error.error.code === 'OPERATION_OLD_EPOCH' && receipt === 'OLD_EPOCH_RESULT_UNKNOWN')
+}
+
+async function refreshRecoveredTicket(ticketId: number): Promise<void> {
+  queueStale.value = true
+  if (selectedTicketId.value === ticketId) {
+    candidateRequest++
+    loadingCandidates.value = false
+    candidatesOpen.value = false
+    candidatesData.value = null
+    selectedTechAccountId.value = undefined
+    dispatchRemark.value = ''
+    reassignReason.value = ''
+    reassignEscalate.value = false
+  }
+  await loadQueue()
+}
+
+async function retryTicketIntent(ticketId: number): Promise<void> {
+  const intent = ticketsStore.ticketIntents[ticketId]
+  if (!intent || intent.phase !== 'unknown' || ticketsStore.operationStorageError || ticketsStore.checkingOperationIds.includes(ticketId)) return
+  const token = authStore.sessionGeneration
+  try {
+    await ticketsStore.retryTicketIntent(ticketId)
+    if (token !== authStore.sessionGeneration) return
+    Message.success(`工单 #${ticketId} 的${INTENT_LABELS[intent.kind]}已确认`)
+    await refreshRecoveredTicket(ticketId)
+  } catch (err: unknown) {
+    if (token !== authStore.sessionGeneration) return
+    if (hasFencedReceipt(ticketId, err)) await refreshRecoveredTicket(ticketId)
+    else if (isApiError(err)) bannerStore.showFromApiError(err)
+    else Message.error('重试未完成，请查看未决操作提示。')
+  }
+}
+
 async function handleSlaScan(): Promise<void> {
+  if (ticketsStore.operationStorageError) return
   slaScanning.value = true
   try {
     const res = await triggerSlaScanApi()
@@ -430,13 +477,32 @@ onMounted(async () => {
 
 <template>
   <div class="dispatch-page">
+    <a-alert v-if="ticketsStore.operationStorageError" type="error" :closable="false" show-icon>
+      无法读取或保存本页的操作恢复记录，已暂停工单写入。请检查浏览器的会话存储设置。
+    </a-alert>
+    <TicketOperationRecovery
+      v-for="ticketId in recoveryTicketIds"
+      :key="ticketId"
+      :ticket-id="ticketId"
+      @resolved="refreshRecoveredTicket"
+    />
+    <a-alert v-for="intent in Object.values(ticketsStore.ticketIntents)" :key="intent.ticketId" type="warning" :closable="false" show-icon>
+      工单 #{{ intent.ticketId }} 的{{ INTENT_LABELS[intent.kind] }}{{ intent.phase === 'inFlight' ? '正在提交，跨页面操作已暂停。' : '结果未知，跨页面操作已暂停。' }}
+      <a-button
+        v-if="intent.phase === 'unknown'"
+        :disabled="ticketsStore.operationStorageError || ticketsStore.checkingOperationIds.includes(intent.ticketId)"
+        @click="retryTicketIntent(intent.ticketId)"
+      >
+        使用原请求重试
+      </a-button>
+    </a-alert>
     <a-alert v-if="queueStale || (selectedTicket && ticketsStore.staleTicketIds.includes(selectedTicket.id))" type="warning" :closable="false" show-icon>
-      操作已成功，但列表或详情刷新失败，显示的信息可能过期。请重新加载后再操作。
-      <a-button   @click="loadQueue">重新加载</a-button>
+      列表或工单详情需要刷新。请重新加载后再操作。
+      <a-button @click="loadQueue">重新加载</a-button>
     </a-alert>
     <a-alert v-if="detailLoadFailed" type="warning" :closable="false" show-icon>
       工单详情加载失败，已暂停派工和改派。请重新加载后再操作。
-      <a-button   @click="loadQueue">重新加载</a-button>
+      <a-button @click="loadQueue">重新加载</a-button>
     </a-alert>
     <div class="tomori-page-header">
       <div>
@@ -448,7 +514,7 @@ onMounted(async () => {
       <a-button
         status="warning"
         data-testid="sla-scan-trigger-btn"
-        :disabled="slaScanning"
+        :disabled="slaScanning || ticketsStore.operationStorageError"
         @click="handleSlaScan"
       >
         {{ slaScanning ? '扫描中...' : '手动触发 SLA 扫描（演示/运维用）' }}
@@ -487,7 +553,7 @@ onMounted(async () => {
               >
                 刷新队列
               </a-button>
-              <a-button   style="flex: 1" @click="resetFilters">重置</a-button>
+              <a-button style="flex: 1" @click="resetFilters">重置</a-button>
             </div>
           </div>
         </a-card>
@@ -663,7 +729,7 @@ onMounted(async () => {
               :disabled="!canDispatch"
               @click="handleConfirmDispatch"
             >
-              {{ dispatchSubmit.isSubmitting.value ? '提交中...' : isReassignMode ? '确认改派' : '确认派工' }}
+              {{ selectedTicket && ticketsStore.ticketIntents[selectedTicket.id]?.phase === 'inFlight' ? '提交中...' : isReassignMode ? '确认改派' : '确认派工' }}
             </a-button>
           </div>
 

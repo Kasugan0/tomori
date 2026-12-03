@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from typing import cast
+from uuid import uuid4
 
+import pytest
 from httpx import AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import auth_headers_for
+from tomori.api.v1 import master_data
+from tomori.models.audit_log import AuditLog
 from tomori.models.maintenance_region import MaintenanceRegion
 
 
@@ -25,12 +29,26 @@ async def _create_region(
     return cast(int, response.json()["id"])
 
 
-async def test_region_parent_validation_and_updates(api_client: AsyncClient) -> None:
+async def test_region_parent_validation_and_updates(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
     headers = await auth_headers_for(api_client, "admin")
     a = await _create_region(api_client, headers, "cycle-a")
     b = await _create_region(api_client, headers, "cycle-b", a)
     c = await _create_region(api_client, headers, "cycle-c", b)
     d = await _create_region(api_client, headers, "cycle-d")
+    audit_count = (
+        select(func.count())
+        .select_from(AuditLog)
+        .where(
+            AuditLog.action == "REGION_UPDATED",
+            AuditLog.resource_type == "REGION",
+            AuditLog.resource_id == a,
+            AuditLog.response_status == 200,
+        )
+    )
+    async with AsyncSession(async_engine) as session:
+        before = await session.scalar(audit_count)
 
     for parent in (a, b, c):
         response = await api_client.patch(
@@ -60,6 +78,8 @@ async def test_region_parent_validation_and_updates(api_client: AsyncClient) -> 
     )
     assert updated.status_code == 404, updated.text
     assert updated.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    async with AsyncSession(async_engine) as session:
+        assert await session.scalar(audit_count) == before
 
     listing = await api_client.get("/api/v1/regions", headers=headers)
     assert listing.status_code == 200
@@ -73,30 +93,45 @@ async def test_region_parent_validation_and_updates(api_client: AsyncClient) -> 
     )
     assert moved.status_code == 200, moved.text
     assert moved.json()["parent_region_id"] == d
+    async with AsyncSession(async_engine) as session:
+        region = await session.get(MaintenanceRegion, b)
+        assert region is not None
+        assert region.parent_region_id == d
     detached = await api_client.patch(
         f"/api/v1/regions/{b}", headers=headers, json={"parent_region_id": None}
     )
     assert detached.status_code == 200, detached.text
     assert detached.json()["parent_region_id"] is None
+    async with AsyncSession(async_engine) as session:
+        region = await session.get(MaintenanceRegion, b)
+        assert region is not None
+        assert region.parent_region_id is None
 
 
 async def test_concurrent_opposite_reparenting_is_acyclic(
-    api_client: AsyncClient, async_engine: AsyncEngine
+    api_client: AsyncClient, async_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     headers = await auth_headers_for(api_client, "admin")
     a = await _create_region(api_client, headers, "race-a")
     b = await _create_region(api_client, headers, "race-b")
+    request_ids = {a: uuid4(), b: uuid4()}
+    request_pids: dict[int, int] = {}
+    validate_parent = master_data._validate_region_parent
+
+    async def capture_pid(
+        session: AsyncSession, parent_id: int | None, *, region_id: int | None = None
+    ) -> None:
+        assert region_id is not None
+        pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        assert isinstance(pid, int)
+        request_pids[region_id] = pid
+        await validate_parent(session, parent_id, region_id=region_id)
+
+    monkeypatch.setattr(master_data, "_validate_region_parent", capture_pid)
     waiters = text(
         """
-        SELECT count(*)
-        FROM pg_locks holder
-        JOIN pg_locks waiter ON waiter.locktype = holder.locktype
-          AND waiter.database IS NOT DISTINCT FROM holder.database
-          AND waiter.classid IS NOT DISTINCT FROM holder.classid
-          AND waiter.objid IS NOT DISTINCT FROM holder.objid
-          AND waiter.objsubid IS NOT DISTINCT FROM holder.objsubid
-        WHERE holder.pid = :pid AND holder.locktype = 'advisory' AND holder.granted
-          AND NOT waiter.granted
+        SELECT count(*) FROM unnest(CAST(:request_pids AS integer[])) AS requests(pid)
+        WHERE :holder_pid = ANY(pg_blocking_pids(pid))
         """
     )
     async with (
@@ -112,7 +147,7 @@ async def test_concurrent_opposite_reparenting_is_acyclic(
             asyncio.create_task(
                 api_client.patch(
                     f"/api/v1/regions/{child}",
-                    headers=headers,
+                    headers={**headers, "X-Request-Id": str(request_ids[child])},
                     json={"parent_region_id": parent, "name": f"changed-{child}"},
                 )
             )
@@ -120,7 +155,17 @@ async def test_concurrent_opposite_reparenting_is_acyclic(
         ]
         try:
             async with asyncio.timeout(15):
-                while await observer.scalar(waiters, {"pid": pid}) != 2:  # noqa: ASYNC110
+                while True:
+                    if set(request_pids) == {a, b}:
+                        pids = list(request_pids.values())
+                        assert len(set(pids)) == 2
+                        if (
+                            await observer.scalar(
+                                waiters, {"request_pids": pids, "holder_pid": pid}
+                            )
+                            == 2
+                        ):
+                            break
                     await asyncio.sleep(0.02)
             await holder.commit()
             responses = await asyncio.wait_for(asyncio.gather(*tasks), timeout=15)
@@ -140,6 +185,18 @@ async def test_concurrent_opposite_reparenting_is_acyclic(
         rows = (await session.scalars(select(MaintenanceRegion))).all()
         parents = {row.id: row.parent_region_id for row in rows}
         names = {row.id: row.name for row in rows}
+        audits = (
+            await session.scalars(
+                select(AuditLog).where(
+                    AuditLog.request_id.in_(list(request_ids.values())),
+                    AuditLog.action == "REGION_UPDATED",
+                )
+            )
+        ).all()
+    assert len(audits) == 1
+    assert audits[0].request_id == request_ids[winner]
+    assert audits[0].resource_id == winner
+    assert audits[0].response_status == 200
     assert parents[winner] == loser
     assert parents[loser] is None
     assert names[winner] == f"changed-{winner}"

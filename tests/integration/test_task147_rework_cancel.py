@@ -6,15 +6,17 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
 from integration.test_api_state_machine import _create_manual_ticket, _dispatch_to_tech1
 from integration.test_regression_dispatch import (
     _backdate,
     _drive_to_rework_pending_dispatch,
 )
+from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
 from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.fault_ticket import FaultTicket
+from tomori.models.notification_task import NotificationTask
 from tomori.models.rework_order import ReworkOrder
 
 
@@ -62,7 +64,19 @@ async def _snapshot(engine: AsyncEngine, ticket_id: int) -> dict[str, Any]:
             .mappings()
             .all()
         )
+        notifications = (
+            (
+                await session.execute(
+                    select(NotificationTask.__table__)
+                    .where(NotificationTask.related_ticket_id == ticket_id)
+                    .order_by(NotificationTask.id)
+                )
+            )
+            .mappings()
+            .all()
+        )
         return {
+            "notifications": [dict(row) for row in notifications],
             "ticket": dict(ticket),
             "reworks": [dict(row) for row in reworks],
             "dispatches": [dict(row) for row in dispatches],
@@ -112,11 +126,11 @@ async def test_cancel_recycled_rework_is_rejected_without_business_writes(
     assert recycled_dispatch["status"] == expected_dispatch_status
     assert recycled_dispatch["rework_order_id"] == rework["id"]
 
-    key = new_idem_key("task147-cancel")
+    cancel_headers = await ticket_operation_headers(api_client, inspector, ticket_id, "cancel")
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/cancel",
         json={"cancel_reason": "现场核实误报撤销"},
-        headers={**inspector, "Idempotency-Key": key},
+        headers=cancel_headers,
     )
     assert response.status_code == 422, response.text
     error = response.json()["error"]
@@ -127,7 +141,7 @@ async def test_cancel_recycled_rework_is_rejected_without_business_writes(
     async with AsyncSession(async_engine) as session:
         successful_cancel = await session.scalar(
             select(AuditLog.id).where(
-                AuditLog.idempotency_key == key,
+                AuditLog.idempotency_key == cancel_headers["Idempotency-Key"],
                 AuditLog.response_status < 400,
             )
         )
@@ -144,18 +158,36 @@ async def test_cancel_pending_ticket_without_rework_succeeds(
     assert before["ticket"]["status"] == "PENDING_DISPATCH"
     assert before["reworks"] == []
 
-    key = new_idem_key("task147-normal-cancel")
+    cancel_headers = await ticket_operation_headers(api_client, inspector, ticket_id, "cancel")
+    cancel_started = datetime.now(UTC)
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/cancel",
         json={"cancel_reason": "现场核实误报撤销"},
-        headers={**inspector, "Idempotency-Key": key},
+        headers=cancel_headers,
     )
+    cancel_finished = datetime.now(UTC)
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "CANCELLED"
     after = await _snapshot(async_engine, ticket_id)
     assert after["ticket"]["status"] == "CANCELLED"
+    assert after["ticket"]["cancel_reason"] == "现场核实误报撤销"
+    assert cancel_started <= after["ticket"]["cancelled_at"] <= cancel_finished
+    async with AsyncSession(async_engine) as session:
+        reporter = await session.scalar(select(Account).where(Account.username == "inspector1"))
+        admin = await session.scalar(select(Account).where(Account.username == "admin"))
+        assert reporter is not None and admin is not None
+        assert after["ticket"]["cancelled_by_account_id"] == reporter.id
+        admin_id = admin.id
+    cancel_notifications = [
+        row for row in after["notifications"] if row["event_type"] == "TICKET_CANCELLED"
+    ]
+    assert [
+        (row["recipient_account_id"], row["event_type"], row["related_ticket_id"])
+        for row in cancel_notifications
+    ] == [(admin_id, "TICKET_CANCELLED", ticket_id)]
     assert after["reworks"] == []
     assert any(
-        audit["action"] == "TICKET_CANCELLED" and audit["idempotency_key"] == key
+        audit["action"] == "TICKET_CANCELLED"
+        and audit["idempotency_key"] == cancel_headers["Idempotency-Key"]
         for audit in after["audits"]
     )

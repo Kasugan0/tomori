@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, ticket_operation_headers
 from integration.test_candidate_decisions_persistence import (
     _fault_cands,
     _point_id,
@@ -94,7 +94,7 @@ async def test_override_without_reason_is_rejected_atomically(
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers={**headers, "Idempotency-Key": new_idem_key("confirm-reason")},
+        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
     )
     assert response.status_code == 422, response.text
     async with AsyncSession(async_engine) as session:
@@ -152,7 +152,7 @@ async def test_override_reason_persists_in_success_audit(
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers={**headers, "Idempotency-Key": new_idem_key("confirm-reason")},
+        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "PENDING_DISPATCH"
@@ -181,11 +181,20 @@ async def test_explicit_null_override_and_description_confirm(
     api_client: AsyncClient, async_engine: AsyncEngine
 ) -> None:
     headers, ticket_id, payload = await _draft(api_client)
+    edited = await api_client.patch(
+        f"/api/v1/tickets/{ticket_id}",
+        json={"description": "原始现场描述"},
+        headers=headers,
+    )
+    assert edited.status_code == 200, edited.text
+    async with AsyncSession(async_engine) as session:
+        ticket = await session.get(FaultTicket, ticket_id)
+        assert ticket is not None and ticket.description == "原始现场描述"
     payload.update(priority_override=None, description=None)
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers={**headers, "Idempotency-Key": new_idem_key("confirm-reason")},
+        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "PENDING_DISPATCH"
@@ -193,6 +202,33 @@ async def test_explicit_null_override_and_description_confirm(
     async with AsyncSession(async_engine) as session:
         ticket = await session.get(FaultTicket, ticket_id)
         assert ticket is not None and ticket.description is None
+
+
+async def test_omitted_description_preserves_draft_value(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
+    headers, ticket_id, payload = await _draft(api_client)
+    edited = await api_client.patch(
+        f"/api/v1/tickets/{ticket_id}",
+        json={"description": "原始现场描述"},
+        headers=headers,
+    )
+    assert edited.status_code == 200, edited.text
+    async with AsyncSession(async_engine) as session:
+        ticket = await session.get(FaultTicket, ticket_id)
+        assert ticket is not None and ticket.description == "原始现场描述"
+    assert "description" not in payload
+    response = await api_client.post(
+        f"/api/v1/tickets/{ticket_id}/confirm",
+        json=payload,
+        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "PENDING_DISPATCH"
+    assert response.json()["description"] == "原始现场描述"
+    async with AsyncSession(async_engine) as session:
+        ticket = await session.get(FaultTicket, ticket_id)
+        assert ticket is not None and ticket.description == "原始现场描述"
 
 
 async def test_no_override_accepts_empty_description_without_reason(
@@ -203,7 +239,7 @@ async def test_no_override_accepts_empty_description_without_reason(
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers={**headers, "Idempotency-Key": new_idem_key("confirm-reason")},
+        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "PENDING_DISPATCH"

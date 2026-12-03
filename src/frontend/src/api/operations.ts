@@ -1,3 +1,4 @@
+import type { AxiosRequestConfig } from 'axios'
 import { apiClient } from '@/shared/api'
 import type {
   AcceptanceDecision,
@@ -35,14 +36,17 @@ export interface AuditLogQueryParams {
 export async function submitAcceptanceApi(
   ticketId: number,
   payload: AcceptanceSubmitPayload,
-  idempotencyKey: string,
+  writeConfig: AxiosRequestConfig,
   onReplay?: () => void,
 ): Promise<AcceptanceResponseOut> {
   const res = await apiClient.post<AcceptanceResponseOut>(
     `/tickets/${ticketId}/acceptance`,
     payload,
-    { headers: { 'Idempotency-Key': idempotencyKey } },
+    writeConfig,
   )
+  if (res.status !== 200 || res.data?.ticket?.id !== ticketId || typeof res.data?.ticket?.status !== 'string') {
+    throw new Error('工单操作响应无效，须核对结果')
+  }
   if (String(res.headers['x-idempotent-replay']).toLowerCase() === 'true') {
     onReplay?.()
   }
@@ -93,28 +97,35 @@ export interface ReviewResolvePayload {
 export async function reviewResolveTicketApi(
   ticketId: number,
   payload: ReviewResolvePayload,
-  idempotencyKey: string,
+  writeConfig: AxiosRequestConfig,
   onReplay?: () => void,
 ): Promise<FaultTicketOut> {
   const res = await apiClient.post<FaultTicketOut>(
     `/tickets/${ticketId}/review-resolve`,
     payload,
-    { headers: { 'Idempotency-Key': idempotencyKey } },
+    writeConfig,
   )
+  if (res.status !== 200 || res.data?.id !== ticketId || typeof res.data?.status !== 'string') {
+    throw new Error('工单操作响应无效，须核对结果')
+  }
   if (String(res.headers['x-idempotent-replay']).toLowerCase() === 'true') {
     onReplay?.()
   }
   return res.data
 }
 
-export async function listNotificationsApi(params?: {
-  is_read?: boolean
-  event_type?: string
-  page?: number
-  page_size?: number
-}): Promise<PaginatedResponse<NotificationTaskOut>> {
+export async function listNotificationsApi(
+  params?: {
+    is_read?: boolean
+    event_type?: string
+    page?: number
+    page_size?: number
+  },
+  skipGlobalErrorBanner = false,
+): Promise<PaginatedResponse<NotificationTaskOut>> {
   const { data } = await apiClient.get<PaginatedResponse<NotificationTaskOut>>('/notifications', {
     params,
+    metaFlags: { skipGlobalErrorBanner },
   })
   return data
 }
@@ -124,13 +135,16 @@ export async function markNotificationReadApi(notificationId: number): Promise<N
   return data
 }
 
-export async function listDeadLetterNotificationsApi(params?: {
-  page?: number
-  page_size?: number
-}): Promise<PaginatedResponse<NotificationTaskOut>> {
+export async function listDeadLetterNotificationsApi(
+  params?: {
+    page?: number
+    page_size?: number
+  },
+  skipGlobalErrorBanner = false,
+): Promise<PaginatedResponse<NotificationTaskOut>> {
   const { data } = await apiClient.get<PaginatedResponse<NotificationTaskOut>>(
     '/notifications/dead-letters',
-    { params },
+    { params, metaFlags: { skipGlobalErrorBanner } },
   )
   return data
 }
@@ -153,8 +167,12 @@ export async function acknowledgeNotificationApi(
 
 export async function listAuditLogsApi(
   params?: AuditLogQueryParams,
+  skipGlobalErrorBanner = false,
 ): Promise<PaginatedResponse<AuditLogOut>> {
-  const { data } = await apiClient.get<PaginatedResponse<AuditLogOut>>('/audit-logs', { params })
+  const { data } = await apiClient.get<PaginatedResponse<AuditLogOut>>('/audit-logs', {
+    params,
+    metaFlags: { skipGlobalErrorBanner },
+  })
   return data
 }
 

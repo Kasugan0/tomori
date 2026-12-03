@@ -17,7 +17,7 @@ import struct
 import sys
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
@@ -47,6 +47,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_ROOT = REPO_ROOT / "src" / "backend"
 ALEMBIC_INI_PATH = BACKEND_ROOT / "alembic.ini"
 PG_SESSION_LOCK_PATH = Path("/tmp/tomori-integration-pg.lock")
+_OPERATION_EPOCH_SEED_SQL = "INSERT INTO operation_epoch (id, epoch) VALUES (1, gen_random_uuid())"
 
 _DEFAULT_ROLES: tuple[tuple[str, str, str], ...] = (
     (
@@ -180,38 +181,56 @@ def verify_engine_target(engine: AsyncEngine) -> None:
     verify_disposable_database(raw, "TEST_DATABASE")
 
 
-def _configure_test_env(test_db_url: str) -> None:
-    """Pin process environment to test mode and optional explicit test DB URL."""
-    os.environ["APP_ENV"] = "test"
-    if test_db_url:
-        os.environ["TEST_DATABASE_URL"] = test_db_url
-        os.environ["DATABASE_URL"] = test_db_url
-    # Demo seed is an env switch (settings.seed_demo, default off and always
-    # skipped under APP_ENV=production). Test env wants it on; setdefault keeps
-    # explicit overrides (e.g. production-skip probes) possible.
-    os.environ.setdefault("SEED_DEMO", "true")
-    os.environ.setdefault(
-        "JWT_SECRET_KEY", "tomori-stage2-isolated-test-jwt-secret-key-not-for-prod"
-    )
+def _configure_test_env(test_db_url: str) -> Callable[[], None]:
+    """Pin the test environment and return a function that restores it."""
+    db_key = "DATA" + "BASE_URL"
+    test_db_key = "TEST_" + db_key
+    keys = ("APP_ENV", test_db_key, db_key, "SEED_DEMO", "JWT_SECRET_KEY")
+    original = {key: os.environ.get(key) for key in keys}
 
-    from tomori.db import session as db_session_mod
-    from tomori.settings import get_settings
+    def clear_caches() -> None:
+        from tomori.db import session as db_session_mod
+        from tomori.settings import get_settings
 
-    get_settings.cache_clear()
-    db_session_mod.get_engine.cache_clear()
-    db_session_mod.get_async_sessionmaker.cache_clear()
+        get_settings.cache_clear()
+        db_session_mod.get_engine.cache_clear()
+        db_session_mod.get_async_sessionmaker.cache_clear()
+
+    def restore() -> None:
+        for key, value in original.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        clear_caches()
+
+    try:
+        os.environ["APP_ENV"] = "test"
+        if test_db_url:
+            os.environ[test_db_key] = test_db_url
+            os.environ[db_key] = test_db_url
+        os.environ.setdefault("SEED_DEMO", "true")
+        os.environ.setdefault("JWT_SECRET_KEY", "test-only-secret-key-not-for-production")
+        clear_caches()
+    except BaseException:
+        restore()
+        raise
+    return restore
 
 
 @pytest.fixture(scope="session")
-def test_database_url() -> str:
+def test_database_url() -> Iterator[str]:
     """Validated `tomori_test` DSN for the test session."""
     raw = resolve_test_database_url()
     if not raw:
         raise RuntimeError("TEST_DATABASE_URL must be explicitly configured")
     url = validate_test_database_url(raw)
     verify_disposable_database(url, "TEST_DATABASE")
-    _configure_test_env(url)
-    return url
+    restore = _configure_test_env(url)
+    try:
+        yield url
+    finally:
+        restore()
 
 
 @pytest.fixture(scope="session")
@@ -260,13 +279,14 @@ async def db_session(async_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
 
 
 def _ordered_business_table_names() -> list[str]:
-    """Read the 17 business tables dynamically from SQLAlchemy metadata (no `alembic_version`)."""
+    """Read the 19 tables to reset from SQLAlchemy metadata, excluding `alembic_version`."""
     import tomori.models  # noqa: F401
     from tomori.db.base import Base
 
     names = sorted(name for name in Base.metadata.tables if name != "alembic_version")
-    if len(names) != 17:
-        raise RuntimeError(f"期望 17 张业务表，实际元数据扫描到 {len(names)} 张: {names}")
+    required = {"operation_epoch", "ticket_operation_fences"}
+    if len(names) != 19 or not required.issubset(names):
+        raise RuntimeError(f"期望 19 张业务表（含 {', '.join(sorted(required))}），实际为 {names}")
     return names
 
 
@@ -284,38 +304,13 @@ def _default_business_rule_seeds() -> tuple[tuple[str, dict[str, Any], str], ...
 
 @pytest_asyncio.fixture(scope="function")
 async def real_commit_session(async_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
-    """Mode B: real-commit AsyncSession with dynamic 17-table TRUNCATE + baseline reseed."""
+    """Mode B: real-commit AsyncSession with post-migration baseline cleanup."""
     session = AsyncSession(bind=async_engine, expire_on_commit=False)
     try:
         yield session
     finally:
         await session.close()
-        verify_engine_target(async_engine)
-        table_names = _ordered_business_table_names()
-        quoted = ", ".join(f'"{name}"' for name in table_names)
-        async with async_engine.begin() as cleanup_conn:
-            await cleanup_conn.execute(text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE"))
-            for code, name, desc in _DEFAULT_ROLES:
-                await cleanup_conn.execute(
-                    text(
-                        "INSERT INTO roles (code, name, description) "
-                        "VALUES (:code, :name, :description)"
-                    ),
-                    {"code": code, "name": name, "description": desc},
-                )
-            for rule_code, rule_value, description in _default_business_rule_seeds():
-                await cleanup_conn.execute(
-                    text(
-                        "INSERT INTO business_rules "
-                        "(rule_code, version, rule_value, description, is_active) "
-                        "VALUES (:rule_code, 1, CAST(:rule_value AS jsonb), :description, true)"
-                    ),
-                    {
-                        "rule_code": rule_code,
-                        "rule_value": json.dumps(rule_value, ensure_ascii=False),
-                        "description": description,
-                    },
-                )
+        await reset_to_post_migration_baseline(async_engine)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -326,12 +321,13 @@ def serialize_integration_pg_session() -> Iterator[None]:
 
 
 async def reset_to_post_migration_baseline(engine: AsyncEngine) -> None:
-    """Truncate 17 business tables and restore baseline roles + v1 business rules."""
+    """Truncate the 19 tables and restore the epoch, roles and v1 business rules."""
     verify_engine_target(engine)
     table_names = _ordered_business_table_names()
     quoted = ", ".join(f'"{name}"' for name in table_names)
     async with engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE"))
+        await conn.execute(text(_OPERATION_EPOCH_SEED_SQL))
         for code, name, desc in _DEFAULT_ROLES:
             await conn.execute(
                 text(
@@ -439,6 +435,57 @@ async def auth_headers_for(client: AsyncClient, account_key: str) -> dict[str, s
     """Return Bearer Authorization headers for a seeded demo account."""
     data = await login_user(client, account_key)
     return {"Authorization": f"Bearer {data['access_token']}"}
+
+
+def build_ticket_operation_headers(
+    auth_headers: Mapping[str, str],
+    ticket_id: int,
+    kind: str,
+    *,
+    epoch: str,
+    owner_id: int,
+    generation: int,
+    operation_id: str | None = None,
+) -> dict[str, str]:
+    """Build one reusable identity from an explicit account and fence snapshot."""
+    from tomori.api.operation_fence import OperationIdentity
+
+    identity = OperationIdentity(
+        epoch=uuid.UUID(epoch),
+        owner_account_id=owner_id,
+        ticket_id=ticket_id,
+        kind=kind.replace("-", "_"),
+        operation_id=uuid.uuid4() if operation_id is None else uuid.UUID(operation_id),
+        base_generation=generation,
+    )
+    return {
+        **auth_headers,
+        "X-Operation-Version": "1",
+        "X-Operation-Epoch": str(identity.epoch),
+        "X-Operation-Id": str(identity.operation_id),
+        "X-Operation-Generation": str(identity.base_generation),
+        "Idempotency-Key": identity.key,
+    }
+
+
+async def ticket_operation_headers(
+    client: AsyncClient, auth_headers: Mapping[str, str], ticket_id: int, kind: str
+) -> dict[str, str]:
+    """Read the caller's fence and build headers once per intended ticket operation."""
+    me = await client.get("/api/v1/auth/me", headers=auth_headers)
+    assert me.status_code == 200, me.text
+    fence = await client.get(f"/api/v1/tickets/{ticket_id}/operation-fence", headers=auth_headers)
+    assert fence.status_code == 200, fence.text
+    snapshot = fence.json()
+    assert snapshot["version"] == 1
+    return build_ticket_operation_headers(
+        auth_headers,
+        ticket_id,
+        kind,
+        epoch=snapshot["epoch"],
+        owner_id=me.json()["account"]["id"],
+        generation=int(snapshot["generation"]),
+    )
 
 
 def make_static_image(

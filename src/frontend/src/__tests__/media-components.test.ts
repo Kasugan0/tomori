@@ -5,11 +5,28 @@ import AuthImage from '@/components/AuthImage.vue'
 import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
 import { useAuthStore } from '@/stores/auth'
+import { useInspectionStore } from '@/stores/inspection'
+import { useErrorBannerStore } from '@/stores/errorBanner'
+import { useMetadataStore } from '@/stores/metadata'
 
-const originalAdapter = apiClient.defaults.adapter
+let originalAdapter: typeof apiClient.defaults.adapter
+let savedAuth: ReturnType<typeof useAuthStore>['$state']
+let savedInspection: ReturnType<typeof useInspectionStore>['$state']
+let savedBanner: ReturnType<typeof useErrorBannerStore>['$state']
+let savedMetadata: ReturnType<typeof useMetadataStore>['$state']
+let savedStorage: Array<[string, string]>
 const wrappers: Array<ReturnType<typeof mount>> = []
 
 beforeEach(() => {
+  originalAdapter = apiClient.defaults.adapter
+  savedAuth = { ...useAuthStore(pinia).$state }
+  savedInspection = { ...useInspectionStore(pinia).$state }
+  savedBanner = { ...useErrorBannerStore(pinia).$state }
+  savedMetadata = { ...useMetadataStore(pinia).$state }
+  savedStorage = Array.from({ length: sessionStorage.length }, (_, index) => {
+    const key = sessionStorage.key(index)!
+    return [key, sessionStorage.getItem(key)!] as [string, string]
+  })
   useAuthStore(pinia).clearSession()
   vi.stubGlobal('URL', class extends URL {
     static createObjectURL = vi.fn(() => 'blob:rendered')
@@ -18,12 +35,21 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  for (const wrapper of wrappers.splice(0)) {
-    if (!wrapper.vm.$.isUnmounted) wrapper.unmount()
+  try {
+    for (const wrapper of wrappers.splice(0)) {
+      if (!wrapper.vm.$.isUnmounted) wrapper.unmount()
+    }
+  } finally {
+    Object.assign(useAuthStore(pinia).$state, savedAuth)
+    Object.assign(useInspectionStore(pinia).$state, savedInspection)
+    Object.assign(useErrorBannerStore(pinia).$state, savedBanner)
+    Object.assign(useMetadataStore(pinia).$state, savedMetadata)
+    apiClient.defaults.adapter = originalAdapter
+    sessionStorage.clear()
+    savedStorage.forEach(([key, value]) => sessionStorage.setItem(key, value))
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   }
-  apiClient.defaults.adapter = originalAdapter
-  vi.restoreAllMocks()
-  vi.unstubAllGlobals()
 })
 
 describe('authenticated evidence image', () => {

@@ -48,6 +48,7 @@ const filters = ref<{
 
 const form = ref({
   point_code: '',
+  pole_number: '',
   region_id: undefined as number | undefined,
   name: '',
   road_name: '',
@@ -68,18 +69,28 @@ async function load(targetPage = page.value): Promise<void> {
   const sequence = ++loadSequence
   loading.value = true
   try {
-    const res = await listLightingPointsApi({
+    const params = {
       region_id: filters.value.region_id,
       status: filters.value.status,
       keyword: filters.value.keyword.trim() || undefined,
-      page: page.value,
+      page: targetPage,
       page_size: pageSize.value,
-    })
-    if (sequence !== loadSequence) return
-    points.value = res.items
-    total.value = res.total
-  } catch {
-    // 全局错误横幅已处理
+    }
+    while (true) {
+      const res = await listLightingPointsApi(params, true)
+      if (sequence !== loadSequence) return
+      const lastPage = Math.max(1, Math.ceil(res.total / params.page_size))
+      if (params.page > lastPage) {
+        params.page = lastPage
+        page.value = lastPage
+        continue
+      }
+      points.value = res.items
+      total.value = res.total
+      break
+    }
+  } catch (err: unknown) {
+    if (sequence === loadSequence && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (sequence === loadSequence) loading.value = false
   }
@@ -108,6 +119,7 @@ function openCreate(): void {
   dialogError.value = ''
   form.value = {
     point_code: '',
+    pole_number: '',
     region_id: metadataStore.regions[0]?.id,
     name: '',
     road_name: '',
@@ -128,6 +140,7 @@ function openEdit(point: LightingPointOut): void {
   dialogError.value = ''
   form.value = {
     point_code: point.point_code,
+    pole_number: point.pole_number ?? '',
     region_id: point.region_id,
     name: point.name,
     road_name: point.road_name,
@@ -158,12 +171,18 @@ async function handleSave(): Promise<void> {
     Message.warning('安装高度格式不正确')
     return
   }
+  const poleNumber = form.value.pole_number.trim()
+  if (Array.from(poleNumber).length > 64) {
+    Message.warning('杆号不能超过 64 个字符')
+    return
+  }
   saving.value = true
   dialogError.value = ''
   try {
     if (editing.value) {
       await updateLightingPointApi(editing.value.id, {
         region_id: form.value.region_id,
+        pole_number: poleNumber || null,
         name: form.value.name.trim(),
         road_name: form.value.road_name.trim(),
         road_level: form.value.road_level,
@@ -184,6 +203,7 @@ async function handleSave(): Promise<void> {
       await createLightingPointApi({
         point_code: form.value.point_code.trim(),
         region_id: form.value.region_id,
+        pole_number: poleNumber || null,
         name: form.value.name.trim(),
         road_name: form.value.road_name.trim(),
         road_level: form.value.road_level,
@@ -253,7 +273,7 @@ onMounted(async () => {
         </label>
         <div class="filter-field filter-field--wide">
           <label class="filter-label" for="point-keyword">点位关键词</label>
-          <a-input v-model="filters.keyword" :input-attrs="{ id: 'point-keyword' }" placeholder="点位编码 / 名称 / 道路" @press-enter="handleSearch" />
+          <a-input v-model="filters.keyword" :input-attrs="{ id: 'point-keyword' }" placeholder="点位编码 / 杆号 / 名称 / 道路" @press-enter="handleSearch" />
         </div>
         <div class="filter-actions">
           <a-button type="primary" :disabled="loading" @click="handleSearch">查询</a-button>
@@ -275,6 +295,7 @@ onMounted(async () => {
           <template #tr="{ record }"><tr :data-testid="record ? `point-row-${record.point_code}` : undefined" /></template>
           <template #columns>
             <a-table-column title="点位编码"><template #cell="{ record }"><code>{{ record.point_code }}</code></template></a-table-column>
+            <a-table-column title="杆号"><template #cell="{ record }">{{ record.pole_number ?? '—' }}</template></a-table-column>
             <a-table-column title="点位名称" data-index="name" />
             <a-table-column title="所属区域"><template #cell="{ record }">{{ record.region_name || `区域#${record.region_id}` }}</template></a-table-column>
             <a-table-column title="道路 / 等级"><template #cell="{ record }"><div class="cell-stack"><span>{{ record.road_name }}</span><span class="cell-secondary">{{ ROAD_LEVEL_LABELS[(record as LightingPointOut).road_level] }}</span></div></template></a-table-column>
@@ -297,6 +318,7 @@ onMounted(async () => {
         <a-alert v-if="dialogError" type="error" :closable="false" show-icon class="dialog-error" :title="dialogError" />
         <div class="dialog-grid">
           <label><div class="field-label">点位编码</div><a-input v-model="form.point_code" :disabled="Boolean(editing) || saving" placeholder="如 SL-WH-HGY-00187" /></label>
+          <label><div class="field-label">杆号（可选）</div><a-input v-model="form.pole_number" :disabled="saving" placeholder="请输入杆号" /></label>
           <label><div class="field-label">所属区域</div><a-select v-model="form.region_id" :popup-container="popupContainer" :disabled="saving"><a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }}</a-option></a-select></label>
           <label><div class="field-label">点位名称</div><a-input v-model="form.name" :disabled="saving" placeholder="如 雄楚大道 K3+250 左侧第 7 杆" /></label>
           <label><div class="field-label">道路名称</div><a-input v-model="form.road_name" :disabled="saving" placeholder="如 雄楚大道" /></label>

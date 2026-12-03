@@ -34,7 +34,8 @@ async def test_upload_response_after_account_switch(
     did = _dispatch(backend_server, admin, tid)
     _api_accept_dispatch(backend_server, tech, did)
     _api_complete_dispatch(backend_server, tech, did)
-    held, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    held, release = asyncio.Event(), asyncio.Event()
+    evidence_path = f"/api/v1/tickets/{tid}/evidences"
     ids: list[int] = []
     other_posts: list[str] = []
     async with async_playwright() as pw:
@@ -53,26 +54,37 @@ async def test_upload_response_after_account_switch(
             await page.goto(f"{frontend_url}/tickets/{tid}", wait_until="networkidle")
 
             async def intercept(route: Route) -> None:
+                payload = route.request.post_data_buffer
+                assert payload is not None
                 response = await page.request.post(
                     route.request.url,
-                    headers={"Authorization": route.request.headers["authorization"]},
-                    multipart={
-                        "evidence_type": "ACCEPTANCE_PHOTO",
-                        "files": {
-                            "name": "photo.jpg",
-                            "mimeType": "image/jpeg",
-                            "buffer": e2e_upload_files["acceptance_photo"].read_bytes(),
-                        },
-                    },
+                    headers=route.request.headers,
+                    data=payload,
                 )
                 assert response.status in {200, 201}, await response.text()
                 ids.extend(int(item["id"]) for item in await response.json())
                 held.set()
                 await release.wait()
                 await route.fulfill(response=response)
-                delivered.set()
 
-            await page.route(f"**/api/v1/tickets/{tid}/evidences", intercept)
+            await page.route(f"**{evidence_path}", intercept)
+            await page.evaluate(
+                """async id => {
+              const {useTicketsStore} = await import('/src/stores/tickets.ts');
+              const {pinia} = await import('/src/stores/pinia.ts');
+              const stop = useTicketsStore(pinia).$onAction(({name, args, after, onError}) => {
+                if (name !== 'uploadEvidence' || args[0] !== id || args[3] !== 'acceptance') return;
+                stop();
+                const markSettled = () => {
+                  // Let the click handler resume after the store action settles.
+                  requestAnimationFrame(() => { window.acceptanceUploadSettled = true; });
+                };
+                after(markSettled);
+                onError(markSettled);
+              });
+            }""",
+                tid,
+            )
             page.on(
                 "request",
                 lambda r: (
@@ -87,7 +99,7 @@ async def test_upload_response_after_account_switch(
             )
             await page.get_by_role("button", name="立即上传", exact=False).click()
             await asyncio.wait_for(held.wait(), 10)
-            assert len(ids) == 1 and not delivered.is_set()
+            assert len(ids) == 1
             await page.evaluate(
                 """async ([user, secret]) => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
@@ -99,9 +111,17 @@ async def test_upload_response_after_account_switch(
                 list(DEMO_CREDENTIALS["admin"]),
             )
             token_b = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
-            release.set()
-            await asyncio.wait_for(delivered.wait(), 10)
-            await page.wait_for_timeout(300)
+            async with page.expect_response(
+                lambda response: (
+                    response.request.method == "POST" and response.url.endswith(evidence_path)
+                ),
+                timeout=10_000,
+            ) as upload_response:
+                release.set()
+            response = await upload_response.value
+            assert response.status in {200, 201}
+            assert [int(item["id"]) for item in await response.json()] == ids
+            await page.wait_for_function("() => window.acceptanceUploadSettled", timeout=10_000)
             state = await page.evaluate(
                 """async id => {
               const {useAuthStore} = await import('/src/stores/auth.ts');

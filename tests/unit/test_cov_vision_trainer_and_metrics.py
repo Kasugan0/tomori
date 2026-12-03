@@ -51,11 +51,8 @@ def test_training_export_writes_evaluated_heads_and_manifest(
         def __init__(self, path: str) -> None:
             self.path = Path(path)
             assert self.path.read_bytes() == b"model"
-            assert self.path == weight or (
-                self.path.parent.parent == weight.parent
-                and self.path.parent.name.startswith(".export-")
-                and self.path.name == weight.name
-            )
+            assert self.path.name == "best.pt"
+            assert self.path.is_relative_to(tmp_path / "runs")
 
         def val(self, **kwargs: Any) -> object:
             calls.append(("val", kwargs))
@@ -71,8 +68,16 @@ def test_training_export_writes_evaluated_heads_and_manifest(
     monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({"test": "test"}, ["a"], 2))
     monkeypatch.setattr(trainer, "extract_det_metrics", lambda result, _: {"mAP50": result / 10})
     monkeypatch.setattr(trainer, "_verify_exported_onnx", lambda *_, **__: {"shape": "ok"})
-    cfg = TrainConfig(data_yaml=tmp_path / "data.yaml", export_only=True, weights_override=weight)
+    cfg = TrainConfig(
+        data_yaml=tmp_path / "data.yaml",
+        project_dir=tmp_path / "runs",
+        export_only=True,
+        weights_override=weight,
+    )
     result = trainer.run_training_pipeline(cfg)
+    published = trainer.resolve_published_artifacts(cfg.project_dir / f"{cfg.run_name}.json")
+    assert published.best_pt == result.best_pt
+    assert weight.read_bytes() == result.best_pt.read_bytes() == b"model"
     assert [(k, v.get("split"), v.get("nms")) for k, v in calls[:4]] == [
         ("val", "val", False),
         ("val", "val", None),
@@ -97,8 +102,11 @@ def test_training_export_writes_evaluated_heads_and_manifest(
     assert metrics["test_metrics_default_head"] == {"mAP50": 0.3}
     assert metrics["test_metrics_e2e_head"] == {"mAP50": 0.4}
     assert metrics["onnx_verification"] == {"shape": "ok"}
-    assert f"{hashlib.sha256(b'onnx').hexdigest()}  best_e2e.onnx" in result.sha256sums.read_text()
-    assert not list(tmp_path.glob(".export-*"))
+    assert (
+        f"{hashlib.sha256(b'onnx').hexdigest()}  weights/best_e2e.onnx"
+        in published.sha256sums.read_text()
+    )
+    assert not list(published.best_pt.parent.glob(".export-*"))
 
 
 @pytest.mark.parametrize("failure", ["missing", "invalid"])
@@ -128,15 +136,19 @@ def test_export_failure_never_writes_success_manifest(
     monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, ["a"], 1))
     monkeypatch.setattr(trainer, "extract_det_metrics", lambda *_: {})
     monkeypatch.setattr(trainer, "_verify_exported_onnx", fail_verify)
-    cfg = TrainConfig(data_yaml=tmp_path / "data.yaml", export_only=True, weights_override=weight)
+    cfg = TrainConfig(
+        data_yaml=tmp_path / "data.yaml",
+        project_dir=tmp_path / "runs",
+        export_only=True,
+        weights_override=weight,
+    )
     expected = FileNotFoundError if failure == "missing" else ValueError
     message = "ONNX 导出未生成文件" if failure == "missing" else "bad model"
     with pytest.raises(expected, match=message):
         trainer.run_training_pipeline(cfg)
-    assert not (tmp_path / "metrics.json").exists()
-    assert not (tmp_path / "SHA256SUMS").exists()
-    assert not (tmp_path / "best_e2e.onnx").exists()
-    assert not list(tmp_path.glob(".export-*"))
+    assert weight.read_bytes() == b"model"
+    assert not (cfg.project_dir / f"{cfg.run_name}.json").exists()
+    assert not list(cfg.project_dir.glob(".vision-bundle-*"))
 
 
 def test_training_polish_promotes_final_weights(
@@ -144,8 +156,6 @@ def test_training_polish_promotes_final_weights(
 ) -> None:
     model_file = tmp_path / "yolo26s.pt"
     model_file.write_bytes(b"base")
-    run = tmp_path / "runs" / "streetlight_v1"
-    weights = run / "weights"
     calls: list[dict[str, Any]] = []
 
     class FakeModel:
@@ -155,6 +165,8 @@ def test_training_polish_promotes_final_weights(
 
         def train(self, **kwargs: Any) -> None:
             calls.append(kwargs)
+            run = Path(kwargs["project"]) / kwargs["name"]
+            weights = run / "weights"
             if len(calls) == 1:
                 weights.mkdir(parents=True)
                 (weights / "best.pt").write_bytes(b"original")
@@ -166,7 +178,8 @@ def test_training_polish_promotes_final_weights(
                     epoch=0,
                 )
             else:
-                polished = tmp_path / "polished.pt"
+                weights.mkdir(parents=True)
+                polished = weights / "best.pt"
                 polished.write_bytes(b"polished")
                 self.trainer = SimpleNamespace(best=polished)
 
@@ -191,8 +204,10 @@ def test_training_polish_promotes_final_weights(
         mosaic_polish_epochs=2,
     )
     result = trainer.run_training_pipeline(cfg)
-    assert result.best_pt.read_bytes() == b"polished"
-    assert (weights / "best_pre_polish.pt").read_bytes() == b"original"
+    published = trainer.resolve_published_artifacts(cfg.project_dir / f"{cfg.run_name}.json")
+    assert published.best_pt == result.best_pt
+    assert published.best_pt.read_bytes() == b"polished"
+    assert (published.best_pt.parent / "best_pre_polish.pt").read_bytes() == b"original"
     assert calls[1]["mosaic"] == calls[1]["mixup"] == calls[1]["copy_paste"] == 0.0
     assert calls[1]["epochs"] == 2
     assert "weights/best_pre_polish.pt" in result.sha256sums.read_text()
@@ -309,7 +324,7 @@ def test_quality_thresholds_grade_and_exposure(
     values = hsv[:, :, 2].reshape(-1)
     values[:bright] = 255
     values[bright : bright + dark] = 0
-    monkeypatch.setattr(metrics, "laplacian_variance", lambda _: lap)
+    monkeypatch.setattr(metrics, "laplacian_variance", lambda _, *, gray=None: lap)
     quality = metrics.assess_quality(bgr, hsv)
     assert quality.quality_grade == expected
     assert len(quality.warnings) == warnings

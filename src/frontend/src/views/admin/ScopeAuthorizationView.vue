@@ -80,7 +80,7 @@ async function load(targetPage = page.value): Promise<void> {
       page_size: pageSize.value,
     }
     while (true) {
-      const res = await listScopeAuthorizationsApi(params)
+      const res = await listScopeAuthorizationsApi(params, true)
       if (sequence !== loadSequence) return
       const lastPage = Math.max(1, Math.ceil(res.total / params.page_size))
       if (params.page > lastPage) {
@@ -92,8 +92,8 @@ async function load(targetPage = page.value): Promise<void> {
       total.value = res.total
       break
     }
-  } catch {
-    // 全局错误横幅已处理
+  } catch (err: unknown) {
+    if (sequence === loadSequence && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (sequence === loadSequence) loading.value = false
   }

@@ -1,6 +1,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
+from itertools import product
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +23,8 @@ from tomori.services.grading import (
 )
 from tomori.services.sla import compute_accept_deadline, compute_deadlines
 from tomori.services.state_machine import (
+    _TICKET_ALLOWED_FROM,
+    TICKET_TRANSITIONS,
     _assert_transition,
     build_audit_entry,
     compute_notification_backoff,
@@ -77,25 +80,25 @@ def test_grading_condition_requires_an_asset_for_importance_match() -> None:
 
 
 def test_transition_rejection_explains_allowed_states() -> None:
-    transitions = {"A": frozenset({"B"}), "B": frozenset()}
     _assert_transition(
         entity="ticket",
-        from_status="A",
-        to_status="B",
-        transitions=transitions,
-        allowed_from_map={"B": ["A"]},
+        from_status="PENDING_DISPATCH",
+        to_status="DISPATCHED",
+        transitions=TICKET_TRANSITIONS,
+        allowed_from_map=_TICKET_ALLOWED_FROM,
     )
     with pytest.raises(AppError) as caught:
         _assert_transition(
             entity="ticket",
-            from_status="B",
-            to_status="A",
-            transitions=transitions,
-            allowed_from_map={"A": []},
+            from_status="CLOSED",
+            to_status="DISPATCHED",
+            transitions=TICKET_TRANSITIONS,
+            allowed_from_map=_TICKET_ALLOWED_FROM,
         )
     assert caught.value.details is not None
-    assert caught.value.details["from_status"] == "B"
+    assert caught.value.details["from_status"] == "CLOSED"
     assert caught.value.details["allowed_to"] == []
+    assert caught.value.details["allowed_from"] == ["PENDING_DISPATCH", "REWORK_PENDING_DISPATCH"]
 
 
 @pytest.mark.parametrize(("attempt", "minutes"), [(0, 1), (1, 1), (2, 5), (3, 15), (10, 15)])
@@ -443,6 +446,51 @@ def test_audit_metadata_is_normalized_for_database_storage() -> None:
     assert audit.request_payload == {"1": [None, True, "1.20"]}
     assert audit.response_body_json == {"values": ["one"]}
     assert audit.user_agent == "a" * 256
+
+
+@pytest.mark.parametrize(
+    ("fault", "road", "importance", "safety"),
+    list(
+        product(
+            ("LAMP_OUT", "FIXTURE_DAMAGED", "OCCLUDED", "ELECTRIC_HAZARD", "FLICKERING", "OTHER"),
+            ("EXPRESS", "MAIN", "BRANCH"),
+            ("CRITICAL", "HIGH", "NORMAL", None),
+            (False, True),
+        )
+    ),
+)
+def test_grading_each_input_has_expected_result(
+    fault: str, road: str, importance: str | None, safety: bool
+) -> None:
+    # Columns are CRITICAL, HIGH, NORMAL, None; rows apply when safety is false.
+    matrix = {
+        "LAMP_OUT": ("1122", "2222", "2233"),
+        "FIXTURE_DAMAGED": ("1122", "2222", "2233"),
+        "OCCLUDED": ("1122", "2233", "2233"),
+        "ELECTRIC_HAZARD": ("1111", "1111", "1111"),
+        "FLICKERING": ("1122", "2233", "2233"),
+        "OTHER": ("1122", "2233", "2244"),
+    }
+    road_index = ("EXPRESS", "MAIN", "BRANCH").index(road)
+    importance_index = ("CRITICAL", "HIGH", "NORMAL", None).index(importance)
+    grade = "1" if safety else matrix[fault][road_index][importance_index]
+    rule_ids = {
+        "1": "R1_SAFETY_OR_EXPRESS_CRITICAL",
+        "2": "R2_EXPRESS_OR_MAIN_CORE_OR_CRITICAL_ASSET",
+        "3": "R3_BRANCH_OR_MAIN_MINOR",
+        "4": "R4_FALLBACK_OBSERVATION",
+    }
+    outcome = evaluate_grading(fault, road, importance, safety, rule_version=7)
+    assert outcome.priority == f"P{grade}"
+    assert outcome.matched_rule_id == rule_ids[grade]
+    assert outcome.emergency_action_required is (safety or fault == "ELECTRIC_HAZARD")
+    assert outcome.rule_version == 7
+    assert outcome.inputs == {
+        "fault_type": fault,
+        "road_level": road,
+        "asset_importance": importance,
+        "safety_flag": safety,
+    }
 
 
 def test_grading_rule_table_covers_all_144_combinations() -> None:

@@ -1,9 +1,9 @@
 import { computed, ref, watch } from 'vue'
 import { useAuthStore } from '@/stores/auth'
+import { useTicketsStore } from '@/stores/tickets'
 import { defineStore } from 'pinia'
 import {
   analyzeAiCandidatesApi,
-  confirmTicketApi,
   createManualTicketJsonApi,
   createManualTicketMultipartApi,
 } from '@/api/tickets'
@@ -61,6 +61,7 @@ export const useInspectionStore = defineStore('inspection', () => {
   const hasAnalyzed = ref(false)
 
   const auth = useAuthStore()
+  const tickets = useTicketsStore()
   let analysisSequence = 0
   watch(() => auth.sessionGeneration, () => {
     reset()
@@ -265,7 +266,19 @@ export const useInspectionStore = defineStore('inspection', () => {
     idempotencyKey: string,
     onReplay?: () => void,
   ): Promise<FaultTicketOut> {
+    if (draftTicket.value && manualMode.value && (tickets.ticketIntents[draftTicket.value.id] || tickets.recoverableOperations[draftTicket.value.id])) {
+      throw new Error('TICKET_INTENT_PENDING')
+    }
     if (draftTicket.value && !manualMode.value) {
+      const ticketId = draftTicket.value.id
+      const session = auth.sessionGeneration
+      const intent = tickets.ticketIntents[ticketId]
+      if (intent) {
+        if (intent.kind !== 'confirm' || intent.phase !== 'unknown') throw new Error('TICKET_INTENT_PENDING')
+        const result = await tickets.retryTicketIntent(ticketId, onReplay)
+        if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
+        return result as FaultTicketOut
+      }
       if (!allFaultCandidatesDisposed.value || !selectedMainFaultType.value || !retainedFaultTypes.value.includes(selectedMainFaultType.value)) {
         throw new Error('CANDIDATE_DECISIONS_INCOMPLETE')
       }
@@ -277,8 +290,8 @@ export const useInspectionStore = defineStore('inspection', () => {
         }
         return { evidence_id: item.evidenceId, candidate_id: item.candidate.candidate_id, decision: item.decision }
       })
-      return confirmTicketApi(
-        draftTicket.value.id,
+      const result = await tickets.confirm(
+        ticketId,
         {
           candidate_decisions: candidateDecisions,
           fault_type: selectedMainFaultType.value,
@@ -287,9 +300,10 @@ export const useInspectionStore = defineStore('inspection', () => {
           title: title.value.trim() || undefined,
           description: description.value.trim() || null,
         },
-        idempotencyKey,
         onReplay,
       )
+      if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
+      return result
     }
 
     if (!lightingPointId.value) {

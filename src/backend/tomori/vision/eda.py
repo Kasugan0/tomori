@@ -1,10 +1,12 @@
 """数据集探索性分析（EDA）：分辨率/长宽比/框尺度/类别/亮度/分组规模的只读统计。
 
 用途：回答「为什么 `imgsz` 选 `1024` 而不是 `1280`」这类必须用真实数据支撑的问题。
-在远端只读扫描已落盘数据集，产出 Markdown 报告 + JSON 摘要。
+在全新输出目录发布 Markdown 报告与 JSON 摘要；已有输出路径一律拒绝覆盖。
 
-**只读保证**：本模块只做 `Path.iterdir()` / `read_text()` / `read_bytes()` 与
-`cv2.imdecode` 内存解码，不创建、不修改、不删除任何数据集文件。
+**只读保证**：不创建、不修改、不删除任何数据集文件。
+**发布边界**：同父目录暂存两份报告，经无覆盖原子目录重命名发布。
+提交期间异常可能导致状态不确定；临时目录不会在此阶段自动删除。
+断电持久性取决于文件系统和存储设备。
 
 **D1 延迟导入纪律**：模块顶层仅导入标准库；`cv2` / `numpy` / `PIL` / `tomori.vision.config`
 全部在函数体内延迟导入，因此在仅装了 `opencv-python-headless` + `pillow` 的远端 venv
@@ -14,10 +16,14 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
+import os
 import random
+import shutil
 import sys
+import tempfile
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -33,6 +39,9 @@ VIDEO_SUFFIXES: Final[frozenset[str]] = frozenset(
 # COCO 目标尺度分档（像素面积）
 COCO_SMALL_MAX_AREA: Final[int] = 32 * 32
 COCO_MEDIUM_MAX_AREA: Final[int] = 96 * 96
+
+EDA_JSON_FILENAME: Final[str] = "dataset_eda.json"
+EDA_MD_FILENAME: Final[str] = "dataset-eda-report.md"
 
 
 @dataclass(frozen=True)
@@ -83,6 +92,13 @@ def _dist_summary(values: Sequence[float]) -> dict[str, Any]:
     }
 
 
+def _lstat_or_none(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
 def _is_lfs_pointer(path: Path) -> bool:
     try:
         if path.stat().st_size >= 512:
@@ -121,7 +137,7 @@ def discover_dataset(name: str, root: Path) -> DatasetFacts:
         label_dirs=tuple(label_dirs),
         metadata_csv=metadata_csv if metadata_csv.is_file() else None,
         data_yaml=data_yaml if data_yaml.is_file() else None,
-        prep_manifest_json=prep_manifest if prep_manifest.is_file() else None,
+        prep_manifest_json=prep_manifest if _lstat_or_none(prep_manifest) is not None else None,
     )
 
 
@@ -439,30 +455,59 @@ def analyze_dataset(
 
     # --- 5. 多源合并后 `prep_manifest.json` 摘要（来源占比 / 分片分布 / 防泄漏校验） ---
     if facts.prep_manifest_json is not None:
-        try:
-            manifest = json.loads(facts.prep_manifest_json.read_text(encoding="utf-8"))
-            if isinstance(manifest, dict):
-                report["merged_manifest"] = {
-                    "etl_funnel_totals": manifest.get("etl_funnel_totals", {}),
-                    "splits": manifest.get("splits", {}),
-                    "leakage_checks": manifest.get("leakage_checks", {}),
-                    "verification": "unverified_manifest_claims",
-                    "sources": [
-                        {
-                            "name": s.get("name"),
-                            "detected_format": s.get("detected_format"),
-                            "raw_images_found": s.get("raw_images_found"),
-                            "kept_images": s.get("kept_images"),
-                            "kept_boxes_total": s.get("kept_boxes_total"),
-                            "dropped_classes_counts": s.get("dropped_classes_counts", {}),
-                        }
-                        for s in manifest.get("sources", [])
-                        if isinstance(s, dict)
-                    ],
-                }
-        except (OSError, json.JSONDecodeError):
-            pass
+        report["merged_manifest"] = _parse_prep_manifest(facts.prep_manifest_json)
     return report
+
+
+def _parse_prep_manifest(path: Path) -> dict[str, Any]:
+    """严格只读解析 `prep_manifest.json`；任何读取、解码或结构异常必须显式失败。"""
+    if _lstat_or_none(path) is None:
+        raise ValueError(f"prep_manifest.json 不存在，无法确认防泄漏校验状态: {path}")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(
+            f"读取 prep_manifest.json 失败（拒绝静默跳过防泄漏校验状态）: {path}: {exc}"
+        ) from exc
+    try:
+        manifest: Any = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"解析 prep_manifest.json 失败（JSON 损坏，拒绝静默跳过防泄漏校验状态）: {path}: {exc}"
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(
+            f"prep_manifest.json 顶层必须是 JSON 对象，实际为 {type(manifest).__name__}: {path}"
+        )
+    for dict_key in ("etl_funnel_totals", "splits", "leakage_checks"):
+        if dict_key in manifest and not isinstance(manifest[dict_key], dict):
+            raise ValueError(f"prep_manifest.json 字段 {dict_key!r} 必须是对象: {path}")
+    splits_obj = manifest.get("splits", {})
+    for sp_name, sp_val in splits_obj.items():
+        if not isinstance(sp_name, str) or not isinstance(sp_val, dict):
+            raise ValueError(
+                f"prep_manifest.json 字段 'splits' 条目 {sp_name!r} 必须是对象: {path}"
+            )
+    sources_obj = manifest.get("sources", [])
+    if not isinstance(sources_obj, list) or any(not isinstance(s, dict) for s in sources_obj):
+        raise ValueError(f"prep_manifest.json 字段 'sources' 必须是对象列表: {path}")
+    return {
+        "etl_funnel_totals": manifest.get("etl_funnel_totals", {}),
+        "splits": splits_obj,
+        "leakage_checks": manifest.get("leakage_checks", {}),
+        "verification": "unverified_manifest_claims",
+        "sources": [
+            {
+                "name": s.get("name"),
+                "detected_format": s.get("detected_format"),
+                "raw_images_found": s.get("raw_images_found"),
+                "kept_images": s.get("kept_images"),
+                "kept_boxes_total": s.get("kept_boxes_total"),
+                "dropped_classes_counts": s.get("dropped_classes_counts", {}),
+            }
+            for s in sources_obj
+        ],
+    }
 
 
 def _imgsz_small_object_retention(
@@ -691,7 +736,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
                 lines.append("")
 
         mm = ds.get("merged_manifest")
-        if isinstance(mm, dict) and mm.get("splits"):
+        if isinstance(mm, dict):
             lines.append("### 多源合并与分层切分分布（`prep_manifest.json`）")
             lines.append("")
             funnel = mm.get("etl_funnel_totals", {})
@@ -712,25 +757,35 @@ def _render_markdown(report: dict[str, Any]) -> str:
                     f"**`{funnel.get('kept_boxes_total')}`** 框"
                 )
                 lines.append("")
-            lines.append("| 来源 | 格式 | 保留图数 | 保留框数 | DROP 类别 |")
-            lines.append("|---|---|---:|---:|---|")
-            for src in mm.get("sources", []):
-                lines.append(
-                    f"| `{src.get('name')}` | `{src.get('detected_format')}` | "
-                    f"{src.get('kept_images')} | {src.get('kept_boxes_total')} | "
-                    f"`{src.get('dropped_classes_counts')}` |"
-                )
-            lines.append("")
-            lines.append("| Split | 图数 | 框数 | 各类别框分布 | 各来源图分布 |")
-            lines.append("|---|---:|---:|---|---|")
-            for sp_name in ("train", "val", "test"):
-                sp = mm["splits"].get(sp_name, {})
-                lines.append(
-                    f"| `{sp_name}` | {sp.get('images', 0)} | {sp.get('boxes', 0)} | "
-                    f"`{sp.get('class_box_counts', {})}` | `{sp.get('source_image_counts', {})}` |"
-                )
-            lines.append("")
-            lines.append(f"- 清单所载跨 split 检查（未复核）：`{mm.get('leakage_checks', {})}`")
+            if mm.get("sources"):
+                lines.append("| 来源 | 格式 | 保留图数 | 保留框数 | DROP 类别 |")
+                lines.append("|---|---|---:|---:|---|")
+                for src in mm["sources"]:
+                    lines.append(
+                        f"| `{src.get('name')}` | `{src.get('detected_format')}` | "
+                        f"{src.get('kept_images')} | {src.get('kept_boxes_total')} | "
+                        f"`{src.get('dropped_classes_counts')}` |"
+                    )
+                lines.append("")
+            if mm.get("splits"):
+                lines.append("| Split | 图数 | 框数 | 各类别框分布 | 各来源图分布 |")
+                lines.append("|---|---:|---:|---|---|")
+                for sp_name in ("train", "val", "test"):
+                    sp = mm["splits"].get(sp_name, {})
+                    lines.append(
+                        f"| `{sp_name}` | {sp.get('images', 0)} | {sp.get('boxes', 0)} | "
+                        f"`{sp.get('class_box_counts', {})}` | "
+                        f"`{sp.get('source_image_counts', {})}` |"
+                    )
+                lines.append("")
+            else:
+                lines.append("- 分片统计：未提供")
+                lines.append("")
+            leakage_claims = mm.get("leakage_checks")
+            if leakage_claims:
+                lines.append(f"- 清单所载跨 split 检查（未复核）：`{leakage_claims}`")
+            else:
+                lines.append("- 清单所载跨 split 检查（未复核）：未提供或为空")
             lines.append("")
 
     # --- 分辨率决策对比 ---
@@ -798,6 +853,70 @@ def _render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _fsync_dir(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _write_report(path: Path, text: str) -> None:
+    with path.open("x", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _rename_noreplace(source: Path, target: Path) -> None:
+    if os.name == "nt":
+        os.rename(source, target)
+        return
+    if sys.platform != "linux":
+        raise NotImplementedError("当前平台不支持无覆盖原子目录发布")
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        renameat2 = libc.renameat2
+    except AttributeError as exc:
+        raise NotImplementedError("系统缺少 renameat2，无法安全发布报告") from exc
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    if renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(target))
+
+
+def _publish_eda_reports(output_dir: Path, *, json_text: str, markdown_text: str) -> None:
+    if _lstat_or_none(output_dir) is not None:
+        raise FileExistsError(f"EDA 输出路径已存在，拒绝覆盖: {output_dir}")
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".eda-", dir=output_dir.parent))
+    commit_attempted = False
+    try:
+        _write_report(stage / EDA_JSON_FILENAME, json_text)
+        _write_report(stage / EDA_MD_FILENAME, markdown_text)
+        _fsync_dir(stage)
+        commit_attempted = True
+        _rename_noreplace(stage, output_dir)
+        _fsync_dir(output_dir.parent)
+    except BaseException as exc:
+        if commit_attempted:
+            exc.add_note(f"发布状态可能已改变，请检查目标 {output_dir} 和暂存路径 {stage}")
+        else:
+            try:
+                shutil.rmtree(stage)
+            except OSError as cleanup_exc:
+                exc.add_note(f"清理暂存目录失败: {stage}: {cleanup_exc}")
+        raise
+
+
 def run_eda(
     sources: Sequence[tuple[str, Path]],
     *,
@@ -805,7 +924,9 @@ def run_eda(
     brightness_sample_size: int = 600,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """对多个数据集执行 EDA 并落盘 Markdown 报告与 JSON 摘要。"""
+    """对多个数据集执行 EDA，向全新目录发布 Markdown 报告与 JSON 摘要。"""
+    if _lstat_or_none(output_dir) is not None:
+        raise FileExistsError(f"EDA 输出路径已存在，拒绝覆盖: {output_dir}")
     datasets: list[dict[str, Any]] = []
     primary_box_w: list[float] = []
     primary_box_h: list[float] = []
@@ -888,8 +1009,9 @@ def run_eda(
             "detail_1280": cmp_1280,
         }
 
+    generated_at = datetime.now(tz=UTC).isoformat()
     payload: dict[str, Any] = {
-        "generated_at": datetime.now(tz=UTC).isoformat(),
+        "generated_at": generated_at,
         "brightness_sample_size": brightness_sample_size,
         "seed": seed,
         "datasets": datasets,
@@ -897,9 +1019,12 @@ def run_eda(
     }
     json_text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     markdown_text = _render_markdown(payload)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "dataset_eda.json").write_text(json_text, encoding="utf-8")
-    (output_dir / "dataset-eda-report.md").write_text(markdown_text, encoding="utf-8")
+    _publish_eda_reports(output_dir, json_text=json_text, markdown_text=markdown_text)
+    payload["publication"] = {
+        "output_dir": str(output_dir),
+        "json_path": str(output_dir / EDA_JSON_FILENAME),
+        "markdown_path": str(output_dir / EDA_MD_FILENAME),
+    }
     return payload
 
 
@@ -913,7 +1038,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         required=True,
         help="数据集来源，格式 name=/path，可多次传入",
     )
-    parser.add_argument("--output-dir", type=Path, required=True, help="报告输出目录")
+    parser.add_argument("--output-dir", type=Path, required=True, help="必须不存在的报告输出目录")
     parser.add_argument("--brightness-sample-size", type=int, default=600)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -933,6 +1058,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     summary = {
         "generated_at": payload["generated_at"],
+        "publication": payload["publication"],
         "datasets": [
             {
                 "name": d["name"],

@@ -30,7 +30,10 @@ from tomori.models.fault_ticket import FaultTicket
 from tomori.models.repair_process import RepairProcess
 from tomori.models.rework_order import ReworkOrder
 from tomori.schemas.operations import AcceptanceSubmitIn, ReviewResolveIn
+from tomori.services.auth import has_valid_region_scope
 from tomori.services.exceptions import (
+    FORBIDDEN_REGION_SCOPE,
+    FORBIDDEN_ROLE,
     INVALID_STATE_TRANSITION,
     RESOURCE_NOT_FOUND,
     VALIDATION_ERROR,
@@ -132,8 +135,24 @@ async def submit_acceptance(
     now: datetime | None = None,
 ) -> tuple[AcceptanceRecord, FaultTicket, ReworkOrder | None, list[AuditLog]]:
     """巡查员现场验收（A11 通过 / A12 正常返修 / A13 超阈值强进人工复核）。"""
-    ts = ensure_utc(now)
+    if actor_role_code != "INSPECTOR":
+        raise AppError(FORBIDDEN_ROLE, "仅巡查员可以执行现场验收")
+
     target_ticket = await _resolve_locked_ticket(session, ticket_id=ticket_id, ticket=ticket)
+    ts = ensure_utc(now)
+    valid_scope = await has_valid_region_scope(
+        session,
+        account_id=actor.id,
+        region_id=target_ticket.region_id,
+        scope_type="INSPECT",
+        at=ts,
+    )
+    if valid_scope is None:
+        raise AppError(
+            FORBIDDEN_REGION_SCOPE,
+            "您没有该运维区域的对应业务范围授权",
+            {"region_id": target_ticket.region_id, "required_scope": "INSPECT"},
+        )
 
     if target_ticket.status != "PENDING_ACCEPTANCE":
         raise AppError(

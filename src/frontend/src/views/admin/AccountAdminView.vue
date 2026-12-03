@@ -78,22 +78,30 @@ async function load(targetPage = page.value): Promise<void> {
   const sequence = ++loadSequence
   loading.value = true
   try {
-    const [accRes, roleList] = await Promise.all([
-      listAccountsApi({
-        role_code: filters.value.role_code,
-        status: filters.value.status,
-        keyword: filters.value.keyword.trim() || undefined,
-        page: page.value,
-        page_size: pageSize.value,
-      }),
-      listRolesApi(),
-    ])
-    if (sequence !== loadSequence) return
-    accounts.value = accRes.items
-    total.value = accRes.total
-    roles.value = roleList
-  } catch {
-    // 全局错误横幅已处理
+    const params = {
+      role_code: filters.value.role_code,
+      status: filters.value.status,
+      keyword: filters.value.keyword.trim() || undefined,
+      page: targetPage,
+      page_size: pageSize.value,
+    }
+    const roleRequest = listRolesApi(true)
+    while (true) {
+      const [accRes, roleList] = await Promise.all([listAccountsApi(params, true), roleRequest])
+      if (sequence !== loadSequence) return
+      const lastPage = Math.max(1, Math.ceil(accRes.total / params.page_size))
+      if (params.page > lastPage) {
+        params.page = lastPage
+        page.value = lastPage
+        continue
+      }
+      accounts.value = accRes.items
+      total.value = accRes.total
+      roles.value = roleList
+      break
+    }
+  } catch (err: unknown) {
+    if (sequence === loadSequence && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (sequence === loadSequence) loading.value = false
   }

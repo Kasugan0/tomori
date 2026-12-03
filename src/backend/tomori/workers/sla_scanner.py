@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import stat
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -184,12 +185,20 @@ async def cleanup_orphan_uploads_once(
     for path in paths:
         if deleted >= batch_size:
             break
-        if path.is_symlink() or not path.is_file():
+        try:
+            mode = path.lstat().st_mode
+        except OSError:
+            logger.warning("Failed to stat orphan upload file %s", path, exc_info=True)
+            continue
+        if not stat.S_ISREG(mode):
             continue
         try:
             resolved = path.resolve()
             rel_posix = resolved.relative_to(root).as_posix()
-        except (OSError, ValueError):
+        except ValueError:
+            continue
+        except OSError:
+            logger.warning("Failed to resolve orphan upload file %s", path, exc_info=True)
             continue
 
         uuid_pattern = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -197,6 +206,7 @@ async def cleanup_orphan_uploads_once(
             re.fullmatch(rf"\d{{4}}/\d{{2}}/{uuid_pattern}\.(?:jpg|jpeg|png|webp)", rel_posix)
             or re.fullmatch(rf"vision/{uuid_pattern}_annotated\.jpg", rel_posix)
             or re.fullmatch(r"demo/[0-9a-f]{64}\.(?:jpg|jpeg|png|webp)", rel_posix)
+            or re.fullmatch(r"demo/\.demo-tmp-[0-9a-f]{32}\.tmp", rel_posix)
         ):
             continue
 
@@ -210,6 +220,7 @@ async def cleanup_orphan_uploads_once(
         try:
             mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
         except OSError:
+            logger.warning("Failed to stat orphan upload file %s", path, exc_info=True)
             continue
         if mtime >= cutoff:
             continue
@@ -218,7 +229,7 @@ async def cleanup_orphan_uploads_once(
             path.unlink(missing_ok=True)
             deleted += 1
         except OSError:
-            logger.warning("Failed to remove orphan upload file %s", resolved)
+            logger.warning("Failed to remove orphan upload file %s", resolved, exc_info=True)
 
     return deleted
 

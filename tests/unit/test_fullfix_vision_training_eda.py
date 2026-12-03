@@ -11,6 +11,11 @@ from PIL import Image
 from tomori.vision import config, eda, trainer
 
 
+@pytest.fixture(autouse=True)
+def preserve_yolo_autoinstall(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("YOLO_AUTOINSTALL", "test-original")
+
+
 @pytest.mark.parametrize(
     "names",
     [
@@ -110,7 +115,10 @@ def test_failed_export_verification_does_not_publish(
 
     monkeypatch.setattr(trainer, "_verify_exported_onnx", fail_verification)
     cfg = trainer.TrainConfig(
-        data_yaml=tmp_path / "data.yaml", export_only=True, weights_override=pt
+        data_yaml=tmp_path / "data.yaml",
+        project_dir=tmp_path / "runs",
+        export_only=True,
+        weights_override=pt,
     )
     with pytest.raises(ValueError, match="invalid export"):
         trainer.run_training_pipeline(cfg)
@@ -120,6 +128,36 @@ def test_failed_export_verification_does_not_publish(
     assert original_onnx.read_bytes() == b"existing asset"
     assert pt.read_bytes() == b"synthetic"
     assert not list(weights.glob(".export-*"))
+    assert not list((tmp_path / "runs").glob(".vision-bundle-*"))
+
+
+def test_input_hash_failure_prevents_evaluation_and_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pt = tmp_path / "original.pt"
+    pt.write_bytes(b"original")
+    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1))
+    model_calls: list[object] = []
+    monkeypatch.setitem(
+        sys.modules, "ultralytics", SimpleNamespace(YOLO=lambda path: model_calls.append(path))
+    )
+
+    def fail_hash(_path: Path) -> NoReturn:
+        raise OSError("input hash failure")
+
+    monkeypatch.setattr(trainer, "_sha256_file", fail_hash)
+    cfg = trainer.TrainConfig(
+        data_yaml=tmp_path / "data.yaml",
+        project_dir=tmp_path / "runs",
+        export_only=True,
+        weights_override=pt,
+    )
+    with pytest.raises(OSError, match="input hash failure"):
+        trainer.run_training_pipeline(cfg)
+    assert model_calls == []
+    assert not (cfg.project_dir / "streetlight_v1.json").exists()
+    assert not list(cfg.project_dir.glob(".vision-bundle-*"))
+    assert pt.read_bytes() == b"original"
 
 
 @pytest.mark.parametrize("failure", [None, "hash", "manifest", "link"])
@@ -161,7 +199,7 @@ def test_staged_export_publishes_last(
 
     def checked_hash(path: Path) -> str:
         assert not final.exists()
-        if failure == "hash":
+        if failure == "hash" and path.suffix == ".onnx":
             raise OSError("hash failure")
         return real_hash(path)
 
@@ -169,9 +207,7 @@ def test_staged_export_publishes_last(
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         target: str | bytes | os.PathLike[str] | os.PathLike[bytes],
     ) -> None:
-        assert (tmp_path / "metrics.json").is_file()
-        assert (tmp_path / "SHA256SUMS").is_file()
-        assert not final.exists()
+        assert not (tmp_path / "runs" / "streetlight_v1.json").exists()
         if failure == "link":
             raise OSError("link unsupported")
         real_link(source, target)
@@ -185,23 +221,27 @@ def test_staged_export_publishes_last(
 
         monkeypatch.setattr(trainer, "_write_sha256sums", fail_manifest)
     cfg = trainer.TrainConfig(
-        data_yaml=tmp_path / "data.yaml", export_only=True, weights_override=pt
+        data_yaml=tmp_path / "data.yaml",
+        project_dir=tmp_path / "runs",
+        export_only=True,
+        weights_override=pt,
     )
     if failure:
         with pytest.raises(OSError):
             trainer.run_training_pipeline(cfg)
         assert not final.exists()
-        if failure == "link":
-            assert (tmp_path / "metrics.json").is_file()
-            assert (tmp_path / "SHA256SUMS").is_file()
-            with pytest.raises(FileExistsError):
-                trainer.run_training_pipeline(cfg)
+        assert not (tmp_path / "runs" / "streetlight_v1.json").exists()
+        assert not list((tmp_path / "runs").glob(".vision-bundle-*"))
     else:
         result = trainer.run_training_pipeline(cfg)
-        assert final.read_bytes() == b"exported onnx"
+        assert result.best_e2e_onnx.read_bytes() == b"exported onnx"
+        assert (
+            trainer.resolve_published_artifacts(tmp_path / "runs" / "streetlight_v1.json").best_pt
+            == result.best_pt
+        )
         for line in result.sha256sums.read_text().splitlines():
             digest, relative = line.split("  ", 1)
-            assert real_hash(tmp_path / relative) == digest
+            assert real_hash(result.run_dir / relative) == digest
     assert eval_splits == ["val", "val", "test", "test"]
     assert pt.read_bytes() == b"original pt"
     assert sibling.read_bytes() == b"existing onnx"

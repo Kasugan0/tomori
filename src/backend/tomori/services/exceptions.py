@@ -1,4 +1,4 @@
-"""纯领域异常、34 个权威 error.code 与 HTTP 状态码唯一映射。
+"""纯领域异常、39 个权威 error.code 与 HTTP 状态码唯一映射。
 
 本模块仅依赖标准库，绝不导入 FastAPI / Starlette，供 `tomori.services.*`
 与纯单元测试安全导入。唯一权威：`docs/API.md` §3。
@@ -32,6 +32,13 @@ RULE_VALUE_IMMUTABLE: Final = "RULE_VALUE_IMMUTABLE"
 INVALID_RULE_PAYLOAD: Final = "INVALID_RULE_PAYLOAD"
 IDEMPOTENCY_PAYLOAD_MISMATCH: Final = "IDEMPOTENCY_PAYLOAD_MISMATCH"
 VALIDATION_ERROR: Final = "VALIDATION_ERROR"
+
+# 工单操作栅栏（5）
+OPERATION_BUSY: Final = "OPERATION_BUSY"
+OPERATION_OLD_EPOCH: Final = "OPERATION_OLD_EPOCH"
+OPERATION_FENCED: Final = "OPERATION_FENCED"
+OPERATION_FUTURE_GENERATION: Final = "OPERATION_FUTURE_GENERATION"
+OPERATION_IDENTITY_INVALID: Final = "OPERATION_IDENTITY_INVALID"
 
 # §3.3 媒体与容量（6）
 IDEMPOTENCY_KEY_REQUIRED: Final = "IDEMPOTENCY_KEY_REQUIRED"
@@ -72,6 +79,11 @@ HTTP_STATUS_BY_CODE: Final[dict[str, int]] = {
     INVALID_RULE_PAYLOAD: 422,
     IDEMPOTENCY_PAYLOAD_MISMATCH: 422,
     VALIDATION_ERROR: 422,
+    OPERATION_BUSY: 409,
+    OPERATION_OLD_EPOCH: 409,
+    OPERATION_FENCED: 409,
+    OPERATION_FUTURE_GENERATION: 409,
+    OPERATION_IDENTITY_INVALID: 400,
     IDEMPOTENCY_KEY_REQUIRED: 400,
     IDEMPOTENCY_KEY_INVALID: 400,
     IMAGE_SIZE_EXCEEDED: 413,
@@ -109,6 +121,11 @@ MESSAGE_KEY_BY_CODE: Final[dict[str, str]] = {
     INVALID_RULE_PAYLOAD: "error.invalid_rule_payload",
     IDEMPOTENCY_PAYLOAD_MISMATCH: "error.idempotency_payload_mismatch",
     VALIDATION_ERROR: "error.validation_error",
+    OPERATION_BUSY: "error.operation_busy",
+    OPERATION_OLD_EPOCH: "error.operation_old_epoch",
+    OPERATION_FENCED: "error.operation_fenced",
+    OPERATION_FUTURE_GENERATION: "error.operation_future_generation",
+    OPERATION_IDENTITY_INVALID: "error.operation_identity_invalid",
     IDEMPOTENCY_KEY_REQUIRED: "error.idempotency_key_required",
     IDEMPOTENCY_KEY_INVALID: "error.idempotency_key_invalid",
     IMAGE_SIZE_EXCEEDED: "error.image_size_exceeded",
@@ -124,12 +141,12 @@ MESSAGE_KEY_BY_CODE: Final[dict[str, str]] = {
     VISION_INFERENCE_FAILED: "vision.failed.manual_fallback",
 }
 
-assert len(HTTP_STATUS_BY_CODE) == 34
+assert len(HTTP_STATUS_BY_CODE) == 39
 assert set(HTTP_STATUS_BY_CODE) == set(MESSAGE_KEY_BY_CODE)
 
 
 class AppError(Exception):
-    """后端统一领域异常（`error.code` 必须属于 34 码权威表）。"""
+    """后端统一领域异常（`error.code` 必须属于 39 码权威表）。"""
 
     def __init__(
         self,

@@ -1,8 +1,9 @@
-"""L2 error envelope (6 fields), exact 34 error codes, banned codes, and leak prevention."""
+"""L2 error envelope (6 fields), exact 39 error codes, banned codes, and leak prevention."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -23,7 +24,7 @@ from tomori.api.errors import build_error_response
 from tomori.services import exceptions as svc_exc
 from tomori.vision import errors as vision_errors
 
-AUTHORITATIVE_34_ERROR_CODES: dict[str, int] = {
+AUTHORITATIVE_39_ERROR_CODES: dict[str, int] = {
     # §3.1 Auth & Permission (9)
     "INVALID_CREDENTIALS": 401,
     "TOKEN_EXPIRED": 401,
@@ -47,6 +48,12 @@ AUTHORITATIVE_34_ERROR_CODES: dict[str, int] = {
     "INVALID_RULE_PAYLOAD": 422,
     "IDEMPOTENCY_PAYLOAD_MISMATCH": 422,
     "VALIDATION_ERROR": 422,
+    # Ticket operation fence (5)
+    "OPERATION_BUSY": 409,
+    "OPERATION_OLD_EPOCH": 409,
+    "OPERATION_FENCED": 409,
+    "OPERATION_FUTURE_GENERATION": 409,
+    "OPERATION_IDENTITY_INVALID": 400,
     # §3.3 Media & Capacity (6)
     "IDEMPOTENCY_KEY_REQUIRED": 400,
     "IDEMPOTENCY_KEY_INVALID": 400,
@@ -99,16 +106,16 @@ def _assert_six_field_envelope(
     return dict(err)
 
 
-def test_exact_34_error_codes_and_zero_banned_legacy_codes() -> None:
-    """Verify all 34 authoritative codes, status mappings, message keys, and zero banned codes."""
-    assert len(AUTHORITATIVE_34_ERROR_CODES) == 34
-    assert svc_exc.HTTP_STATUS_BY_CODE == AUTHORITATIVE_34_ERROR_CODES
-    assert api_errors.HTTP_STATUS_BY_CODE == AUTHORITATIVE_34_ERROR_CODES
-    assert set(svc_exc.MESSAGE_KEY_BY_CODE) == set(AUTHORITATIVE_34_ERROR_CODES)
+def test_exact_39_error_codes_and_zero_banned_legacy_codes() -> None:
+    """Verify all 39 authoritative codes, status mappings, message keys, and zero banned codes."""
+    assert len(AUTHORITATIVE_39_ERROR_CODES) == 39
+    assert svc_exc.HTTP_STATUS_BY_CODE == AUTHORITATIVE_39_ERROR_CODES
+    assert api_errors.HTTP_STATUS_BY_CODE == AUTHORITATIVE_39_ERROR_CODES
+    assert set(svc_exc.MESSAGE_KEY_BY_CODE) == set(AUTHORITATIVE_39_ERROR_CODES)
     assert all(bool(v.strip()) for v in svc_exc.MESSAGE_KEY_BY_CODE.values())
 
     for code, expected_status in vision_errors.HTTP_STATUS_BY_CODE.items():
-        assert AUTHORITATIVE_34_ERROR_CODES[code] == expected_status
+        assert AUTHORITATIVE_39_ERROR_CODES[code] == expected_status
 
     all_codes = (
         set(svc_exc.HTTP_STATUS_BY_CODE)
@@ -117,21 +124,25 @@ def test_exact_34_error_codes_and_zero_banned_legacy_codes() -> None:
     )
     assert all_codes.isdisjoint(FORBIDDEN_LEGACY_ERROR_CODES)
 
-    # Every one of the 34 codes builds a valid 6-field envelope
-    for code, expected_status in AUTHORITATIVE_34_ERROR_CODES.items():
+    # Every one of the 39 codes builds a valid 6-field envelope
+    for code, expected_status in AUTHORITATIVE_39_ERROR_CODES.items():
         resp = build_error_response(
             code=code,
             message=f"msg for {code}",
-            request_id="req-test-34",
+            request_id="req-test-39",
             details={"probe": True},
         )
         assert resp.status_code == expected_status
         parsed = json.loads(bytes(resp.body).decode("utf-8"))
-        _assert_six_field_envelope(parsed, expected_code=code, header_request_id="req-test-34")
+        error = _assert_six_field_envelope(
+            parsed, expected_code=code, header_request_id="req-test-39"
+        )
+        if code.startswith("OPERATION_"):
+            assert error["message_key"] == f"error.{code.lower()}"
 
 
-def test_app_mounts_exact_60_business_endpoints_plus_health_and_no_put_rules() -> None:
-    """Verify 60 business (method, path) routes + GET /health and zero PUT /business-rules."""
+def test_app_mounts_exact_63_business_endpoints_plus_health_and_no_put_rules() -> None:
+    """Verify 63 business (method, path) routes + GET /health and zero PUT /business-rules."""
     from tomori.main import create_app
 
     app = create_app()
@@ -178,6 +189,9 @@ def test_app_mounts_exact_60_business_endpoints_plus_health_and_no_put_rules() -
         ("POST", "/api/v1/tickets/{ticket_id}/confirm"),
         ("POST", "/api/v1/tickets/{ticket_id}/cancel"),
         ("POST", "/api/v1/tickets/{ticket_id}/regrade"),
+        ("GET", "/api/v1/tickets/{ticket_id}/operation-fence"),
+        ("GET", "/api/v1/tickets/{ticket_id}/operations/{operation_id}"),
+        ("POST", "/api/v1/tickets/{ticket_id}/operations/{operation_id}/abandon"),
         ("GET", "/api/v1/tickets/{ticket_id}/evidences"),
         ("POST", "/api/v1/tickets/{ticket_id}/evidences"),
         ("GET", "/api/v1/evidence/{evidence_id}/raw"),
@@ -208,6 +222,53 @@ def test_app_mounts_exact_60_business_endpoints_plus_health_and_no_put_rules() -
         ("POST", "/api/v1/sla/scan"),
     }
     assert endpoints == expected
+
+
+async def test_ticket_operation_routes_reject_invalid_identity(
+    api_client: AsyncClient,
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    operation_path = "1/operations/9a11bc24-f8e4-43bc-9833-b6a787ede0fb"
+    decision = {
+        "evidence_id": 1,
+        "candidate_id": "candidate-1",
+        "decision": "confirmed",
+    }
+    dispatch = {"technician_account_id": 1, "scope_authorization_id": 1}
+    requests: tuple[tuple[str, str, dict[str, str], Mapping[str, object] | None], ...] = (
+        (
+            "POST",
+            "1/confirm",
+            inspector,
+            {"fault_type": "LAMP_OUT", "candidate_decisions": [decision]},
+        ),
+        ("POST", "1/cancel", inspector, {"cancel_reason": "取消"}),
+        ("POST", "1/regrade", admin, {"priority": "P1", "reason": "调级"}),
+        ("POST", "1/dispatch", admin, dispatch),
+        ("POST", "1/reassign", admin, {**dispatch, "reason": "改派"}),
+        ("POST", "1/acceptance", inspector, {"decision": "APPROVED"}),
+        (
+            "POST",
+            "1/review-resolve",
+            admin,
+            {"resolution": "APPROVE_REASSIGN", "reason": "复核"},
+        ),
+        ("GET", "01/operation-fence", admin, None),
+        ("GET", operation_path, admin, None),
+        ("POST", f"{operation_path}/abandon", admin, {}),
+    )
+    for method, suffix, headers, payload in requests:
+        path = f"/api/v1/tickets/{suffix}"
+        response = await api_client.request(method, path, headers=headers, json=payload)
+        assert response.status_code == 400, (method, path, response.text)
+        (request_id,) = response.headers.get_list("X-Request-Id")
+        error = _assert_six_field_envelope(
+            response.json(),
+            expected_code="OPERATION_IDENTITY_INVALID",
+            header_request_id=request_id,
+        )
+        assert error["message_key"] == "error.operation_identity_invalid"
 
 
 def test_sanitize_details_strips_sensitive_keys() -> None:

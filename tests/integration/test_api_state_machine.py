@@ -10,7 +10,12 @@ from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, make_static_image, new_idem_key
+from integration.conftest import (
+    auth_headers_for,
+    make_static_image,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.notification_task import NotificationTask
 from tomori.models.rework_order import ReworkOrder
@@ -82,7 +87,7 @@ async def _dispatch_to_tech1(
             "technician_account_id": cand["account_id"],
             "scope_authorization_id": cand["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("sm-disp")},
+        headers=await ticket_operation_headers(client, admin_hdr, ticket_id, "dispatch"),
     )
     assert r.status_code == 201, r.text
     res: dict[str, Any] = r.json()
@@ -181,20 +186,25 @@ async def test_ticket_and_dispatch_terminals_closed_cancelled_completed_rejected
 
     # 1) Ticket -> CANCELLED via /cancel + illegal transitions on CANCELLED
     t_cancel = await _create_manual_ticket(api_client, insp_hdr, fault_type="OTHER")
+    cancel_id = int(t_cancel["id"])
     r_c = await api_client.post(
-        f"/api/v1/tickets/{t_cancel['id']}/cancel",
+        f"/api/v1/tickets/{cancel_id}/cancel",
         json={"cancel_reason": "现场核实误报撤销"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("sm-cancel")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, cancel_id, "cancel"),
     )
     assert r_c.status_code == 200
     assert r_c.json()["status"] == "CANCELLED"
 
     # Ticket illegal transitions >= 3 (on CANCELLED & PENDING_DISPATCH)
-    for url, body in (
-        (f"/api/v1/tickets/{t_cancel['id']}/cancel", {"cancel_reason": "again"}),
-        (f"/api/v1/tickets/{t_cancel['id']}/regrade", {"priority": "P1", "reason": "bad"}),
+    for kind, body, auth_hdr in (
+        ("cancel", {"cancel_reason": "again"}, admin_hdr),
         (
-            f"/api/v1/tickets/{t_cancel['id']}/confirm",
+            "regrade",
+            {"priority": "P1", "reason": "bad"},
+            admin_hdr,
+        ),
+        (
+            "confirm",
             {
                 "fault_type": "LAMP_OUT",
                 "safety_flag": False,
@@ -202,12 +212,13 @@ async def test_ticket_and_dispatch_terminals_closed_cancelled_completed_rejected
                     {"evidence_id": 1, "candidate_id": "x", "decision": "confirmed"}
                 ],
             },
+            insp_hdr,
         ),
     ):
         r_bad = await api_client.post(
-            url,
+            f"/api/v1/tickets/{cancel_id}/{kind}",
             json=body,
-            headers={**admin_hdr, "Idempotency-Key": new_idem_key("sm-bad-t")},
+            headers=await ticket_operation_headers(api_client, auth_hdr, cancel_id, kind),
         )
         assert r_bad.status_code == 422
         assert r_bad.json()["error"]["code"] == "INVALID_STATE_TRANSITION"
@@ -222,7 +233,7 @@ async def test_ticket_and_dispatch_terminals_closed_cancelled_completed_rejected
     r_ill_acc = await api_client.post(
         f"/api/v1/tickets/{tid}/acceptance",
         json={"decision": "APPROVED"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("sm-ill-acc")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "acceptance"),
     )
     assert r_ill_acc.status_code == 422
     assert r_ill_acc.json()["error"]["code"] == "INVALID_STATE_TRANSITION"
@@ -272,7 +283,7 @@ async def test_ticket_and_dispatch_terminals_closed_cancelled_completed_rejected
             "reason": "协调王强就近接单",
             "escalate": False,
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("sm-re1")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "reassign"),
     )
     assert r_re1.status_code == 200
     d3 = r_re1.json()
@@ -287,7 +298,7 @@ async def test_ticket_and_dispatch_terminals_closed_cancelled_completed_rejected
             "reason": "响应超时管理员升级改派",
             "escalate": True,
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("sm-re2")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "reassign"),
     )
     assert r_re2.status_code == 200
     d4 = r_re2.json()
@@ -309,7 +320,7 @@ async def test_ticket_and_dispatch_terminals_closed_cancelled_completed_rejected
     r_pass = await api_client.post(
         f"/api/v1/tickets/{tid}/acceptance",
         json={"decision": "APPROVED", "comment": "亮灯恢复正常"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("sm-pass")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "acceptance"),
     )
     assert r_pass.status_code == 200
     assert r_pass.json()["ticket"]["status"] == "CLOSED"
@@ -351,7 +362,7 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
     r_rej1 = await api_client.post(
         f"/api/v1/tickets/{tid_a}/acceptance",
         json={"decision": "REJECTED", "comment": "第1次验收仍不亮"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("rw-r1")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid_a, "acceptance"),
     )
     assert r_rej1.status_code == 200
     assert r_rej1.json()["ticket"]["status"] == "REWORK_PENDING_DISPATCH"
@@ -364,7 +375,7 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
     r_rw_cancel_bad = await api_client.post(
         f"/api/v1/tickets/{tid_a}/cancel",
         json={"cancel_reason": "返修中不准直接 cancel"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("rw-bad-c")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid_a, "cancel"),
     )
     assert r_rw_cancel_bad.status_code == 422
     assert r_rw_cancel_bad.json()["error"]["code"] == "INVALID_STATE_TRANSITION"
@@ -375,7 +386,7 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
     r_rej2 = await api_client.post(
         f"/api/v1/tickets/{tid_a}/acceptance",
         json={"decision": "REJECTED", "comment": "第2次验收照度仍不达标"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("rw-r2")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid_a, "acceptance"),
     )
     assert r_rej2.status_code == 200
     assert r_rej2.json()["ticket"]["status"] == "REWORK_PENDING_DISPATCH"
@@ -390,7 +401,7 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
     r_rej3 = await api_client.post(
         f"/api/v1/tickets/{tid_a}/acceptance",
         json={"decision": "REJECTED", "comment": "第3次仍不合格触发强制复核"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("rw-r3")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid_a, "acceptance"),
     )
     assert r_rej3.status_code == 200
     assert r_rej3.json()["ticket"]["status"] == "MANUAL_REVIEW"
@@ -404,7 +415,7 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
     r_exit1 = await api_client.post(
         f"/api/v1/tickets/{tid_a}/review-resolve",
         json={"resolution": "APPROVE_REASSIGN", "reason": "批准重新派工检修"},
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("rev-e1")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid_a, "review_resolve"),
     )
     assert r_exit1.status_code == 200
     assert r_exit1.json()["status"] == "PENDING_DISPATCH"
@@ -415,7 +426,7 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
     r_close = await api_client.post(
         f"/api/v1/tickets/{tid_a}/acceptance",
         json={"decision": "APPROVED"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("rw-pass")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid_a, "acceptance"),
     )
     assert r_close.status_code == 200
     assert r_close.json()["ticket"]["status"] == "CLOSED"
@@ -428,14 +439,14 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
     await api_client.post(
         f"/api/v1/tickets/{tid_p}/acceptance",
         json={"decision": "REJECTED", "comment": "未修剪干净"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("rwp-1")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid_p, "acceptance"),
     )
     dp1 = await _dispatch_to_tech1(api_client, admin_hdr, tid_p)
     await _accept_and_complete(api_client, tech1_hdr, int(dp1["id"]))
     r_passed = await api_client.post(
         f"/api/v1/tickets/{tid_p}/acceptance",
         json={"decision": "APPROVED", "comment": "返修验收合格"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("rwp-2")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid_p, "acceptance"),
     )
     assert r_passed.status_code == 200
     assert r_passed.json()["rework_order"]["status"] == "PASSED"
@@ -461,7 +472,7 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
     r_short = await api_client.post(
         f"/api/v1/tickets/{tid_b}/review-resolve",
         json={"resolution": "SPECIAL_CLOSE", "reason": "太短"},
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("rev-short")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid_b, "review_resolve"),
     )
     assert r_short.status_code == 422
     assert r_short.json()["error"]["code"] == "VALIDATION_ERROR"
@@ -486,7 +497,7 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
             "urged_unit": "郑州市市政设施维护单位",
             "urge_evidence_ids": [urge_evidence_id],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("rev-e2")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid_b, "review_resolve"),
     )
     assert r_exit2.status_code == 200
     assert r_exit2.json()["status"] == "CLOSED"
@@ -507,7 +518,7 @@ async def test_rework_round2_threshold_and_round3_manual_review_three_exits(
     r_exit3 = await api_client.post(
         f"/api/v1/tickets/{tid_c}/review-resolve",
         json={"resolution": "TERMINATE_CANCEL", "reason": "市政拆除终止工单"},
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("rev-e3")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid_c, "review_resolve"),
     )
     assert r_exit3.status_code == 200
     assert r_exit3.json()["status"] == "CANCELLED"

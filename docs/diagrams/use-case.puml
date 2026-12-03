@@ -30,7 +30,7 @@ admin -- u9
 inspector -- u9
 technician -- u9
 note bottom
-编号采用原始需求的九个核心用例；接口还允许管理员确认候选。
+编号采用原始需求的九个核心用例。候选由本区巡查员确认。
 需求与实现的差异和未覆盖项见需求追踪表。
 end note
 @enduml

@@ -11,13 +11,12 @@ Contract coordinates verified against `src/frontend/src` (frontend-auditor, task
   the browser. MVP boundary: candidate decisions live only in the pinia store — there is no
   decisions endpoint, so reject/confirm clicks must produce zero backend writes.
 - Point switch: `InspectionReportView.vue:283-307` `handlePointChange` intercepts a point
-  change once `hasAnalyzed` and shows ElMessageBox「清除本页结果并更换 / 取消」; confirm ->
+  change once `hasAnalyzed` and shows「清除本页结果并更换 / 取消」; confirm ->
   `stores/inspection.ts:293-299` `discardAnalysis()` clears evidences / draftTicket /
   decisions / hasAnalyzed / visionFallback while keeping the selected `files`; cancel ->
   restores `store.lightingPointId = previousPointId` leaving candidates and submit state
   untouched.
-- `ElMessageBox` renders outside the Vue app and carries no testid (`conftest.MESSAGE_BOX_NOTE`),
-  so dialog buttons are located by role+name inside `.el-message-box`.
+- `AccessibleModal` exposes the dialog role and title. Dialog buttons are located by role and name.
 
 Each test creates fresh lighting points via `POST /lighting-points` so the real
 `409 DUPLICATE_ACTIVE_TICKET` guard never fires across tests; the upload is a textured
@@ -30,6 +29,7 @@ from __future__ import annotations
 
 import io
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,7 @@ from PIL import Image, ImageDraw
 from playwright.sync_api import Locator, Page, Request, expect
 
 from integration.e2e.conftest import (
+    api_get,
     api_login,
     create_lighting_point,
     login,
@@ -86,16 +87,16 @@ def _textured_occluded_fault(tmp_path: Path) -> Path:
     return out
 
 
-def _analyze_with(page: Page, file_path: Path) -> dict[str, Any]:
+def _analyze_with(
+    page: Page, file_path: Path, ticket_ids: list[int] | None = None
+) -> dict[str, Any]:
     """Upload a single file and run analyze; returns response body."""
     page.get_by_test_id("inspection-photo-input").set_input_files(str(file_path))
-    body = _analyze_once(page)
-    return body
+    return _analyze_once(page, ticket_ids)
 
 
-def _analyze_once(page: Page) -> dict[str, Any]:
+def _analyze_once(page: Page, ticket_ids: list[int] | None = None) -> dict[str, Any]:
     """Wait for the async image decode gate, click analyze, return the real response body."""
-    # `validateStaticImageFiles` 异步解码完成后才置 store.files，按钮随之解除禁用
     page.wait_for_function(
         "() => document.querySelector('[data-testid=\"inspection-ai-analyze-btn\"]')"
         ".disabled === false",
@@ -108,19 +109,18 @@ def _analyze_once(page: Page) -> dict[str, Any]:
     response = analyze_info.value
     assert response.status in {200, 201}, response.text()
     body: dict[str, Any] = response.json()
+    if ticket_ids is not None and body.get("ticket") is not None:
+        ticket_ids.append(int(body["ticket"]["id"]))
     assert body["evidences"][0]["ai_result_json"]["image_quality"]["quality_grade"] != "fail"
     return body
 
 
-def _message_box_click(page: Page, name: str) -> None:
-    """Click an `ElMessageBox` button by role+name, then wait for the box to fully close.
-
-    `confirm_message_box` 只点击不等待；本文件存在「连续弹窗 -> 再点页面按钮」的序列，
-    必须等 `.el-message-box` 隐藏，否则遮罩会拦截下一次真实点击。
-    """
-    box = page.locator(".el-message-box")
-    box.get_by_role("button", name=name, exact=True).click()
-    box.wait_for(state="hidden", timeout=10_000)
+def _message_box_click(page: Page, name: str, *, title: str = "提交故障工单确认") -> None:
+    """Click the accessible dialog button and wait for the dialog to close."""
+    dialog = page.get_by_role("dialog", name=title, exact=True)
+    expect(dialog).to_be_visible(timeout=10_000)
+    dialog.get_by_role("button", name=name, exact=True).click()
+    expect(dialog).to_be_hidden(timeout=10_000)
 
 
 def test_reject_all_fault_candidates_disables_submit_and_never_posts_confirm(
@@ -166,7 +166,7 @@ def test_reject_all_fault_candidates_disables_submit_and_never_posts_confirm(
     page.get_by_test_id("inspection-candidates-list").wait_for(state="visible", timeout=20_000)
     for idx in fault_indexes:
         page.get_by_test_id(f"inspection-candidate-reject-{idx}").click()
-        _message_box_click(page, "确认剔除")
+        _message_box_click(page, "确认剔除", title="剔除候选确认")
         expect(page.get_by_test_id(f"inspection-candidate-item-{idx}")).to_have_attribute(
             "data-decision", "rejected", timeout=10_000
         )
@@ -177,11 +177,21 @@ def test_reject_all_fault_candidates_disables_submit_and_never_posts_confirm(
         page.get_by_text("已剔除全部故障候选，请重新分析、人工报障，或将参考候选改判为故障")
     ).to_be_visible()
 
-    # 对禁用按钮派发合成 click（dispatchEvent 不受 disabled 用户交互拦截）：
-    # handleSubmit 因 canSubmit=false 早退；即便进入 store 也会被 ALL_CANDIDATES_REJECTED 拦截。
-    page.get_by_test_id("inspection-submit-btn").dispatch_event("click")
-    page.wait_for_timeout(500)  # 有界观测窗口：给任何错误放行的 confirm 请求一次被抓到的机会
-    assert page.locator(".el-message-box:visible").count() == 0
+    # 对禁用控件派发合成 click，并等待由本次事件触发的 Vue 渲染。
+    submit = page.get_by_test_id("inspection-submit-btn")
+    submit.evaluate(
+        """async button => {
+            button.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            await new Promise(resolve => requestAnimationFrame(() => {
+                requestAnimationFrame(resolve);
+            }));
+        }"""
+    )
+    expect(submit).to_be_disabled()
+    expect(page.get_by_role("dialog", name="提交故障工单确认")).to_be_hidden()
+    draft = api_get(backend_server, admin_token, f"/api/v1/tickets/{body['ticket']['id']}")
+    assert draft.status_code == 200, draft.text
+    assert draft.json()["status"] == "AI_CANDIDATE_PENDING"
     assert confirm_requests == [], f"不应发出 POST /tickets/{{id}}/confirm：{confirm_requests}"
     assert write_requests == [], (
         f"决策仅存 store（MVP 边界）：剔除动作不应产生后端写请求：{write_requests}"
@@ -219,9 +229,9 @@ def test_point_switch_confirmed_discards_draft_and_confirm_targets_new_draft(
     page.get_by_role("option", name="遮挡", exact=True).click()
     expect(page.get_by_test_id("inspection-submit-btn")).to_be_enabled()
 
-    # 切换点位 B -> ElMessageBox「清除本页结果并更换」-> inspection.ts:293-299 discardAnalysis
+    # 确认更换点位后清除分析结果。
     select_option(page, "inspection-pole-select", f"inspection-pole-option-{point_b_code}")
-    _message_box_click(page, "清除本页结果并更换")
+    _message_box_click(page, "清除本页结果并更换", title="更换点位确认")
 
     # 作废后：点位已是 B；候选/草稿/处置清空；已选文件保留；提交硬禁且回到未分析提示
     expect(page.get_by_test_id("inspection-pole-select")).to_contain_text(
@@ -308,7 +318,7 @@ def test_point_switch_cancel_restores_point_and_candidate_state(
 
     # 切换点位 B -> 「取消」-> handlePointChange catch 分支还原 previousPointId
     select_option(page, "inspection-pole-select", f"inspection-pole-option-{point_b_code}")
-    _message_box_click(page, "取消")
+    _message_box_click(page, "取消", title="更换点位确认")
 
     # 恢复断言：点位回 A、候选数量与处置决策原样、提交仍旧 enabled、分析状态保留
     expect(page.get_by_test_id("inspection-pole-select")).to_contain_text(
@@ -339,8 +349,8 @@ def test_asset_analysis_and_resume_with_supplementary_photo(
     page: Page, frontend_url: str, backend_server: str, tmp_path: Path
 ) -> None:
     """Select a real asset, add ordinary evidence, then resume and confirm the original draft."""
-    from integration.conftest import make_static_image
-    from integration.e2e.conftest import _localhost_client, api_get
+    from integration.conftest import build_ticket_operation_headers, make_static_image
+    from integration.e2e.conftest import _localhost_client
 
     admin = api_login(backend_server, "admin")
     inspector = api_login(backend_server, "inspector1")
@@ -353,49 +363,74 @@ def test_asset_analysis_and_resume_with_supplementary_photo(
 
     login(page, frontend_url, "inspector1")
     select_option(page, "inspection-pole-select", "inspection-pole-option-SL-ZZ-JS-0001")
-    page.get_by_text("关联设施资产（可选）").locator("..").locator(".el-select").click()
+    page.get_by_placeholder("未选择（按点位与故障类型分级）", exact=True).click()
     page.get_by_role("option", name=re.compile(re.escape(asset["asset_code"]))).click()
-    body = _analyze_with(page, _textured_occluded_fault(tmp_path))
-    draft = body["ticket"]
-    assert draft["facility_asset_id"] == asset["id"]
-    with _localhost_client() as client:
-        uploaded = client.post(
-            f"{backend_server}/api/v1/tickets/{draft['id']}/evidences",
-            headers={"Authorization": f"Bearer {inspector}"},
-            data={"evidence_type": "INSPECTION_PHOTO"},
-            files={"files": ("extra.jpg", make_static_image(), "image/jpeg")},
-        )
-    assert uploaded.status_code in (200, 201), uploaded.text
-    assert uploaded.json()[0]["analysis_id"] is None
-    page.goto(f"{frontend_url}/tickets/{draft['id']}", wait_until="networkidle")
-    page.get_by_role("button", name="逐条处置候选").click()
-    if page.get_by_role("button", name="确认", exact=True).is_visible():
-        page.get_by_role("button", name="确认", exact=True).click()
-    page.wait_for_url("**/inspection/new")
-    for index in _fault_indexes(body):
-        page.get_by_test_id(f"inspection-candidate-confirm-{index}").click()
-    page.get_by_test_id("inspection-fault-type-select").click()
-    page.get_by_role("option", name="遮挡", exact=True).click()
-    page.get_by_test_id("inspection-submit-btn").click()
-    with page.expect_response(
-        lambda r: (
-            r.url.endswith(f"/api/v1/tickets/{draft['id']}/confirm") and r.request.method == "POST"
-        )
-    ) as result:
-        _message_box_click(page, "确认提交")
-    assert result.value.status == 200, result.value.text()
-    assert result.value.json()["facility_asset_id"] == asset["id"]
-    assert result.value.json()["priority"] == "P2"
-    # Release the seeded point for independent E2E cases in the same session.
-    from integration.conftest import new_idem_key
+    ticket_ids: list[int] = []
 
-    with _localhost_client() as client:
-        cancelled = client.post(
-            f"{backend_server}/api/v1/tickets/{draft['id']}/cancel",
-            headers={
-                "Authorization": f"Bearer {inspector}",
-                "Idempotency-Key": new_idem_key("asset-cleanup"),
-            },
-            json={"cancel_reason": "E2E 验证结束"},
-        )
-    assert cancelled.status_code == 200, cancelled.text
+    def cleanup() -> None:
+        ticket_id = ticket_ids[0]
+        auth_headers = {"Authorization": f"Bearer {inspector}"}
+        url = f"{backend_server}/api/v1/tickets/{ticket_id}"
+        with _localhost_client() as client:
+            me = client.get(f"{backend_server}/api/v1/auth/me", headers=auth_headers)
+            assert me.status_code == 200, me.text
+            fence = client.get(f"{url}/operation-fence", headers=auth_headers)
+            assert fence.status_code == 200, fence.text
+            snapshot = fence.json()
+            assert snapshot["version"] == 1
+            cancelled = client.post(
+                f"{url}/cancel",
+                headers=build_ticket_operation_headers(
+                    auth_headers,
+                    ticket_id,
+                    "cancel",
+                    epoch=snapshot["epoch"],
+                    owner_id=me.json()["account"]["id"],
+                    generation=int(snapshot["generation"]),
+                ),
+                json={"cancel_reason": "E2E 验证结束"},
+            )
+        assert cancelled.status_code == 200, cancelled.text
+
+    try:
+        body = _analyze_with(page, _textured_occluded_fault(tmp_path), ticket_ids)
+        draft = body["ticket"]
+        assert draft["facility_asset_id"] == asset["id"]
+        with _localhost_client() as client:
+            uploaded = client.post(
+                f"{backend_server}/api/v1/tickets/{draft['id']}/evidences",
+                headers={"Authorization": f"Bearer {inspector}"},
+                data={"evidence_type": "INSPECTION_PHOTO"},
+                files={"files": ("extra.jpg", make_static_image(), "image/jpeg")},
+            )
+        assert uploaded.status_code in (200, 201), uploaded.text
+        assert uploaded.json()[0]["analysis_id"] is None
+        page.goto(f"{frontend_url}/tickets/{draft['id']}", wait_until="networkidle")
+        page.get_by_role("button", name="逐条处置候选").click()
+        if page.get_by_role("button", name="确认", exact=True).is_visible():
+            page.get_by_role("button", name="确认", exact=True).click()
+        page.wait_for_url("**/inspection/new")
+        for index in _fault_indexes(body):
+            page.get_by_test_id(f"inspection-candidate-confirm-{index}").click()
+        page.get_by_test_id("inspection-fault-type-select").click()
+        page.get_by_role("option", name="遮挡", exact=True).click()
+        page.get_by_test_id("inspection-submit-btn").click()
+        with page.expect_response(
+            lambda r: (
+                r.url.endswith(f"/api/v1/tickets/{draft['id']}/confirm")
+                and r.request.method == "POST"
+            )
+        ) as result:
+            _message_box_click(page, "确认提交")
+        assert result.value.status == 200, result.value.text()
+        assert result.value.json()["facility_asset_id"] == asset["id"]
+        assert result.value.json()["priority"] == "P2"
+    finally:
+        failure = sys.exception()
+        if ticket_ids:
+            try:
+                cleanup()
+            except Exception as cleanup_error:
+                if failure is None:
+                    raise
+                failure.add_note(f"清理草稿 {ticket_ids[0]} 失败: {cleanup_error!r}")

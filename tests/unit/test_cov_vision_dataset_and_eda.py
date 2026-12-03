@@ -165,6 +165,19 @@ def test_eda_render_failure_leaves_no_partial_report(
     assert not (out / "dataset-eda-report.md").exists()
 
 
+def test_eda_rejects_existing_output_directory_without_changes(tmp_path: Path) -> None:
+    source = tmp_path / "input"
+    source.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    marker = out / "dataset_eda.json"
+    marker.write_text("existing report")
+    with pytest.raises(FileExistsError):
+        eda.run_eda([("empty", source)], output_dir=out)
+    assert marker.read_text() == "existing report"
+    assert list(out.iterdir()) == [marker]
+
+
 def test_eda_cli_rejects_malformed_source(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="--source"):
         eda.main(["--source", "invalid", "--output-dir", str(tmp_path / "out")])
@@ -229,6 +242,8 @@ def test_yolo_parser_accounts_for_malformed_dropped_clipped_and_kept(
     )
     assert had_rows is True
     assert len(boxes) == 2
+    assert boxes[0] == pytest.approx((0, 0.125, 0.125, 0.25, 0.25))
+    assert boxes[1] == pytest.approx((0, 0.2, 0.2, 0.2, 0.2))
     assert stats.raw_annotations_total == 10
     assert stats.dropped_invalid_boxes == 5
     assert stats.dropped_unmapped_boxes == 2
@@ -293,11 +308,12 @@ def test_dataset_cli_real_small_dataset_creates_manifest(
     assert source_stats["skipped_missing_labels"] == 1
     assert source_stats["skipped_emptied_by_drop"] == 1
     assert source_stats["skipped_non_images"] == 1
-    (out / "metadata.csv").write_text(
+    dataset_dir = Path(summary["output_dir"])
+    (dataset_dir / "metadata.csv").write_text(
         "video_id,labels_present,num_objects\nvideo-a,on,1\nvideo-a,off,invalid\nvideo-b,off,2\n"
     )
     report_dir = tmp_path / "report"
-    assert eda.main(["--source", f"merged={out}", "--output-dir", str(report_dir)]) == 0
+    assert eda.main(["--source", f"merged={dataset_dir}", "--output-dir", str(report_dir)]) == 0
     report = json.loads((report_dir / "dataset_eda.json").read_text())
     dataset = report["datasets"][0]
     assert dataset["image_count"] == 9
@@ -442,6 +458,11 @@ def test_voc_dataset_cli_preserves_label_and_counts_invalid_boxes(
     assert summary["total_kept_images"] == 3
     assert stats["format_box_counts"]["voc_xml"] == 3
     assert stats["dropped_invalid_boxes"] == 3
-    labels_out = list(out.rglob("*.txt"))
+    labels_out = list(Path(summary["output_dir"]).rglob("*.txt"))
     assert len(labels_out) == 3
-    assert labels_out[0].read_text().split()[0] == "0"
+    for label in labels_out:
+        lines = label.read_text().splitlines()
+        assert len(lines) == 1
+        assert [float(value) for value in lines[0].split()] == pytest.approx(
+            [0, 0.3, 0.4, 0.4, 0.4]
+        )

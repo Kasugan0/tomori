@@ -153,8 +153,8 @@ onMounted(() => {
           <a-table-column title="优先级"><template #cell="{ record }"><PriorityTag :priority="record.priority" /></template></a-table-column>
           <a-table-column title="状态"><template #cell="{ record }"><div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center"><StatusTag :status="record.status" /><a-tag v-if="isTicketOverdue(record as FaultTicketOut)" color="red" size="small">超时</a-tag></div></template></a-table-column>
           <a-table-column title="标题 / 点位 / 类型"><template #cell="{ record }"><div class="cell-title">{{ record.title }}</div><div v-if="record.point_code" class="cell-mono point-code">{{ record.point_code }}</div><div class="cell-sub">{{ FAULT_TYPE_LABELS[(record as FaultTicketOut).fault_type] }}<span v-if="record.point_name || record.point_code"> · {{ record.point_name || record.point_code }}</span><span v-if="record.region_name"> · {{ record.region_name }}</span></div></template></a-table-column>
-          <a-table-column title="响应时限"><template #cell="{ record }"><span class="cell-deadline">{{ formatResponseDeadline(record.response_deadline_at) }}</span></template></a-table-column>
-          <a-table-column title="维修截止时间"><template #cell="{ record }"><div class="cell-deadline">{{ formatRepairDeadline(record.repair_deadline_at, record.status) }}</div><div v-if="isTicketOverdue(record as FaultTicketOut) && record.repair_deadline_at" class="overdue-sub">{{ formatOverdueDuration(record.repair_deadline_at) }}</div></template></a-table-column>
+          <a-table-column title="响应时限"><template #cell="{ record }"><div class="cell-deadline">{{ formatResponseDeadline(record.response_deadline_at) }}</div><div v-if="record.is_sla_overdue && record.overdue_stage === 'RESPONSE' && record.response_deadline_at" class="overdue-sub">{{ formatOverdueDuration(record.response_deadline_at) }}</div></template></a-table-column>
+          <a-table-column title="维修截止时间"><template #cell="{ record }"><div class="cell-deadline">{{ formatRepairDeadline(record.repair_deadline_at, record.status) }}</div><div v-if="record.is_sla_overdue && record.overdue_stage === 'REPAIR' && record.repair_deadline_at" class="overdue-sub">{{ formatOverdueDuration(record.repair_deadline_at) }}</div></template></a-table-column>
           <a-table-column title="返修"><template #cell="{ record }"><span v-if="record.rework_count > 0" class="rework-pill">{{ record.rework_count }} 轮</span><span v-else class="cell-sub">0</span></template></a-table-column>
           <a-table-column title="操作"><template #cell="{ record }"><a-button size="small" @click.stop="goDetail(record.id)">详情</a-button></template></a-table-column>
         </template>
@@ -191,8 +191,8 @@ onMounted(() => {
           </span>
         </div>
         <div class="mobile-card-meta">
-          <div>响应时限：{{ formatResponseDeadline(ticket.response_deadline_at) }}</div>
-          <div>维修截止：{{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}</div>
+          <div>响应时限：{{ formatResponseDeadline(ticket.response_deadline_at) }}<span v-if="ticket.is_sla_overdue && ticket.overdue_stage === 'RESPONSE' && ticket.response_deadline_at" class="overdue-sub"> {{ formatOverdueDuration(ticket.response_deadline_at) }}</span></div>
+          <div>维修截止：{{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}<span v-if="ticket.is_sla_overdue && ticket.overdue_stage === 'REPAIR' && ticket.repair_deadline_at" class="overdue-sub"> {{ formatOverdueDuration(ticket.repair_deadline_at) }}</span></div>
           <div v-if="ticket.point_code" class="cell-mono">点位 {{ ticket.point_code }}</div>
         </div>
         <div class="mobile-footer"><span v-if="isTicketOverdue(ticket)" class="overdue-sub">已超时</span><span v-else class="cell-sub">返修 {{ ticket.rework_count }} 轮</span><a-button @click.stop="goDetail(ticket.id)">查看工单</a-button></div>

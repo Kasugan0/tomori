@@ -203,17 +203,17 @@ describe('repair detail workflow', () => {
     wrapper.unmount()
   })
 
-  it.each(['', '0', '-1'])('blocks invalid material quantity %j and allows correction', async quantity => {
+  it.each(['', '-2', '-1'])('blocks invalid material quantity %j and allows correction', async quantity => {
     const wrapper = await openDetail()
     await checkAll(wrapper)
     await wrapper.get('[data-testid="repair-material-add-btn"]').trigger('click')
     await wrapper.get('[data-testid="repair-material-name-0"]').setValue('驱动器')
     await wrapper.get('[data-testid="repair-material-qty-0"]').setValue(quantity)
-    expect(wrapper.text()).toContain('耗材数量必须大于 0')
+    expect(wrapper.text()).toContain('耗材数量不能小于 0')
     expect(wrapper.get('[data-testid="repair-complete-submit-btn"]').attributes('disabled')).toBeDefined()
     expect(calls.some(call => call.url?.endsWith('/complete'))).toBe(false)
     await wrapper.get('[data-testid="repair-material-qty-0"]').setValue('2')
-    expect(wrapper.text()).not.toContain('耗材数量必须大于 0')
+    expect(wrapper.text()).not.toContain('耗材数量不能小于 0')
     expect(wrapper.get('[data-testid="repair-complete-submit-btn"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
@@ -415,8 +415,15 @@ describe('repair detail workflow', () => {
   it.each([{ missing_items: ['power_isolated'] }, null])('retains the repair form on a server safety error with details %j', async details => {
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
+    const requests: Array<{ method: string | undefined, url: string | undefined, body: unknown, key: unknown }> = []
     apiClient.defaults.adapter = async config => {
-      if (config.url?.endsWith('/complete')) {
+      requests.push({
+        method: config.method,
+        url: config.url,
+        body: typeof config.data === 'string' ? JSON.parse(config.data) : config.data,
+        key: config.headers.get('Idempotency-Key'),
+      })
+      if (config.method === 'post' && config.url === '/dispatches/3/complete') {
         const response: AxiosResponse = { data: { error: { code: 'ELECTRICAL_SAFETY_CHECK_REQUIRED', message: '安全检查缺失', details } }, status: 422, statusText: 'Unprocessable Entity', headers: new AxiosHeaders(), config }
         throw new AxiosError('invalid', undefined, config, undefined, response)
       }
@@ -424,11 +431,49 @@ describe('repair detail workflow', () => {
     }
     const wrapper = await openDetail()
     await checkAll(wrapper)
-    await wrapper.get('[data-testid="repair-complete-submit-btn"]').trigger('click')
+    await wrapper.get('[data-testid="repair-root-cause-input"]').setValue('供电中断')
+    const submit = wrapper.get('[data-testid="repair-complete-submit-btn"]')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    const start = requests.length
+    await submit.trigger('click')
     await flushPromises()
+
+    expect(requests.slice(start)).toEqual([{
+      method: 'post',
+      url: '/dispatches/3/complete',
+      body: {
+        arrived_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/),
+        electrical_safety_checked: true,
+        safety_checklist: {
+          power_isolated: true,
+          voltage_verified_zero: true,
+          insulation_intact: true,
+          grounding_connected: true,
+          ppe_worn: true,
+        },
+        safety_note: '断电验电完成',
+        root_cause: '供电中断',
+        repair_summary: '更换驱动',
+        materials: [],
+      },
+      key: expect.stringMatching(/^[A-Za-z0-9_-]{8,128}$/),
+    }])
     expect(useErrorBannerStore(pinia).banner?.code).toBe('ELECTRICAL_SAFETY_CHECK_REQUIRED')
-    expect((wrapper.get('[data-testid="repair-safety-note-input"]').element as HTMLTextAreaElement).value).toBe('断电验电完成')
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="repair-safety-note-input"]').element.value).toBe('断电验电完成')
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="repair-process-note-input"]').element.value).toBe('更换驱动')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="repair-root-cause-input"]').element.value).toBe('供电中断')
+    expect(wrapper.get('[data-testid="repair-arrival-checkin-btn"]').text()).toBe('已到场打卡')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="repair-safety-checkbox"] input').element.checked).toBe(true)
+    for (const id of safetyIds) {
+      expect(wrapper.get<HTMLInputElement>(`[data-testid="repair-safety-item-${id}"] input`).element.checked).toBe(true)
+    }
+    const powerIsolation = wrapper.get('[data-testid="repair-safety-item-power-isolated"]')
+    expect(powerIsolation.element.closest('.is-missing-error') !== null).toBe(details !== null)
     expect(wrapper.text()).not.toContain('维修完工已提交')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    await submit.trigger('click')
+    await flushPromises()
+    expect(requests.slice(start + 1)).toEqual([requests[start]])
     wrapper.unmount()
   })
 

@@ -1,3 +1,4 @@
+import { webcrypto } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ArcoVue from '@arco-design/web-vue'
@@ -11,25 +12,79 @@ import { pinia } from '@/stores/pinia'
 import { useAuthStore } from '@/stores/auth'
 import { useInspectionStore } from '@/stores/inspection'
 import { useErrorBannerStore } from '@/stores/errorBanner'
+import { useMetadataStore } from '@/stores/metadata'
+import type { AuthMeOut, DispatchRecordOut, RoleCode, TicketStatus } from '@/shared/types'
 
-const originalAdapter = apiClient.defaults.adapter
-let ticketStatus = 'PENDING_ACCEPTANCE'
+let originalAdapter: typeof apiClient.defaults.adapter
+let savedAuth: ReturnType<typeof useAuthStore>['$state']
+let savedInspection: ReturnType<typeof useInspectionStore>['$state']
+let savedBanner: ReturnType<typeof useErrorBannerStore>['$state']
+let savedMetadata: ReturnType<typeof useMetadataStore>['$state']
+let savedStorage: Array<[string, string]>
+let savedTitle: string
+const fixtureTime = '2026-01-01T00:00:00Z'
+const regionId = 1
+let ticketStatus: TicketStatus = 'PENDING_ACCEPTANCE'
+let authenticatedRole: RoleCode
+
+function currentAccount(): AuthMeOut {
+  const id = { INSPECTOR: 1, ADMIN: 2, TECHNICIAN: 7 }[authenticatedRole]
+  const scopeType = { INSPECTOR: 'INSPECT', ADMIN: 'MANAGE', TECHNICIAN: 'REPAIR' } as const
+  return {
+    account: {
+      id, username: authenticatedRole.toLowerCase(), full_name: '测试用户', employee_no: null,
+      phone: null, email: null, status: 'ACTIVE', role_code: authenticatedRole, skills: [],
+      max_active_dispatch: 5, token_version: 0, manager_account_id: null, last_login_at: null, created_at: fixtureTime,
+    },
+    role_code: authenticatedRole,
+    scope_authorizations: [{
+      id, account_id: id, region_id: regionId, scope_type: scopeType[authenticatedRole], is_active: true,
+      valid_from: fixtureTime, valid_to: null, granted_by_account_id: null, remark: null, created_at: fixtureTime,
+    }],
+  }
+}
+
+function activeDispatches(): DispatchRecordOut[] {
+  if (ticketStatus !== 'DISPATCHED' && ticketStatus !== 'IN_REPAIR') return []
+  const accepted = ticketStatus === 'IN_REPAIR'
+  return [{
+    id: 10, ticket_id: 5, region_id: regionId, rework_order_id: null, technician_account_id: 8,
+    scope_authorization_id: 12, dispatched_by_account_id: 2, dispatch_mode: 'MANUAL',
+    status: accepted ? 'ACCEPTED' : 'PENDING_ACCEPT', recommend_score: null, dispatched_at: fixtureTime,
+    accept_deadline_at: '2026-01-02T00:00:00Z', accepted_at: accepted ? fixtureTime : null,
+    rejected_at: null, reject_reason: null, completed_at: null, escalated_at: null, escalate_reason: null,
+    cancelled_at: null, created_at: fixtureTime,
+  }]
+}
+let ticketPriority = 'P2'
 let rejectRefresh = false
 let calls: Array<{ method: string | undefined, url: string, body: unknown }>
 
 enableAutoUnmount(afterEach)
 beforeEach(() => {
+  vi.stubGlobal('crypto', webcrypto)
+  originalAdapter = apiClient.defaults.adapter
+  savedAuth = { ...useAuthStore(pinia).$state }
+  savedInspection = { ...useInspectionStore(pinia).$state }
+  savedBanner = { ...useErrorBannerStore(pinia).$state }
+  savedMetadata = { ...useMetadataStore(pinia).$state }
+  savedTitle = document.title
+  savedStorage = Array.from({ length: sessionStorage.length }, (_, index) => {
+    const key = sessionStorage.key(index)!
+    return [key, sessionStorage.getItem(key)!] as [string, string]
+  })
+  sessionStorage.removeItem('tomori:ticket-operations:v1:1')
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
   vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   ticketStatus = 'PENDING_ACCEPTANCE'
+  ticketPriority = 'P2'
   rejectRefresh = false
   calls = []
   useInspectionStore(pinia).reset()
   const auth = useAuthStore(pinia)
   auth.clearSession()
   auth.token = 'token'
-  auth.roleCode = 'INSPECTOR'
-  auth.account = { id: 1, username: 'inspector', role_code: 'INSPECTOR' } as NonNullable<typeof auth.account>
+  authenticatedRole = 'INSPECTOR'
   apiClient.defaults.adapter = async config => {
     const url = config.url ?? ''
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
@@ -39,22 +94,40 @@ beforeEach(() => {
       throw new AxiosError('failed', undefined, config, undefined, response)
     }
     if (url === '/health') return { data: { upload_limits: { max_file_bytes: 15 * 1024 * 1024, max_files: 10, ai_request_timeout_ms: 690000 } }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
-    let data: unknown = { id: 5, ticket_no: 'T-5', title: '路灯损坏', description: '现场', status: ticketStatus, priority: 'P2', fault_type: 'LAMP_OUT', reporter_account_id: 1, lighting_point_id: 2, region_id: 1, rework_count: 0, is_sla_overdue: false, evidences: [], rework_orders: [], repair_processes: [], dispatches: [], acceptances: [], timeline: [], created_at: '2026-01-01T00:00:00Z' }
+    let data: unknown = { id: 5, ticket_no: 'T-5', title: '路灯损坏', description: '现场', status: ticketStatus, priority: ticketPriority, fault_type: 'LAMP_OUT', reporter_account_id: 1, lighting_point_id: 2, region_id: regionId, rework_count: 0, is_sla_overdue: false, evidences: [], rework_orders: [], repair_processes: [], dispatches: activeDispatches(), acceptances: [], timeline: [], created_at: fixtureTime }
+    if (url === '/auth/me' && config.method === 'get') data = currentAccount()
     if (url.endsWith('/evidences') && config.method === 'post') data = [{ id: 99, evidence_type: (body as FormData).get('evidence_type') }]
     if (url.endsWith('/dispatch-candidates')) data = { candidates: [{ account_id: 7, username: 'tech', full_name: '维修员', scope_authorization_id: 11, active_dispatch_count: 0, max_active_dispatch: 5, recommend_score: 0.9 }], excluded: [] }
     if (url.endsWith('/dispatch') || url.endsWith('/reassign')) { ticketStatus = 'DISPATCHED'; data = { id: 12, ticket_id: 5, ticket_status: ticketStatus } }
     if (url.endsWith('/cancel')) { ticketStatus = 'CANCELLED'; data = { id: 5, status: ticketStatus } }
-    if (url.endsWith('/review-resolve')) { ticketStatus = 'PENDING_DISPATCH'; data = { id: 5, status: ticketStatus } }
+    if (url.endsWith('/review-resolve')) { ticketStatus = body.resolution === 'SPECIAL_CLOSE' ? 'CLOSED' : 'PENDING_DISPATCH'; data = { id: 5, status: ticketStatus } }
+    if (url.endsWith('/regrade')) { ticketPriority = body.priority; data = { id: 5, status: ticketStatus, priority: ticketPriority } }
     if (url.endsWith('/acceptance')) {
-      if (!rejectRefresh) ticketStatus = body.decision === 'APPROVED' ? 'CLOSED' : 'REWORK_PENDING_DISPATCH'
+      ticketStatus = body.decision === 'APPROVED' ? 'CLOSED' : 'REWORK_PENDING_DISPATCH'
       data = { decision: body.decision, ticket: { id: 5, status: ticketStatus }, rework_order: body.decision === 'REJECTED' ? { id: 8, round_no: 1, rework_no: 'RW-1', requires_manual_review: false } : null }
     }
-    return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    if (url === '/tickets/5/operation-fence' && config.method === 'get') data = { version: 1, epoch: '11111111-1111-4111-8111-111111111111', generation: '7' }
+    return { data, status: url === '/tickets/5/dispatch' && config.method === 'post' ? 201 : 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
 })
-afterEach(() => { apiClient.defaults.adapter = originalAdapter; vi.restoreAllMocks(); vi.unstubAllGlobals(); useAuthStore(pinia).clearSession() })
+afterEach(() => {
+  try {
+    Object.assign(useAuthStore(pinia).$state, savedAuth)
+    Object.assign(useInspectionStore(pinia).$state, savedInspection)
+    Object.assign(useErrorBannerStore(pinia).$state, savedBanner)
+    Object.assign(useMetadataStore(pinia).$state, savedMetadata)
+  } finally {
+    apiClient.defaults.adapter = originalAdapter
+    sessionStorage.clear()
+    savedStorage.forEach(([key, value]) => sessionStorage.setItem(key, value))
+    document.title = savedTitle
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
 
 async function openTicket() {
+  await useAuthStore(pinia).loadMe()
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/tickets/:ticketId', component: TicketDetailView },
     { path: '/tickets', component: { template: '<div />' } },
@@ -95,7 +168,7 @@ async function choose(wrapper: ReturnType<typeof mount>, labelText: string, opti
 describe('ticket detail actions', () => {
   it('keeps the dispatch modal open while pending and mounts its dropdown inside the dialog', async () => {
     ticketStatus = 'PENDING_DISPATCH'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    authenticatedRole = 'ADMIN'
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     let rejectDispatch!: (error: Error) => void
@@ -126,6 +199,7 @@ describe('ticket detail actions', () => {
     await flushPromises()
     const submit = dialog.findAll('button').find(button => button.text() === '确认派工')!
     await submit.trigger('click')
+    await vi.waitFor(() => expect(calls.filter(call => call.url === '/tickets/5/dispatch')).toHaveLength(1))
     document.documentElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     const backdrop = dialog.get('.arco-modal-wrapper')
     await backdrop.trigger('mousedown')
@@ -236,7 +310,7 @@ describe('ticket detail actions', () => {
 
   it('does not resolve a manual review after evidence upload if the detail refresh fails', async () => {
     ticketStatus = 'MANUAL_REVIEW'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    authenticatedRole = 'ADMIN'
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
@@ -264,7 +338,8 @@ describe('ticket detail actions', () => {
     await respond('确认复核裁决', '确认裁决')
     expect(calls.filter(call => call.url === '/tickets/5/evidences' && call.method === 'post')).toHaveLength(1)
     expect(calls.some(call => call.url.endsWith('/review-resolve'))).toBe(false)
-    expect(wrapper.text()).toContain('工单详情刷新失败')
+    expect(wrapper.text()).toContain('工单详情需要刷新')
+    expect(wrapper.findAll('button').find(button => button.text() === '重新加载详情')!.attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -294,13 +369,14 @@ describe('ticket detail actions', () => {
     expect(calls.filter(call => call.url === '/tickets/5/evidences' && call.method === 'post')).toHaveLength(1)
     expect(calls.some(call => call.url === '/tickets/5/acceptance')).toBe(false)
     expect(wrapper.text()).toContain('照片上传成功，请重新加载后继续提交验收')
-    expect(wrapper.text()).toContain('工单详情刷新失败')
+    expect(wrapper.text()).toContain('工单详情需要刷新')
+    expect(wrapper.findAll('button').find(button => button.text() === '重新加载详情')!.attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
   it('allows retrying a failed technician lookup without submitting a dispatch', async () => {
     ticketStatus = 'PENDING_DISPATCH'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    authenticatedRole = 'ADMIN'
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     let first = true
@@ -316,13 +392,15 @@ describe('ticket detail actions', () => {
     await wrapper.findAll('button').find(button => button.text() === '立即派工')!.trigger('click')
     await flushPromises()
     expect(useErrorBannerStore(pinia).banner?.code).toBe('SERVICE_UNAVAILABLE')
-    expect(wrapper.findAll('button').find(button => button.text() === '确认派工')!.attributes('disabled')).toBeDefined()
+    const dialog = wrapper.get('[role="dialog"][aria-label="指派区域授权维修员"]')
+    expect(dialog.findAll('button').find(button => button.text() === '确认派工')!.attributes('disabled')).toBeDefined()
     expect(calls.some(call => call.url === '/tickets/5/dispatch')).toBe(false)
-    await wrapper.findAll('button').find(button => button.text() === '取消')!.trigger('click')
+    await dialog.findAll('button').find(button => button.text() === '取消')!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '立即派工')!.trigger('click')
     await flushPromises()
     await choose(wrapper, '选择维修员', '维修员 (tech)')
-    expect(wrapper.findAll('button').find(button => button.text() === '确认派工')!.attributes('disabled')).toBeUndefined()
+    expect(dialog.findAll('button').find(button => button.text() === '确认派工')!.attributes('disabled')).toBeUndefined()
+    expect(calls.some(call => call.url === '/tickets/5/dispatch')).toBe(false)
     wrapper.unmount()
   })
 
@@ -331,11 +409,12 @@ describe('ticket detail actions', () => {
     ['ADMIN', 'PENDING_ACCEPTANCE', false, false],
     ['TECHNICIAN', 'PENDING_ACCEPTANCE', false, null],
     ['INSPECTOR', 'CLOSED', false, null],
-    ['ADMIN', 'IN_REPAIR', false, true],
+    ['ADMIN', 'DISPATCHED', false, true],
+    ['ADMIN', 'IN_REPAIR', false, false],
     ['ADMIN', 'PENDING_DISPATCH', false, false],
   ] as const)('gates acceptance and reassignment for %s on %s', async (role, state, acceptance, reassign) => {
     ticketStatus = state
-    useAuthStore(pinia).roleCode = role
+    authenticatedRole = role
     const wrapper = await openTicket()
     expect(wrapper.find('[data-testid="accept-submit-btn"]').exists()).toBe(acceptance)
     const button = wrapper.find('[data-testid="escalation-reassign-btn"]')
@@ -417,14 +496,15 @@ describe('ticket detail actions', () => {
   })
 
   it('retains reassignment details when the server rejects the candidate', async () => {
-    ticketStatus = 'IN_REPAIR'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    ticketStatus = 'DISPATCHED'
+    authenticatedRole = 'ADMIN'
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
       if (config.url === '/tickets/5/reassign') {
-        const response: AxiosResponse = { data: { error: { code: 'DISPATCH_TECHNICIAN_NOT_ELIGIBLE', message: '维修员不再符合条件' } }, status: 409, statusText: 'Conflict', headers: new AxiosHeaders(), config }
-        throw new AxiosError('conflict', undefined, config, undefined, response)
+        calls.push({ method: config.method, url: config.url, body: JSON.parse(String(config.data)) })
+        const response: AxiosResponse = { data: { error: { code: 'DISPATCH_TECHNICIAN_NOT_ELIGIBLE', message: '维修员不再符合条件', message_key: 'error.rejected', timestamp: '2026-01-01T00:00:00Z', details: null, request_id: 'req-1' } }, status: 422, statusText: 'Unprocessable Entity', headers: new AxiosHeaders({ 'x-request-id': 'req-1' }), config }
+        throw new AxiosError('rejected', undefined, config, undefined, response)
       }
       return next(config)
     }
@@ -436,7 +516,8 @@ describe('ticket detail actions', () => {
     await reason.setValue('原人员不可用')
     await wrapper.findAll('button').find(button => button.text() === '确认改派')!.trigger('click')
     await flushPromises()
-    expect(useErrorBannerStore(pinia).banner?.code).toBe('DISPATCH_TECHNICIAN_NOT_ELIGIBLE')
+    await vi.waitFor(() => expect(calls.filter(call => call.url === '/tickets/5/reassign' && call.method === 'post')).toHaveLength(1))
+    await vi.waitFor(() => expect(useErrorBannerStore(pinia).banner?.code).toBe('DISPATCH_TECHNICIAN_NOT_ELIGIBLE'))
     expect((reason.element as HTMLTextAreaElement).value).toBe('原人员不可用')
     expect(wrapper.findAll('button').find(button => button.text() === '确认改派')!.attributes('disabled')).toBeUndefined()
     wrapper.unmount()
@@ -469,8 +550,8 @@ describe('ticket detail actions', () => {
   })
 
   it('can cancel a reassignment and submit a subsequent escalation', async () => {
-    ticketStatus = 'IN_REPAIR'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    ticketStatus = 'DISPATCHED'
+    authenticatedRole = 'ADMIN'
     const wrapper = await openTicket()
     await wrapper.get('[data-testid="escalation-reassign-btn"]').trigger('click')
     await flushPromises()
@@ -484,7 +565,7 @@ describe('ticket detail actions', () => {
     await wrapper.get('textarea[placeholder="请填写改派或超时升级改派原因"]').setValue('原派工超时')
     await wrapper.findAll('button').find(button => button.text() === '确认改派')!.trigger('click')
     await flushPromises()
-    expect(calls.find(call => call.url === '/tickets/5/reassign')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, reason: '原派工超时', escalate: true })
+    await vi.waitFor(() => expect(calls.find(call => call.url === '/tickets/5/reassign')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, reason: '原派工超时', escalate: true }))
     wrapper.unmount()
   })
 
@@ -495,8 +576,7 @@ describe('ticket detail actions', () => {
     const auth = useAuthStore(pinia)
     auth.clearSession()
     auth.token = 'new-token'
-    auth.roleCode = 'INSPECTOR'
-    auth.account = { id: 1, username: 'inspector', role_code: 'INSPECTOR' } as NonNullable<typeof auth.account>
+    await auth.loadMe()
     await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '刷新详情')!.trigger('click')
     await flushPromises()
@@ -554,7 +634,7 @@ describe('ticket detail actions', () => {
 
   it('requires and uploads evidence for a special-close decision', async () => {
     ticketStatus = 'MANUAL_REVIEW'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    authenticatedRole = 'ADMIN'
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
     const wrapper = await openTicket()
     const reason = wrapper.get('[data-testid="escalation-resolve-reason-input"]')
@@ -590,7 +670,7 @@ describe('ticket detail actions', () => {
     await respond('确认复核裁决', '确认裁决')
     const upload = calls.find(call => call.url === '/tickets/5/evidences')?.body as FormData
     expect(upload.get('evidence_type')).toBe('ACCEPTANCE_PHOTO')
-    expect(calls.find(call => call.url.endsWith('/review-resolve'))?.body).toEqual({ resolution: 'SPECIAL_CLOSE', reason: '已多次督促并核实处理结果', urged_at: new Date('2026-01-02T10:30').toISOString(), urged_unit: '维护单位', urge_evidence_ids: [99] })
+    await vi.waitFor(() => expect(calls.find(call => call.url.endsWith('/review-resolve'))?.body).toEqual({ resolution: 'SPECIAL_CLOSE', reason: '已多次督促并核实处理结果', urged_at: new Date('2026-01-02T10:30').toISOString(), urged_unit: '维护单位', urge_evidence_ids: [99] }))
     wrapper.unmount()
   })
 
@@ -614,7 +694,7 @@ describe('ticket detail actions', () => {
     await wrapper.get('[data-testid="accept-submit-btn"]').trigger('click')
     await respond('确认验收通过', '确认通过')
     expect(calls.filter(call => call.url === '/tickets/5/evidences')).toHaveLength(1)
-    expect(calls.find(call => call.url === '/tickets/5/acceptance')?.body).toMatchObject({ decision: 'APPROVED', evidence_ids: [99] })
+    await vi.waitFor(() => expect(calls.find(call => call.url === '/tickets/5/acceptance')?.body).toMatchObject({ decision: 'APPROVED', evidence_ids: [99] }))
     wrapper.unmount()
   })
 
@@ -634,14 +714,14 @@ describe('ticket detail actions', () => {
     const upload = calls.find(call => call.url === '/tickets/5/evidences')?.body as FormData
     expect(upload.get('evidence_type')).toBe('ACCEPTANCE_PHOTO')
     expect((upload.get('files') as File).name).toBe('accept.png')
-    expect(calls.find(call => call.url === '/tickets/5/acceptance')?.body).toMatchObject({ decision: 'APPROVED', evidence_ids: [99] })
+    await vi.waitFor(() => expect(calls.find(call => call.url === '/tickets/5/acceptance')?.body).toMatchObject({ decision: 'APPROVED', evidence_ids: [99] }))
     expect(wrapper.text()).toContain('验收已通过')
     wrapper.unmount()
   })
 
   it('loads eligible candidates and submits a manual dispatch', async () => {
     ticketStatus = 'PENDING_DISPATCH'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    authenticatedRole = 'ADMIN'
     const wrapper = await openTicket()
     await wrapper.findAll('button').find(button => button.text() === '立即派工')!.trigger('click')
     await flushPromises()
@@ -652,14 +732,14 @@ describe('ticket detail actions', () => {
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
     await flushPromises()
-    expect(calls.find(call => call.url === '/tickets/5/dispatch')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, dispatch_mode: 'MANUAL', remark: '现场断电' })
+    await vi.waitFor(() => expect(calls.find(call => call.url === '/tickets/5/dispatch')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, dispatch_mode: 'MANUAL', remark: '现场断电' }))
     expect(wrapper.text()).toContain('已派工给')
     wrapper.unmount()
   })
 
-  it('requires a reason when reassigning an in-progress ticket', async () => {
-    ticketStatus = 'IN_REPAIR'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+  it('requires a reason when reassigning a dispatched ticket', async () => {
+    ticketStatus = 'DISPATCHED'
+    authenticatedRole = 'ADMIN'
     const wrapper = await openTicket()
     await wrapper.get('[data-testid="escalation-reassign-btn"]').trigger('click')
     await flushPromises()
@@ -669,7 +749,7 @@ describe('ticket detail actions', () => {
     await wrapper.get('textarea[placeholder="请填写改派或超时升级改派原因"]').setValue('原人员请假')
     await submit.trigger('click')
     await flushPromises()
-    expect(calls.find(call => call.url === '/tickets/5/reassign')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, reason: '原人员请假', escalate: false })
+    await vi.waitFor(() => expect(calls.find(call => call.url === '/tickets/5/reassign')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, reason: '原人员请假', escalate: false }))
     expect(wrapper.text()).toContain('已改派给')
     wrapper.unmount()
   })
@@ -732,7 +812,7 @@ describe('ticket detail actions', () => {
 
   it('requires an administrative reason before regrading a ticket', async () => {
     ticketStatus = 'PENDING_DISPATCH'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    authenticatedRole = 'ADMIN'
     const wrapper = await openTicket()
     await wrapper.findAll('button').find(button => button.text() === '手工调级')!.trigger('click')
     const submit = wrapper.findAll('button').find(button => button.text() === '确认调级')!
@@ -742,7 +822,7 @@ describe('ticket detail actions', () => {
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
     await flushPromises()
-    expect(calls.find(call => call.url === '/tickets/5/regrade')?.body).toEqual({ priority: 'P1', reason: '现场情况变更' })
+    await vi.waitFor(() => expect(calls.find(call => call.url === '/tickets/5/regrade')?.body).toEqual({ priority: 'P1', reason: '现场情况变更' }))
     expect(wrapper.text()).toContain('优先级已调整')
     wrapper.unmount()
   })
@@ -761,7 +841,7 @@ describe('ticket detail actions', () => {
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
     await respond('确认撤销误报', '确认撤销')
-    expect(calls.find(call => call.url.endsWith('/cancel'))?.body).toEqual({ cancel_reason: '重复报障' })
+    await vi.waitFor(() => expect(calls.find(call => call.url.endsWith('/cancel'))?.body).toEqual({ cancel_reason: '重复报障' }))
     expect(wrapper.text()).toContain('工单已撤销')
     expect(wrapper.get('[data-testid="workorder-cancel-btn"]').attributes('disabled')).toBeDefined()
     wrapper.unmount()
@@ -769,7 +849,7 @@ describe('ticket detail actions', () => {
 
   it('requires an explicit administrative review decision and reason', async () => {
     ticketStatus = 'MANUAL_REVIEW'
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    authenticatedRole = 'ADMIN'
     const wrapper = await openTicket()
     const submit = wrapper.get('[data-testid="escalation-resolve-btn"]')
     const radios = wrapper.findAll('input[type="radio"]')
@@ -793,7 +873,7 @@ describe('ticket detail actions', () => {
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
     await respond('确认复核裁决', '确认裁决')
-    expect(calls.find(call => call.url.endsWith('/review-resolve'))?.body).toEqual({ resolution: 'APPROVE_REASSIGN', reason: '短理由' })
+    await vi.waitFor(() => expect(calls.find(call => call.url.endsWith('/review-resolve'))?.body).toEqual({ resolution: 'APPROVE_REASSIGN', reason: '短理由' }))
     expect(wrapper.text()).toContain('管理员人工复核裁决已完成')
     wrapper.unmount()
   })
@@ -809,7 +889,7 @@ describe('ticket detail actions', () => {
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
     await flushPromises()
-    expect(calls.find(call => call.url.endsWith('/acceptance'))?.body).toEqual({ decision: 'REJECTED', comment: '仍然不亮' })
+    await vi.waitFor(() => expect(calls.find(call => call.url.endsWith('/acceptance'))?.body).toEqual({ decision: 'REJECTED', comment: '仍然不亮' }))
     expect(wrapper.get('[data-testid="acceptance-rework-created"]').text()).toContain('RW-1')
     wrapper.unmount()
   })
@@ -821,16 +901,16 @@ describe('ticket detail actions', () => {
     await wrapper.get('[data-testid="accept-pass-btn"]').trigger('click')
     await wrapper.get('[data-testid="accept-submit-btn"]').trigger('click')
     await respond('确认验收通过', '确认通过')
-    expect(calls.filter(call => call.url.endsWith('/acceptance'))).toHaveLength(1)
-    expect(calls.find(call => call.url.endsWith('/acceptance'))?.body).toEqual({ decision: 'APPROVED', comment: null })
-    expect(ticketStatus).toBe('PENDING_ACCEPTANCE')
-    expect(wrapper.text()).toContain('刷新失败')
+    await vi.waitFor(() => expect(calls.filter(call => call.url.endsWith('/acceptance'))).toHaveLength(1))
+    await vi.waitFor(() => expect(calls.find(call => call.url.endsWith('/acceptance'))?.body).toEqual({ decision: 'APPROVED', comment: null }))
+    expect(ticketStatus).toBe('CLOSED')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('工单详情需要刷新'))
     expect(wrapper.find('[data-testid="accept-submit-btn"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
   it('does not show the inspector acceptance actions to an administrator', async () => {
-    useAuthStore(pinia).roleCode = 'ADMIN'
+    authenticatedRole = 'ADMIN'
     const wrapper = await openTicket()
     expect(wrapper.find('[data-testid="accept-submit-btn"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="workorder-detail-no"]').text()).toBe('T-5')

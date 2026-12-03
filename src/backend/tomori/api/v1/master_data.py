@@ -6,7 +6,6 @@ PATCH /business-rules/{id} 携带 rule_value 即抛 422 RULE_VALUE_IMMUTABLE。
 
 from __future__ import annotations
 
-import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query, Response, status
@@ -17,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tomori.api.deps import (
     CurrentPrincipal,
     RequestContext,
+    ensure_region_scope,
     get_current_principal,
     get_request_context,
     require_roles,
@@ -50,6 +50,7 @@ from tomori.schemas.master_data import (
     RegionUpdateIn,
 )
 from tomori.services.auth import get_authorized_region_ids
+from tomori.services.authorization import guard_actor_write
 from tomori.services.exceptions import (
     POINT_HAS_ACTIVE_TICKET,
     RESOURCE_NOT_FOUND,
@@ -58,6 +59,10 @@ from tomori.services.exceptions import (
     AppError,
 )
 from tomori.services.grading import validate_rule_payload
+from tomori.services.request_identity import (
+    audit_snapshot_with_raw_request_id,
+    canonical_audit_request_id,
+)
 
 router = APIRouter(tags=["master-data"])
 
@@ -73,13 +78,9 @@ def _add_audit(
     response_status: int,
     snapshot: dict[str, object] | None = None,
 ) -> None:
-    try:
-        req_uuid = uuid.UUID(ctx.request_id)
-    except ValueError:
-        req_uuid = uuid.uuid4()
     session.add(
         AuditLog(
-            request_id=req_uuid,
+            request_id=canonical_audit_request_id(ctx.request_id),
             actor_account_id=principal.account.id,
             actor_username=principal.account.username,
             actor_role_code=principal.role_code,
@@ -94,7 +95,7 @@ def _add_audit(
             idempotency_key=None,
             response_status=response_status,
             error_code=None,
-            business_snapshot_json=snapshot,
+            business_snapshot_json=audit_snapshot_with_raw_request_id(snapshot, ctx.request_id),
             response_body_json=None,
             client_ip=ctx.client_ip,
             user_agent=ctx.user_agent[:256] if ctx.user_agent else None,
@@ -168,6 +169,7 @@ async def create_region(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> MaintenanceRegionOut:
+    await guard_actor_write(session, principal)
     await _validate_region_parent(session, payload.parent_region_id)
 
     region = MaintenanceRegion(
@@ -219,6 +221,7 @@ async def update_region(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> MaintenanceRegionOut:
+    await guard_actor_write(session, principal)
     if "parent_region_id" in payload.model_fields_set:
         await _validate_region_parent(session, payload.parent_region_id, region_id=region_id)
     region = await session.scalar(
@@ -275,19 +278,29 @@ async def list_lighting_points(
     page_size: int = Query(default=20, ge=1, le=100),
     principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
+    ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> PaginatedResponse[LightingPointOut]:
     stmt = select(LightingPoint, MaintenanceRegion.name).join(
         MaintenanceRegion, MaintenanceRegion.id == LightingPoint.region_id
     )
-    if principal.role_code != "ADMIN":
-        allowed_ids = await get_authorized_region_ids(session, principal.account.id)
-        if not allowed_ids:
-            return PaginatedResponse[LightingPointOut](
-                items=[], total=0, page=page, page_size=page_size
-            )
-        stmt = stmt.where(LightingPoint.region_id.in_(allowed_ids))
+    scope_type = {"ADMIN": "MANAGE", "INSPECTOR": "INSPECT", "TECHNICIAN": "REPAIR"}[
+        principal.role_code
+    ]
     if region_id is not None:
+        await ensure_region_scope(
+            session,
+            ctx=ctx,
+            principal=principal,
+            region_id=region_id,
+            scope_type=scope_type,
+            resource_type="LIGHTING_POINT",
+        )
         stmt = stmt.where(LightingPoint.region_id == region_id)
+    else:
+        allowed_ids = await get_authorized_region_ids(
+            session, principal.account.id, scope_type=scope_type
+        )
+        stmt = stmt.where(LightingPoint.region_id.in_(allowed_ids))
     if road_name and road_name.strip():
         stmt = stmt.where(LightingPoint.road_name.ilike(f"%{road_name.strip()}%"))
     if point_status is not None:
@@ -297,6 +310,7 @@ async def list_lighting_points(
         stmt = stmt.where(
             or_(
                 LightingPoint.point_code.ilike(kw),
+                LightingPoint.pole_number.ilike(kw),
                 LightingPoint.name.ilike(kw),
                 LightingPoint.road_name.ilike(kw),
             )
@@ -335,6 +349,15 @@ async def create_lighting_point(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> LightingPointOut:
+    await guard_actor_write(session, principal)
+    await ensure_region_scope(
+        session,
+        ctx=ctx,
+        principal=principal,
+        region_id=payload.region_id,
+        scope_type="MANAGE",
+        resource_type="LIGHTING_POINT",
+    )
     region = await session.scalar(
         select(MaintenanceRegion).where(MaintenanceRegion.id == payload.region_id)
     )
@@ -346,6 +369,7 @@ async def create_lighting_point(
         )
     pt = LightingPoint(
         point_code=payload.point_code,
+        pole_number=payload.pole_number,
         region_id=payload.region_id,
         name=payload.name,
         road_name=payload.road_name,
@@ -401,6 +425,7 @@ async def update_lighting_point(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> LightingPointOut:
+    await guard_actor_write(session, principal)
     pt = await session.scalar(
         select(LightingPoint).where(LightingPoint.id == point_id).with_for_update()
     )
@@ -411,9 +436,27 @@ async def update_lighting_point(
             {"resource_type": "LIGHTING_POINT", "resource_id": point_id},
         )
 
+    await ensure_region_scope(
+        session,
+        ctx=ctx,
+        principal=principal,
+        region_id=pt.region_id,
+        scope_type="MANAGE",
+        resource_type="LIGHTING_POINT",
+        resource_id=pt.id,
+    )
     region_changed = payload.region_id is not None and payload.region_id != pt.region_id
     if region_changed:
         assert payload.region_id is not None
+        await ensure_region_scope(
+            session,
+            ctx=ctx,
+            principal=principal,
+            region_id=payload.region_id,
+            scope_type="MANAGE",
+            resource_type="LIGHTING_POINT",
+            resource_id=pt.id,
+        )
         active_ticket_id = await session.scalar(
             select(FaultTicket.id).where(
                 FaultTicket.lighting_point_id == pt.id,
@@ -437,6 +480,8 @@ async def update_lighting_point(
             )
         pt.region_id = payload.region_id
 
+    if "pole_number" in payload.model_fields_set:
+        pt.pole_number = payload.pole_number
     if payload.name is not None:
         pt.name = payload.name
     if payload.road_name is not None:
@@ -543,6 +588,7 @@ async def create_facility_asset(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> FacilityAssetOut:
+    await guard_actor_write(session, principal)
     pt = await session.scalar(
         select(LightingPoint).where(LightingPoint.id == payload.lighting_point_id)
     )
@@ -607,6 +653,7 @@ async def update_facility_asset(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> FacilityAssetOut:
+    await guard_actor_write(session, principal)
     asset = await session.scalar(select(FacilityAsset).where(FacilityAsset.id == asset_id))
     if asset is None:
         raise AppError(
@@ -705,6 +752,7 @@ async def create_business_rule(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> BusinessRuleOut:
+    await guard_actor_write(session, principal)
     rule_value = validate_rule_payload(payload.rule_code, payload.rule_value)
     await _lock_business_rule_code(session, payload.rule_code)
 
@@ -762,6 +810,7 @@ async def patch_business_rule(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> BusinessRuleOut:
+    await guard_actor_write(session, principal)
     if "rule_value" in payload.model_fields_set:
         raise AppError(
             RULE_VALUE_IMMUTABLE,
@@ -789,8 +838,10 @@ async def patch_business_rule(
             {"resource_type": "BUSINESS_RULE", "resource_id": rule_id},
         )
 
-    if payload.is_active is True and not rule.is_active:
+    if payload.is_active is True:
         validate_rule_payload(rule.rule_code, rule.rule_value)
+
+    if payload.is_active is True and not rule.is_active:
         others = (
             await session.scalars(
                 select(BusinessRule)

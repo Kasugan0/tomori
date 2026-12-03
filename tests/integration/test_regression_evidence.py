@@ -8,9 +8,9 @@ Exact-code assertions (never just `status_code`), real `tomori_test` + ASGI / CL
 - Pure Web `lifespan` (`main.py`): `create_app()` lifespan performs zero account writes
   under any `APP_ENV` / `SEED_DEMO` combination.
 - One-off initialization CLI (`tomori.cli`: `init-db` / `seed-demo`):
-  non-production + `SEED_DEMO=true` idempotently creates 4 demo accounts + 4 role bindings
-  + 6 scope authorizations; `APP_ENV=production` with `SEED_DEMO=true` (or `seed-demo`)
-  returns non-zero exit code with 0 rows in `accounts`; DB failure returns non-zero exit code.
+  non-production + `SEED_DEMO=true` with the basic profile idempotently creates 5 demo
+  accounts, 5 role bindings and 7 scope authorizations. Production with `SEED_DEMO=true`
+  (or `seed-demo`) returns non-zero with 0 accounts. DB failure returns non-zero.
 - Upload `Content-Length` precheck (`tickets.py:_reject_oversized_body`): declared body
   > `15 MiB * 10 + 1 MiB` overhead -> `413 IMAGE_SIZE_EXCEEDED` before form parsing;
   lying `Content-Length` (under-declared) does not bypass the per-file cap -> `413`.
@@ -21,14 +21,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from ast import literal_eval
+from io import StringIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from asgi_lifespan import LifespanManager
-from httpx import AsyncClient
+from fastapi import FastAPI
+from httpx import AsyncClient, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from starlette.types import Scope
 
 from integration.conftest import (
     auth_headers_for,
@@ -41,6 +46,8 @@ from tomori.db import session as db_session_mod
 from tomori.models.account import Account
 from tomori.models.account_role import AccountRole
 from tomori.models.fault_evidence import FaultEvidence
+from tomori.models.fault_ticket import FaultTicket
+from tomori.models.rework_order import ReworkOrder
 from tomori.models.scope_authorization import ScopeAuthorization
 from tomori.settings import MAX_FILES_PER_REQUEST, get_settings
 
@@ -215,14 +222,23 @@ async def test_cli_init_db_and_seed_demo_idempotency_production_guard_and_db_fai
         db_session_mod.get_engine.cache_clear()
         db_session_mod.get_async_sessionmaker.cache_clear()
 
-    async def _count_identity_rows() -> tuple[int, int, int]:
+    async def _identity_row_ids() -> tuple[tuple[int, ...], ...]:
         async with AsyncSession(async_engine) as session:
-            accounts = int(await session.scalar(select(func.count()).select_from(Account)) or 0)
-            roles = int(await session.scalar(select(func.count()).select_from(AccountRole)) or 0)
-            scopes = int(
-                await session.scalar(select(func.count()).select_from(ScopeAuthorization)) or 0
+            rows = [
+                tuple(await session.scalars(select(model.id).order_by(model.id)))
+                for model in (Account, AccountRole, ScopeAuthorization)
+            ]
+        return tuple(rows)
+
+    async def _demo_rework_ids() -> set[int]:
+        async with AsyncSession(async_engine) as session:
+            return set(
+                await session.scalars(
+                    select(ReworkOrder.id)
+                    .join(FaultTicket, FaultTicket.id == ReworkOrder.ticket_id)
+                    .where(FaultTicket.ticket_no.startswith("FT-DEMO-"))
+                )
             )
-        return accounts, roles, scopes
 
     try:
         await reset_to_post_migration_baseline(async_engine)
@@ -242,7 +258,7 @@ async def test_cli_init_db_and_seed_demo_idempotency_production_guard_and_db_fai
         assert any(
             "Refusing to seed demo accounts in production" in r.message for r in caplog.records
         )
-        assert await _count_identity_rows() == (0, 0, 0)
+        assert await _identity_row_ids() == ((), (), ())
 
         # 2) 生产 + seed-demo（即便 SEED_DEMO=false）-> 返回非 0，且 accounts 为 0 行
         caplog.clear()
@@ -252,35 +268,67 @@ async def test_cli_init_db_and_seed_demo_idempotency_production_guard_and_db_fai
             rc_prod_seed = await asyncio.to_thread(tomori_cli.main, ["seed-demo"])
         assert rc_prod_seed == 1
         assert any("Refusing to run seed-demo in production" in r.message for r in caplog.records)
-        assert await _count_identity_rows() == (0, 0, 0)
+        assert await _identity_row_ids() == ((), (), ())
 
         # 3) 生产 + SEED_DEMO=false + init-db -> 仅迁移成功（返回 0），零演示账号写入
         rc_prod_migrate_only = await asyncio.to_thread(tomori_cli.main, ["init-db"])
         assert rc_prod_migrate_only == 0
-        assert await _count_identity_rows() == (0, 0, 0)
+        assert await _identity_row_ids() == ((), (), ())
 
-        # 4) 非生产 + SEED_DEMO=true -> init-db 创建 4 账号 + 4 角色绑定 + 6 区域授权，重复调用幂等
+        # basic 场景还需要 inspector2 的郑东新区巡查授权，用于验收演示。
         monkeypatch.setenv("APP_ENV", "development")
         monkeypatch.setenv("SEED_DEMO", "true")
         monkeypatch.setenv("SEED_DEMO_PROFILE", "basic")
         _clear_caches()
-        rc_dev_first = await asyncio.to_thread(tomori_cli.main, ["init-db"])
-        assert rc_dev_first == 0
-        assert await _count_identity_rows() == (4, 4, 6)
+        assert await asyncio.to_thread(tomori_cli.main, ["init-db"]) == 0
+        basic_ids = await _identity_row_ids()
+        assert tuple(map(len, basic_ids)) == (5, 5, 7)
 
-        rc_dev_second = await asyncio.to_thread(tomori_cli.main, ["seed-demo"])
-        rc_dev_third = await asyncio.to_thread(tomori_cli.main, ["init-db"])
-        assert rc_dev_second == 0
-        assert rc_dev_third == 0
-        assert await _count_identity_rows() == (4, 4, 6)
+        for command in ("seed-demo", "init-db"):
+            assert await asyncio.to_thread(tomori_cli.main, [command]) == 0
+            assert await _identity_row_ids() == basic_ids
 
-        # 默认 rich 补齐额外身份与授权，重复执行不改变数量。
+        # 默认 rich 补齐额外身份与授权，重复执行保留同一批记录。
         monkeypatch.delenv("SEED_DEMO_PROFILE")
         _clear_caches()
-        assert await asyncio.to_thread(tomori_cli.main, ["seed-demo"]) == 0
-        assert await _count_identity_rows() == (7, 7, 16)
-        assert await asyncio.to_thread(tomori_cli.main, ["seed-demo"]) == 0
-        assert await _count_identity_rows() == (7, 7, 16)
+
+        async def _seed_rich_reported_reworks() -> int:
+            logger = tomori_cli.logger
+            previous_level = logger.level
+            with StringIO() as output:
+                # init-db reconfigures the root handlers via Alembic's fileConfig.
+                handler = logging.StreamHandler(output)
+                handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+                logger.addHandler(handler)
+                logger.setLevel(logging.INFO)
+                try:
+                    assert await asyncio.to_thread(tomori_cli.main, ["seed-demo"]) == 0
+                finally:
+                    logger.removeHandler(handler)
+                    logger.setLevel(previous_level)
+                    handler.close()
+                captured = output.getvalue()
+            prefix = "INFO Demo data seeded successfully: "
+            messages = [line for line in captured.splitlines() if line.startswith(prefix)]
+            assert len(messages) == 1, captured
+            counts: object = literal_eval(messages[0].removeprefix(prefix))
+            assert isinstance(counts, dict)
+            reworks = counts["reworks"]
+            assert type(reworks) is int
+            return reworks
+
+        before = await _demo_rework_ids()
+        assert before == set()
+        first_reported_reworks = await _seed_rich_reported_reworks()
+        rich_ids = await _identity_row_ids()
+        assert tuple(map(len, rich_ids)) == (7, 7, 16)
+        first_rework_ids = await _demo_rework_ids()
+        assert len(first_rework_ids - before) == first_reported_reworks == 5
+        replay_reported_reworks = await _seed_rich_reported_reworks()
+        assert await _identity_row_ids() == rich_ids
+        replay_rework_ids = await _demo_rework_ids()
+        assert len(replay_rework_ids - first_rework_ids) == replay_reported_reworks == 0
+        assert replay_rework_ids == first_rework_ids
 
         # 5) 数据库连接异常 -> init-db 与 seed-demo 均返回非 0，控制台入口抛 SystemExit(1)
         unreachable_dsn = (
@@ -314,12 +362,13 @@ async def test_cli_init_db_and_seed_demo_idempotency_production_guard_and_db_fai
 async def test_content_length_precheck_rejects_oversized_declared_body(
     demo_seed_lifespan: None,
     api_client: AsyncClient,
+    asgi_app: FastAPI,
 ) -> None:
     """`Content-Length` 预检：声明总量超限 -> 413，发生在 `request.form()` 解析之前。
 
     上限 = `max_upload_size_bytes * MAX_FILES_PER_REQUEST + _FORM_OVERHEAD_BYTES`
-    = 15 MiB * 10 + 1 MiB。这里直接构造裸 multipart body 并显式设置头部，
-    验证声明值（而非真实字节数）即足以触发 413；再验证谎报小 Content-Length
+    = 15 MiB * 10 + 1 MiB。超限请求经真实 ASGI 应用且 receive 一旦调用就抛错，
+    验证声明值即足以触发 413 并且零读体；再验证谎报小 Content-Length
     不能绕过逐文件 `max+1` 截断读取的第二道闸门。
     """
     _ = demo_seed_lifespan
@@ -333,15 +382,40 @@ async def test_content_length_precheck_rejects_oversized_declared_body(
     declared = declared_limit + 1
     body = b'--b\r\nContent-Disposition: form-data; name="x"\r\n\r\n1\r\n--b--\r\n'
 
-    r_big = await api_client.post(
-        "/api/v1/tickets/ai-candidates",
-        content=body,
-        headers={
-            **insp_hdr,
-            "Content-Type": "multipart/form-data; boundary=b",
-            "Content-Length": str(declared),
-            "Idempotency-Key": new_idem_key("reg-cl"),
-        },
+    headers = {
+        **insp_hdr,
+        "Content-Type": "multipart/form-data; boundary=b",
+        "Content-Length": str(declared),
+        "Idempotency-Key": new_idem_key("reg-cl"),
+    }
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/v1/tickets/ai-candidates",
+        "raw_path": b"/api/v1/tickets/ai-candidates",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+        "client": ("127.0.0.1", 12345),
+        "server": ("test", 80),
+    }
+    receive = AsyncMock(side_effect=AssertionError("oversized Content-Length must not read body"))
+    send = AsyncMock()
+    await asgi_app(scope, receive, send)
+    receive.assert_not_awaited()
+    messages = [call.args[0] for call in send.await_args_list]
+    starts = [message for message in messages if message["type"] == "http.response.start"]
+    assert len(starts) == 1
+    r_big = Response(
+        starts[0]["status"],
+        content=b"".join(
+            message.get("body", b"")
+            for message in messages
+            if message["type"] == "http.response.body"
+        ),
     )
     assert r_big.status_code == 413, r_big.text
     err = _err(r_big)

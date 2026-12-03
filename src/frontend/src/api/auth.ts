@@ -90,8 +90,14 @@ export async function changePasswordApi(payload: ChangePasswordPayload): Promise
   await apiClient.post('/auth/change-password', payload)
 }
 
-export async function listAccountsApi(params?: AccountListParams): Promise<PaginatedResponse<AccountOut>> {
-  const { data } = await apiClient.get<PaginatedResponse<AccountOut>>('/accounts', { params })
+export async function listAccountsApi(
+  params?: AccountListParams,
+  skipGlobalErrorBanner = false,
+): Promise<PaginatedResponse<AccountOut>> {
+  const { data } = await apiClient.get<PaginatedResponse<AccountOut>>('/accounts', {
+    params,
+    metaFlags: { skipGlobalErrorBanner },
+  })
   return data
 }
 
@@ -116,16 +122,20 @@ export async function resetAccountPasswordApi(
   return data
 }
 
-export async function listRolesApi(): Promise<RoleOut[]> {
-  const { data } = await apiClient.get<RoleOut[] | PaginatedResponse<RoleOut>>('/roles')
+export async function listRolesApi(skipGlobalErrorBanner = false): Promise<RoleOut[]> {
+  const { data } = await apiClient.get<RoleOut[] | PaginatedResponse<RoleOut>>('/roles', {
+    metaFlags: { skipGlobalErrorBanner },
+  })
   return Array.isArray(data) ? data : data.items
 }
 
 export async function listScopeAuthorizationsApi(
   params?: ScopeListParams,
+  skipGlobalErrorBanner = false,
 ): Promise<PaginatedResponse<ScopeAuthorizationOut>> {
   const { data } = await apiClient.get<PaginatedResponse<ScopeAuthorizationOut>>('/scope-authorizations', {
     params,
+    metaFlags: { skipGlobalErrorBanner },
   })
   return data
 }

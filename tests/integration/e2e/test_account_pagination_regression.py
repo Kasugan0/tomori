@@ -1,32 +1,51 @@
 """Audit filters load all account options and send numeric query parameters."""
 
+import sys
+from functools import partial
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
+import pytest
 from playwright.sync_api import Page, Response, expect
 
 from integration.e2e.conftest import _localhost_client, api_get, api_login, login
 
 
+def _retire(backend: str, token: str, path: str, status: str) -> None:
+    with _localhost_client() as client:
+        response = client.patch(
+            f"{backend}/api/v1/{path}",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"status": status},
+        )
+    assert response.status_code == 200, response.text
+
+
 def test_account_second_page_option_and_failure(
-    page: Page, frontend_url: str, backend_server: str
+    page: Page, frontend_url: str, backend_server: str, request: pytest.FixtureRequest
 ) -> None:
     admin = api_login(backend_server, "admin")
+    run_id = uuid4().hex[:12]
     with _localhost_client() as client:
         for i in range(101):
             response = client.post(
                 f"{backend_server}/api/v1/accounts",
                 headers={"Authorization": f"Bearer {admin}"},
                 json={
-                    "username": f"page_test_{i:03d}",
+                    "username": f"page_{run_id}_{i:03d}",
                     "password": "PageTestPassword123!",
                     "full_name": f"分页账号{i}",
                     "role_code": "INSPECTOR",
                 },
             )
             assert response.status_code == 201, response.text
+            created = response.json()
+            request.addfinalizer(
+                partial(_retire, backend_server, admin, f"accounts/{created['id']}", "DISABLED")
+            )
             if i == 0:
-                account = response.json()
+                account = created
     first = api_get(backend_server, admin, "/api/v1/accounts?page=1&page_size=100")
     second = api_get(backend_server, admin, "/api/v1/accounts?page=2&page_size=100")
     assert first.status_code == second.status_code == 200
@@ -57,9 +76,18 @@ def test_account_second_page_option_and_failure(
         return "/api/v1/accounts?" in url and "page=2" in url
 
     page.route(match, fail)
-    page.reload(wait_until="networkidle")
-    assert hits
-    assert "账号后页错误" in page.get_by_test_id("error-banner-message").inner_text()
+    try:
+        page.reload(wait_until="networkidle")
+        assert hits
+        assert "账号后页错误" in page.get_by_test_id("error-banner-message").inner_text()
+    finally:
+        failure = sys.exception()
+        try:
+            page.unroute(match, handler=fail)
+        except Exception as cleanup_error:
+            if failure is None:
+                raise
+            failure.add_note(f"注销分页路由失败: {cleanup_error!r}")
 
 
 def test_audit_numeric_filters_send_exact_query_parameters(page: Page, frontend_url: str) -> None:
@@ -92,11 +120,11 @@ def test_audit_numeric_filters_send_exact_query_parameters(page: Page, frontend_
             route.fulfill(status=599, json={"error": {"code": "UNEXPECTED_TEST_REQUEST"}})
 
     page.route("**/api/v1/**", mock_api)
-    page.add_init_script(
-        "sessionStorage.setItem('tomori_access_token', 'audit-filter-mock');"
-        "sessionStorage.setItem('tomori_role_code', 'ADMIN');"
-    )
     try:
+        page.add_init_script(
+            "sessionStorage.setItem('tomori_access_token', 'audit-filter-mock');"
+            "sessionStorage.setItem('tomori_role_code', 'ADMIN');"
+        )
         page.goto(f"{frontend_url}/audit", wait_until="networkidle")
         ticket_id = page.get_by_label("工单 ID", exact=True)
         status = page.get_by_label("HTTP 状态", exact=True)
@@ -133,4 +161,10 @@ def test_audit_numeric_filters_send_exact_query_parameters(page: Page, frontend_
         expect(status).to_have_value("")
         assert not unexpected, unexpected
     finally:
-        page.unroute("**/api/v1/**", handler=mock_api)
+        failure = sys.exception()
+        try:
+            page.unroute("**/api/v1/**", handler=mock_api)
+        except Exception as cleanup_error:
+            if failure is None:
+                raise
+            failure.add_note(f"注销模拟路由失败: {cleanup_error!r}")

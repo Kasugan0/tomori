@@ -23,7 +23,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
 from tomori.models.account import Account
 from tomori.services.state_machine import create_notification_task, transition_notification
 
@@ -117,6 +117,24 @@ async def test_audit_logs_multi_filter_combination_and_date_boundaries(
     assert failed_rows
     assert all(a["action"] == "LOGIN_FAILED" for a in failed_rows)
     failed_id = failed_rows[0]["id"]
+    cutoff = failed_rows[0]["created_at"]
+    all_failed = await api_client.get(
+        "/api/v1/audit-logs", params={"action": "LOGIN_FAILED", "page_size": 100}, headers=admin_hdr
+    )
+    assert all_failed.status_code == 200
+    expected_before = {
+        row["id"]
+        for row in all_failed.json()["items"]
+        if datetime.fromisoformat(row["created_at"]) <= datetime.fromisoformat(cutoff)
+    }
+    bounded = await api_client.get(
+        "/api/v1/audit-logs",
+        params={"action": "LOGIN_FAILED", "created_to": cutoff, "page_size": 100},
+        headers=admin_hdr,
+    )
+    assert bounded.status_code == 200
+    assert expected_before
+    assert {row["id"] for row in bounded.json()["items"]} == expected_before
 
     # Exercise each dimension independently with both matching and excluded IDs.
     for params, expected_id, excluded_id in (
@@ -141,11 +159,20 @@ async def test_audit_logs_multi_filter_combination_and_date_boundaries(
     assert r_future.json()["items"] == []
     assert r_future.json()["total"] == 0
 
-    # 3) resource_id numeric-only guard: non-numeric value is IGNORED (no 500)
+    r_past = await api_client.get(
+        "/api/v1/audit-logs",
+        params={"created_to": (now - timedelta(hours=1)).isoformat(), "page_size": 100},
+        headers=admin_hdr,
+    )
+    assert r_past.status_code == 200
+    assert failed_id not in {row["id"] for row in r_past.json()["items"]}
+
+    # 3) resource_id numeric-only guard rejects non-numeric values.
     r_nonstr = await api_client.get(
         "/api/v1/audit-logs?resource_id=not-a-number&page_size=5", headers=admin_hdr
     )
-    assert r_nonstr.status_code == 200
+    assert r_nonstr.status_code == 422
+    assert r_nonstr.json()["error"]["code"] == "VALIDATION_ERROR"
 
     # 4) response_status filter includes the created ticket and excludes failed login.
     r_2xx = await api_client.get(
@@ -194,6 +221,16 @@ async def test_notifications_is_read_event_type_combination_and_unknown_param_bo
             title="P2 过滤组合-已读",
             body="已派工通知",
         )
+        same_event_read = create_notification_task(
+            s,
+            recipient_account_id=inspector.id,
+            event_type="AI_CANDIDATE_CREATED",
+            channel="IN_APP",
+            title="P2 相同事件已读反例",
+            body="过滤参数生效检查",
+        )
+        same_event_read.is_read = True
+        same_event_read.read_at = datetime.now(UTC)
         dead_letter = create_notification_task(
             s,
             recipient_account_id=inspector.id,
@@ -203,7 +240,7 @@ async def test_notifications_is_read_event_type_combination_and_unknown_param_bo
             body="配送失败进入死信",
         )
         await s.flush()
-        n1_id, n2_id, dead_id = n1.id, n2.id, dead_letter.id
+        n1_id, n2_id, dead_id, same_read_id = n1.id, n2.id, dead_letter.id, same_event_read.id
         n2.is_read = True
         n2.read_at = datetime.now(UTC)
         await transition_notification(s, dead_letter, to_status="PROCESSING")
@@ -224,8 +261,9 @@ async def test_notifications_is_read_event_type_combination_and_unknown_param_bo
     body = r.json()
     _paginated(body)
     ids = {n["id"] for n in body["items"]}
-    assert n1_id in ids
+    assert ids == {n1_id}
     assert n2_id not in ids
+    assert same_read_id not in ids
     assert all(
         not n["is_read"] and n["event_type"] == "AI_CANDIDATE_CREATED" for n in body["items"]
     )
@@ -312,99 +350,103 @@ async def test_facility_assets_asset_type_point_importance_combination(
 async def test_repair_processes_ticket_and_technician_combination(
     api_client: AsyncClient,
 ) -> None:
-    """`/repair-processes`: ticket_id+technician_account_id AND-combination + ownership scope."""
+    """Repair filters distinguish another ticket by the same technician and ownership."""
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
-    tech1_hdr = await auth_headers_for(api_client, "tech1")
+    tech_headers = {name: await auth_headers_for(api_client, name) for name in ("tech1", "tech2")}
     accs = (await api_client.get("/api/v1/accounts", headers=admin_hdr)).json()["items"]
-    tech1 = next(a for a in accs if a["username"] == "tech1")
-    tech2 = next(a for a in accs if a["username"] == "tech2")
-
-    # Build a repair process: ticket -> dispatch -> accept -> complete (creates RepairProcess)
+    tech_ids = {a["username"]: a["id"] for a in accs if a["username"] in tech_headers}
     pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
-    pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
-    r_t = await api_client.post(
-        "/api/v1/tickets",
-        json={
-            "lighting_point_id": pt["id"],
-            "fault_type": "FIXTURE_DAMAGED",
-            "title": "P2 维修过程过滤组合",
-            "safety_flag": False,
-        },
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p2rp")},
-    )
-    tid = int(r_t.json()["id"])
-    cands = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
-    ).json()["candidates"]
-    cand = next(c for c in cands if c["username"] == "tech1")
-    r_d = await api_client.post(
-        f"/api/v1/tickets/{tid}/dispatch",
-        json={
-            "technician_account_id": cand["account_id"],
-            "scope_authorization_id": cand["scope_authorization_id"],
-        },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p2rpd")},
-    )
-    did = int(r_d.json()["id"])
-    await api_client.post(
-        f"/api/v1/dispatches/{did}/accept",
-        headers={**tech1_hdr, "Idempotency-Key": new_idem_key("p2rpa")},
-    )
-    now = datetime.now(UTC)
-    await api_client.post(
-        f"/api/v1/dispatches/{did}/complete",
-        json={
-            "electrical_safety_checked": True,
-            "safety_checklist": {
-                "power_isolated": True,
-                "voltage_verified_zero": True,
-                "insulation_intact": True,
-                "grounding_connected": True,
-                "ppe_worn": True,
+    point = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
+    records = []
+    for technician, fault in (
+        ("tech1", "FIXTURE_DAMAGED"),
+        ("tech1", "LAMP_OUT"),
+        ("tech2", "OCCLUDED"),
+    ):
+        created = await api_client.post(
+            "/api/v1/tickets",
+            json={
+                "lighting_point_id": point["id"],
+                "fault_type": fault,
+                "title": f"P2 维修组合 {technician} {fault}",
+                "safety_flag": False,
             },
-            "safety_note": "六件套完成",
-            "arrived_at": (now - timedelta(minutes=20)).isoformat(),
-            "repair_summary": "P2 完工",
-            "materials": [],
-        },
-        headers={**tech1_hdr, "Idempotency-Key": new_idem_key("p2rpc")},
-    )
+            headers={**insp_hdr, "Idempotency-Key": new_idem_key("p2rp")},
+        )
+        assert created.status_code == 201, created.text
+        ticket_id = int(created.json()["id"])
+        candidates = await api_client.get(
+            f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin_hdr
+        )
+        assert candidates.status_code == 200
+        candidate = next(c for c in candidates.json()["candidates"] if c["username"] == technician)
+        dispatched = await api_client.post(
+            f"/api/v1/tickets/{ticket_id}/dispatch",
+            json={
+                "technician_account_id": candidate["account_id"],
+                "scope_authorization_id": candidate["scope_authorization_id"],
+            },
+            headers=await ticket_operation_headers(api_client, admin_hdr, ticket_id, "dispatch"),
+        )
+        assert dispatched.status_code == 201, dispatched.text
+        dispatch_id = dispatched.json()["id"]
+        accepted = await api_client.post(
+            f"/api/v1/dispatches/{dispatch_id}/accept",
+            headers={**tech_headers[technician], "Idempotency-Key": new_idem_key("p2rpa")},
+        )
+        assert accepted.status_code == 200, accepted.text
+        now = datetime.now(UTC)
+        completed = await api_client.post(
+            f"/api/v1/dispatches/{dispatch_id}/complete",
+            json={
+                "electrical_safety_checked": True,
+                "safety_checklist": {
+                    "power_isolated": True,
+                    "voltage_verified_zero": True,
+                    "insulation_intact": True,
+                    "grounding_connected": True,
+                    "ppe_worn": True,
+                },
+                "safety_note": "六件套完成",
+                "arrived_at": (now - timedelta(minutes=20)).isoformat(),
+                "repair_summary": "P2 完工",
+                "materials": [],
+            },
+            headers={**tech_headers[technician], "Idempotency-Key": new_idem_key("p2rpc")},
+        )
+        assert completed.status_code == 200, completed.text
+        listed = await api_client.get(
+            "/api/v1/repair-processes", params={"ticket_id": ticket_id}, headers=admin_hdr
+        )
+        assert listed.status_code == 200
+        assert len(listed.json()["items"]) == 1
+        records.append((ticket_id, listed.json()["items"][0]["id"]))
 
-    # ticket_id+technician_account_id AND-combination -> the created repair process
-    r_combo = await api_client.get(
-        f"/api/v1/repair-processes?ticket_id={tid}"
-        f"&technician_account_id={tech1['id']}&page_size=100",
-        headers=admin_hdr,
-    )
-    assert r_combo.status_code == 200
-    body = r_combo.json()
-    _paginated(body)
-    assert len(body["items"]) == 1
-    rp = body["items"][0]
-    assert rp["ticket_id"] == tid
-    assert rp["technician_account_id"] == tech1["id"]
+    tid, target_id = records[0]
+    for params, expected in (
+        ({"ticket_id": tid, "technician_account_id": tech_ids["tech1"]}, {target_id}),
+        ({"technician_account_id": tech_ids["tech1"]}, {target_id, records[1][1]}),
+        ({"ticket_id": tid, "technician_account_id": tech_ids["tech2"]}, set()),
+    ):
+        response = await api_client.get(
+            "/api/v1/repair-processes", params={**params, "page_size": 100}, headers=admin_hdr
+        )
+        assert response.status_code == 200, response.text
+        _paginated(response.json())
+        assert {row["id"] for row in response.json()["items"]} == expected
+        assert response.json()["total"] == len(expected)
 
-    # technician_account_id=tech2 on same ticket -> empty (AND semantics)
-    r_t2 = await api_client.get(
-        f"/api/v1/repair-processes?ticket_id={tid}&technician_account_id={tech2['id']}",
-        headers=admin_hdr,
-    )
-    assert r_t2.json()["items"] == []
+    for technician, expected in (("tech1", {target_id, records[1][1]}), ("tech2", {records[2][1]})):
+        response = await api_client.get(
+            "/api/v1/repair-processes?page_size=100", headers=tech_headers[technician]
+        )
+        assert response.status_code == 200
+        assert {row["id"] for row in response.json()["items"]} == expected
 
-    # TECHNICIAN ownership scoping: tech2 sees only own processes
-    r_t2list = await api_client.get(
-        "/api/v1/repair-processes?page_size=100",
-        headers=await auth_headers_for(api_client, "tech2"),
-    )
-    assert all(rp2["technician_account_id"] == tech2["id"] for rp2 in r_t2list.json()["items"])
-
-    # Boundary: `status=` is NOT a real param on this endpoint — ignored
     r_status = await api_client.get(
         "/api/v1/repair-processes?status=COMPLETED&page_size=5", headers=admin_hdr
     )
     assert r_status.status_code == 200
-
-    # inspector forbidden (ADMIN|TECHNICIAN only)
     r_403 = await api_client.get("/api/v1/repair-processes", headers=insp_hdr)
     assert r_403.status_code == 403

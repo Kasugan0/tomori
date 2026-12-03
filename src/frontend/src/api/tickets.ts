@@ -1,3 +1,4 @@
+import type { AxiosRequestConfig } from 'axios'
 import { apiClient } from '@/shared/api'
 import { requireUploadLimits } from '@/shared/uploadLimits'
 import { useAuthStore } from '@/stores/auth'
@@ -161,8 +162,8 @@ export async function listTicketsApi(
   return data
 }
 
-export async function getTicketDetailApi(ticketId: number): Promise<FaultTicketDetailOut> {
-  const { data } = await apiClient.get<FaultTicketDetailOut>(`/tickets/${ticketId}`)
+export async function getTicketDetailApi(ticketId: number, config?: AxiosRequestConfig): Promise<FaultTicketDetailOut> {
+  const { data } = await apiClient.get<FaultTicketDetailOut>(`/tickets/${ticketId}`, config)
   return data
 }
 
@@ -177,12 +178,13 @@ export async function patchTicketApi(
 export async function confirmTicketApi(
   ticketId: number,
   payload: ConfirmTicketPayload,
-  idempotencyKey: string,
+  writeConfig: AxiosRequestConfig,
   onReplay?: () => void,
 ): Promise<FaultTicketOut> {
-  const res = await apiClient.post<FaultTicketOut>(`/tickets/${ticketId}/confirm`, payload, {
-    headers: { 'Idempotency-Key': idempotencyKey },
-  })
+  const res = await apiClient.post<FaultTicketOut>(`/tickets/${ticketId}/confirm`, payload, writeConfig)
+  if (res.status !== 200 || res.data?.id !== ticketId || typeof res.data?.status !== 'string') {
+    throw new Error('工单操作响应无效，须核对结果')
+  }
   if (String(res.headers['x-idempotent-replay']).toLowerCase() === 'true') {
     onReplay?.()
   }
@@ -192,14 +194,17 @@ export async function confirmTicketApi(
 export async function cancelTicketApi(
   ticketId: number,
   cancelReason: string,
-  idempotencyKey: string,
+  writeConfig: AxiosRequestConfig,
   onReplay?: () => void,
 ): Promise<FaultTicketOut> {
   const res = await apiClient.post<FaultTicketOut>(
     `/tickets/${ticketId}/cancel`,
     { cancel_reason: cancelReason },
-    { headers: { 'Idempotency-Key': idempotencyKey } },
+    writeConfig,
   )
+  if (res.status !== 200 || res.data?.id !== ticketId || typeof res.data?.status !== 'string') {
+    throw new Error('工单操作响应无效，须核对结果')
+  }
   if (String(res.headers['x-idempotent-replay']).toLowerCase() === 'true') {
     onReplay?.()
   }
@@ -209,12 +214,13 @@ export async function cancelTicketApi(
 export async function regradeTicketApi(
   ticketId: number,
   payload: { priority: PriorityCode; reason: string },
-  idempotencyKey: string,
+  writeConfig: AxiosRequestConfig,
   onReplay?: () => void,
 ): Promise<FaultTicketOut> {
-  const res = await apiClient.post<FaultTicketOut>(`/tickets/${ticketId}/regrade`, payload, {
-    headers: { 'Idempotency-Key': idempotencyKey },
-  })
+  const res = await apiClient.post<FaultTicketOut>(`/tickets/${ticketId}/regrade`, payload, writeConfig)
+  if (res.status !== 200 || res.data?.id !== ticketId || typeof res.data?.status !== 'string') {
+    throw new Error('工单操作响应无效，须核对结果')
+  }
   if (String(res.headers['x-idempotent-replay']).toLowerCase() === 'true') {
     onReplay?.()
   }
@@ -245,6 +251,7 @@ export async function uploadTicketEvidencesApi(
   const { data } = await apiClient.post<FaultEvidenceOut[] | { evidences: FaultEvidenceOut[] }>(
     `/tickets/${ticketId}/evidences`,
     form,
+    { sessionGeneration: generation, metaFlags: { skipGlobalErrorBanner: true } },
   )
   return Array.isArray(data) ? data : data.evidences
 }

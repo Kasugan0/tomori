@@ -8,6 +8,7 @@ Strict rules:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -336,6 +337,159 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
             a.payload_json is not None and a.payload_json["dead_letter_task_id"] == email_id
             for a in alerts
         )
+
+
+async def test_concurrent_notifiers_skip_locked_without_duplicate_delivery(
+    seeded_worker_db: AsyncEngine,
+) -> None:
+    engine = seeded_worker_db
+    now = datetime(2026, 11, 24, 10, 0, tzinfo=UTC)
+    async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
+        recipient = await _get_account(session, "inspector1")
+        tasks = [
+            create_notification_task(
+                session,
+                recipient_account_id=recipient.id,
+                event_type="AI_CANDIDATE_CREATED",
+                channel="IN_APP",
+                title=f"并发通知 {index}",
+                body="验证锁定与投递",
+            )
+            for index in range(2)
+        ]
+        await session.flush()
+        task_ids = {task.id for task in tasks}
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    delivered: list[int] = []
+
+    async def dispatch_first(task: NotificationTask) -> bool:
+        delivered.append(task.id)
+        entered.set()
+        await release.wait()
+        return True
+
+    async def dispatch_second(task: NotificationTask) -> bool:
+        delivered.append(task.id)
+        return True
+
+    async def run_first() -> dict[str, int]:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            return await process_due_notifications_once(
+                session, batch_size=1, dispatcher=dispatch_first, now=now
+            )
+
+    first = asyncio.create_task(run_first())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            second = await asyncio.wait_for(
+                process_due_notifications_once(
+                    session, batch_size=1, dispatcher=dispatch_second, now=now
+                ),
+                timeout=5,
+            )
+        assert not first.done()
+    finally:
+        release.set()
+        first_result = await asyncio.wait_for(first, timeout=5)
+
+    expected = {
+        "claimed": 1,
+        "sent": 1,
+        "failed": 0,
+        "dead_lettered": 0,
+        "dead_letter_alerts_created": 0,
+    }
+    assert first_result == second == expected
+    assert len(delivered) == 2
+    assert set(delivered) == task_ids
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        rows = (
+            await session.scalars(select(NotificationTask).where(NotificationTask.id.in_(task_ids)))
+        ).all()
+        assert len(rows) == 2
+        assert all(row.status == "SENT" and row.sent_at == now for row in rows)
+        assert all(row.next_retry_at is None for row in rows)
+
+
+@pytest.mark.parametrize("elapsed_microseconds,expected", [(0, 0), (1, 1)])
+async def test_processing_timeout_strict_boundary(
+    seeded_worker_db: AsyncEngine, elapsed_microseconds: int, expected: int
+) -> None:
+    engine = seeded_worker_db
+    now = datetime(2026, 11, 24, 12, tzinfo=UTC)
+    updated_at = now - timedelta(minutes=10, microseconds=elapsed_microseconds)
+    async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
+        recipient = await _get_account(session, "inspector1")
+        task = create_notification_task(
+            session,
+            recipient_account_id=recipient.id,
+            event_type="AI_CANDIDATE_CREATED",
+            channel="IN_APP",
+            title="超时边界",
+            body="验证严格比较",
+        )
+        await session.flush()
+        await transition_notification(
+            session, task, "PROCESSING", now=updated_at, write_audit=False
+        )
+        task.updated_at = updated_at
+        await session.flush()
+        task_id = task.id
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        assert await recover_stuck_processing_tasks(session, now=now) == expected
+    async with AsyncSession(engine) as session:
+        row = await session.get(NotificationTask, task_id)
+        assert row is not None
+        assert row.status == ("PENDING" if expected else "PROCESSING")
+        assert row.attempt_count == expected
+        assert row.next_retry_at == (now if expected else None)
+
+
+@pytest.mark.parametrize("age_microseconds,expected", [(0, 1), (-1, 0)])
+async def test_ai_candidate_ttl_inclusive_boundary(
+    seeded_worker_db: AsyncEngine, age_microseconds: int, expected: int
+) -> None:
+    engine = seeded_worker_db
+    now = datetime(2026, 11, 24, 14, tzinfo=UTC)
+    created_at = now - timedelta(hours=72, microseconds=age_microseconds)
+    async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
+        inspector = await _get_account(session, "inspector1")
+        point = await session.scalar(select(LightingPoint).order_by(LightingPoint.id))
+        assert point is not None
+        ticket = FaultTicket(
+            ticket_no="FT-20261124-9901",
+            region_id=point.region_id,
+            lighting_point_id=point.id,
+            report_source="AI_CANDIDATE",
+            fault_type="LAMP_OUT",
+            title="候选有效期边界",
+            status="AI_CANDIDATE_PENDING",
+            reporter_account_id=inspector.id,
+            confirmed_by_inspector=False,
+            created_at=created_at,
+            updated_at=created_at,
+        )
+        session.add(ticket)
+        await session.flush()
+        ticket_id = ticket.id
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        assert await expire_stale_ai_candidates_once(session, now=now) == expected
+    async with AsyncSession(engine) as session:
+        row = await session.get(FaultTicket, ticket_id)
+        assert row is not None
+        assert row.status == ("CANCELLED" if expected else "AI_CANDIDATE_PENDING")
+        notifications = (
+            await session.scalars(
+                select(NotificationTask).where(
+                    NotificationTask.related_ticket_id == ticket_id,
+                    NotificationTask.event_type == "AI_CANDIDATE_EXPIRED",
+                )
+            )
+        ).all()
+        assert len(notifications) == expected
 
 
 async def test_recover_stuck_processing_tasks_requeue_and_dead_letter(
@@ -672,6 +826,7 @@ async def test_notification_payload_and_audit_business_snapshot_side_effects(
         assert snap.get("from_status") == "AI_CANDIDATE_PENDING"
         assert snap.get("to_status") == "CANCELLED"
         assert audits[0].action == "TICKET_CANCELLED"
+        assert audits[0].actor_account_id is None
 
     # ── 2) dead-letter alert -> NOTIFICATION_DEAD_LETTER payload + audit snapshot ──
     async with AsyncSession(engine, expire_on_commit=False) as s, s.begin():
@@ -725,3 +880,4 @@ async def test_notification_payload_and_audit_business_snapshot_side_effects(
         assert dsnap.get("from_status") == "FAILED"
         assert dsnap.get("to_status") == "DEAD_LETTER"
         assert dlq_audits[0].action == "NOTIFICATION_DEAD_LETTER"
+        assert dlq_audits[0].actor_account_id is None

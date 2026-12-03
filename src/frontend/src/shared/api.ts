@@ -18,10 +18,15 @@ declare module 'axios' {
   }
 }
 
-let unauthorizedRedirectHandler: ((redirectTo?: string) => void) | null = null
+const unauthorizedHandlers: Array<(redirectTo?: string) => void> = []
 
-export function registerUnauthorizedHandler(handler: (redirectTo?: string) => void): void {
-  unauthorizedRedirectHandler = handler
+export function registerUnauthorizedHandler(handler: (redirectTo?: string) => void): () => void {
+  const registration = (redirectTo?: string) => handler(redirectTo)
+  unauthorizedHandlers.push(registration)
+  return () => {
+    const index = unauthorizedHandlers.indexOf(registration)
+    if (index !== -1) unauthorizedHandlers.splice(index, 1)
+  }
 }
 
 export function isApiError(value: unknown): value is ApiError {
@@ -89,6 +94,9 @@ export const apiClient: AxiosInstance = axios.create({
 
 apiClient.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   const authStore = useAuthStore(pinia)
+  if (config.sessionGeneration !== undefined && config.sessionGeneration !== authStore.sessionGeneration) {
+    throw new Error('STALE_SESSION')
+  }
   config.sessionGeneration = authStore.sessionGeneration
   if (authStore.token) {
     config.headers.set('Authorization', `Bearer ${authStore.token}`)
@@ -104,7 +112,7 @@ apiClient.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   }
 
   return config
-}, undefined, { synchronous: true })
+}, (error: unknown) => { throw error }, { synchronous: true })
 
 apiClient.interceptors.response.use(
   (response) => {
@@ -129,13 +137,27 @@ apiClient.interceptors.response.use(
         return Promise.reject(new Error('STALE_SESSION'))
       }
       const apiErr = normalizeAxiosError(rawErr)
+      const rawData = rawErr.response?.data
+      const rawPayload = typeof rawData === 'object' && rawData !== null && 'error' in rawData
+        ? rawData.error : null
+      if (rawErr.response && rawErr.response.status >= 400 && rawErr.response.status < 500 &&
+          typeof rawPayload === 'object' && rawPayload !== null &&
+          'code' in rawPayload && typeof rawPayload.code === 'string' && rawPayload.code.trim() &&
+          'message' in rawPayload && typeof rawPayload.message === 'string' && rawPayload.message.trim() &&
+          'message_key' in rawPayload && typeof rawPayload.message_key === 'string' && rawPayload.message_key.trim() &&
+          'timestamp' in rawPayload && typeof rawPayload.timestamp === 'string' && rawPayload.timestamp.trim() &&
+          'details' in rawPayload && (rawPayload.details === null || (typeof rawPayload.details === 'object' && !Array.isArray(rawPayload.details))) &&
+          'request_id' in rawPayload && typeof rawPayload.request_id === 'string' && rawPayload.request_id.trim() && rawPayload.request_id.trim() !== '-' &&
+          (!rawErr.response.headers?.['x-request-id'] || rawErr.response.headers['x-request-id'] === rawPayload.request_id)) {
+        apiErr.standardResponse = true
+      }
       const metaFlags = rawErr.config?.metaFlags
       const requestUrl = rawErr.config?.url || ''
 
       if (apiErr.httpStatus === 401 && !requestUrl.includes('/auth/login') && !metaFlags?.skipAuthRedirect) {
         authStore.clearSession()
         bannerStore.clear()
-        unauthorizedRedirectHandler?.()
+        unauthorizedHandlers.at(-1)?.()
         return Promise.reject(apiErr)
       }
 

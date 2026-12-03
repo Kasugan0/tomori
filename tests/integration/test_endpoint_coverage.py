@@ -10,11 +10,14 @@ Notable deviations discovered while writing (verified against source, reported t
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from datetime import datetime
 from typing import Any
 
-from httpx import AsyncClient
-from sqlalchemy import select
+import pytest
+from httpx import AsyncClient, Response
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import (
@@ -22,6 +25,7 @@ from integration.conftest import (
     auth_headers_for,
     build_confirm_payload,
     new_idem_key,
+    ticket_operation_headers,
 )
 
 
@@ -186,7 +190,7 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
         },
         headers={**insp_hdr, "Idempotency-Key": new_idem_key("p01-rp")},
     )
-    tid = r_t.json()["id"]
+    tid = int(r_t.json()["id"])
     cands = (
         await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
     ).json()["candidates"]
@@ -197,7 +201,7 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
             "technician_account_id": cand["account_id"],
             "scope_authorization_id": cand["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p01-rpd")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
     )
     did = int(r_d.json()["id"])
     await api_client.post(
@@ -269,7 +273,7 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
     r_rej = await api_client.post(
         f"/api/v1/tickets/{tid}/acceptance",
         json={"decision": "REJECTED", "comment": "照度不达标返修"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p01-rpr")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "acceptance"),
     )
     assert r_rej.status_code == 200
     cands2 = (
@@ -282,7 +286,7 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
             "technician_account_id": cand2["account_id"],
             "scope_authorization_id": cand2["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("p01-rpd2")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
     )
     did2 = int(r_d2.json()["id"])
     r_accept2 = await api_client.post(
@@ -417,10 +421,11 @@ async def test_patch_ticket_draft_fields_404_422_and_facility_asset_validation(
     assert updated["status"] == "AI_CANDIDATE_PENDING"
 
     # 422 INVALID_STATE_TRANSITION: confirm first, then PATCH -> must reject non-draft state
+    ticket_id = int(draft["id"])
     r_confirm = await api_client.post(
-        f"/api/v1/tickets/{draft['id']}/confirm",
+        f"/api/v1/tickets/{ticket_id}/confirm",
         json=build_confirm_payload(r_ai.json()["evidences"]),
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("p01-conf")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, ticket_id, "confirm"),
     )
     assert r_confirm.status_code == 200, r_confirm.text
     r_notdraft = await api_client.patch(
@@ -517,8 +522,9 @@ async def test_create_business_rule_version_bump_deactivates_old_and_invalid_pay
         },
         headers=admin_hdr,
     )
-    assert r_v2.status_code in {200, 201}, r_v2.text
+    assert r_v2.status_code == 201, r_v2.text
     v2 = r_v2.json()
+    assert r_v2.headers["location"] == f"/api/v1/business-rules/{v2['id']}"
     assert v2["version"] == rules[0]["version"] + 1
     assert v2["is_active"] is True
 
@@ -596,8 +602,9 @@ async def test_create_scope_authorization_replaces_existing_active_and_404s(
         },
         headers=admin_hdr,
     )
-    assert r_new.status_code in {200, 201}, r_new.text
+    assert r_new.status_code == 201, r_new.text
     new_scope = r_new.json()
+    assert r_new.headers["location"] == f"/api/v1/scope-authorizations/{new_scope['id']}"
     assert new_scope["is_active"] is True
 
     # Grant the SAME (account, region, scope_type) again -> old must deactivate
@@ -611,7 +618,9 @@ async def test_create_scope_authorization_replaces_existing_active_and_404s(
         },
         headers=admin_hdr,
     )
-    assert r_new2.status_code in {200, 201}, r_new2.text
+    assert r_new2.status_code == 201, r_new2.text
+    assert r_new2.headers["location"] == f"/api/v1/scope-authorizations/{r_new2.json()['id']}"
+    assert r_new2.json()["id"] != new_scope["id"]
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         from tomori.models.scope_authorization import ScopeAuthorization
@@ -858,24 +867,15 @@ async def test_reset_password_and_change_password_revoke_tokens(
     assert r_restore.status_code == 200
 
 
-async def test_mark_notification_read_owner_only_403_and_404(
-    api_client: AsyncClient,
-    async_engine: AsyncEngine,
-) -> None:
-    """POST /notifications/{id}/read: 200 is_read+read_at; 403 non-owner non-admin; 404."""
-    admin_hdr = await auth_headers_for(api_client, "admin")
-    insp_hdr = await auth_headers_for(api_client, "inspector1")
-    tech1_hdr = await auth_headers_for(api_client, "tech1")
+async def _create_inspector_notification(engine: AsyncEngine) -> int:
+    from tomori.models.account import Account
+    from tomori.services.state_machine import create_notification_task
 
-    # Seed a notification owned by inspector1 via production-path domain call
-    async with AsyncSession(async_engine, expire_on_commit=False) as s, s.begin():
-        from tomori.models.account import Account
-        from tomori.services.state_machine import create_notification_task
-
-        inspector = await s.scalar(select(Account).where(Account.username == "inspector1"))
+    async with AsyncSession(engine) as session, session.begin():
+        inspector = await session.scalar(select(Account).where(Account.username == "inspector1"))
         assert inspector is not None
-        notif = create_notification_task(
-            s,
+        notification = create_notification_task(
+            session,
             recipient_account_id=inspector.id,
             event_type="AI_CANDIDATE_CREATED",
             channel="IN_APP",
@@ -883,31 +883,128 @@ async def test_mark_notification_read_owner_only_403_and_404(
             body="请确认 AI 候选",
             payload_json={"deep_link": "/tickets/1"},
         )
-        await s.flush()
-        nid = notif.id
+        await session.flush()
+        return notification.id
 
-    # 403: tech1 (non-owner, non-admin) cannot mark inspector's notification
-    r_403 = await api_client.post(f"/api/v1/notifications/{nid}/read", headers=tech1_hdr)
-    assert r_403.status_code == 403
-    assert _err(r_403)["code"] == "FORBIDDEN_ROLE"
 
-    # 404: missing notification
+async def test_mark_notification_read_owner_only_403_and_404(
+    api_client: AsyncClient,
+    async_engine: AsyncEngine,
+) -> None:
+    from tomori.models.audit_log import AuditLog
+    from tomori.models.notification_task import NotificationTask
+
+    admin_hdr = await auth_headers_for(api_client, "admin")
+    insp_hdr = await auth_headers_for(api_client, "inspector1")
+    tech1_hdr = await auth_headers_for(api_client, "tech1")
+    nid = await _create_inspector_notification(async_engine)
+    path = f"/api/v1/notifications/{nid}/read"
+    snapshot = select(NotificationTask.__table__).where(NotificationTask.id == nid)
+    async with AsyncSession(async_engine) as session:
+        before = (await session.execute(snapshot)).one()
+        assert before.is_read is False and before.read_at is None
+
+    request_id = uuid.uuid4()
+    denied = await api_client.post(path, headers={**tech1_hdr, "X-Request-Id": str(request_id)})
+    assert denied.status_code == 403, denied.text
+    error = _err(denied)
+    assert error["code"] == "FORBIDDEN_ROLE"
+    assert error["request_id"] == denied.headers["X-Request-Id"] == str(request_id)
+
+    async with AsyncSession(async_engine) as session:
+        assert (await session.execute(snapshot)).one() == before
+        audit = (
+            await session.scalars(select(AuditLog).where(AuditLog.request_id == request_id))
+        ).one()
+        assert audit.action == "FORBIDDEN_ACCESS_DENIED"
+        assert (audit.resource_type, audit.resource_id) == ("NOTIFICATION", nid)
+        assert (audit.response_status, audit.error_code) == (403, "FORBIDDEN_ROLE")
+        assert (audit.method, audit.path) == ("POST", path)
+        assert (audit.actor_username, audit.actor_role_code) == ("tech1", "TECHNICIAN")
+
     r_404 = await api_client.post("/api/v1/notifications/999999/read", headers=insp_hdr)
     assert r_404.status_code == 404
     assert _err(r_404)["code"] == "RESOURCE_NOT_FOUND"
 
-    # 200: owner inspector1 marks read -> is_read + read_at set
-    r_read = await api_client.post(f"/api/v1/notifications/{nid}/read", headers=insp_hdr)
+    r_read = await api_client.post(path, headers=insp_hdr)
     assert r_read.status_code == 200, r_read.text
     body = r_read.json()
     assert body["is_read"] is True
     assert body["read_at"] is not None
 
-    # Repeat read: stays read (idempotent soft-touch), still 200
-    r_read2 = await api_client.post(f"/api/v1/notifications/{nid}/read", headers=insp_hdr)
-    assert r_read2.status_code == 200
-    assert r_read2.json()["is_read"] is True
+    for headers in (insp_hdr, admin_hdr):
+        repeated = await api_client.post(path, headers=headers)
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["is_read"] is True
+        assert repeated.json()["read_at"] == body["read_at"]
 
-    # Admin CAN read someone else's notification (privilege override per code line 372)
-    r_admin = await api_client.post(f"/api/v1/notifications/{nid}/read", headers=admin_hdr)
-    assert r_admin.status_code == 200
+    async with AsyncSession(async_engine) as session:
+        saved = await session.get(NotificationTask, nid)
+        assert saved is not None and saved.is_read is True
+        assert saved.read_at == datetime.fromisoformat(body["read_at"])
+
+
+async def test_concurrent_notification_read_preserves_first_read_at(
+    api_client: AsyncClient,
+    async_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tomori.models.notification_task import NotificationTask
+
+    owner_headers = await auth_headers_for(api_client, "inspector1")
+    admin_headers = await auth_headers_for(api_client, "admin")
+    nid = await _create_inspector_notification(async_engine)
+    path = f"/api/v1/notifications/{nid}/read"
+    both_selected = asyncio.Event()
+    owner_released = asyncio.Event()
+    admin_released = asyncio.Event()
+    request_gates: dict[asyncio.Task[Response], asyncio.Event] = {}
+    selected_sessions: set[AsyncSession] = set()
+    original_scalar = AsyncSession.scalar
+
+    async def pause_after_select(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        result = await original_scalar(session, statement, *args, **kwargs)
+        request_task = asyncio.current_task()
+        gate = request_gates.get(request_task) if request_task is not None else None
+        if (
+            gate is not None
+            and isinstance(statement, Select)
+            and isinstance(result, NotificationTask)
+            and result.id == nid
+        ):
+            assert result.is_read is False and result.read_at is None
+            assert session not in selected_sessions
+            selected_sessions.add(session)
+            if len(selected_sessions) == 2:
+                both_selected.set()
+            await gate.wait()
+        return result
+
+    monkeypatch.setattr(AsyncSession, "scalar", pause_after_select)
+    async with asyncio.timeout(15), asyncio.TaskGroup() as requests:
+        owner = requests.create_task(api_client.post(path, headers=owner_headers))
+        admin = requests.create_task(api_client.post(path, headers=admin_headers))
+        request_gates.update({owner: owner_released, admin: admin_released})
+        await both_selected.wait()
+        owner_released.set()
+        first = await owner
+        assert first.status_code == 200, first.text
+        assert first.json()["is_read"] is True
+        first_read_at = datetime.fromisoformat(first.json()["read_at"])
+        async with AsyncSession(async_engine) as session:
+            saved = await session.get(NotificationTask, nid)
+            assert saved is not None and saved.is_read is True
+            assert saved.read_at == first_read_at
+
+        admin_released.set()
+        second = await admin
+        assert second.status_code == 200, second.text
+        assert second.json()["is_read"] is True
+        assert second.json()["read_at"] == first.json()["read_at"]
+
+    async with AsyncSession(async_engine) as session:
+        saved = await session.get(NotificationTask, nid)
+        assert saved is not None and saved.is_read is True
+        assert saved.read_at == first_read_at

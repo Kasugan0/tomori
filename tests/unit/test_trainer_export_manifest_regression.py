@@ -44,19 +44,24 @@ def test_export_manifest_describes_actual_weights(
     monkeypatch.setattr(trainer, "extract_det_metrics", lambda *_: {"mAP50": 0.5, "mAP50_95": 0.4})
     monkeypatch.setattr(trainer, "_verify_exported_onnx", lambda *_, **__: {"valid": True})
     cfg = trainer.TrainConfig(
-        data_yaml=tmp_path / "data.yaml", export_only=True, weights_override=weight
+        data_yaml=tmp_path / "data.yaml",
+        project_dir=tmp_path / "runs",
+        export_only=True,
+        weights_override=weight,
     )
     result = trainer.run_training_pipeline(cfg)
     assert len(calls) == 2
-    assert calls[0] == weight.resolve()
+    published = trainer.resolve_published_artifacts(cfg.project_dir / f"{cfg.run_name}.json")
+    assert calls[0] == published.best_pt == result.best_pt
+    assert weight.read_bytes() == published.best_pt.read_bytes() == b"selected weight"
     staged_weight = calls[1]
-    assert staged_weight.name == weight.name
-    assert staged_weight.parent.parent == weight.parent.resolve()
+    assert staged_weight.name == published.best_pt.name
+    assert staged_weight.parent.parent == published.best_pt.parent
     assert staged_weight.parent.name.startswith(".export-")
     assert not staged_weight.parent.exists()
-    run_dir = tmp_path
+    run_dir = published.run_dir
     assert result.run_dir == run_dir
-    metrics = json.loads(result.metrics_json.read_text())
+    metrics = json.loads(published.metrics_json.read_text())
     assert metrics["head_contract"]["deploy_artifact"] == str(
         result.best_e2e_onnx.relative_to(run_dir)
     )
@@ -65,7 +70,7 @@ def test_export_manifest_describes_actual_weights(
         return hashlib.sha256(p.read_bytes()).hexdigest()
 
     assert metrics["sha256"] == {
-        weight.name: digest(weight),
+        published.best_pt.name: digest(weight),
         "best_e2e.onnx": digest(result.best_e2e_onnx),
     }
     entries = {}
@@ -73,7 +78,7 @@ def test_export_manifest_describes_actual_weights(
         checksum, name = line.split(maxsplit=1)
         entries[name.strip()] = checksum
     expected = {
-        str(weight.relative_to(run_dir)),
+        str(published.best_pt.relative_to(run_dir)),
         str(result.best_e2e_onnx.relative_to(run_dir)),
         "metrics.json",
     }

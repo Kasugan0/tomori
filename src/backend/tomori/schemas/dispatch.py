@@ -167,7 +167,7 @@ class MaterialItemIn(BaseModel):
 
     material_code: str = Field(min_length=1, max_length=64)
     material_name: str = Field(min_length=1, max_length=128)
-    quantity: Decimal = Field(gt=Decimal("0"), max_digits=10, decimal_places=3)
+    quantity: Decimal = Field(ge=Decimal("0"), max_digits=10, decimal_places=3)
     unit: MaterialUnit
     unit_price: Decimal | None = Field(
         default=None, ge=Decimal("0"), max_digits=12, decimal_places=2

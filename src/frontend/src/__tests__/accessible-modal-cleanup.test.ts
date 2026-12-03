@@ -7,6 +7,8 @@ import AccessibleModal from '@/components/AccessibleModal.vue'
 const fault = vi.hoisted(() => ({
   failNextDeactivate: false,
   failBeforeDeactivate: false,
+  failActivate: false,
+  activationError: new Error('activation failed'),
   returnFocus: [] as Array<boolean | undefined>,
   deactivateReal: [] as Array<() => void>,
 }))
@@ -17,6 +19,15 @@ vi.mock('focus-trap', async (importOriginal) => {
     createFocusTrap: (...args: Parameters<typeof original.createFocusTrap>) => {
       const trap = original.createFocusTrap(...args)
       const deactivate = trap.deactivate.bind(trap)
+      const activate = trap.activate.bind(trap)
+      trap.activate = (...options) => {
+        const result = activate(...options)
+        if (fault.failActivate) {
+          fault.failActivate = false
+          throw fault.activationError
+        }
+        return result
+      }
       fault.deactivateReal.push(() => { deactivate({ returnFocus: false }) })
       trap.deactivate = (...options) => {
         fault.returnFocus.push(options[0]?.returnFocus)
@@ -40,6 +51,7 @@ enableAutoUnmount(afterEach)
 beforeEach(() => {
   fault.failNextDeactivate = false
   fault.failBeforeDeactivate = false
+  fault.failActivate = false
   fault.returnFocus.length = 0
   fault.deactivateReal.length = 0
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
@@ -67,9 +79,12 @@ describe('modal cleanup after deactivation error', () => {
     await vi.waitFor(() => expect(parent.contains(document.activeElement)).toBe(true))
     const outside = document.createElement('button')
     document.body.appendChild(outside)
-    outside.focus()
-    expect(parent.contains(document.activeElement)).toBe(true)
-    outside.remove()
+    try {
+      outside.focus()
+      expect(parent.contains(document.activeElement)).toBe(true)
+    } finally {
+      outside.remove()
+    }
     parentAction.focus()
     await wrapper.setData({ child: true })
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="子窗口"]')?.contains(document.activeElement)).toBe(true))
@@ -89,16 +104,53 @@ describe('modal cleanup after deactivation error', () => {
       await wrapper.setData({ child: true })
       await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="子窗口"]')?.contains(document.activeElement)).toBe(true))
       expect(fault.deactivateReal).toHaveLength(2)
-      fault.deactivateReal[0]!()
       fault.failBeforeDeactivate = true
       await wrapper.setData({ child: false })
       expect(errors.some(error => error instanceof Error && error.message === 'deactivate failed before cleanup')).toBe(true)
-      expect(fault.deactivateReal).toHaveLength(3)
-      expect(document.querySelector('[role="dialog"][aria-label="父窗口"]')?.contains(document.activeElement)).toBe(true)
+      expect(fault.returnFocus).toEqual([true, false])
+      const parent = document.querySelector('[role="dialog"][aria-label="父窗口"]')!
+      const outside = document.createElement('button')
+      document.body.appendChild(outside)
+      try {
+        outside.focus()
+        expect(parent.contains(document.activeElement)).toBe(true)
+      } finally {
+        outside.remove()
+      }
     } finally {
       fault.failBeforeDeactivate = false
-      fault.deactivateReal[1]?.()
       wrapper.unmount()
+      fault.deactivateReal.forEach(deactivate => deactivate())
     }
+  })
+
+  it('emits error without close on handleClose deactivation failure and preserves original activation error', async () => {
+    const host = defineComponent({ components: { AccessibleModal }, data: () => ({ parent: true, child: false }), template: `<div><AccessibleModal v-model:visible="parent" title="父窗口" :render-to-body="false"><button id="parent-btn">父操作</button></AccessibleModal><AccessibleModal v-model:visible="child" title="子窗口" :render-to-body="false"><button>子操作</button></AccessibleModal></div>` })
+    const wrapper = mount(host, { attachTo: document.body, global: { plugins: [ArcoVue], stubs: { transition: false } } })
+    const [parentModal, childModal] = wrapper.findAllComponents(AccessibleModal)
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="父窗口"]')?.contains(document.activeElement)).toBe(true))
+    await wrapper.setData({ child: true })
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="子窗口"]')?.contains(document.activeElement)).toBe(true))
+    fault.failBeforeDeactivate = true
+    await wrapper.setData({ child: false })
+    await vi.waitFor(() => expect(childModal!.emitted('error')).toHaveLength(1))
+    expect((childModal!.emitted('error')![0]![0] as Error).message).toBe('deactivate failed before cleanup')
+    expect(childModal!.emitted('close')).toBeUndefined()
+    const outside = document.createElement('button')
+    document.body.appendChild(outside)
+    try {
+      outside.focus()
+      expect(document.querySelector('[role="dialog"][aria-label="父窗口"]')?.contains(document.activeElement)).toBe(true)
+    } finally {
+      outside.remove()
+    }
+    fault.failActivate = true
+    fault.failBeforeDeactivate = true
+    await wrapper.setData({ child: true })
+    await vi.waitFor(() => expect(childModal!.emitted('error')).toHaveLength(3))
+    expect(childModal!.emitted('error')![1]![0]).toBe(fault.activationError)
+    expect((childModal!.emitted('error')![2]![0] as Error).message).toBe('deactivate failed before cleanup')
+    expect(wrapper.vm.child).toBe(false)
+    expect(parentModal!.emitted('error')).toBeUndefined()
   })
 })

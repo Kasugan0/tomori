@@ -1,9 +1,4 @@
-"""`prepare_dataset` refuses nested directories in any of the six split dirs.
-
-Fails fast before touching anything: an existing stale file in an earlier split
-dir must survive when a later split dir contains a nested directory (empty or a
-symlink to a directory). Flat stale files are cleaned and regenerated normally.
-"""
+"""Existing container assets survive independent dataset publication and failures."""
 
 import json
 from pathlib import Path
@@ -11,7 +6,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tomori.vision.dataset_prep import DatasetPrepConfig, DatasetSourceSpec, prepare_dataset
+from tomori.vision.dataset_prep import (
+    DatasetPrepConfig,
+    DatasetSourceSpec,
+    manifest_cli,
+    prepare_dataset,
+)
 from unit.test_vision_etl_and_eda import _seed_minimal_source
 
 _SPECS = [
@@ -35,12 +35,38 @@ def _split_dirs(out: Path) -> list[Path]:
     return [out / sub / split for split in ("train", "val", "test") for sub in ("images", "labels")]
 
 
+def _prepare(src: Path, out: Path) -> Path:
+    result = prepare_dataset(_cfg(src, out))
+    dataset = result.output_dir
+    assert dataset.name == "dataset"
+    assert dataset.parent.parent == out.resolve()
+    assert dataset.parent.name.startswith(".dataset-")
+    assert result.data_yaml_path == dataset / "data.yaml"
+    assert result.manifest_path == dataset / "prep_manifest.json"
+    assert result.total_kept_images == len(_SPECS)
+    parsed_yaml = yaml.safe_load(result.data_yaml_path.read_text(encoding="utf-8"))
+    assert parsed_yaml["names"] == {**_NAMES, 3: "streetlight_occluded"}
+    assert parsed_yaml["path"] == str(dataset)
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["output_dir"] == str(dataset)
+    assert sum(split["images"] for split in manifest["splits"].values()) == len(_SPECS)
+    for split in ("train", "val", "test"):
+        images = list((dataset / "images" / split).iterdir())
+        labels = list((dataset / "labels" / split).iterdir())
+        assert len(images) == result.split_image_counts[split] > 0
+        assert {p.stem for p in images} == {p.stem for p in labels}
+        assert all(
+            manifest["splits"][split]["class_box_counts"][name] > 0 for name in _NAMES.values()
+        )
+    return dataset
+
+
 @pytest.mark.parametrize(
     "nested_sub",
     ["images/train", "labels/train", "images/val", "labels/val", "images/test", "labels/test"],
 )
 @pytest.mark.parametrize("nested_kind", ["empty_dir", "dir_symlink"])
-def test_nested_dir_in_split_fails_before_any_cleanup(
+def test_nested_dir_in_split_is_preserved(
     tmp_path: Path, nested_sub: str, nested_kind: str
 ) -> None:
     src = tmp_path / "src"
@@ -50,33 +76,28 @@ def test_nested_dir_in_split_fails_before_any_cleanup(
     for p in stale_paths:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("keep me", encoding="utf-8")
-
     nested = out / nested_sub / "nested_thing"
     if nested_kind == "empty_dir":
-        nested.mkdir(parents=True)
+        nested.mkdir()
     else:
         real_dir = tmp_path / "real_dir"
         real_dir.mkdir()
         (real_dir / "inner.jpg").write_bytes(b"junk")
-        nested.parent.mkdir(parents=True, exist_ok=True)
         nested.symlink_to(real_dir, target_is_directory=True)
 
-    with pytest.raises(RuntimeError, match="输出目录存在嵌套子目录，拒绝自动清理") as exc_info:
-        prepare_dataset(_cfg(src, out))
-    assert str(nested) in str(exc_info.value)
+    _prepare(src, out)
 
-    # 全六个 split 旧文件全部保留，且嵌套物本身未被触碰
     for p in stale_paths:
         assert p.read_text(encoding="utf-8") == "keep me"
     if nested_kind == "empty_dir":
-        assert nested.is_dir()
+        assert nested.is_dir() and not nested.is_symlink()
+        assert list(nested.iterdir()) == []
     else:
-        assert nested.is_symlink() and (real_dir / "inner.jpg").is_file()
-    assert not (out / "prep_manifest.json").exists()
-    assert not (out / "data.yaml").exists()
+        assert nested.is_symlink() and nested.resolve() == real_dir
+        assert (real_dir / "inner.jpg").read_bytes() == b"junk"
 
 
-def test_flat_stale_files_cleaned_and_regenerated(tmp_path: Path) -> None:
+def test_flat_stale_files_and_previous_generation_are_preserved(tmp_path: Path) -> None:
     src = tmp_path / "src"
     _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
     out = tmp_path / "out"
@@ -85,20 +106,26 @@ def test_flat_stale_files_cleaned_and_regenerated(tmp_path: Path) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("old", encoding="utf-8")
 
-    res = prepare_dataset(_cfg(src, out))
-    assert res.total_kept_images == len(_SPECS)
+    first = _prepare(src, out)
+    first_manifest = (first / "prep_manifest.json").read_bytes()
+    first_yaml = (first / "data.yaml").read_bytes()
+    first_files = {p.relative_to(first): p.read_bytes() for p in first.rglob("*") if p.is_file()}
+    second = _prepare(src, out)
+
+    assert first != second
+    assert (first / "prep_manifest.json").read_bytes() == first_manifest
+    assert (first / "data.yaml").read_bytes() == first_yaml
+    assert {
+        p.relative_to(first): p.read_bytes() for p in first.rglob("*") if p.is_file()
+    } == first_files
     for p in stale_paths:
-        assert not p.exists()
-    assert (out / "prep_manifest.json").is_file()
-    manifest = json.loads((out / "prep_manifest.json").read_text(encoding="utf-8"))
-    assert sum(split["images"] for split in manifest["splits"].values()) == len(_SPECS)
+        assert p.read_text(encoding="utf-8") == "old"
 
 
 @pytest.mark.parametrize("link_target", ["images", "labels", "images/train", "labels/test"])
-def test_split_root_symlink_fails_and_preserves_external_target(
+def test_split_root_symlink_and_external_target_are_preserved(
     tmp_path: Path, link_target: str
 ) -> None:
-    """`images`/`labels` 或其 split 根为目录符号链接 → fail-fast，外部目标分毫不动。"""
     src = tmp_path / "src"
     _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
     out = tmp_path / "out"
@@ -106,23 +133,19 @@ def test_split_root_symlink_fails_and_preserves_external_target(
     (external / "sentinel").mkdir(parents=True)
     (external / "sentinel" / "inner.txt").write_text("sentinel", encoding="utf-8")
     (external / "loose.txt").write_text("sentinel2", encoding="utf-8")
-
     link = out / link_target
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(external, target_is_directory=True)
 
-    with pytest.raises(RuntimeError, match="输出路径存在符号链接或非预期类型") as exc_info:
-        prepare_dataset(_cfg(src, out))
-    assert str(link) in str(exc_info.value)
+    _prepare(src, out)
 
-    assert link.is_symlink()
+    assert link.is_symlink() and link.resolve() == external
     assert (external / "sentinel" / "inner.txt").read_text(encoding="utf-8") == "sentinel"
     assert (external / "loose.txt").read_text(encoding="utf-8") == "sentinel2"
 
 
 @pytest.mark.parametrize("entry", ["data.yaml", "prep_manifest.json"])
-def test_output_file_symlink_fails_and_preserves_external_file(tmp_path: Path, entry: str) -> None:
-    """`data.yaml`/`prep_manifest.json` 为外部文件符号链接 → fail-fast，不得覆写外部文件。"""
+def test_output_file_symlink_and_external_file_are_preserved(tmp_path: Path, entry: str) -> None:
     src = tmp_path / "src"
     _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
     out = tmp_path / "out"
@@ -133,41 +156,32 @@ def test_output_file_symlink_fails_and_preserves_external_file(tmp_path: Path, e
     link = out / entry
     link.symlink_to(external_file)
 
-    with pytest.raises(RuntimeError, match="输出路径存在符号链接或非预期类型") as exc_info:
-        prepare_dataset(_cfg(src, out))
-    assert str(link) in str(exc_info.value)
+    _prepare(src, out)
 
-    assert link.is_symlink()
+    assert link.is_symlink() and link.resolve() == external_file
     assert external_file.read_text(encoding="utf-8") == "do-not-touch"
 
 
-def test_regular_file_in_later_split_blocks_without_partial_cleanup(tmp_path: Path) -> None:
-    """后序 split 根为普通文件 → fail-fast；前序 split 旧文件不得被提前清掉。"""
+def test_regular_file_in_later_split_and_stale_files_are_preserved(tmp_path: Path) -> None:
     src = tmp_path / "src"
     _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
     out = tmp_path / "out"
     stale_paths = [d / "stale.txt" for d in _split_dirs(out)]
-    for p in stale_paths:
+    for p in stale_paths[:-1]:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("keep me", encoding="utf-8")
-    # 把最后一个 split 根替换为普通文件（目录非空时先删目录再放文件）
-    blocker_dir = out / "labels" / "test"
-    blocker_dir.joinpath("stale.txt").unlink()
-    blocker_dir.rmdir()
-    blocker_dir.write_text("i am a file", encoding="utf-8")
+    blocker = out / "labels" / "test"
+    blocker.write_text("i am a file", encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="输出路径存在符号链接或非预期类型") as exc_info:
-        prepare_dataset(_cfg(src, out))
-    assert str(blocker_dir) in str(exc_info.value)
+    _prepare(src, out)
 
     for p in stale_paths[:-1]:
         assert p.read_text(encoding="utf-8") == "keep me"
-    assert blocker_dir.read_text(encoding="utf-8") == "i am a file"
+    assert blocker.is_file() and blocker.read_text(encoding="utf-8") == "i am a file"
 
 
 @pytest.mark.parametrize("entry", ["data.yaml", "prep_manifest.json"])
-def test_output_file_hardlink_fails_and_preserves_external_file(tmp_path: Path, entry: str) -> None:
-    """metadata 与外部文件同 inode 硬链接（st_nlink>1）→ fail-fast，不得截断外部内容。"""
+def test_output_file_hardlink_and_external_file_are_preserved(tmp_path: Path, entry: str) -> None:
     src = tmp_path / "src"
     _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
     out = tmp_path / "out"
@@ -182,9 +196,7 @@ def test_output_file_hardlink_fails_and_preserves_external_file(tmp_path: Path, 
         sentinel.parent.mkdir(parents=True, exist_ok=True)
         sentinel.write_text("preserve-split", encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="输出元数据存在多个硬链接，拒绝覆盖") as exc_info:
-        prepare_dataset(_cfg(src, out))
-    assert str(link) in str(exc_info.value)
+    _prepare(src, out)
 
     assert link.samefile(external_file)
     assert external_file.read_text(encoding="utf-8") == "hardlinked-sentinel"
@@ -193,8 +205,7 @@ def test_output_file_hardlink_fails_and_preserves_external_file(tmp_path: Path, 
         assert sentinel.read_text(encoding="utf-8") == "preserve-split"
 
 
-def test_existing_plain_metadata_files_are_replaced(tmp_path: Path) -> None:
-    """单链接既有 `data.yaml`/`prep_manifest.json` 属正常复用：被新内容替换且可解析。"""
+def test_existing_plain_metadata_files_are_preserved(tmp_path: Path) -> None:
     src = tmp_path / "src"
     _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
     out = tmp_path / "out"
@@ -202,11 +213,43 @@ def test_existing_plain_metadata_files_are_replaced(tmp_path: Path) -> None:
     (out / "data.yaml").write_text("stale-yaml", encoding="utf-8")
     (out / "prep_manifest.json").write_text("stale-manifest", encoding="utf-8")
 
-    res = prepare_dataset(_cfg(src, out))
-    assert res.total_kept_images == len(_SPECS)
-    data_yaml = (out / "data.yaml").read_text(encoding="utf-8")
-    parsed_yaml = yaml.safe_load(data_yaml)
-    assert parsed_yaml["names"] == {**_NAMES, 3: "streetlight_occluded"}
-    assert parsed_yaml["path"] == str(out.resolve())
-    manifest = json.loads((out / "prep_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["output_dir"] == str(out.resolve())
+    _prepare(src, out)
+
+    assert (out / "data.yaml").read_text(encoding="utf-8") == "stale-yaml"
+    assert (out / "prep_manifest.json").read_text(encoding="utf-8") == "stale-manifest"
+
+
+@pytest.mark.parametrize("failure_point", ["stage", "publish"])
+def test_failure_preserves_existing_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
+    src = tmp_path / "src"
+    _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
+    out = tmp_path / "out"
+    previous = _prepare(src, out)
+    previous_files = {
+        p.relative_to(previous): p.read_bytes() for p in previous.rglob("*") if p.is_file()
+    }
+    sentinel = out / "data.yaml"
+    sentinel.write_text("original", encoding="utf-8")
+    external = tmp_path / "external.txt"
+    external.write_text("external", encoding="utf-8")
+    link = out / "prep_manifest.json"
+    link.symlink_to(external)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("injected failure")
+
+    if failure_point == "stage":
+        monkeypatch.setattr(manifest_cli, "_write_data_yaml", fail)
+    else:
+        monkeypatch.setattr(Path, "rename", fail)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        prepare_dataset(_cfg(src, out))
+
+    assert sentinel.read_text(encoding="utf-8") == "original"
+    assert link.is_symlink() and link.resolve() == external
+    assert external.read_text(encoding="utf-8") == "external"
+    assert {
+        p.relative_to(previous): p.read_bytes() for p in previous.rglob("*") if p.is_file()
+    } == previous_files

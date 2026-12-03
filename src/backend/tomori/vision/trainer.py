@@ -27,8 +27,9 @@ import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -215,8 +216,8 @@ def validate_data_yaml(data_yaml: Path) -> tuple[dict[str, Any], list[str], int]
             f"data.yaml names 不是 config.RAW_CLASSES 的前缀子集: vocab={vocab}，实际 {actual}"
         )
     nc_val = parsed.get("nc")
-    if nc_val is not None and int(nc_val) != len(actual):
-        raise ValueError(f"data.yaml nc={nc_val} 与 names 实际 {len(actual)} 不一致")
+    if "nc" in parsed and (type(nc_val) is not int or nc_val != len(actual)):
+        raise ValueError(f"data.yaml nc={nc_val!r} 必须为与 names 数量一致的整数 {len(actual)}")
 
     if "train" not in parsed:
         return parsed, actual, 0
@@ -427,8 +428,25 @@ def _train_kwargs(cfg: TrainConfig, batch: int) -> dict[str, Any]:
     }
 
 
-def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
-    """执行（或 `--dry-run` 预演）YOLO26s@1280 训练、val/test 评估、ONNX 导出与清单落盘."""
+@contextmanager
+def _export_scratch(weights_dir: Path) -> Iterator[str]:
+    scratch = tempfile.TemporaryDirectory(prefix=".export-", dir=weights_dir)
+    try:
+        yield scratch.name
+    except BaseException as exc:
+        try:
+            scratch.cleanup()
+        except OSError as cleanup_error:
+            exc.add_note(f"导出临时目录清理失败 {scratch.name}: {cleanup_error}")
+        raise
+    else:
+        scratch.cleanup()
+
+
+def _run_training_staged(
+    cfg: TrainConfig, *, weight_inputs: Sequence[dict[str, str]] = ()
+) -> TrainArtifacts:
+    """在独占目录执行训练、评估、导出和清单生成。"""
     os.environ["YOLO_AUTOINSTALL"] = "False"
     # `data.yaml` 是训练类表权威源：`validate_data_yaml` 返回 `data.yaml.names`
     # （`nc=4`/`nc=3` 均合法），透传给 `metrics.json`/`per_class`/`extract_det_metrics`
@@ -509,6 +527,8 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
             if trainer_obj is not None and getattr(trainer_obj, "save_dir", None) is not None
             else (cfg.project_dir / cfg.run_name)
         )
+        if run_dir.resolve() != target_run.resolve():
+            raise ValueError(f"训练器输出目录不属于本次运行: {run_dir}")
         weights_dir = run_dir / "weights"
         best_pt = (
             Path(trainer_obj.best)
@@ -520,8 +540,16 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
             if trainer_obj is not None and getattr(trainer_obj, "last", None) is not None
             else (weights_dir / "last.pt")
         )
+        if (
+            best_pt.resolve() != (weights_dir / "best.pt").resolve()
+            or last_pt.resolve() != (weights_dir / "last.pt").resolve()
+        ):
+            raise ValueError("训练器权重路径不属于本次运行")
         if not best_pt.is_file():
             raise FileNotFoundError(f"训练结束但未生成 best.pt: {best_pt}")
+        if run_dir.is_symlink() or weights_dir.is_symlink():
+            raise ValueError("训练目录不能是符号链接")
+        _regular_file(best_pt)
         stopped_epoch = getattr(trainer_obj, "epoch", None)
         stopped_epoch_1based = int(stopped_epoch) + 1 if stopped_epoch is not None else None
         # 若显式开启两阶段精修且因早停未触发 close_mosaic，从 best.pt 追加无 Mosaic 微调
@@ -555,6 +583,8 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
                 if p_trainer is not None and getattr(p_trainer, "best", None) is not None
                 else None
             )
+            if p_best is not None and not p_best.resolve().is_relative_to(polish_run.resolve()):
+                raise ValueError("精修权重路径不属于本次运行")
             if p_best is not None and p_best.is_file():
                 # 精修产物接管部署位：pre-polish best 改名留证，
                 # `weights/best.pt` 始终指向被评估/导出/记入清单的最终权重，
@@ -629,7 +659,7 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
         )
         test_summary_e2e = extract_det_metrics(test_e2e, class_names)
 
-    with tempfile.TemporaryDirectory(prefix=".export-", dir=weights_dir) as stage_name:
+    with _export_scratch(weights_dir) as stage_name:
         stage = Path(stage_name)
         # 导出端到端无 NMS ONNX（不硬写 opset=17，使用 Ultralytics 默认 opset）
         staged_pt = stage / best_pt.name
@@ -674,6 +704,7 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
             "generated_at": datetime.now(tz=UTC).isoformat(),
             "model_version": cfg.model_version,
             "base_model": cfg.base_model.name,
+            "weight_inputs": list(weight_inputs),
             "ultralytics_version": str(getattr(ultralytics_mod, "__version__", "unknown")),
             "imgsz": cfg.imgsz,
             "nms": False,
@@ -783,6 +814,211 @@ def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
             val_map50_95=val_metrics_e2e.get("mAP50_95"),
             dry_run=False,
         )
+
+
+@dataclass(frozen=True)
+class PublishedArtifacts:
+    run_dir: Path
+    best_pt: Path
+    best_e2e_onnx: Path
+    metrics_json: Path
+    sha256sums: Path
+
+
+def _regular_file(path: Path) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"发布文件不是普通文件: {path}")
+
+
+def _resolve_bundle(project: Path, payload: object) -> PublishedArtifacts:
+    if not isinstance(payload, dict) or set(payload) != {"version", "bundle"}:
+        raise ValueError("发布指针格式无效")
+    name = payload["bundle"]
+    if type(payload["version"]) is not int or payload["version"] != 1:
+        raise ValueError("发布指针版本无效")
+    if not isinstance(name, str) or not _valid_name(name) or not name.startswith(".vision-bundle-"):
+        raise ValueError("发布目录名称无效")
+    bundle = project / name
+    run = bundle / "run"
+    weights = run / "weights"
+    for directory in (bundle, run, weights):
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError(f"发布目录无效: {directory}")
+    artifacts = PublishedArtifacts(
+        run_dir=run,
+        best_pt=weights / "best.pt",
+        best_e2e_onnx=weights / "best_e2e.onnx",
+        metrics_json=run / "metrics.json",
+        sha256sums=run / "SHA256SUMS",
+    )
+    for path in (
+        artifacts.best_pt,
+        artifacts.best_e2e_onnx,
+        artifacts.metrics_json,
+        artifacts.sha256sums,
+    ):
+        _regular_file(path)
+    required = {"weights/best.pt", "weights/best_e2e.onnx", "metrics.json"}
+    allowed = required | {
+        "weights/last.pt",
+        "weights/best_pre_polish.pt",
+        "results.csv",
+        "args.yaml",
+    }
+    seen: set[str] = set()
+    checked = {artifacts.sha256sums: artifacts.sha256sums.stat()}
+    for line in artifacts.sha256sums.read_text(encoding="utf-8").splitlines():
+        digest, separator, name = line.partition("  ")
+        if not separator or name not in allowed or name in seen:
+            raise ValueError("发布清单包含非法或重复条目")
+        target = run / name
+        _regular_file(target)
+        checked[target] = target.stat()
+        if len(digest) != 64 or digest != _sha256_file(target):
+            raise ValueError(f"发布文件摘要不匹配: {name}")
+        seen.add(name)
+    if not required <= seen:
+        raise ValueError("发布清单缺少必要条目")
+    for path, before in checked.items():
+        _regular_file(path)
+        after = path.stat()
+        if (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        ) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError(f"校验期间发布文件发生变化: {path}")
+    return artifacts
+
+
+def _valid_name(name: str) -> bool:
+    return (
+        bool(name) and name not in {".", ".."} and not any(c in name for c in ("/", "\\", "\x00"))
+    )
+
+
+def resolve_published_artifacts(pointer: Path) -> PublishedArtifacts:
+    """读取一次发布指针并验证同一批次的文件及摘要。"""
+    pointer = pointer.absolute()
+    _regular_file(pointer)
+    payload = json.loads(pointer.read_text(encoding="utf-8"))
+    return _resolve_bundle(pointer.parent, payload)
+
+
+def run_training_pipeline(cfg: TrainConfig) -> TrainArtifacts:
+    """在独占目录完成工作，并以不覆盖的单个入口发布。"""
+    os.environ["YOLO_AUTOINSTALL"] = "False"
+    if not _valid_name(cfg.run_name):
+        raise ValueError("run_name 必须是单段目录名称")
+    if cfg.dry_run:
+        return _run_training_staged(cfg)
+    data_dict, class_names, train_count = validate_data_yaml(cfg.data_yaml)
+    if not train_count:
+        raise ValueError("真实训练或评估必须指定非空训练集")
+    del data_dict, class_names
+    project = cfg.project_dir.absolute()
+    pointer = project / f"{cfg.run_name}.json"
+    if os.path.lexists(pointer):
+        raise FileExistsError(f"运行目录已有发布清单，请使用新目录: {pointer}")
+    legacy_run = project / cfg.run_name
+    legacy_weights = legacy_run / "weights"
+    if not cfg.export_only and (
+        any((legacy_run / name).exists() for name in ("metrics.json", "SHA256SUMS"))
+        or (legacy_weights / "best_e2e.onnx").exists()
+    ):
+        raise FileExistsError(f"运行目录已有发布清单，请使用新目录: {legacy_run}")
+    if not cfg.export_only and any(
+        (legacy_weights / name).exists() for name in ("best.pt", "last.pt")
+    ):
+        raise FileExistsError(f"训练目录已有权重，请使用新目录: {legacy_weights}")
+    if not cfg.export_only and os.path.lexists(legacy_run):
+        raise FileExistsError(f"运行目录已存在，请使用新名称: {legacy_run}")
+    if (
+        not cfg.export_only
+        and cfg.mosaic_polish_epochs > 0
+        and os.path.lexists(project / f"{cfg.run_name}_polish")
+    ):
+        raise FileExistsError(f"精修目录已存在，请使用新目录: {project / f'{cfg.run_name}_polish'}")
+    if cfg.export_only:
+        if cfg.weights_override is None or not cfg.weights_override.is_file():
+            raise FileNotFoundError(
+                f"--export-only 需要有效的 --weights 文件: {cfg.weights_override}"
+            )
+        _regular_file(cfg.weights_override)
+    else:
+        if not cfg.base_model.is_file():
+            raise FileNotFoundError(f"底模文件不存在: {cfg.base_model}")
+    if project.is_symlink():
+        raise ValueError(f"项目目录不能是符号链接: {project}")
+    project.mkdir(parents=True, exist_ok=True)
+    bundle = Path(tempfile.mkdtemp(prefix=".vision-bundle-", dir=project))
+    bundle_identity = bundle.lstat()
+    link_attempted = False
+    try:
+        staged_cfg = replace(cfg, project_dir=bundle, run_name="run")
+        if cfg.export_only and cfg.weights_override is not None:
+            source_input = cfg.weights_override
+            role = "weights_override"
+            weights = bundle / "run" / "weights"
+            weights.mkdir(parents=True)
+            snapshot = weights / "best.pt"
+            shutil.copy2(source_input, snapshot)
+            staged_cfg = replace(staged_cfg, weights_override=snapshot)
+        else:
+            source_input = cfg.base_model
+            role = "base_model"
+            inputs = bundle / "inputs"
+            inputs.mkdir()
+            snapshot = inputs / source_input.name
+            shutil.copy2(source_input, snapshot)
+            staged_cfg = replace(staged_cfg, base_model=snapshot)
+        weight_inputs = [
+            {
+                "role": role,
+                "source_name": source_input.name,
+                "sha256": _sha256_file(snapshot),
+                "verification": "unverified",
+                "verification_scope": "file_identity_only",
+            }
+        ]
+        result = _run_training_staged(staged_cfg, weight_inputs=weight_inputs)
+        payload = {"version": 1, "bundle": bundle.name}
+        resolved = _resolve_bundle(project, payload)
+        source = bundle / "publication.json"
+        with source.open("x", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+            stream.write("\n")
+        link_attempted = True
+        os.link(source, pointer)
+        return replace(
+            result,
+            run_dir=resolved.run_dir,
+            best_pt=resolved.best_pt,
+            best_e2e_onnx=resolved.best_e2e_onnx,
+            metrics_json=resolved.metrics_json,
+            sha256sums=resolved.sha256sums,
+        )
+    except BaseException as exc:
+        if link_attempted:
+            exc.add_note(f"发布结果未知，保留本次目录供检查: {bundle}")
+            raise
+        try:
+            parent_fd = os.open(project, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                current = os.stat(bundle.name, dir_fd=parent_fd, follow_symlinks=False)
+                if not os.path.samestat(bundle_identity, current):
+                    exc.add_note(f"目录身份已改变，未清理: {bundle}")
+                elif not shutil.rmtree.avoids_symlink_attacks:
+                    exc.add_note(f"平台不支持安全清理，保留目录: {bundle}")
+                else:
+                    shutil.rmtree(bundle.name, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+        except OSError as cleanup_error:
+            exc.add_note(f"清理失败或目录已更改，保留路径 {bundle}: {cleanup_error}")
+        raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:

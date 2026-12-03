@@ -78,6 +78,8 @@ async def test_ticket_candidate_aba_old_error_does_not_clear_new_request(
             assert statuses == [200, 200] and not delivered[1].is_set()
             release[0].set()
             await asyncio.wait_for(delivered[0].wait(), 10)
+            assert not delivered[1].is_set()
+            # Component-level ABA tests await the old handler's Promise settlement.
             await page.get_by_text("正在查询本区域合规维修员").wait_for(state="visible")
             assert await page.get_by_text("旧详情候选错误", exact=False).count() == 0
             release[1].set()

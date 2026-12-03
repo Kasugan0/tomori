@@ -1,3 +1,4 @@
+import { webcrypto } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import ArcoVue from '@arco-design/web-vue'
@@ -10,6 +11,21 @@ import { pinia } from '@/stores/pinia'
 import { useAuthStore } from '@/stores/auth'
 import { useInspectionStore } from '@/stores/inspection'
 import { useMetadataStore } from '@/stores/metadata'
+import type { AuthMeOut } from '@/shared/types'
+
+const validFrom = '2000-01-01T00:00:00Z'
+const inspectorMe: AuthMeOut = {
+  account: {
+    id: 37, username: 'inspector', full_name: '巡查员', employee_no: null, phone: null,
+    email: null, status: 'ACTIVE', role_code: 'INSPECTOR', skills: [], max_active_dispatch: 0,
+    token_version: 1, manager_account_id: null, last_login_at: null, created_at: validFrom,
+  },
+  role_code: 'INSPECTOR',
+  scope_authorizations: [{
+    id: 1, account_id: 37, region_id: 1, scope_type: 'INSPECT', is_active: true,
+    valid_from: validFrom, valid_to: null, granted_by_account_id: null, remark: null, created_at: validFrom,
+  }],
+}
 
 const originalAdapter = apiClient.defaults.adapter
 let calls: Array<{ url: string, body: unknown }>
@@ -18,16 +34,18 @@ let visionUnavailable: string | null = null
 let qualityFail = false
 
 enableAutoUnmount(afterEach)
-beforeEach(() => {
+beforeEach(async () => {
+  sessionStorage.clear()
+  vi.stubGlobal('crypto', webcrypto)
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
   vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   calls = []
   ticketError = false
   visionUnavailable = null
   qualityFail = false
-  useAuthStore(pinia).clearSession()
-  useAuthStore(pinia).token = 'token'
-  useAuthStore(pinia).roleCode = 'INSPECTOR'
+  const auth = useAuthStore(pinia)
+  auth.clearSession()
+  auth.token = 'token'
   useInspectionStore(pinia).reset()
   useInspectionStore(pinia).lightingPointId = null
   useInspectionStore(pinia).regionId = null
@@ -47,18 +65,22 @@ beforeEach(() => {
       const response: AxiosResponse = { data: { error: { code: 'DUPLICATE_ACTIVE_TICKET', message: '已有工单' } }, status: 409, statusText: 'Conflict', headers: new AxiosHeaders(), config }
       throw new AxiosError('conflict', undefined, config, undefined, response)
     }
-    let data: unknown = { id: 5, ticket_no: 'T-5' }
+    let data: unknown = { id: 5, ticket_no: 'T-5', status: 'PENDING_DISPATCH' }
+    if (config.method === 'get' && url === '/auth/me') data = inspectorMe
+    if (config.method === 'get' && url === '/tickets/5/operation-fence') data = { version: 1, epoch: '3e3520dc-50a8-4736-a6c6-0f987e283865', generation: '7' }
     if (url === '/health') data = { upload_limits: { max_files: 10, max_file_bytes: 15 * 1024 * 1024, ai_request_timeout_ms: 30000 } }
     if (url === '/lighting-points') data = { items: [{ id: 2, point_code: 'P-2', name: '路口灯', region_id: 1, road_name: '东路' }, { id: 3, point_code: 'P-3', name: '桥头灯', region_id: 1, road_name: '西路' }], total: 2, page: 1, page_size: 100 }
     if (url === '/facility-assets') data = { items: [{ id: 8, lighting_point_id: 2, asset_code: 'A-8', name: '灯具' }], total: 1, page: 1, page_size: 100 }
-    if (url === '/tickets/ai-candidates') data = { ticket: { id: 5, ticket_no: 'T-5', lighting_point_id: 2, facility_asset_id: null, title: '疑似灭灯', fault_type: 'LAMP_OUT', description: null }, evidences: [{ id: 10, ai_result_json: { image_width: 100, image_height: 100, image_quality: { quality_grade: qualityFail ? 'fail' : 'pass', scene_lighting: 'night', warnings: qualityFail ? ['模糊'] : [] }, candidates: [{ candidate_id: 'c1', is_fault_candidate: true, candidate_fault_type: 'LAMP_OUT', raw_class: 'lamp_out', fused_confidence: 0.9, bbox_norm: [0.1, 0.2, 0.5, 0.8], opencv_roi_metrics: { fusion_status: 'consistent' }, suggested_severity_hint: 'none', diagnostic_summary: '疑似灭灯' }] } }] }
+    if (config.method === 'post' && url === '/tickets/ai-candidates') data = { ticket: { id: 5, ticket_no: 'T-5', status: 'AI_CANDIDATE_PENDING', reporter_account_id: inspectorMe.account.id, lighting_point_id: 2, region_id: 1, facility_asset_id: null, title: '疑似灭灯', fault_type: 'LAMP_OUT', description: null }, evidences: [{ id: 10, ai_result_json: { image_width: 100, image_height: 100, image_quality: { quality_grade: qualityFail ? 'fail' : 'pass', scene_lighting: 'night', warnings: qualityFail ? ['模糊'] : [] }, candidates: [{ candidate_id: 'c1', is_fault_candidate: true, candidate_fault_type: 'LAMP_OUT', raw_class: 'lamp_out', fused_confidence: 0.9, bbox_norm: [0.1, 0.2, 0.5, 0.8], opencv_roi_metrics: { fusion_status: 'consistent' }, suggested_severity_hint: 'none', diagnostic_summary: '疑似灭灯' }] } }] }
     return { data, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
+  await auth.loadMe()
 })
 afterEach(() => {
   apiClient.defaults.adapter = originalAdapter
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  sessionStorage.clear()
   const store = useInspectionStore(pinia)
   store.reset()
   store.lightingPointId = null
@@ -238,7 +260,7 @@ describe('inspection reporting', () => {
   })
 
   it('limits point choices to active inspection authorizations', async () => {
-    const scope = { id: 1, account_id: 1, region_id: 1, region_name: '东区', scope_type: 'INSPECT' as const, is_active: true, valid_from: '2026-01-01', valid_to: null, granted_by_account_id: null, remark: null, created_at: '2026-01-01' }
+    const scope = inspectorMe.scope_authorizations[0]
     useAuthStore(pinia).scopeAuthorizations = [scope, { ...scope, id: 2, region_id: 2, is_active: false }, { ...scope, id: 3, region_id: 2, scope_type: 'REPAIR' }]
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
@@ -585,7 +607,7 @@ describe('inspection reporting', () => {
       expect(submit.attributes('disabled')).toBeUndefined()
       await submit.trigger('click')
       await confirmDialog('提交故障工单确认', '确认提交')
-      expect(calls.find(call => call.url === '/tickets/5/confirm')?.body).toMatchObject({ fault_type: 'LAMP_OUT', candidate_decisions: [{ evidence_id: 10, candidate_id: 'c1', decision: 'confirmed' }] })
+      await vi.waitFor(() => expect(calls.find(call => call.url === '/tickets/5/confirm')?.body).toMatchObject({ fault_type: 'LAMP_OUT', candidate_decisions: [{ evidence_id: 10, candidate_id: 'c1', decision: 'confirmed' }] }))
       expect(router.currentRoute.value.path).toBe('/tickets/5')
     }
     wrapper.unmount()

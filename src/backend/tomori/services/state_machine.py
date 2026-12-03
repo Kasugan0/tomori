@@ -41,6 +41,10 @@ from tomori.services.exceptions import (
     VALIDATION_ERROR,
     AppError,
 )
+from tomori.services.request_identity import (
+    audit_snapshot_with_raw_request_id,
+    canonical_audit_request_id,
+)
 
 __all__ = [
     "DISPATCH_STATES",
@@ -340,7 +344,7 @@ def build_audit_entry(
     method: str = "POST",
     path: str = "/internal",
     response_status: int = 200,
-    request_id: uuid.UUID | None = None,
+    request_id: str | uuid.UUID | None = None,
     idempotency_key: str | None = None,
     request_payload: dict[str, Any] | None = None,
     request_payload_hash: str | None = None,
@@ -353,16 +357,21 @@ def build_audit_entry(
 ) -> AuditLog:
     """构造待写审计对象（严格 append-only，支持幂等包装器在 flush 前绑定幂等列）。"""
     meta = audit_meta or {}
-    raw_req_id = request_id or meta.get("request_id")
-    if isinstance(raw_req_id, uuid.UUID):
-        resolved_req_id = raw_req_id
-    elif isinstance(raw_req_id, str):
-        try:
-            resolved_req_id = uuid.UUID(raw_req_id)
-        except ValueError:
-            resolved_req_id = uuid.uuid4()
-    else:
-        resolved_req_id = uuid.uuid4()
+    meta_request_id = meta.get("request_id")
+    raw_request_id = (
+        request_id
+        if isinstance(request_id, str)
+        else meta_request_id
+        if isinstance(meta_request_id, str)
+        else None
+    )
+    resolved_req_id = (
+        canonical_audit_request_id(raw_request_id)
+        if raw_request_id is not None
+        else request_id
+        if isinstance(request_id, uuid.UUID)
+        else uuid.uuid4()
+    )
 
     raw_method = str(meta.get("method", method)).upper()
     resolved_method = raw_method if raw_method in _AUDIT_METHODS else "POST"
@@ -405,7 +414,11 @@ def build_audit_entry(
         ),
         response_status=resolved_status,
         error_code=resolved_error_code,
-        business_snapshot_json=_json_safe(snapshot) if snapshot is not None else None,
+        business_snapshot_json=(
+            _json_safe(audit_snapshot_with_raw_request_id(snapshot, raw_request_id))
+            if snapshot is not None or raw_request_id is not None
+            else None
+        ),
         response_body_json=_json_safe(eff_resp_body) if eff_resp_body is not None else None,
         client_ip=client_ip if client_ip is not None else meta.get("client_ip"),
         user_agent=str(raw_ua)[:256] if raw_ua else None,
@@ -680,7 +693,7 @@ async def transition_ticket(
     now: datetime | None = None,
     snapshot_extra: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
-    request_id: uuid.UUID | None = None,
+    request_id: str | uuid.UUID | None = None,
     audit_meta: Mapping[str, Any] | None = None,
     notify: Iterable[tuple[str, Sequence[int]]] = (),
     persist_audit: bool = True,
@@ -878,7 +891,7 @@ async def transition_dispatch(
     reject_reason: str | None = None,
     escalate_reason: str | None = None,
     now: datetime | None = None,
-    request_id: uuid.UUID | None = None,
+    request_id: str | uuid.UUID | None = None,
     audit_meta: Mapping[str, Any] | None = None,
     persist_audit: bool = False,
     write_audit: bool | None = None,
@@ -1025,7 +1038,7 @@ async def transition_rework(
     decision: str | None = None,
     note: str | None = None,
     now: datetime | None = None,
-    request_id: uuid.UUID | None = None,
+    request_id: str | uuid.UUID | None = None,
     audit_meta: Mapping[str, Any] | None = None,
     persist_audit: bool = False,
     write_audit: bool | None = None,
@@ -1112,7 +1125,7 @@ async def transition_notification(
     last_error: str | None = None,
     next_retry_at: datetime | None = None,
     now: datetime | None = None,
-    request_id: uuid.UUID | None = None,
+    request_id: str | uuid.UUID | None = None,
     audit_meta: Mapping[str, Any] | None = None,
     persist_audit: bool = True,
     write_audit: bool | None = None,

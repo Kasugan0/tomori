@@ -70,6 +70,14 @@ class RepairProcess(Base):
 
     __table_args__ = (
         UniqueConstraint(
+            "id",
+            "dispatch_record_id",
+            "ticket_id",
+            "technician_account_id",
+            "electrical_safety_checked",
+            name="uq_repair_processes_completion_identity",
+        ),
+        UniqueConstraint(
             "dispatch_record_id",
             name="uq_repair_processes_dispatch_record_id",
         ),

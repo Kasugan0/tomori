@@ -27,7 +27,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 import tomori.services.dispatch as dispatch_service
-from integration.conftest import auth_headers_for, new_idem_key
+from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
 from integration.test_api_state_machine import (
     _accept_and_complete,
     _create_manual_ticket,
@@ -80,7 +80,7 @@ async def _drive_to_rework_pending_dispatch(
     r_rej = await api_client.post(
         f"/api/v1/tickets/{tid}/acceptance",
         json={"decision": "REJECTED", "comment": "验收不合格返修"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("t23-ar")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "acceptance"),
     )
     assert r_rej.status_code == 200, r_rej.text
     body = r_rej.json()
@@ -130,7 +130,7 @@ async def test_overdue_reject_redispatch_gets_fresh_accept_deadline(
             "technician_account_id": cand["account_id"],
             "scope_authorization_id": cand["scope_authorization_id"],
         },
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("t23-disp")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
     )
     assert dispatched.status_code == 201, dispatched.text
     body = dispatched.json()
@@ -253,7 +253,7 @@ async def test_rework_dispatch_reject_recovers_consistent_states(
     approved = await api_client.post(
         f"/api/v1/tickets/{tid}/acceptance",
         json={"decision": "APPROVED"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("t23-rw-ok")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "acceptance"),
     )
     assert approved.status_code == 200, approved.text
     assert approved.json()["ticket"]["status"] == "CLOSED"
@@ -302,7 +302,7 @@ async def test_rework_three_rejections_enter_review_and_cancel(
     resolved = await api_client.post(
         f"/api/v1/tickets/{tid}/review-resolve",
         json={"resolution": "TERMINATE_CANCEL", "reason": "现场条件不足终止工单"},
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("t23-cancel")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "review_resolve"),
     )
     assert resolved.status_code == 200, resolved.text
     assert resolved.json()["status"] == "CANCELLED"
@@ -365,7 +365,7 @@ async def test_rework_dispatch_escalate_review_resolves_terminal_states(
     resolved = await api_client.post(
         f"/api/v1/tickets/{tid}/review-resolve",
         json={"resolution": "APPROVE_REASSIGN", "reason": "批准重新派工处理升级现场"},
-        headers={**admin_hdr, "Idempotency-Key": new_idem_key("t23-rev")},
+        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "review_resolve"),
     )
     assert resolved.status_code == 200, resolved.text
     assert resolved.json()["status"] == "PENDING_DISPATCH"
@@ -392,7 +392,7 @@ async def test_rework_dispatch_escalate_review_resolves_terminal_states(
     approved = await api_client.post(
         f"/api/v1/tickets/{tid}/acceptance",
         json={"decision": "APPROVED"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("t23-es-ok")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "acceptance"),
     )
     assert approved.status_code == 200, approved.text
     assert approved.json()["ticket"]["status"] == "CLOSED"
@@ -457,7 +457,7 @@ async def test_rework_dispatch_sla_timeout_recycle_recovers_consistent_states(
     approved = await api_client.post(
         f"/api/v1/tickets/{tid}/acceptance",
         json={"decision": "APPROVED"},
-        headers={**insp_hdr, "Idempotency-Key": new_idem_key("recycle")},
+        headers=await ticket_operation_headers(api_client, insp_hdr, tid, "acceptance"),
     )
     assert approved.status_code == 200, approved.text
     assert approved.json()["rework_order"]["status"] == "PASSED"
@@ -555,22 +555,25 @@ async def test_concurrent_dispatch_respects_technician_active_cap(
 
     monkeypatch.setattr(dispatch_service, "_count_active_dispatches", synchronized_count)
 
-    async def _dispatch(tid: int) -> Response:
+    first_headers = await ticket_operation_headers(api_client, admin_hdr, t1, "dispatch")
+    second_headers = await ticket_operation_headers(api_client, admin_hdr, t2, "dispatch")
+
+    async def _dispatch(tid: int, headers: dict[str, str]) -> Response:
         return await api_client.post(
             f"/api/v1/tickets/{tid}/dispatch",
             json={
                 "technician_account_id": cand["account_id"],
                 "scope_authorization_id": cand["scope_authorization_id"],
             },
-            headers={**admin_hdr, "Idempotency-Key": new_idem_key("t23-d")},
+            headers=headers,
         )
 
-    first_task = asyncio.create_task(_dispatch(t1))
+    first_task = asyncio.create_task(_dispatch(t1, first_headers))
     second_task: asyncio.Task[Response] | None = None
     try:
         await asyncio.wait_for(held.wait(), timeout=15)
         assert holder_pid is not None
-        second_task = asyncio.create_task(_dispatch(t2))
+        second_task = asyncio.create_task(_dispatch(t2, second_headers))
         async with AsyncSession(async_engine) as observer:
             async with asyncio.timeout(15):
                 while True:

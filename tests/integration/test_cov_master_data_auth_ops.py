@@ -2,30 +2,81 @@
 
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import auth_headers_for
+from tomori.models.audit_log import AuditLog
 from tomori.services.exceptions import AppError
 
 
 async def test_region_create_authorization_parent_and_duplicate_rollback(
     api_client: AsyncClient,
+    async_engine: AsyncEngine,
 ) -> None:
     admin = await auth_headers_for(api_client, "admin")
     inspector = await auth_headers_for(api_client, "inspector1")
     payload = {"region_code": "TASK91-REGION", "name": "Coverage region", "level": 3}
-    denied = await api_client.post("/api/v1/regions", json=payload, headers=inspector)
+    request_id = uuid4()
+    denied = await api_client.post(
+        "/api/v1/regions",
+        json=payload,
+        headers={
+            **inspector,
+            "X-Request-Id": str(request_id),
+            "User-Agent": "task184-rbac-audit",
+        },
+    )
     assert denied.status_code == 403
     assert denied.json()["error"]["code"] == "FORBIDDEN_ROLE"
+    assert denied.json()["error"]["request_id"] == str(request_id)
+    assert denied.headers["X-Request-Id"] == str(request_id)
+    async with AsyncSession(async_engine) as session:
+        audit = (
+            await session.scalars(select(AuditLog).where(AuditLog.request_id == request_id))
+        ).one()
+        assert (audit.action, audit.resource_type, audit.error_code) == (
+            "FORBIDDEN_ACCESS_DENIED",
+            "AUTH",
+            "FORBIDDEN_ROLE",
+        )
+        assert (audit.method, audit.path, audit.response_status) == ("POST", "/api/v1/regions", 403)
+        assert (audit.actor_username, audit.actor_role_code) == ("inspector1", "INSPECTOR")
+        assert audit.actor_account_id is not None
+        assert audit.business_snapshot_json == {
+            "reason": "role INSPECTOR not in ['ADMIN']",
+            "raw_request_id": str(request_id),
+        }
+        assert audit.user_agent == "task184-rbac-audit"
     missing = await api_client.post(
         "/api/v1/regions", json={**payload, "parent_region_id": 999999}, headers=admin
     )
     assert missing.status_code == 404
     assert missing.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
-    created = await api_client.post("/api/v1/regions", json=payload, headers=admin)
+    create_request_id = uuid4()
+    raw_create_id = create_request_id.hex
+    created = await api_client.post(
+        "/api/v1/regions", json=payload, headers={**admin, "X-Request-Id": raw_create_id}
+    )
     assert created.status_code == 201, created.text
+    assert created.headers["X-Request-Id"] == raw_create_id
+    async with AsyncSession(async_engine) as session:
+        created_audit = (
+            await session.scalars(select(AuditLog).where(AuditLog.request_id == create_request_id))
+        ).one()
+        assert (created_audit.action, created_audit.resource_id, created_audit.response_status) == (
+            "REGION_CREATED",
+            created.json()["id"],
+            201,
+        )
+        assert created_audit.business_snapshot_json == {
+            "region_code": payload["region_code"],
+            "raw_request_id": raw_create_id,
+        }
     duplicate = await api_client.post("/api/v1/regions", json=payload, headers=admin)
     assert duplicate.status_code == 422
     assert duplicate.json()["error"]["code"] == "VALIDATION_ERROR"
@@ -72,6 +123,14 @@ async def test_region_create_authorization_parent_and_duplicate_rollback(
 
 async def test_point_and_asset_update_boundaries_and_rollback(api_client: AsyncClient) -> None:
     admin = await auth_headers_for(api_client, "admin")
+    me = await api_client.get("/api/v1/auth/me", headers=admin)
+    assert me.status_code == 200, me.text
+    admin_profile = me.json()
+    destination = next(
+        scope["region_id"]
+        for scope in admin_profile["scope_authorizations"]
+        if scope["scope_type"] == "MANAGE"
+    )
     region_response = await api_client.post(
         "/api/v1/regions",
         json={"region_code": "TASK91-BOUNDARY", "name": "Boundary region", "level": 3},
@@ -79,6 +138,16 @@ async def test_point_and_asset_update_boundaries_and_rollback(api_client: AsyncC
     )
     assert region_response.status_code == 201, region_response.text
     region_id = region_response.json()["id"]
+    grant = await api_client.post(
+        "/api/v1/scope-authorizations",
+        json={
+            "account_id": admin_profile["account"]["id"],
+            "region_id": region_id,
+            "scope_type": "MANAGE",
+        },
+        headers=admin,
+    )
+    assert grant.status_code == 201, grant.text
     created = await api_client.post(
         "/api/v1/lighting-points",
         json={
@@ -138,12 +207,19 @@ async def test_point_and_asset_update_boundaries_and_rollback(api_client: AsyncC
     )
     assert points.status_code == 200
     assert float(points.json()["items"][0]["install_height_m"]) == 999.99
-    missing_region = await api_client.patch(point_url, json={"region_id": 999999}, headers=admin)
-    assert missing_region.status_code == 404
-    assert missing_region.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
-    regions = await api_client.get("/api/v1/regions?page_size=100", headers=admin)
-    assert regions.status_code == 200
-    destination = next(item["id"] for item in regions.json() if item["id"] != region_id)
+    missing_region_id = 999999
+    missing_region = await api_client.patch(
+        point_url, json={"region_id": missing_region_id}, headers=admin
+    )
+    assert missing_region.status_code == 403, missing_region.text
+    error = missing_region.json()["error"]
+    assert error["code"] == "FORBIDDEN_REGION_SCOPE"
+    assert error["details"] == {"region_id": missing_region_id, "required_scope": "MANAGE"}
+    missing_point = await api_client.patch(
+        "/api/v1/lighting-points/999999", json={"name": "Absent"}, headers=admin
+    )
+    assert missing_point.status_code == 404, missing_point.text
+    assert missing_point.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
     moved = await api_client.patch(point_url, json={"region_id": destination}, headers=admin)
     assert moved.status_code == 200 and moved.json()["region_id"] == destination
     cleared = await api_client.patch(point_url, json={"install_height_m": None}, headers=admin)
@@ -449,6 +525,7 @@ async def test_idempotency_lock_denial_rolls_back_without_running_handler(
             session,
             actor=Account(id=7, username="alice"),
             actor_role_code="INSPECTOR",
+            authenticated_token_version=1,
             method="post",
             path="/tickets",
             idempotency_key="valid-key-123",
@@ -479,6 +556,7 @@ async def test_idempotency_failed_handler_rolls_back_without_audit(
             session,
             actor=Account(id=7, username="alice"),
             actor_role_code="INSPECTOR",
+            authenticated_token_version=1,
             method="POST",
             path="/tickets",
             idempotency_key="valid-key-123",
@@ -520,6 +598,7 @@ async def test_idempotency_success_commits_audits_and_response(
         session,
         actor=Account(id=7, username="alice"),
         actor_role_code="INSPECTOR",
+        authenticated_token_version=1,
         method="post",
         path="/tickets",
         idempotency_key="valid-key-123",
@@ -537,6 +616,7 @@ async def test_idempotency_success_commits_audits_and_response(
     assert isinstance(audit, AuditLog)
     assert audit.actor_account_id == 7 and audit.idempotency_key == "valid-key-123"
     assert audit.request_payload_hash == "hash" and audit.resource_id == 42
+    assert audit.business_snapshot_json == {"raw_request_id": "not-a-uuid"}
     session.flush.assert_awaited_once()
     session.commit.assert_awaited_once()
     session.rollback.assert_not_awaited()
@@ -559,6 +639,8 @@ async def test_idempotency_replay_commits_without_handler(
     )
     lookup = AsyncMock(side_effect=[None, prior] if after_lock else [prior])
     monkeypatch.setattr(idempotency, "_find_completed_2xx_record", lookup)
+    actor_guard = AsyncMock()
+    monkeypatch.setattr(idempotency, "guard_actor_write", actor_guard)
     session, handler = AsyncMock(), AsyncMock()
     ticket = FaultTicket(id=42, region_id=1)
     session.scalar.side_effect = [True, ticket] if after_lock else [ticket]
@@ -566,6 +648,7 @@ async def test_idempotency_replay_commits_without_handler(
         session,
         actor=Account(id=7, username="alice"),
         actor_role_code="ADMIN",
+        authenticated_token_version=1,
         method="post",
         path="/tickets",
         idempotency_key="valid-key-123",
@@ -578,6 +661,9 @@ async def test_idempotency_replay_commits_without_handler(
     assert response.status_code == 201
     assert response.headers["x-idempotent-replay"] == "true"
     assert lookup.await_count == (2 if after_lock else 1)
+    actor_guard.assert_awaited_once()
+    assert actor_guard.await_args is not None
+    assert actor_guard.await_args.args[1].authenticated_token_version == 1
     assert session.scalar.await_count == 1 + int(after_lock)
     handler.assert_not_awaited()
     session.commit.assert_awaited_once()

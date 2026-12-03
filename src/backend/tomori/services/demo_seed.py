@@ -18,7 +18,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import tempfile
+import stat
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -49,14 +50,22 @@ from tomori.schemas.dispatch import (
 )
 from tomori.schemas.operations import AcceptanceSubmitIn
 from tomori.schemas.ticket import TicketCancelIn
-from tomori.services.dispatch import accept_dispatch, complete_dispatch, dispatch_ticket
+from tomori.services.authorization import lock_actor_accounts
+from tomori.services.dispatch import (
+    SeedDispatchLocks,
+    accept_dispatch,
+    complete_dispatch,
+    dispatch_ticket,
+)
 from tomori.services.grading import evaluate_ticket_grading
 from tomori.services.media import (
     ValidatedMediaFile,
+    cleanup_files,
     resolve_evidence_paths,
     validate_and_normalize_image,
 )
 from tomori.services.rework import submit_acceptance
+from tomori.services.scope_locks import ScopeLocks, acquire_scope_locks
 from tomori.services.sla import get_ticket_deadlines
 from tomori.services.state_machine import (
     build_audit_entry,
@@ -184,7 +193,7 @@ class _DemoRepairRoundSpec:
     acceptance_decision: AcceptanceDecision | None = None
     acceptance_hours_ago: int | None = None
     acceptance_username: str | None = None
-    acceptance_role_code: Literal["ADMIN", "INSPECTOR"] | None = None
+    acceptance_role_code: Literal["INSPECTOR"] | None = None
     acceptance_comment: str | None = None
     attach_acceptance_evidences: bool = False
 
@@ -231,12 +240,15 @@ _RICH_EXTRA_REGIONS: tuple[_DemoRegionSpec, ...] = (
     ),
 )
 
-_RICH_EXTRA_ACCOUNTS: tuple[_DemoAccountSpec, ...] = (
+_BASIC_EXTRA_ACCOUNTS: tuple[_DemoAccountSpec, ...] = (
     _DemoAccountSpec(
         username="inspector2",
         full_name="巡查员赵敏",
         role_code="INSPECTOR",
     ),
+)
+
+_RICH_EXTRA_ACCOUNTS: tuple[_DemoAccountSpec, ...] = (
     _DemoAccountSpec(
         username="inspector3",
         full_name="巡查员孙涛",
@@ -251,10 +263,13 @@ _RICH_EXTRA_ACCOUNTS: tuple[_DemoAccountSpec, ...] = (
     ),
 )
 
+_BASIC_EXTRA_SCOPES: tuple[_DemoScopeSpec, ...] = (
+    _DemoScopeSpec("inspector2", "ZZ-ZD-01", "INSPECT", "Demo acceptance inspect scope"),
+)
+
 _RICH_EXTRA_SCOPES: tuple[_DemoScopeSpec, ...] = (
     _DemoScopeSpec("admin", "ZZ-GX-01", "MANAGE", "Rich demo region manage scope"),
     _DemoScopeSpec("admin", "ZZ-EQ-01", "MANAGE", "Rich demo region manage scope"),
-    _DemoScopeSpec("inspector2", "ZZ-ZD-01", "INSPECT", "Rich demo inspect scope"),
     _DemoScopeSpec("inspector2", "ZZ-GX-01", "INSPECT", "Rich demo inspect scope"),
     _DemoScopeSpec("inspector3", "ZZ-EQ-01", "INSPECT", "Rich demo inspect scope"),
     _DemoScopeSpec("inspector3", "ZZ-JS-01", "INSPECT", "Rich demo inspect scope"),
@@ -592,8 +607,8 @@ BASIC_DEMO_TICKET_SPECS: tuple[DemoTicketSpec, ...] = (
                 ),
                 acceptance_decision="APPROVED",
                 acceptance_hours_ago=11,
-                acceptance_username="admin",
-                acceptance_role_code="ADMIN",
+                acceptance_username="inspector2",
+                acceptance_role_code="INSPECTOR",
                 acceptance_comment="[演示模拟] 验收通过并归档，无同杆实拍图。",
             ),
         ),
@@ -1003,15 +1018,31 @@ def _write_atomic_exclusive(target: Path, content: bytes, *, expected_sha256: st
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
-        fd, tmp_name = tempfile.mkstemp(prefix=".demo-tmp-", dir=str(target.parent))
-        tmp_path = Path(tmp_name)
-        with os.fdopen(fd, "wb") as handle:
+        candidate = target.parent / f".demo-tmp-{uuid.uuid4().hex}.tmp"
+
+        def open_temporary(path: str, flags: int) -> int:
+            nonlocal tmp_path
+            fd = os.open(path, flags, 0o600)
+            tmp_path = candidate
+            return fd
+
+        # Close explicitly so a close failure cannot replace an earlier write error.
+        handle = open(candidate, "xb", opener=open_temporary)  # noqa: SIM115
+        try:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+            written_stat = os.fstat(handle.fileno())
+        except BaseException:
+            try:
+                handle.close()
+            except BaseException:
+                logger.exception("Failed to close demo temporary file %s", tmp_path)
+            raise
+        handle.close()
         try:
-            os.link(tmp_path, target)
-            return True
+            os.link(candidate, target)
+            created = True
         except FileExistsError:
             actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
             if actual_sha != expected_sha256:
@@ -1019,10 +1050,29 @@ def _write_atomic_exclusive(target: Path, content: bytes, *, expected_sha256: st
                     f"Existing demo media file checksum mismatch at {target}: "
                     f"expected {expected_sha256}, got {actual_sha}"
                 ) from None
-            return False
-    finally:
+            created = False
+    except BaseException:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            cleanup_files([tmp_path])
+        raise
+    try:
+        candidate.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("Failed to remove demo temporary file %s", candidate)
+        if created:
+            try:
+                target_stat = target.lstat()
+            except OSError:
+                logger.exception("Cannot verify demo target for cleanup: %s", target)
+            else:
+                if stat.S_ISREG(target_stat.st_mode) and os.path.samestat(
+                    written_stat, target_stat
+                ):
+                    cleanup_files([target])
+                else:
+                    logger.error("Demo target was replaced; retained during cleanup: %s", target)
+        raise
+    return created
 
 
 def _save_new_demo_media(
@@ -1099,13 +1149,95 @@ async def _find_active_duplicate_ticket(
     return rows.first()
 
 
-async def _ensure_rich_identity_and_regions(
+def _get_scenario_identity_specs(
+    profile: DemoSeedProfile,
+) -> tuple[
+    tuple[_DemoRegionSpec, ...],
+    tuple[_DemoAccountSpec, ...],
+    tuple[_DemoScopeSpec, ...],
+]:
+    if profile == "rich":
+        return (
+            _RICH_EXTRA_REGIONS,
+            (*_BASIC_EXTRA_ACCOUNTS, *_RICH_EXTRA_ACCOUNTS),
+            (*_BASIC_EXTRA_SCOPES, *_RICH_EXTRA_SCOPES),
+        )
+    return (), _BASIC_EXTRA_ACCOUNTS, _BASIC_EXTRA_SCOPES
+
+
+async def _lock_demo_manifest(
     session: AsyncSession,
     *,
+    usernames: set[str],
+    region_codes: set[str],
+    scope_specs: tuple[tuple[str, str, str], ...],
+    profile: DemoSeedProfile | None,
+) -> tuple[dict[str, Account], dict[str, MaintenanceRegion], ScopeLocks]:
+    if profile is not None:
+        extra_regions, extra_accounts, extra_scopes = _get_scenario_identity_specs(profile)
+        usernames = usernames.union(spec.username for spec in extra_accounts)
+        region_codes = region_codes.union(spec.region_code for spec in extra_regions)
+        scope_specs += tuple(
+            (spec.username, spec.region_code, spec.scope_type) for spec in extra_scopes
+        )
+        required_scopes = {
+            key for ticket in get_demo_ticket_specs(profile) for key in _ticket_scope_keys(ticket)
+        }
+        if missing := required_scopes.difference(scope_specs):
+            raise RuntimeError(f"演示场景缺少授权规格: {sorted(missing)}")
+
+    account_rows = await session.execute(
+        select(Account.username, Account.id).where(Account.username.in_(usernames))
+    )
+    account_ids = {name: account_id for name, account_id in account_rows.tuples()}
+    region_rows = await session.execute(
+        select(MaintenanceRegion.region_code, MaintenanceRegion.id).where(
+            MaintenanceRegion.region_code.in_(region_codes)
+        )
+    )
+    region_ids = {code: region_id for code, region_id in region_rows.tuples()}
+
+    if profile is not None:
+        await _lock_upload_files(session)
+    await lock_actor_accounts(session, account_ids.values(), exclusive=False)
+    existing_accounts = await session.scalars(
+        select(Account)
+        .where(Account.id.in_(account_ids.values()))
+        .order_by(Account.id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
+    accounts = {account.username: account for account in existing_accounts}
+    locks = await acquire_scope_locks(
+        session,
+        (
+            ((account_ids[name], region_ids[code], scope_type), "exclusive")
+            for name, code, scope_type in scope_specs
+            if name in account_ids and code in region_ids
+        ),
+    )
+    existing_regions = await session.scalars(
+        select(MaintenanceRegion)
+        .where(MaintenanceRegion.id.in_(region_ids.values()))
+        .execution_options(populate_existing=True)
+    )
+    regions = {region.region_code: region for region in existing_regions}
+    if account_ids != {name: account.id for name, account in accounts.items()}:
+        raise RuntimeError("演示账号自然键在加锁期间变化")
+    if region_ids != {code: region.id for code, region in regions.items()}:
+        raise RuntimeError("演示区域自然键在加锁期间变化")
+    return accounts, regions, locks
+
+
+async def _ensure_scenario_identity_and_regions(
+    session: AsyncSession,
+    *,
+    profile: DemoSeedProfile,
     regions: dict[str, MaintenanceRegion],
     accounts: dict[str, Account],
     roles: Mapping[str, Role],
     scopes: dict[tuple[str, str, str], ScopeAuthorization],
+    scope_locks: ScopeLocks,
     scope_valid_from: datetime,
     now: datetime,
     counts: dict[str, int],
@@ -1120,15 +1252,12 @@ async def _ensure_rich_identity_and_regions(
         resolve_demo_role_passwords,
     )
 
-    required_roles = tuple(dict.fromkeys(aspec.role_code for aspec in _RICH_EXTRA_ACCOUNTS))
+    extra_regions, extra_accounts, extra_scopes = _get_scenario_identity_specs(profile)
+    required_roles = tuple(dict.fromkeys(aspec.role_code for aspec in extra_accounts))
     demo_passwords = resolve_demo_role_passwords(required_roles=required_roles)
 
-    for rspec in _RICH_EXTRA_REGIONS:
+    for rspec in extra_regions:
         region = regions.get(rspec.region_code)
-        if region is None:
-            region = await session.scalar(
-                select(MaintenanceRegion).where(MaintenanceRegion.region_code == rspec.region_code)
-            )
         if region is None:
             region = MaintenanceRegion(
                 region_code=rspec.region_code,
@@ -1148,10 +1277,8 @@ async def _ensure_rich_identity_and_regions(
         )
         regions[rspec.region_code] = region
 
-    for aspec in _RICH_EXTRA_ACCOUNTS:
+    for aspec in extra_accounts:
         acc = accounts.get(aspec.username)
-        if acc is None:
-            acc = await session.scalar(select(Account).where(Account.username == aspec.username))
         if acc is None:
             acc = Account(
                 username=aspec.username,
@@ -1173,7 +1300,9 @@ async def _ensure_rich_identity_and_regions(
         if aspec.role_code not in roles:
             raise RuntimeError(f"演示角色不存在: {aspec.role_code}")
         existing_role = await session.scalar(
-            select(AccountRole).where(AccountRole.account_id == acc.id)
+            select(AccountRole)
+            .where(AccountRole.account_id == acc.id)
+            .execution_options(populate_existing=True)
         )
         if existing_role is None:
             if acc.id not in new_account_ids:
@@ -1189,12 +1318,13 @@ async def _ensure_rich_identity_and_regions(
     await session.flush()
 
     admin_acc = accounts["admin"]
-    for sspec in _RICH_EXTRA_SCOPES:
+    for sspec in extra_scopes:
         existing_scope, created = await _ensure_demo_scope(
             session,
             account=accounts[sspec.username],
             region=regions[sspec.region_code],
             scope_type=sspec.scope_type,
+            scope_locks=scope_locks,
             valid_from=scope_valid_from,
             now=now,
             admin_id=admin_acc.id,
@@ -1207,13 +1337,8 @@ async def _ensure_rich_identity_and_regions(
         scopes[(sspec.username, sspec.region_code, sspec.scope_type)] = existing_scope
 
 
-def _resolve_min_scope_valid_from(
-    spec: DemoTicketSpec,
-    scopes: Mapping[tuple[str, str, str], ScopeAuthorization],
-    fallback: datetime,
-) -> datetime:
-    min_ts = fallback
-    scope_keys: list[tuple[str, str, str]] = [("admin", spec.region_code, "MANAGE")]
+def _ticket_scope_keys(spec: DemoTicketSpec) -> list[tuple[str, str, str]]:
+    scope_keys = [("admin", spec.region_code, "MANAGE")]
     if spec.reporter_role_code == "INSPECTOR":
         scope_keys.append((spec.reporter_username, spec.region_code, "INSPECT"))
     if spec.open_dispatch is not None:
@@ -1222,11 +1347,7 @@ def _resolve_min_scope_valid_from(
         scope_keys.append((rnd.technician_username, spec.region_code, "REPAIR"))
         if rnd.acceptance_username is not None and rnd.acceptance_role_code == "INSPECTOR":
             scope_keys.append((rnd.acceptance_username, spec.region_code, "INSPECT"))
-    for key in scope_keys:
-        scope_obj = scopes.get(key)
-        if scope_obj is not None:
-            min_ts = max(min_ts, ensure_utc(scope_obj.valid_from))
-    return min_ts
+    return scope_keys
 
 
 async def _persist_demo_evidence(
@@ -1273,6 +1394,7 @@ async def _run_completed_round(
     accounts: Mapping[str, Account],
     scopes: Mapping[tuple[str, str, str], ScopeAuthorization],
     acceptance_evidence_ids: list[int],
+    dispatch_locks: SeedDispatchLocks,
     base_now: datetime,
     floor_ts: datetime,
     counts: dict[str, int],
@@ -1292,6 +1414,7 @@ async def _run_completed_round(
         actor=admin_acc,
         actor_role_code="ADMIN",
         now=dispatched_at,
+        seed_locks=dispatch_locks,
     )
     session.add_all(dispatch_audits)
     counts["dispatches"] += 1
@@ -1307,6 +1430,7 @@ async def _run_completed_round(
         actor=tech_acc,
         actor_role_code="TECHNICIAN",
         now=accepted_at,
+        seed_locks=dispatch_locks,
     )
     session.add_all(accept_audits)
 
@@ -1352,7 +1476,7 @@ async def _run_completed_round(
         accepted_review_at = max(base_now - timedelta(hours=rnd.acceptance_hours_ago), completed_at)
         acceptor = accounts[rnd.acceptance_username]
         evidence_ids = list(acceptance_evidence_ids) if rnd.attach_acceptance_evidences else []
-        _acceptance, ticket, rework, acceptance_audits = await submit_acceptance(
+        acceptance, ticket, _rework, acceptance_audits = await submit_acceptance(
             session,
             ticket=ticket,
             payload=AcceptanceSubmitIn(
@@ -1366,7 +1490,7 @@ async def _run_completed_round(
         )
         session.add_all(acceptance_audits)
         counts["acceptances"] += 1
-        if rework is not None:
+        if acceptance.decision == "REJECTED":
             counts["reworks"] += 1
         next_floor = accepted_review_at
 
@@ -1381,6 +1505,7 @@ async def seed_demo_scenarios(
     scopes: dict[tuple[str, str, str], ScopeAuthorization],
     points: dict[str, LightingPoint],
     assets: dict[str, FacilityAsset],
+    scope_locks: ScopeLocks,
     roles: Mapping[str, Role] | None = None,
     new_account_ids: set[int] | None = None,
     new_region_ids: set[int] | None = None,
@@ -1391,12 +1516,11 @@ async def seed_demo_scenarios(
 ) -> dict[str, int]:
     """幂等写入真实图片演示区域、账号、授权、点位、资产、工单、证据与模拟业务闭环。
 
-    调用前须已处于外层 PostgreSQL 事务且持有 `seed_demo_data` 的事务级咨询锁。
+    由 `seed_demo_data` 在同一外层事务获取整批锁并传入刷新后的账号与区域。
     """
     from tomori.services.auth import _record_demo_entity, _require_demo_entity
 
     effective_profile = normalize_demo_profile(profile)
-    await _lock_upload_files(session)
     ticket_specs = get_demo_ticket_specs(effective_profile)
     settings = get_settings()
     resolved_upload_dir = (upload_dir or settings.upload_dir).resolve()
@@ -1431,26 +1555,38 @@ async def seed_demo_scenarios(
     }
     # 回滚时不删除文件，避免与其他事务或外部引用发生竞态。
 
+    created_account_ids = new_account_ids if new_account_ids is not None else set()
+    created_region_ids = new_region_ids if new_region_ids is not None else set()
     try:
-        # 1. rich 档位多片区、多角色账号与区域授权
-        if effective_profile == "rich":
-            resolved_roles: Mapping[str, Role] = (
-                roles
-                if roles is not None
-                else {r.code: r for r in (await session.scalars(select(Role))).all()}
-            )
-            await _ensure_rich_identity_and_regions(
-                session,
-                regions=regions,
-                accounts=accounts,
-                roles=resolved_roles,
-                scopes=scopes,
-                scope_valid_from=scope_valid_from,
-                now=base_now,
-                new_account_ids=new_account_ids if new_account_ids is not None else set(),
-                new_region_ids=new_region_ids if new_region_ids is not None else set(),
-                counts=counts,
-            )
+        resolved_roles: Mapping[str, Role] = (
+            roles
+            if roles is not None
+            else {r.code: r for r in (await session.scalars(select(Role))).all()}
+        )
+        await _ensure_scenario_identity_and_regions(
+            session,
+            profile=effective_profile,
+            regions=regions,
+            accounts=accounts,
+            roles=resolved_roles,
+            scopes=scopes,
+            scope_locks=scope_locks,
+            scope_valid_from=scope_valid_from,
+            now=base_now,
+            new_account_ids=created_account_ids,
+            new_region_ids=created_region_ids,
+            counts=counts,
+        )
+
+        dispatch_locks = SeedDispatchLocks(
+            scope_locks=scope_locks,
+            account_ids=frozenset(account.id for account in accounts.values()),
+            new_scope_ids={
+                (scope.account_id, scope.region_id, scope.scope_type): scope.id
+                for scope in scopes.values()
+                if scope.account_id in created_account_ids or scope.region_id in created_region_ids
+            },
+        )
 
         # 2. 演示补充照明点位与设施资产（幂等按编码查重）
         extra_points = (
@@ -1566,10 +1702,10 @@ async def seed_demo_scenarios(
                 )
                 continue
 
-            created_at = base_now - timedelta(hours=spec.created_hours_ago)
-            min_ts = _resolve_min_scope_valid_from(spec, scopes, created_at)
-            if created_at < min_ts:
-                created_at = min_ts
+            created_at = max(
+                base_now - timedelta(hours=spec.created_hours_ago),
+                *(ensure_utc(scopes[key].valid_from) for key in _ticket_scope_keys(spec)),
+            )
 
             reporter = accounts[spec.reporter_username]
             grade = await evaluate_ticket_grading(
@@ -1677,6 +1813,7 @@ async def seed_demo_scenarios(
                     accounts=accounts,
                     scopes=scopes,
                     acceptance_evidence_ids=acceptance_evidence_ids,
+                    dispatch_locks=dispatch_locks,
                     base_now=base_now,
                     floor_ts=floor_ts,
                     counts=counts,
@@ -1699,6 +1836,7 @@ async def seed_demo_scenarios(
                     actor=admin_acc,
                     actor_role_code="ADMIN",
                     now=dispatched_at,
+                    seed_locks=dispatch_locks,
                 )
                 session.add_all(dispatch_audits)
                 counts["dispatches"] += 1
@@ -1715,6 +1853,7 @@ async def seed_demo_scenarios(
                         actor=tech_acc,
                         actor_role_code="TECHNICIAN",
                         now=accepted_at,
+                        seed_locks=dispatch_locks,
                     )
                     session.add_all(accept_audits)
 

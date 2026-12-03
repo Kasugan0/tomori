@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import shutil
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import auth_headers_for, reset_to_post_migration_baseline
@@ -18,23 +20,84 @@ from integration.test_api_state_machine import _create_manual_ticket
 from tomori.models.account import Account
 from tomori.models.account_role import AccountRole
 from tomori.models.audit_log import AuditLog
+from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.facility_asset import FacilityAsset
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
 from tomori.models.lighting_point import LightingPoint
 from tomori.models.maintenance_region import MaintenanceRegion
 from tomori.models.notification_task import NotificationTask
+from tomori.models.rework_order import ReworkOrder
 from tomori.models.role import Role
 from tomori.models.scope_authorization import ScopeAuthorization
 from tomori.schemas.ticket import TicketCancelIn
-from tomori.services.auth import seed_demo_data
+from tomori.services import demo_seed
+from tomori.services import dispatch as dispatch_service
+from tomori.services.auth import has_valid_region_scope, seed_demo_data
 from tomori.services.demo_seed import (
     _load_validated_demo_image,
     _save_new_demo_media,
     resolve_demo_assets_dir,
 )
+from tomori.services.dispatch import accept_dispatch, dispatch_ticket
 from tomori.services.exceptions import AppError
+from tomori.services.scope_locks import LockMode, ScopeKey, ScopeLocks, acquire_scope_locks
 from tomori.services.ticket_service import cancel_ticket_flow
+
+_BASIC_SCOPE_KEYS = frozenset(
+    {
+        ("admin", "ZZ-JS-01", "MANAGE"),
+        ("admin", "ZZ-ZD-01", "MANAGE"),
+        ("inspector1", "ZZ-JS-01", "INSPECT"),
+        ("inspector2", "ZZ-ZD-01", "INSPECT"),
+        ("tech1", "ZZ-JS-01", "REPAIR"),
+        ("tech2", "ZZ-JS-01", "REPAIR"),
+        ("tech2", "ZZ-ZD-01", "REPAIR"),
+    }
+)
+_RICH_SCOPE_KEYS = _BASIC_SCOPE_KEYS | {
+    ("admin", "ZZ-EQ-01", "MANAGE"),
+    ("admin", "ZZ-GX-01", "MANAGE"),
+    ("inspector2", "ZZ-GX-01", "INSPECT"),
+    ("inspector3", "ZZ-EQ-01", "INSPECT"),
+    ("inspector3", "ZZ-JS-01", "INSPECT"),
+    ("tech1", "ZZ-EQ-01", "REPAIR"),
+    ("tech3", "ZZ-EQ-01", "REPAIR"),
+    ("tech3", "ZZ-GX-01", "REPAIR"),
+    ("tech3", "ZZ-ZD-01", "REPAIR"),
+}
+
+
+async def _assert_demo_scopes(
+    session: AsyncSession, expected_keys: frozenset[tuple[str, str, str]]
+) -> dict[tuple[str, str, str], int]:
+    now = datetime.now(UTC)
+    result = await session.execute(
+        select(
+            Account.username,
+            MaintenanceRegion.region_code,
+            ScopeAuthorization.scope_type,
+            ScopeAuthorization.id,
+        )
+        .select_from(ScopeAuthorization)
+        .join(Account, Account.id == ScopeAuthorization.account_id)
+        .join(MaintenanceRegion, MaintenanceRegion.id == ScopeAuthorization.region_id)
+        .where(
+            Account.status == "ACTIVE",
+            MaintenanceRegion.is_active.is_(True),
+            ScopeAuthorization.is_active.is_(True),
+            ScopeAuthorization.valid_from <= now,
+            or_(ScopeAuthorization.valid_to.is_(None), ScopeAuthorization.valid_to > now),
+        )
+    )
+    rows = result.tuples().all()
+    scope_ids = {
+        (username, region, scope_type): row_id for username, region, scope_type, row_id in rows
+    }
+    assert scope_ids.keys() == expected_keys
+    assert len(rows) == len(expected_keys)
+    assert await session.scalar(select(func.count(ScopeAuthorization.id))) == len(expected_keys)
+    return scope_ids
 
 
 async def test_demo_scenarios_repeat_and_restore(
@@ -58,6 +121,7 @@ async def test_demo_scenarios_repeat_and_restore(
         assert all(path.stat().st_ino == inode for path, inode in existing_files)
 
     async with AsyncSession(async_engine) as session, session.begin():
+        scope_ids = await _assert_demo_scopes(session, _BASIC_SCOPE_KEYS)
         ticket = await session.scalar(
             select(FaultTicket).where(FaultTicket.ticket_no == "FT-DEMO-0001")
         )
@@ -69,7 +133,8 @@ async def test_demo_scenarios_repeat_and_restore(
             image_path = upload_dir / evidence.storage_path
             assert hashlib.sha256(image_path.read_bytes()).hexdigest() == evidence.sha256
             assert evidence.ai_result_json is None
-        missing = upload_dir / evidences[0].storage_path
+        evidence = min(evidences, key=lambda row: row.sha256)
+        missing = upload_dir / evidence.storage_path
         assert missing.is_relative_to(upload_dir / "demo")
         missing.unlink()
 
@@ -78,8 +143,10 @@ async def test_demo_scenarios_repeat_and_restore(
         assert second["tickets"] == 0
         assert second["evidences"] == 0
         assert second["files_written"] == 1
+        assert second["scopes"] == 0
 
     async with AsyncSession(async_engine) as session:
+        assert await _assert_demo_scopes(session, _BASIC_SCOPE_KEYS) == scope_ids
         ticket = await session.scalar(
             select(FaultTicket).where(FaultTicket.ticket_no == "FT-DEMO-0001")
         )
@@ -87,13 +154,151 @@ async def test_demo_scenarios_repeat_and_restore(
         assert missing.is_file()
 
 
+async def _seed_rich_with_dispatch_trace(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, upload_dir: Path, scenario_now: datetime
+) -> dict[str, int]:
+    transaction = session.sync_session.get_transaction()
+    assert transaction is not None
+    batches: list[ScopeLocks] = []
+    actions: list[tuple[str, datetime]] = []
+    authorization_queries: list[tuple[str, datetime | None]] = []
+    authorization_times: list[datetime] = []
+
+    async def acquire_batch(
+        actual_session: AsyncSession, requests: Iterable[tuple[ScopeKey, LockMode]]
+    ) -> ScopeLocks:
+        assert actual_session is session
+        assert actual_session.sync_session.get_transaction() is transaction
+        requested = tuple(requests)
+        assert requested and all(mode == "exclusive" for _, mode in requested)
+        locks = await acquire_scope_locks(actual_session, requested)
+        batches.append(locks)
+        return locks
+
+    async def authorize(
+        actual_session: AsyncSession,
+        *,
+        account_id: int,
+        region_id: int,
+        scope_type: str,
+        at: datetime | None = None,
+    ) -> ScopeAuthorization | None:
+        authorization_queries.append((scope_type, at))
+        return await has_valid_region_scope(
+            actual_session, account_id=account_id, region_id=region_id, scope_type=scope_type, at=at
+        )
+
+    async def observe_action(
+        delegate: Callable[..., Awaitable[tuple[DispatchRecord, FaultTicket, list[AuditLog]]]],
+        expected_scope: str,
+        actual_session: AsyncSession,
+        **kwargs: object,
+    ) -> tuple[DispatchRecord, FaultTicket, list[AuditLog]]:
+        ticket = kwargs.get("ticket")
+        if not isinstance(ticket, FaultTicket) or ticket.ticket_no != "FT-DEMO-0010":
+            return await delegate(actual_session, **kwargs)
+
+        assert actual_session is session
+        assert actual_session.sync_session.get_transaction() is transaction
+        seed_locks = kwargs.get("seed_locks")
+        assert isinstance(seed_locks, dispatch_service.SeedDispatchLocks)
+        assert len(batches) == 1 and seed_locks.scope_locks is batches[0]
+        now = kwargs.get("now")
+        assert isinstance(now, datetime)
+        query_start = len(authorization_queries)
+        result = await delegate(actual_session, **kwargs)
+        assert actual_session.sync_session.get_transaction() is transaction
+        [(scope_type, at)] = authorization_queries[query_start:]
+        assert scope_type == expected_scope and at is not None
+        authorization_times.append(at)
+        actions.append((expected_scope, now))
+        return result
+
+    pg_before = await session.scalar(select(func.clock_timestamp()))
+    with monkeypatch.context() as patch:
+        patch.setattr(demo_seed, "acquire_scope_locks", acquire_batch)
+        patch.setattr(dispatch_service, "acquire_scope_locks", acquire_batch)
+        patch.setattr(dispatch_service, "has_valid_region_scope", authorize)
+        patch.setattr(
+            demo_seed, "dispatch_ticket", partial(observe_action, dispatch_ticket, "MANAGE")
+        )
+        patch.setattr(
+            demo_seed, "accept_dispatch", partial(observe_action, accept_dispatch, "REPAIR")
+        )
+        counts = await seed_demo_data(
+            session, profile="rich", upload_dir=upload_dir, now=scenario_now
+        )
+    pg_after = await session.scalar(select(func.clock_timestamp()))
+    assert len(batches) == 1
+    assert actions == [
+        ("MANAGE", scenario_now - timedelta(hours=33)),
+        ("REPAIR", scenario_now - timedelta(hours=32)),
+        ("MANAGE", scenario_now - timedelta(hours=25)),
+        ("REPAIR", scenario_now - timedelta(hours=24)),
+    ]
+    assert isinstance(pg_before, datetime) and isinstance(pg_after, datetime)
+    assert all(scenario_now < pg_before <= at <= pg_after for at in authorization_times)
+    return counts
+
+
 async def test_rich_scenarios(
-    asgi_app: object, async_engine: AsyncEngine, isolated_upload_dir: Path
+    asgi_app: object,
+    async_engine: AsyncEngine,
+    isolated_upload_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    scenario_now = datetime.now(UTC) - timedelta(days=7)
     async with AsyncSession(async_engine) as session, session.begin():
-        counts = await seed_demo_data(session, profile="rich", upload_dir=isolated_upload_dir)
+        counts = await _seed_rich_with_dispatch_trace(
+            session, monkeypatch, isolated_upload_dir, scenario_now
+        )
         assert counts["tickets"] == 12
+    demo_rework_ids = (
+        select(ReworkOrder.id)
+        .join(FaultTicket, FaultTicket.id == ReworkOrder.ticket_id)
+        .where(FaultTicket.ticket_no.startswith("FT-DEMO-"))
+    )
+    demo_dispatch_history = (
+        select(
+            DispatchRecord.scope_authorization_id,
+            DispatchRecord.dispatched_at,
+            DispatchRecord.accepted_at,
+            ReworkOrder.round_no,
+        )
+        .select_from(DispatchRecord)
+        .join(FaultTicket, FaultTicket.id == DispatchRecord.ticket_id)
+        .join(ScopeAuthorization, ScopeAuthorization.id == DispatchRecord.scope_authorization_id)
+        .outerjoin(ReworkOrder, ReworkOrder.id == DispatchRecord.rework_order_id)
+        .where(
+            FaultTicket.ticket_no == "FT-DEMO-0010",
+            ScopeAuthorization.valid_from <= DispatchRecord.dispatched_at,
+            or_(
+                ScopeAuthorization.valid_to.is_(None),
+                ScopeAuthorization.valid_to > DispatchRecord.accepted_at,
+            ),
+        )
+        .order_by(DispatchRecord.dispatched_at)
+    )
     async with AsyncSession(async_engine) as session:
+        rework_ids = set((await session.scalars(demo_rework_ids)).all())
+        assert len(rework_ids) == 5
+        assert counts["reworks"] == 5
+        scope_ids = await _assert_demo_scopes(session, _RICH_SCOPE_KEYS)
+        dispatch_history = (await session.execute(demo_dispatch_history)).tuples().all()
+        assert list(dispatch_history) == [
+            (
+                scope_ids[("tech1", "ZZ-EQ-01", "REPAIR")],
+                scenario_now - timedelta(hours=33),
+                scenario_now - timedelta(hours=32),
+                None,
+            ),
+            (
+                scope_ids[("tech3", "ZZ-EQ-01", "REPAIR")],
+                scenario_now - timedelta(hours=25),
+                scenario_now - timedelta(hours=24),
+                1,
+            ),
+        ]
         tickets = list((await session.scalars(select(FaultTicket))).all())
         assert {ticket.status for ticket in tickets} >= {
             "PENDING_DISPATCH",
@@ -148,15 +353,24 @@ async def test_rich_scenarios(
         )
         session.add_all(audits)
         assert ticket.status == "CANCELLED"
-        evidence = evidences[0]
+        evidence = min(evidences, key=lambda row: row.sha256)
         missing = isolated_upload_dir / evidence.storage_path
         expected_hash = evidence.sha256
         missing.unlink()
     async with AsyncSession(async_engine) as session, session.begin():
-        counts = await seed_demo_data(session, profile="rich", upload_dir=isolated_upload_dir)
+        counts = await seed_demo_data(
+            session, profile="rich", upload_dir=isolated_upload_dir, now=scenario_now
+        )
         assert counts["tickets"] == 0
         assert counts["evidences"] == 0
         assert counts["files_written"] == 1
+        assert counts["scopes"] == 0
+        assert counts["dispatches"] == 0
+        assert counts["reworks"] == 0
+    async with AsyncSession(async_engine) as session:
+        assert (await session.execute(demo_dispatch_history)).tuples().all() == dispatch_history
+        assert set((await session.scalars(demo_rework_ids)).all()) == rework_ids
+        assert await _assert_demo_scopes(session, _RICH_SCOPE_KEYS) == scope_ids
         ticket = await session.scalar(
             select(FaultTicket).where(FaultTicket.ticket_no == "FT-DEMO-0001")
         )
@@ -189,14 +403,18 @@ async def test_rich_seed_leaves_non_demo_overdue_ticket_untouched(
         audits = [
             row.id
             for row in (
-                await session.scalars(select(AuditLog).where(AuditLog.ticket_id == ticket_id))
+                await session.scalars(
+                    select(AuditLog).where(AuditLog.ticket_id == ticket_id).order_by(AuditLog.id)
+                )
             ).all()
         ]
         notices = [
             row.id
             for row in (
                 await session.scalars(
-                    select(NotificationTask).where(NotificationTask.related_ticket_id == ticket_id)
+                    select(NotificationTask)
+                    .where(NotificationTask.related_ticket_id == ticket_id)
+                    .order_by(NotificationTask.id)
                 )
             ).all()
         ]
@@ -214,14 +432,18 @@ async def test_rich_seed_leaves_non_demo_overdue_ticket_untouched(
         assert [
             row.id
             for row in (
-                await session.scalars(select(AuditLog).where(AuditLog.ticket_id == ticket_id))
+                await session.scalars(
+                    select(AuditLog).where(AuditLog.ticket_id == ticket_id).order_by(AuditLog.id)
+                )
             ).all()
         ] == audits
         assert [
             row.id
             for row in (
                 await session.scalars(
-                    select(NotificationTask).where(NotificationTask.related_ticket_id == ticket_id)
+                    select(NotificationTask)
+                    .where(NotificationTask.related_ticket_id == ticket_id)
+                    .order_by(NotificationTask.id)
                 )
             ).all()
         ] == notices
@@ -663,12 +885,40 @@ async def test_seed_rejects_insufficient_existing_authorization(
 async def test_concurrent_rich_seed_serializes_and_replays(
     asgi_app: object, async_engine: AsyncEngine, isolated_upload_dir: Path
 ) -> None:
-    async def run_seed() -> dict[str, int]:
+    second_started: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def run_second_seed() -> dict[str, int]:
         async with AsyncSession(async_engine) as session, session.begin():
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            second_started.set_result(pid)
             return await seed_demo_data(session, profile="rich", upload_dir=isolated_upload_dir)
 
-    first, second = await asyncio.gather(run_seed(), run_seed())
-    assert sorted([first["tickets"], second["tickets"]]) == [0, 12]
+    async with (
+        asyncio.timeout(10),
+        asyncio.TaskGroup() as tasks,
+        AsyncSession(async_engine) as first_session,
+        first_session.begin(),
+    ):
+        first_pid = await first_session.scalar(text("SELECT pg_backend_pid()"))
+        first = await seed_demo_data(first_session, profile="rich", upload_dir=isolated_upload_dir)
+        assert first["tickets"] == 12
+        second_task = tasks.create_task(run_second_seed())
+        second_pid = await second_started
+        async with async_engine.connect() as observer:
+            # PostgreSQL 锁等待无应用事件通知，必须观察数据库中的真实阻塞关系。
+            while not await observer.scalar(  # noqa: ASYNC110
+                text(
+                    "SELECT :first_pid = ANY(pg_blocking_pids(:second_pid)) "
+                    "AND EXISTS (SELECT 1 FROM pg_locks WHERE pid = :second_pid "
+                    "AND locktype = 'advisory' AND NOT granted)"
+                ),
+                {"first_pid": first_pid, "second_pid": second_pid},
+            ):
+                await asyncio.sleep(0.01)
+        assert not second_task.done()
+        # 首事务提交才释放生产咨询锁；TaskGroup 随后等待第二次播种完成。
+    assert second_task.result()["tickets"] == 0
     async with AsyncSession(async_engine) as session:
         tickets = list((await session.scalars(select(FaultTicket))).all())
         assert len(tickets) == 12

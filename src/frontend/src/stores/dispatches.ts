@@ -1,4 +1,4 @@
-import { ref, watch } from 'vue'
+import { ref, shallowRef, watch } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { defineStore } from 'pinia'
 import {
@@ -16,6 +16,7 @@ import type { DispatchRecordOut } from '@/shared/types'
 
 export const useDispatchesStore = defineStore('dispatches', () => {
   const myDispatches = ref<DispatchRecordOut[]>([])
+  const lastCompletion = shallowRef<{ session: number; dispatch: DispatchRecordOut } | null>(null)
   const total = ref(0)
   const loading = ref(false)
 
@@ -23,6 +24,7 @@ export const useDispatchesStore = defineStore('dispatches', () => {
   let latestFetch = 0
   watch(() => auth.sessionGeneration, () => {
     myDispatches.value = []
+    lastCompletion.value = null
     total.value = 0
     loading.value = false
   }, { flush: 'sync' })
@@ -101,6 +103,7 @@ export const useDispatchesStore = defineStore('dispatches', () => {
     const res = await completeDispatchApi(dispatchId, payload, idempotencyKey, onReplay)
     if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
     upsertLocal(res.dispatch)
+    lastCompletion.value = { session, dispatch: res.dispatch }
     await refreshMineBestEffort()
     return res
   }
@@ -116,6 +119,7 @@ export const useDispatchesStore = defineStore('dispatches', () => {
 
   return {
     myDispatches,
+    lastCompletion,
     total,
     loading,
     fetchMine,
