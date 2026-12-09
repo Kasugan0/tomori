@@ -163,8 +163,15 @@ def test_export_failure_never_writes_success_manifest(
     assert not list(cfg.project_dir.glob(".vision-bundle-*"))
 
 
+@pytest.mark.parametrize(
+    ("polished_score", "expected"),
+    [(0.6, b"polished"), (0.4, b"original"), (0.5, b"original")],
+)
 def test_training_polish_promotes_final_weights(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    polished_score: float,
+    expected: bytes,
 ) -> None:
     model_file = tmp_path / "yolo26s.pt"
     model_file.write_bytes(b"base")
@@ -196,7 +203,8 @@ def test_training_polish_promotes_final_weights(
                 self.trainer = SimpleNamespace(best=polished)
 
         def val(self, **kwargs: Any) -> object:
-            return object()
+            score = polished_score if self.path.read_bytes() == b"polished" else 0.5
+            return SimpleNamespace(box=SimpleNamespace(map=score))
 
         def export(self, **kwargs: Any) -> str:
             output = self.path.with_suffix(".onnx")
@@ -220,11 +228,14 @@ def test_training_polish_promotes_final_weights(
         cfg.project_dir / f"{cfg.run_name}.json"
     )
     assert published.best_pt == result.best_pt
-    assert published.best_pt.read_bytes() == b"polished"
-    assert (published.best_pt.parent / "best_pre_polish.pt").read_bytes() == b"original"
+    assert published.best_pt.read_bytes() == expected
+    pre_polish = published.best_pt.parent / "best_pre_polish.pt"
+    assert pre_polish.exists() == (expected == b"polished")
+    if pre_polish.exists():
+        assert pre_polish.read_bytes() == b"original"
+        assert "weights/best_pre_polish.pt" in result.sha256sums.read_text()
     assert calls[1]["mosaic"] == calls[1]["mixup"] == calls[1]["copy_paste"] == 0.0
     assert calls[1]["epochs"] == 2
-    assert "weights/best_pre_polish.pt" in result.sha256sums.read_text()
 
 
 def test_validate_data_yaml_real_files_and_errors(tmp_path: Path) -> None:

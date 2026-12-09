@@ -607,7 +607,22 @@ def _polish_checkpoint(
         raise ValueError("精修权重路径不属于本次运行")
     if p_best is None or not p_best.is_file():
         return checkpoint
-    # 保留精修前权重，使评估、导出和清单都指向精修后的同一文件。
+    scores = []
+    for path in (checkpoint.best_pt, p_best):
+        result = yolo_cls(str(path)).val(
+            data=str(cfg.data_yaml.resolve()),
+            imgsz=cfg.imgsz,
+            split="val",
+            device=cfg.device,
+            nms=False,
+            plots=False,
+        )
+        score = float(result.box.map)
+        if not math.isfinite(score):
+            raise ValueError("精修权重比较的验证 mAP50-95 必须是有限数")
+        scores.append(score)
+    if scores[1] <= scores[0]:
+        return checkpoint
     canonical_best = checkpoint.weights_dir / "best.pt"
     pre_polish = checkpoint.weights_dir / "best_pre_polish.pt"
     if (
@@ -736,7 +751,8 @@ def _build_metrics_payload(
     return {
         "generated_at": datetime.now(tz=UTC).isoformat(),
         "model_version": cfg.model_version,
-        "base_model": cfg.base_model.name,
+        "base_model": None if cfg.export_only else cfg.base_model.name,
+        "export_only": cfg.export_only,
         "weight_inputs": list(weight_inputs),
         "ultralytics_version": str(getattr(ultralytics_mod, "__version__", "unknown")),
         "imgsz": cfg.imgsz,
@@ -746,12 +762,14 @@ def _build_metrics_payload(
         "head_contract": {
             "deploy_head": "one2one_end2e",
             "deploy_nms": False,
-            "early_stopping_head": "one2one_end2e",
-            "early_stopping_nms": False,
+            "early_stopping_head": None if cfg.export_only else "one2one_end2e",
+            "early_stopping_nms": None if cfg.export_only else False,
             "comparison_head": "one2many_external_nms",
             "comparison_nms": None,
             "deploy_artifact": str(best_e2e_onnx.relative_to(checkpoint.run_dir)),
-            "note": (
+            "note": None
+            if cfg.export_only
+            else (
                 "EarlyStopping 监控训练内 validate() 的 mAP50-95；训练已传 nms=False，"
                 "故早停判据头与 best_e2e.onnx 部署头同为 one2one 端到端头。"
             ),
@@ -759,7 +777,9 @@ def _build_metrics_payload(
         "names": {str(idx): cname for idx, cname in enumerate(class_names)},
         **evaluation,
         "onnx_verification": onnx_check,
-        "train_config": {
+        "train_config": None
+        if cfg.export_only
+        else {
             "epochs": cfg.epochs,
             "patience": cfg.patience,
             "batch": cfg.batch,
@@ -786,7 +806,9 @@ def _build_metrics_payload(
             "seed": cfg.seed,
             "deterministic": cfg.deterministic,
         },
-        "early_stopping_diagnostics": _schedule_diagnostics(
+        "early_stopping_diagnostics": None
+        if cfg.export_only
+        else _schedule_diagnostics(
             epochs=cfg.epochs,
             stopped_epoch_1based=checkpoint.stopped_epoch,
             lrf=cfg.lrf,

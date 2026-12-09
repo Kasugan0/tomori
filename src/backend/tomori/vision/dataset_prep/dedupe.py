@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from math import isclose
 from typing import Any
 
 from tomori.vision.dataset_prep.models import SourceStats, _ImageSample
@@ -37,6 +38,32 @@ def _sample_rank_key(s: _ImageSample) -> tuple[int, int, str, str]:
     )
 
 
+def _same_boxes(
+    left: list[tuple[int, float, float, float, float]],
+    right: list[tuple[int, float, float, float, float]],
+) -> bool:
+    if len(left) != len(right):
+        return False
+    matches: dict[int, int] = {}
+
+    def assign(i: int, seen: set[int]) -> bool:
+        for j, candidate in enumerate(right):
+            if j in seen or left[i][0] != candidate[0]:
+                continue
+            if not all(
+                isclose(a, b, rel_tol=0.0, abs_tol=1e-9)
+                for a, b in zip(left[i][1:], candidate[1:], strict=True)
+            ):
+                continue
+            seen.add(j)
+            if j not in matches or assign(matches[j], seen):
+                matches[j] = i
+                return True
+        return False
+
+    return all(assign(i, set()) for i in range(len(left)))
+
+
 def _dedupe_exact_and_rf(
     samples: list[_ImageSample],
     *,
@@ -59,6 +86,13 @@ def _dedupe_exact_and_rf(
     for sha in sorted(sha_groups):
         idxs = sorted(sha_groups[sha], key=lambda i: _sample_rank_key(samples[i]))
         representative = samples[idxs[0]]
+        for dup_i in idxs[1:]:
+            duplicate = samples[dup_i]
+            if not _same_boxes(representative.boxes, duplicate.boxes):
+                raise ValueError(
+                    f"相同图片的标注冲突: {representative.image_path} "
+                    f"和 {duplicate.image_path}"
+                )
         after_sha.append(representative)
         for dup_i in idxs[1:]:
             representative.merge_lineage(samples[dup_i])

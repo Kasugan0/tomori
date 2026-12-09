@@ -106,7 +106,11 @@ def test_manifest_records_cleaning_configuration_and_source_counts() -> None:
         before = (image.read_bytes(), label.read_bytes())
         result = prepare_dataset(
             DatasetPrepConfig(
-                (DatasetSourceSpec("valid-source", source),),
+                (
+                    DatasetSourceSpec(
+                        "valid-source", source, explicit_id_map={0: 0, 1: 1, 2: 2, 3: 3}
+                    ),
+                ),
                 base / "output",
                 allow_small_groups=True,
                 dedupe_phash=False,

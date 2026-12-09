@@ -311,7 +311,9 @@ def _scan_source(
     seen_rf_stems: set[str] = set()
     detected_formats: set[str] = set()
 
-    for file_path, rf_stem, split_hint in _iter_source_images(spec, stats):
+    image_stem_counts: Counter[str] = Counter()
+    images = list(_iter_source_images(spec, stats, image_stem_counts=image_stem_counts))
+    for file_path, rf_stem, split_hint in images:
         stats.raw_images_found += 1
         if file_path.stat().st_size <= 0 or _is_lfs_pointer(file_path):
             stats.skipped_corrupt_or_empty += 1
@@ -333,6 +335,7 @@ def _scan_source(
             image_shape=image_shape,
             id_map=id_map,
             coco_idx=coco_idx,
+            image_stem_counts=image_stem_counts,
             min_box_px=min_box_px,
             stats=stats,
         )
@@ -401,7 +404,10 @@ def _scan_source(
 
 
 def _iter_source_images(
-    spec: DatasetSourceSpec, stats: SourceStats
+    spec: DatasetSourceSpec,
+    stats: SourceStats,
+    *,
+    image_stem_counts: Counter[str] | None = None,
 ) -> Iterator[tuple[Path, str | None, str]]:
     root = spec.root_dir
     for file_path in sorted(root.rglob("*")):
@@ -423,6 +429,8 @@ def _iter_source_images(
                 stats.skipped_non_images += 1
             continue
 
+        if image_stem_counts is not None:
+            image_stem_counts[file_path.stem] += 1
         rf_stem, split_hint = _parse_roboflow_stem_and_split(file_path, root)
         if spec.include_splits is not None and split_hint not in spec.include_splits:
             continue
@@ -438,6 +446,7 @@ def _read_annotations(
     image_shape: tuple[int, int, int, int, int],
     id_map: dict[int, tuple[int | None, str]],
     coco_idx: _CocoIndex | None,
+    image_stem_counts: Counter[str] | None = None,
     min_box_px: float,
     stats: SourceStats,
 ) -> tuple[list[tuple[int, float, float, float, float]], Path | None, str | None, bool]:
@@ -445,7 +454,15 @@ def _read_annotations(
     root = spec.root_dir
     raw_w, raw_h, ori, upright_w, upright_h = image_shape
     yolo_lbl = (
-        _find_yolo_label_file(root, file_path)
+        _find_yolo_label_file(
+            root,
+            file_path,
+            same_stem_images=(
+                image_stem_counts.get(file_path.stem, 1)
+                if image_stem_counts is not None
+                else None
+            ),
+        )
         if spec.format_hint in {"auto", "yolo"}
         else None
     )

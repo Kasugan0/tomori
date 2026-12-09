@@ -113,18 +113,16 @@ def _discover_coco_index(root_dir: Path) -> _CocoIndex | None:
             int, list[tuple[str, str, tuple[float, float, float, float]]]
         ] = defaultdict(list)
         for ann in anns_list:
-            if (
-                not isinstance(ann, dict)
-                or "image_id" not in ann
-                or "category_id" not in ann
-            ):
+            if not isinstance(ann, dict) or "image_id" not in ann:
+                raise ValueError(f"COCO 标注缺少 image_id: {jp}")
+            img_id = int(ann["image_id"])
+            parsed = _extract_coco_xyxy_from_ann(ann)
+            if "category_id" not in ann or parsed is None:
+                anns_by_img[img_id].append(("invalid", "", (0.0, 0.0, 0.0, 0.0)))
                 continue
             cname = cat_map.get(int(ann["category_id"]), f"cat_{ann['category_id']}")
-            parsed = _extract_coco_xyxy_from_ann(ann)
-            if parsed is None:
-                continue
             fmt, xyxy = parsed
-            anns_by_img[int(ann["image_id"])].append((fmt, cname, xyxy))
+            anns_by_img[img_id].append((fmt, cname, xyxy))
 
         json_parent = jp.parent.relative_to(root_dir)
         for im_rec in images_list:

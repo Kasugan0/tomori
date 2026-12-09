@@ -38,6 +38,8 @@ def _parse_yolo_labels(
             continue
         had_raw_rows = True
         stats.raw_annotations_total += 1
+        if not id_map:
+            raise ValueError(f"YOLO 标签缺少类别名称或显式 ID 映射: {label_path}")
         parts = line.split()
         if len(parts) < 5:
             stats.dropped_invalid_boxes += 1
@@ -140,6 +142,9 @@ def _parse_coco_entry(
     had_raw_rows = bool(anns)
     for fmt, raw_name, (px_xmin, px_ymin, px_xmax, px_ymax) in anns:
         stats.raw_annotations_total += 1
+        if fmt == "invalid":
+            stats.dropped_invalid_boxes += 1
+            continue
         dst_cls = _resolve_name_to_target(raw_name, spec)
         if dst_cls is None:
             stats.dropped_unmapped_boxes += 1

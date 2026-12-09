@@ -62,7 +62,13 @@ def test_publication_is_resolved_and_input_preserved(
     assert result.best_pt == resolved.best_pt
     assert resolved.best_pt.read_bytes() == b"original"
     assert resolved.best_e2e_onnx.read_bytes() == b"onnx"
-    identity = json.loads(resolved.metrics_json.read_text())["weight_inputs"]
+    metrics = json.loads(resolved.metrics_json.read_text())
+    assert metrics["export_only"] is True
+    assert metrics["base_model"] is None
+    assert metrics["train_config"] is None
+    assert metrics["early_stopping_diagnostics"] is None
+    assert metrics["head_contract"]["early_stopping_head"] is None
+    identity = metrics["weight_inputs"]
     assert identity == [
         {
             "role": "weights_override",

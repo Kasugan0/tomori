@@ -194,8 +194,6 @@ def _build_id_map(
             out[src_id] = (_resolve_name_to_target(raw_name, spec), raw_name)
         return out
 
-    for src_id, dst_id in DEFAULT_D1_ID_MAP.items():
-        out[src_id] = (dst_id, f"class_{src_id}")
     return out
 
 
@@ -244,7 +242,12 @@ def _parse_roboflow_stem_and_split(
     return rf_stem, split_hint
 
 
-def _find_yolo_label_file(root_dir: Path, image_path: Path) -> Path | None:
+def _find_yolo_label_file(
+    root_dir: Path,
+    image_path: Path,
+    *,
+    same_stem_images: int | None = None,
+) -> Path | None:
     """按常见 YOLO 目录结构定位标签 `.txt` 文件
     （覆盖 `images/` 与 `<split>/images/`）。
     """
@@ -258,13 +261,48 @@ def _find_yolo_label_file(root_dir: Path, image_path: Path) -> Path | None:
             lbl_parts = [*parts[:idx], "labels", *parts[idx + 1 :]]
             candidates.append(root_dir.joinpath(*lbl_parts).with_suffix(".txt"))
     candidates.append((root_dir / "labels" / rel).with_suffix(".txt"))
-    candidates.append((root_dir / "labels" / image_path.name).with_suffix(".txt"))
     candidates.append(image_path.with_suffix(".txt"))
 
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return None
+    existing = list(dict.fromkeys(cand for cand in candidates if cand.is_file()))
+    flat_label = (root_dir / "labels" / image_path.name).with_suffix(".txt")
+    if flat_label.is_file() and flat_label not in existing:
+        if same_stem_images is None:
+            same_stem_images = sum(
+                1
+                for path in root_dir.rglob("*")
+                if path.is_file()
+                and path.stem == image_path.stem
+                and path.suffix.lower() in config.ALLOWED_EXTENSIONS
+                and not any(
+                    part.startswith(".") for part in path.relative_to(root_dir).parts
+                )
+            )
+        if same_stem_images == 1:
+            existing.append(flat_label)
+        elif not existing:
+            raise ValueError(f"YOLO 扁平标签无法唯一对应图片: {flat_label}")
+    if not existing:
+        return None
+
+    def rows(path: Path) -> list[tuple[str, ...]]:
+        result = []
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if not parts or parts[0].startswith("#"):
+                continue
+            normalized = []
+            for part in parts:
+                try:
+                    normalized.append(float(part).hex())
+                except ValueError:
+                    normalized.append(part)
+            result.append(tuple(normalized))
+        return sorted(result)
+
+    first = existing[0]
+    if any(rows(cand) != rows(first) for cand in existing[1:]):
+        raise ValueError(f"图片对应多个冲突的 YOLO 标签: {image_path}: {existing}")
+    return first
 
 
 def _find_voc_xml_file(root_dir: Path, image_path: Path) -> Path | None:
