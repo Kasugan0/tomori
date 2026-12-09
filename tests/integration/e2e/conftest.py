@@ -545,13 +545,26 @@ def _artifact_capture(
 ) -> Iterator[None]:
     """Save screenshots and secret-free structural diagnostics for failed calls."""
     events: list[dict[str, str]] = []
+    resource_errors: list[tuple[str, dict[str, str]]] = []
+    error_responses: set[str] = set()
+
+    def record_console(message: Any) -> None:
+        if message.type != "error":
+            return
+        event = {"event": "console_error"}
+        if message.text.startswith(
+            "Failed to load resource: the server responded with a status of "
+        ):
+            resource_errors.append((message.location["url"], event))
+        else:
+            events.append(event)
+
+    page.on("console", record_console)
     page.on(
-        "console",
-        lambda message: (
-            events.append({"event": "console_error"})
-            if message.type == "error"
-            else None
-        ),
+        "response",
+        lambda response: error_responses.add(response.url)
+        if response.status >= 400
+        else None,
     )
     page.on("pageerror", lambda _error: events.append({"event": "pageerror"}))
     page.on(
@@ -573,7 +586,9 @@ def _artifact_capture(
             f"[e2e] artifact screenshot skipped for {request.node.nodeid}: "
             f"{type(exc).__name__}"
         )
-    if not request.node.stash.get(_E2E_CALL_FAILED, False):
+    events.extend(event for url, event in resource_errors if url not in error_responses)
+    call_failed = request.node.stash.get(_E2E_CALL_FAILED, False)
+    if not call_failed and not events:
         return
     try:
         parts = urlsplit(page.url)
@@ -624,6 +639,8 @@ def _artifact_capture(
         )
     except Exception as exc:
         print(f"[e2e] diagnostic capture skipped: {type(exc).__name__}")
+    if events and not call_failed:
+        pytest.fail(f"Unexpected browser events: {events}", pytrace=False)
 
 
 # ── interaction helpers (testids are the frozen contract) ────────────────────

@@ -178,6 +178,71 @@ def test_state_write_error_still_releases_guard(
     assert calls == ["release"]
 
 
+@pytest.mark.parametrize(
+    ("reports", "status", "expected"),
+    [
+        ([("setup", "skipped")], 0, 1),
+        ([("call", "skipped")], 0, 1),
+        ([("call", "passed")], 0, 0),
+        ([("call", "failed")], 1, 1),
+    ],
+)
+def test_child_requires_a_passing_test(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reports: list[tuple[str, str]],
+    status: int,
+    expected: int,
+) -> None:
+    def fake_main(_args: list[str], plugins: list[Any]) -> int:
+        item = SimpleNamespace(nodeid="test_case", obj=lambda: None)
+        plugins[0].pytest_collection_finish(SimpleNamespace(items=[item]))
+        for when, outcome in reports:
+            plugins[0].pytest_runtest_logreport(
+                SimpleNamespace(when=when, passed=outcome == "passed")
+            )
+        return status
+
+    monkeypatch.setattr(pytest, "main", fake_main)
+    assert run_split.child("run", tmp_path, {"test_case": "sync"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"), [("pytest.skip('reason')", 1), ("pass", 0)]
+)
+def test_child_counts_real_pytest_outcomes(
+    tmp_path: Path, body: str, expected: int
+) -> None:
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "test_case.py").write_text(
+        f"import pytest\ndef test_case():\n    {body}\n", encoding="utf-8"
+    )
+    script = (
+        "from pathlib import Path\n"
+        "from integration.e2e import run_split\n"
+        "run_split.ROOT = Path.cwd()\n"
+        "run_split.PYTEST_CONFIG_PATH = Path('pytest.ini').resolve()\n"
+        "raise SystemExit(run_split._child('run', Path.cwd(), "
+        "{'test_case.py::test_case': 'sync'}))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(
+                [str(run_split.ROOT / "tests"), str(run_split.BACKEND_ROOT)]
+            ),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert ("No tests passed in this E2E group" in result.stdout) == (expected == 1)
+
+
 def test_child_rejects_changed_classification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

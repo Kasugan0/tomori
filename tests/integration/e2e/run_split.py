@@ -73,6 +73,11 @@ class Collection:
     def __init__(self) -> None:
         self.items: dict[str, str] = {}
         self.errors: list[str] = []
+        self.passed = 0
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.when == "call" and report.passed:
+            self.passed += 1
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         for item in session.items:
@@ -131,7 +136,12 @@ def _child(mode: str, log_dir: Path, expected: dict[str, str] | None) -> int:
             ),
             encoding="utf-8",
         )
-    return status if not collection.errors else 2
+    if collection.errors:
+        return 2
+    if mode == "run" and status == 0 and collection.passed == 0:
+        print("No tests passed in this E2E group")
+        return 1
+    return status
 
 
 def build_parser() -> argparse.ArgumentParser:
