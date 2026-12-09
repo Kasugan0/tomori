@@ -228,9 +228,9 @@ INSERT INTO tomori_seed_media VALUES
     ('damaged-02.jpg', 'ed492eb6041817720697246be75c6d7de082ff9bd7de3012fc4bd6e1da85c6f8', 416, 416, 31280),
     ('damaged-03.jpg', '7998f54cf5092375b204ee3a1bab6b85b86e414cbdd459d92b9c931be8bd336a', 416, 416, 33362),
     ('damaged-06.jpg', 'f5285996e9b373ae4034231d388aa575a4031e49e51dfe31e2b0795ecdfe2b87', 416, 416, 29156),
-    ('lit-01.jpg', '38f69d335073d2ed8bf781fc119f947a240c78df961b4de804368d9d33d4f63d', 1280, 720, 137117),
+    ('lit-01.jpg', 'db0328a3e513365ffc4be3934436766f6aa9e6e8b8d8f1d10e9e363fb639be02', 1280, 720, 58567),
     ('lit-02.jpg', '0957df2cd6b094c2701ffc3c3a4deca8756187b21dbad0d6fa2d5ee373beb7b6', 640, 640, 21475),
-    ('street-01.jpg', '045d59d664756fda81a46d39201ed80f09439b731182da4e7e4dd3245ba31d63', 1280, 720, 154213),
+    ('street-01.jpg', '3acaea4ba12fb91b7f1a4da2658a90fea2549fa5fe3935b47d4e1afa834ceae4', 1280, 720, 57984),
     ('unlit-02.jpg', 'd4817810026f6e2d257c9915c7509d4e814153f8299ef8101bdb4a8ca739aadd', 640, 640, 18666);
 
 DELETE FROM tomori_seed_media m WHERE NOT EXISTS (
