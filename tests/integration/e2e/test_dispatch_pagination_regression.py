@@ -98,7 +98,7 @@ def test_dispatch_board_loads_old_ticket_beyond_first_page(
 
     hits: list[str] = []
 
-    def page_two(route: Any) -> None:
+    def snapshot_failure(route: Any) -> None:
         hits.append(route.request.url)
         route.fulfill(
             status=500,
@@ -109,11 +109,10 @@ def test_dispatch_board_loads_old_ticket_beyond_first_page(
     def target(url: Any) -> bool:
         return (
             "/api/v1/tickets?" in url
-            and "page=2" in url
-            and "status=PENDING_DISPATCH" in url
+            and "dispatch_snapshot=true" in url
         )
 
-    page.route(target, page_two)
+    page.route(target, snapshot_failure)
     try:
         page.reload(wait_until="networkidle")
         assert hits
@@ -123,7 +122,7 @@ def test_dispatch_board_loads_old_ticket_beyond_first_page(
     finally:
         failure = sys.exception()
         try:
-            page.unroute(target, handler=page_two)
+            page.unroute(target, handler=snapshot_failure)
         except Exception as cleanup_error:
             if failure is None:
                 raise

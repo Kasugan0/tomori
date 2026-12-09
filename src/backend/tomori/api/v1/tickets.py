@@ -375,6 +375,7 @@ async def create_ai_candidates(
         ticket, evidences, audits = await analyze_ai_candidates_flow(
             tx,
             raw_files=data.raw_files,
+            validated_files=data.validated_files,
             lighting_point_id=data.lighting_point_id,
             facility_asset_id=data.facility_asset_id,
             region_id=data.region_id,
@@ -519,6 +520,7 @@ async def list_tickets(
     order: str = Query(default="desc"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
+    dispatch_snapshot: bool = Query(default=False),
     principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> PaginatedResponse[FaultTicketOut]:
@@ -540,6 +542,7 @@ async def list_tickets(
         order=order,
         page=page,
         page_size=page_size,
+        dispatch_snapshot=dispatch_snapshot,
     )
 
 

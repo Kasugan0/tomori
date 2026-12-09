@@ -21,6 +21,7 @@ from tomori.schemas.common import (
 )
 from tomori.schemas.ticket import FaultTicketOut
 from tomori.services.auth import get_authorized_region_ids
+from tomori.services.exceptions import VALIDATION_ERROR, AppError
 from tomori.services.tickets.detail import ticket_to_out
 
 type _TicketSelect = Select[tuple[FaultTicket, str, str, str]]
@@ -161,6 +162,7 @@ async def list_visible_tickets(
     order: str,
     page: int,
     page_size: int,
+    dispatch_snapshot: bool = False,
 ) -> PaginatedResponse[FaultTicketOut]:
     """分页查询当前登录人可见的工单。
 
@@ -202,7 +204,10 @@ async def list_visible_tickets(
     visible = await _scope_tickets(stmt, session, principal)
     if visible is None:
         return PaginatedResponse[FaultTicketOut](
-            items=[], total=0, page=page, page_size=page_size
+            items=[],
+            total=0,
+            page=1 if dispatch_snapshot else page,
+            page_size=1000 if dispatch_snapshot else page_size,
         )
     filtered = _filter_tickets(
         visible,
@@ -218,6 +223,35 @@ async def list_visible_tickets(
         created_from=created_from,
         created_to=created_to,
     )
+    if dispatch_snapshot:
+        statuses = (
+            "PENDING_DISPATCH",
+            "REWORK_PENDING_DISPATCH",
+            "DISPATCHED",
+            "IN_REPAIR",
+            "MANUAL_REVIEW",
+        )
+        rows = (
+            await session.execute(
+                filtered.where(FaultTicket.status.in_(statuses))
+                .order_by(FaultTicket.id.desc())
+                .limit(1001)
+            )
+        ).all()
+        if len(rows) > 1000:
+            raise AppError(VALIDATION_ERROR, "派工队列超过 1000 条，请缩小筛选范围")
+        items = [
+            ticket_to_out(
+                ticket,
+                region_name=region_name,
+                point_code=point_code,
+                point_name=point_name,
+            )
+            for ticket, region_name, point_code, point_name in rows
+        ]
+        return PaginatedResponse[FaultTicketOut](
+            items=items, total=len(items), page=1, page_size=1000
+        )
     return await _paginate_tickets(
         filtered, session, sort=sort, order=order, page=page, page_size=page_size
     )
