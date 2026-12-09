@@ -1927,5 +1927,11 @@ ALTER TABLE ONLY public.scope_authorizations
 -- PostgreSQL database dump complete
 --
 
+-- 迁移 0011 在应用路径写入操作代数单例行；直建库同步初始化，
+-- 否则工单写路径按 id=1 读取 epoch 时会报 operation epoch singleton missing。
+INSERT INTO public.operation_epoch (id, epoch)
+VALUES (1, gen_random_uuid())
+ON CONFLICT (id) DO NOTHING;
+
 \unrestrict Jycky9JTm3Jfs8CQ1iVN6xlQDYCjg9jMN7rqOXsZ5kMV3WbAjpKR83rIJeKO2zg
 

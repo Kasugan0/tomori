@@ -28,7 +28,7 @@ Tomori 文档按业务、设计、实现与验证组织。初次体验从部署�
 
 默认运行时配置位于 [application.example.yml](../config/application.example.yml)，其中存放本地开发数据库密码、开发占位 `JWT_SECRET_KEY` 和三个演示账号的初始口令（`DEMO_ADMIN_PASSWORD`、`DEMO_INSPECTOR_PASSWORD`、`DEMO_TECHNICIAN_PASSWORD`）。应用运行时、`compose.yaml` 与集成测试的默认凭据都从该模板读取，不在代码中嵌入模板口令；单元测试可以保留公开占位串或弱口令负向样例，部分夹具也可使用测试专用密钥。
 
-配置按以下优先级加载，后者覆盖前者：
+配置按以下优先级加载，前者覆盖后者：
 
 1. `Settings` 显式参数
 2. 进程环境变量
@@ -42,6 +42,17 @@ Tomori 文档按业务、设计、实现与验证组织。初次体验从部署�
 
 [rental-sequence.puml](diagrams/rental-sequence.puml) 及其 [SVG](images/rental-sequence.svg) 按课程作业目录结构命名，实际内容是公共照明故障报障、派工和验收的业务顺序图，不涉及租车业务；[order-state.puml](diagrams/order-state.puml) 描述工单及关联实体的状态流转。非功能约束与核验方法见[需求规格](02-需求规格说明.md#非功能需求与核验说明)。
 
-图源存放在 [diagrams](diagrams/)，渲染图存放在 [images](images/)；业务用例、架构、领域模型、数据模型、流程与状态机分别在相关正文中引用。界面截图记录了[管理员看板](images/screenshots/admin-health-notifications.png)、[待派工详情](images/screenshots/workorder-full-flow.png)、[夜间正常亮灯参照](images/screenshots/ai-candidates-d30.png)和[视觉不可用时的人工填报](images/screenshots/vision-disabled-fallback.png)。截图使用演示数据，不代表现场识别效果或全流程验收。
+图源存放在 [diagrams](diagrams/)，渲染图存放在 [images](images/)：
+
+| 图 | PlantUML 图源 | SVG 渲染图 |
+|---|---|---|
+| 用例 | [use-case.puml](diagrams/use-case.puml) | [use-case.svg](images/use-case.svg) |
+| 架构 | [architecture.puml](diagrams/architecture.puml) | [architecture.svg](images/architecture.svg) |
+| 领域模型 | [domain-model.puml](diagrams/domain-model.puml) | [domain-model.svg](images/domain-model.svg) |
+| 数据模型 | [data-model.puml](diagrams/data-model.puml) | [data-model.svg](images/data-model.svg) |
+| 状态机 | [order-state.puml](diagrams/order-state.puml) | [order-state.svg](images/order-state.svg) |
+| 业务顺序 | [rental-sequence.puml](diagrams/rental-sequence.puml) | [rental-sequence.svg](images/rental-sequence.svg) |
+
+界面截图记录了[管理员看板](images/screenshots/admin-health-notifications.png)、[待派工详情](images/screenshots/workorder-full-flow.png)、[夜间正常亮灯参照](images/screenshots/ai-candidates-d30.png)和[视觉不可用时的人工填报](images/screenshots/vision-disabled-fallback.png)。截图使用演示数据，不代表现场识别效果或全流程验收。
 
 本文档以仓库中的源码与编号文档为准；文档随代码演进，若两者不一致，以源码为准。

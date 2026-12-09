@@ -50,6 +50,9 @@ src/backend/deploy/weights/*
 /runs/
 uploads/
 
+# Archives
+tomori.tar.gz
+
 # Team & evidence artifacts
 .team/
 .evidence-backup/
