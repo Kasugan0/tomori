@@ -47,6 +47,14 @@ LIMIT = _MAX_UPLOAD_BYTES * MAX_FILES_PER_REQUEST + 1024 * 1024
 
 _LOGIN = "/api/v1/auth/login"
 _TICKETS = "/api/v1/tickets"
+
+# 分档限额：登录 16 KiB、显式上传 multipart 路由保留上传额度、其余 1 MiB。
+def _route_limit(path: str, kind: str) -> int:
+    if path == _LOGIN:
+        return 16 * 1024
+    if kind == "multipart" and path == _TICKETS:
+        return LIMIT
+    return 1024 * 1024
 _JSON = [(b"content-type", b"application/json")]
 _MULTIPART = [(b"content-type", b"multipart/form-data; boundary=lim")]
 
@@ -175,7 +183,8 @@ async def test_chunked_body_over_limit_returns_single_413(
     sizes: Any,
 ) -> None:
     """分块累积超限 → 中间件唯一 413 `IMAGE_SIZE_EXCEEDED`，且恰好一条响应。"""
-    resolved = sizes(LIMIT)
+    limit = _route_limit(path, kind)
+    resolved = sizes(limit)
     chunks = (
         _multipart_chunks(resolved)
         if kind == "multipart"
@@ -185,7 +194,7 @@ async def test_chunked_body_over_limit_returns_single_413(
     envelope = _envelope(sent)
     assert envelope["_status"] == 413
     assert envelope["error"]["code"] == IMAGE_SIZE_EXCEEDED
-    assert envelope["error"]["details"] == {"max_bytes": LIMIT}
+    assert envelope["error"]["details"] == {"max_bytes": limit}
 
 
 def _padded(body: bytes, limit: int) -> bytes:
@@ -225,9 +234,10 @@ async def test_chunked_body_at_exact_limit_passes_middleware(
       `VALIDATION_ERROR`（422）。
     三者共同把「放行」归因于中间件计数器未越界，而非某守卫恰好缺席。
     """
-    full = _padded(body, LIMIT)
+    limit = _route_limit(path, "multipart" if b"multipart/form-data" in headers[0][1] else "json")
+    full = _padded(body, limit)
     chunks = [full[:-1], full[-1:]]
-    assert sum(len(c) for c in chunks) == LIMIT
+    assert sum(len(c) for c in chunks) == limit
     sent = await _drive(app, headers, path, chunks)
     envelope = _envelope(sent)
     assert envelope["_status"] == 422
@@ -283,9 +293,10 @@ persistence is an in-memory session spy."""
     app.dependency_overrides[get_current_principal] = lambda: admin
     app.dependency_overrides[get_session] = lambda: session
     payload = {"region_code": "LIMIT-REGION", "name": "Limit region", "level": 3}
-    body = _padded(json.dumps(payload).encode(), LIMIT)
+    limit = _route_limit("/api/v1/regions", "json")
+    body = _padded(json.dumps(payload).encode(), limit)
     chunks = [body[:-1], body[-1:]]
-    assert sum(map(len, chunks)) == LIMIT
+    assert sum(map(len, chunks)) == limit
     sent = await _drive(app, _JSON, "/api/v1/regions", chunks)
     envelope = _envelope(sent)
     assert envelope["_status"] == 201

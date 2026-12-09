@@ -280,7 +280,7 @@ class Settings(BaseSettings):
     tomori_compose_builtin_db: bool = False
 
     # ── Runtime ──
-    app_env: str = "development"
+    app_env: Literal["development", "test", "e2e", "production"] = "development"
     # 演示种子开关（SEED_DEMO）：生产缺省关闭以避免启动时创建固定凭据账号
     seed_demo: bool = False
     seed_demo_profile: Literal["basic", "rich"] = "rich"
@@ -299,9 +299,9 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("seed_demo_profile", mode="before")
+    @field_validator("app_env", "seed_demo_profile", mode="before")
     @classmethod
-    def _normalize_seed_demo_profile(cls, value: object) -> object:
+    def _normalize_choice(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().lower()
         return value
@@ -329,6 +329,8 @@ class Settings(BaseSettings):
     jwt_secret_key: str = Field(min_length=1)
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = Field(default=60, ge=1)
+    login_rate_limit_attempts: int = Field(default=30, ge=1)
+    login_rate_limit_window_seconds: int = Field(default=60, ge=1)
 
     @classmethod
     def settings_customise_sources(

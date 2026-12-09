@@ -93,7 +93,7 @@ async def test_multipart_stream_exceeding_limit(
     assert result["error"]["code"] == "IMAGE_SIZE_EXCEEDED"
 
 
-@pytest.mark.parametrize("size", [128, 10 * 1024 + 1024 * 1024])
+@pytest.mark.parametrize("size", [128, 1024 * 1024])
 async def test_multipart_stream_at_or_below_limit(app: FastAPI, size: int) -> None:
     body = multipart(size)
     status, result = await request(app, [body[:50], body[50:]])

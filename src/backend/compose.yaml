@@ -6,8 +6,20 @@ x-backend-build: &backend_build
   additional_contexts:
     seed: ../database
 
+x-edge-network: &edge_network
+  driver: bridge
+  ipam:
+    config:
+      - subnet: ${TOMORI_EDGE_SUBNET:-10.240.141.0/29}
+
+x-data-network: &data_network
+  driver: bridge
+  internal: true
+
 services:
   db:
+    networks:
+      - data
     image: tomori-postgres:local
     build:
       context: .
@@ -42,6 +54,8 @@ services:
       start_period: 20s
 
   init:
+    networks:
+      - data
     image: tomori-backend:local
     build: *backend_build
     restart: "no"
@@ -77,6 +91,10 @@ services:
         condition: service_healthy
 
   backend:
+    networks:
+      edge:
+        ipv4_address: ${TOMORI_BACKEND_IP:-10.240.141.4}
+      data:
     image: tomori-backend:local
     build: *backend_build
     restart: unless-stopped
@@ -110,6 +128,16 @@ services:
       YOLO_INFERENCE_ENABLED:
       YOLO_INFERENCE_MODE:
       YOLO_AUTOINSTALL: "False"
+    command:
+      - uvicorn
+      - tomori.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "18141"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - ${TOMORI_FRONTEND_IP:-10.240.141.2}
     volumes:
       - ../../config:/app/config:ro
       - uploads:/app/uploads
@@ -133,6 +161,9 @@ services:
       start_period: 15s
 
   frontend:
+    networks:
+      edge:
+        ipv4_address: ${TOMORI_FRONTEND_IP:-10.240.141.2}
     image: tomori-frontend:local
     build:
       context: ../..
@@ -149,6 +180,10 @@ services:
       timeout: 3s
       retries: 12
       start_period: 5s
+
+networks:
+  edge: *edge_network
+  data: *data_network
 
 volumes:
   pgdata:

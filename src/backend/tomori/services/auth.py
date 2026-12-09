@@ -37,6 +37,7 @@ from tomori.services.request_identity import (
 from tomori.settings import Settings, get_settings
 
 _PASSWORD_HASHER = PasswordHash.recommended()
+_DUMMY_PASSWORD_HASH = _PASSWORD_HASHER.hash("tomori-login-dummy")
 _DemoRoleCode = Literal["ADMIN", "INSPECTOR", "TECHNICIAN"]
 
 
@@ -273,7 +274,11 @@ async def authenticate_account(
         .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
-    if account is None or not verify_password(secret, account.password_hash):
+    password_hash = (
+        account.password_hash if account is not None else _DUMMY_PASSWORD_HASH
+    )
+    valid = verify_password(secret, password_hash)
+    if account is None or not valid:
         raise AppError(INVALID_CREDENTIALS, "用户名或密码错误")
 
     if account.status != "ACTIVE":

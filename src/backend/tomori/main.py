@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from tomori.api.errors import register_exception_handlers, register_openapi
 from tomori.api.v1 import api_router
 from tomori.db import session as db_session
 from tomori.services.exceptions import IMAGE_SIZE_EXCEEDED, AppError
+from tomori.services.login_limit import LoginLimiter
 from tomori.settings import MAX_FILES_PER_REQUEST, get_settings
 from tomori.workers.notifier import notifier_loop
 from tomori.workers.sla_scanner import sla_scanner_loop
@@ -94,6 +96,24 @@ class RequestBodyLimitMiddleware:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
+        request = Request(scope)
+        path = request.url.path
+        is_upload = (
+            request.method == "POST"
+            and request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            == "multipart/form-data"
+            and (
+                path in {"/api/v1/tickets", "/api/v1/tickets/ai-candidates"}
+                or re.fullmatch(r"/api/v1/tickets/[^/]+/evidences", path) is not None
+            )
+        )
+        max_bytes = (
+            self.max_bytes
+            if is_upload
+            else 16 * 1024
+            if path == "/api/v1/auth/login"
+            else 1024 * 1024
+        )
         size = 0
 
         async def limited_receive() -> dict[str, object]:
@@ -102,11 +122,11 @@ class RequestBodyLimitMiddleware:
             if message.get("type") == "http.request":
                 body = cast(bytes, message.get("body", b""))
                 size += len(body)
-                if size > self.max_bytes:
+                if size > max_bytes:
                     raise RequestBodyLimitError(
                         IMAGE_SIZE_EXCEEDED,
-                        "请求体大小超过单次上传总量上限",
-                        {"max_bytes": self.max_bytes},
+                        "请求体大小超过允许上限",
+                        {"max_bytes": max_bytes},
                     )
             return message
 
@@ -146,14 +166,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    expose_docs = getattr(settings, "app_env", "development") != "production"
     app = FastAPI(
         title="公共照明故障工单系统 API",
         description="郑州市公共照明设施故障报修、派工、返修与 48h 法定时限管理后端服务",
         version="1.0.0",
-        openapi_url="/openapi.json",
-        docs_url="/api/docs",
-        redoc_url="/api/redoc",
+        openapi_url="/openapi.json" if expose_docs else None,
+        docs_url="/api/docs" if expose_docs else None,
+        redoc_url="/api/redoc" if expose_docs else None,
         lifespan=lifespan,
+    )
+    app.state.login_limiter = LoginLimiter(
+        limit=getattr(settings, "login_rate_limit_attempts", 30),
+        window=getattr(settings, "login_rate_limit_window_seconds", 60),
     )
 
     app.add_middleware(

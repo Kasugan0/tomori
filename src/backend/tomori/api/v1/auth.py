@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,7 +15,7 @@ from tomori.api.deps import (
     get_request_context,
     require_roles,
 )
-from tomori.api.errors import ErrorEnvelope, error_responses
+from tomori.api.errors import ErrorEnvelope, build_error_response, error_responses
 from tomori.api.v1._auth_accounts import (
     build_new_account,
     list_account_rows,
@@ -64,6 +64,7 @@ from tomori.services.exceptions import (
     VALIDATION_ERROR,
     AppError,
 )
+from tomori.services.login_limit import LoginLimiter
 from tomori.services.scope_admin import (
     deactivate_scope,
     load_grant_region,
@@ -160,14 +161,30 @@ async def _lock_accounts(
             "model": ErrorEnvelope,
             "description": "请求参数校验失败（VALIDATION_ERROR）",
         },
+        429: {"model": ErrorEnvelope, "description": "登录请求过于频繁"},
     },
     summary="账号密码登录签发 JWT",
 )
 async def login(
     payload: LoginIn,
+    request: Request,
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
-) -> LoginOut:
+) -> LoginOut | Response:
+    limiter = getattr(request.app.state, "login_limiter", None)
+    if limiter is None:
+        limiter = request.app.state.login_limiter = LoginLimiter()
+    retry_after = limiter.check(ctx.client_ip or "unknown")
+    if retry_after:
+        response = build_error_response(
+            code="RATE_LIMITED",
+            message="登录请求过于频繁，请稍后重试",
+            message_key="error.rate_limited",
+            request_id=ctx.request_id,
+        )
+        response.status_code = status.HTTP_429_TOO_MANY_REQUESTS
+        response.headers["Retry-After"] = str(retry_after)
+        return response
     try:
         account, role_code = await authenticate_account(
             session,
