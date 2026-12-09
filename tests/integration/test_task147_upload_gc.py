@@ -161,14 +161,15 @@ async def test_committed_evidence_preserves_original_and_annotated_images(
                 analysis_id=analysis_id,
                 evidence_type="INSPECTION_PHOTO",
                 media_mime="image/jpeg",
-                storage_path=original_name,
+                storage_path=f"./{tmp_path.name}//./"
+                + original_name.replace("/", "\\"),
                 file_size_bytes=5,
                 sha256="a" * 64,
                 image_width=1,
                 image_height=1,
                 uploaded_by_account_id=account_id,
                 ai_result_json={
-                    "annotated_image_url": url_name,
+                    "annotated_image_url": str(tmp_path / url_name),
                     "requires_inspector_confirmation": True,
                     "replaces_electrical_safety_check": False,
                 },

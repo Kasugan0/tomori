@@ -8,6 +8,7 @@ from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import pool
+from sqlalchemy import text as sa_text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -59,10 +60,10 @@ def run_migrations_offline() -> None:
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
         compare_server_default=True,
+        transaction_per_migration=True,
     )
 
-    with context.begin_transaction():
-        context.run_migrations()
+    context.run_migrations()
 
 
 def do_run_migrations(connection: Connection) -> None:
@@ -72,10 +73,10 @@ def do_run_migrations(connection: Connection) -> None:
         target_metadata=target_metadata,
         compare_type=True,
         compare_server_default=True,
+        transaction_per_migration=True,
     )
 
-    with context.begin_transaction():
-        context.run_migrations()
+    context.run_migrations()
 
 
 async def run_async_migrations() -> None:
@@ -89,6 +90,20 @@ async def run_async_migrations() -> None:
 
     try:
         async with connectable.connect() as connection:
+            # Serialize concurrent migration runs across processes (e.g. a
+            # manual CLI run racing the Compose init service). Session-level
+            # lock survives transaction_per_migration commits and releases
+            # when this connection closes.
+            await connection.execute(
+                sa_text("SELECT pg_advisory_lock(hashtext('tomori:alembic'))")
+            )
+            # The lock SELECT autobegins a transaction; commit it so Alembic
+            # configures a non-transactional connection and
+            # transaction_per_migration owns _transaction tracking (autocommit
+            # blocks inside migrations assert on it). Session-level advisory
+            # locks are unaffected by commits.
+            if connection.in_transaction():
+                await connection.commit()
             await connection.run_sync(do_run_migrations)
     finally:
         await connectable.dispose()

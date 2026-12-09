@@ -7,10 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import stat
 import time
+from collections import OrderedDict
+from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Final
 
@@ -20,7 +24,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from tomori.db.session import get_async_sessionmaker
 from tomori.db.types import ensure_utc
 from tomori.models.business_rule import BusinessRule
-from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
 from tomori.services.sla import run_sla_scan
 from tomori.services.state_machine import transition_ticket
@@ -116,6 +119,59 @@ def _normalize_rel_key(raw_path: str) -> str:
     return raw_path.replace("\\", "/").lstrip("./")
 
 
+_scan_cursors: OrderedDict[Path, Generator[Path]] = OrderedDict()
+
+
+def _walk_uploads(root: Path) -> Generator[Path]:
+    def walk(directory: Path, depth: int) -> Generator[Path]:
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    yield path
+                    name = entry.name
+                    descend = (
+                        depth == 0
+                        and (name in {"demo", "vision"} or re.fullmatch(r"\d{4}", name))
+                    ) or (depth == 1 and re.fullmatch(r"\d{2}", name))
+                    if not descend:
+                        continue
+                    try:
+                        is_directory = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        logger.warning(
+                            "Failed to stat upload directory %s", path, exc_info=True
+                        )
+                        continue
+                    if is_directory:
+                        yield from walk(path, depth + 1)
+        except OSError:
+            logger.warning(
+                "Failed to scan upload directory %s", directory, exc_info=True
+            )
+
+    yield from walk(root, 0)
+
+
+def _next_upload_paths(root: Path, batch_size: int) -> list[Path]:
+    cursor = _scan_cursors.pop(root, None)
+    if cursor is None:
+        cursor = _walk_uploads(root)
+    try:
+        paths = list(islice(cursor, batch_size))
+    except BaseException:
+        cursor.close()
+        raise
+    if len(paths) < batch_size:
+        cursor.close()
+    else:
+        _scan_cursors[root] = cursor
+        if len(_scan_cursors) > 16:
+            _, oldest = _scan_cursors.popitem(last=False)
+            oldest.close()
+    return paths
+
+
 async def cleanup_orphan_uploads_once(
     session: AsyncSession,
     *,
@@ -130,11 +186,12 @@ async def cleanup_orphan_uploads_once(
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
 
+    session.info["orphan_cleanup_pending"] = False
     root = (upload_dir or get_settings().upload_dir).resolve()
     if not root.is_dir():
         return 0
+    session.info["orphan_cleanup_pending"] = True
 
-    paths = sorted(root.rglob("*"))
     isolation = await session.scalar(text("SHOW transaction_isolation"))
     if isolation != "read committed":
         raise RuntimeError("Orphan cleanup requires READ COMMITTED isolation")
@@ -150,37 +207,9 @@ async def cleanup_orphan_uploads_once(
     current_time = ensure_utc(now)
     cutoff = current_time - timedelta(hours=min_age_hours)
 
-    rows = (
-        await session.execute(
-            select(
-                FaultEvidence.storage_path,
-                FaultEvidence.analysis_id,
-                FaultEvidence.ai_result_json,
-            )
-        )
-    ).all()
-    known_keys: set[str] = set()
-    root_prefix = f"{root.name}/"
-    for storage_path, analysis_id, ai_result in rows:
-        candidates: list[str] = [storage_path]
-        if analysis_id is not None:
-            candidates.append(f"vision/{analysis_id}_annotated.jpg")
-        if isinstance(ai_result, dict):
-            annotated_url = ai_result.get("annotated_image_url")
-            if isinstance(annotated_url, str) and annotated_url:
-                candidates.append(annotated_url)
-        for candidate in candidates:
-            if not candidate:
-                continue
-            norm = _normalize_rel_key(candidate)
-            known_keys.add(norm)
-            if norm.startswith(root_prefix):
-                known_keys.add(norm.removeprefix(root_prefix))
-
+    paths = _next_upload_paths(root, batch_size)
     deleted = 0
     for path in paths:
-        if deleted >= batch_size:
-            break
         try:
             mode = path.lstat().st_mode
         except OSError:
@@ -210,19 +239,56 @@ async def cleanup_orphan_uploads_once(
         ):
             continue
 
-        if (
-            rel_posix in known_keys
-            or f"{root.name}/{rel_posix}" in known_keys
-            or resolved.as_posix() in known_keys
-        ):
-            continue
-
         try:
             mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
         except OSError:
             logger.warning("Failed to stat orphan upload file %s", path, exc_info=True)
             continue
         if mtime >= cutoff:
+            continue
+
+        keys = {
+            "relative": rel_posix,
+            "prefixed": _normalize_rel_key(f"{root.name}/{rel_posix}"),
+            "absolute": _normalize_rel_key(resolved.as_posix()),
+            "analysis": (
+                path.name.removesuffix("_annotated.jpg")
+                if rel_posix.startswith("vision/")
+                else None
+            ),
+        }
+        try:
+            referenced = (
+                await session.execute(
+                    text(
+                        "SELECT 1 WHERE EXISTS (SELECT 1 FROM fault_evidences WHERE "
+                        "md5(ltrim(regexp_replace(replace(storage_path, chr(92), '/'), "
+                        "'(/[.]?)+/', '/', 'g'), './')) "
+                        "IN (md5(:relative), md5(:prefixed), md5(:absolute)) AND "
+                        "ltrim(regexp_replace(replace(storage_path, chr(92), '/'), "
+                        "'(/[.]?)+/', '/', 'g'), './') "
+                        "IN (:relative, :prefixed, :absolute)) OR EXISTS "
+                        "(SELECT 1 FROM fault_evidences WHERE "
+                        "md5(ltrim(regexp_replace(replace("
+                        "ai_result_json->>'annotated_image_url', chr(92), '/'), "
+                        "'(/[.]?)+/', '/', 'g'), './')) "
+                        "IN (md5(:relative), md5(:prefixed), md5(:absolute)) AND "
+                        "ltrim(regexp_replace(replace("
+                        "ai_result_json->>'annotated_image_url', chr(92), '/'), "
+                        "'(/[.]?)+/', '/', 'g'), './') "
+                        "IN (:relative, :prefixed, :absolute)) "
+                        "OR EXISTS (SELECT 1 FROM fault_evidences WHERE "
+                        "analysis_id = CAST(:analysis AS uuid))"
+                    ),
+                    keys,
+                )
+            ).all()
+        except BaseException:
+            cursor = _scan_cursors.pop(root, None)
+            if cursor is not None:
+                cursor.close()
+            raise
+        if referenced:
             continue
 
         try:
@@ -233,6 +299,7 @@ async def cleanup_orphan_uploads_once(
                 "Failed to remove orphan upload file %s", resolved, exc_info=True
             )
 
+    session.info["orphan_cleanup_pending"] = root in _scan_cursors
     return deleted
 
 
@@ -268,7 +335,9 @@ async def sla_scanner_loop(
             ):
                 async with factory() as session, session.begin():
                     cleaned_count = await cleanup_orphan_uploads_once(session)
-                last_cleanup_monotonic = time.monotonic()
+                    cleanup_pending = session.info.get("orphan_cleanup_pending", False)
+                if not cleanup_pending:
+                    last_cleanup_monotonic = time.monotonic()
 
             if any(scan_summary.values()) or expired_count > 0 or cleaned_count > 0:
                 logger.info(

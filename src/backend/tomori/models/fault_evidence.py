@@ -122,4 +122,20 @@ class FaultEvidence(Base):
             name="ai_safety_flags_required",
         ),
         Index("ix_fault_evidences_ticket_id_type", "ticket_id", "evidence_type"),
+        Index("ix_fault_evidences_analysis_id", "analysis_id"),
+        Index(
+            "ix_fault_evidences_storage_path_md5",
+            text(
+                "md5(ltrim(regexp_replace(replace(storage_path, chr(92), '/'), "
+                "'(/[.]?)+/', '/', 'g'), './'))"
+            ),
+        ),
+        Index(
+            "ix_fault_evidences_annotated_image_url_md5",
+            text(
+                "md5(ltrim(regexp_replace(replace("
+                "ai_result_json->>'annotated_image_url', chr(92), '/'), "
+                "'(/[.]?)+/', '/', 'g'), './'))"
+            ),
+        ),
     )

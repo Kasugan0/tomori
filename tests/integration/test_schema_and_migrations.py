@@ -278,8 +278,8 @@ async def test_23_unique_and_38_plain_indexes(db_session: AsyncSession) -> None:
     partial_unique_names = {str(r[0]) for r in non_pk_uniques if r[3]}
     assert partial_unique_names == EXPECTED_PARTIAL_UNIQUE_INDEXES
 
-    assert len(plains) == 38
-    assert sum(1 for r in plains if not r[3]) == 25
+    assert len(plains) == 41
+    assert sum(1 for r in plains if not r[3]) == 28
     partial_plain_names = {str(r[0]) for r in plains if r[3]}
     assert partial_plain_names == EXPECTED_PARTIAL_PLAIN_INDEXES
 
@@ -447,7 +447,7 @@ async def observe_real_commit_cleanup(async_engine: AsyncEngine) -> AsyncIterato
     roles, rules, version, epoch = await snapshot()
     assert len(roles) == 3
     assert len(rules) == 5
-    assert version == "0011_ticket_operation_fences"
+    assert version == "0012_evidence_cleanup_indexes"
     yield
     restored_roles, restored_rules, restored_version, restored_epoch = await snapshot()
     assert (restored_roles, restored_rules, restored_version) == (roles, rules, version)

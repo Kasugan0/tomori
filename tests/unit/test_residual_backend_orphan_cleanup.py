@@ -2,6 +2,7 @@
 
 import logging
 import os
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -182,3 +183,146 @@ async def test_demo_temporary_cleanup_requires_lock(tmp_path: Path) -> None:
     assert deleted == 0
     assert old.read_bytes() == b"data"
     session.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_limits_scanned_entries_and_advances_past_kept_files(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "demo"
+    folder.mkdir()
+    paths = [folder / f"{index:064x}.jpg" for index in range(4)]
+    for path in paths:
+        path.write_bytes(b"image")
+    session = MagicMock()
+    session.info = {}
+    session.scalar = AsyncMock(return_value=True)
+    session.scalar.side_effect = [
+        value for _ in range(10) for value in ("read committed", True)
+    ]
+    session.execute = AsyncMock(
+        side_effect=[MagicMock(all=lambda: [(1,)])]
+        + [MagicMock(all=list) for _ in range(3)]
+    )
+    now = datetime.now(UTC) + timedelta(days=2)
+
+    for _ in range(5):
+        before = session.execute.await_count
+        await sla_scanner.cleanup_orphan_uploads_once(
+            session, upload_dir=tmp_path, batch_size=1, now=now
+        )
+        assert session.execute.await_count - before <= 1
+
+    assert sum(path.exists() for path in paths) == 1
+    assert session.execute.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_cleanup_skips_inaccessible_directory_and_retries_next_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    demo = tmp_path / "demo"
+    vision = tmp_path / "vision"
+    demo.mkdir()
+    vision.mkdir()
+    inaccessible = demo / f"{'a' * 64}.jpg"
+    other = vision / "00000000-0000-0000-0000-000000000000_annotated.jpg"
+    inaccessible.write_bytes(b"image")
+    other.write_bytes(b"image")
+    original_scandir = os.scandir
+
+    def scandir(path: object) -> object:
+        if path == demo:
+            raise PermissionError("denied")
+        return original_scandir(path)
+
+    session = MagicMock()
+    session.info = {}
+    session.scalar = AsyncMock(side_effect=["read committed", True] * 2)
+    session.execute = AsyncMock(return_value=MagicMock(all=list))
+    now = datetime.now(UTC) + timedelta(days=2)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", scandir)
+        assert (
+            await sla_scanner.cleanup_orphan_uploads_once(
+                session, upload_dir=tmp_path, now=now
+            )
+            == 1
+        )
+    assert "Failed to scan upload directory" in caplog.text
+    assert inaccessible.exists() and not other.exists()
+    assert (
+        await sla_scanner.cleanup_orphan_uploads_once(
+            session, upload_dir=tmp_path, now=now
+        )
+        == 1
+    )
+    assert not inaccessible.exists()
+
+
+@pytest.mark.asyncio
+async def test_directory_type_failure_does_not_skip_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    demo = tmp_path / "demo"
+    vision = tmp_path / "vision"
+    demo.mkdir()
+    vision.mkdir()
+    orphan = vision / "00000000-0000-0000-0000-000000000000_annotated.jpg"
+    orphan.write_bytes(b"image")
+    original_scandir = os.scandir
+    bad_entry = MagicMock(path=str(demo), name="demo")
+    bad_entry.name = "demo"
+    bad_entry.is_dir.side_effect = PermissionError("denied")
+
+    @contextmanager
+    def scandir(path: object):
+        with original_scandir(path) as entries:
+            if path == tmp_path:
+                rest = [entry for entry in entries if entry.name != "demo"]
+                yield iter([bad_entry, *rest])
+            else:
+                yield entries
+
+    session = MagicMock()
+    session.info = {}
+    session.scalar = AsyncMock(side_effect=["read committed", True])
+    session.execute = AsyncMock(return_value=MagicMock(all=list))
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", scandir)
+        assert (
+            await sla_scanner.cleanup_orphan_uploads_once(
+                session, upload_dir=tmp_path, now=datetime.now(UTC) + timedelta(days=2)
+            )
+            == 1
+        )
+    assert not orphan.exists()
+    assert "Failed to stat upload directory" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cleanup_retries_batch_after_query_failure(tmp_path: Path) -> None:
+    folder = tmp_path / "demo"
+    folder.mkdir()
+    orphan = folder / f"{'a' * 64}.jpg"
+    orphan.write_bytes(b"image")
+    session = MagicMock()
+    session.info = {}
+    session.scalar = AsyncMock(side_effect=["read committed", True] * 2)
+    session.execute = AsyncMock(
+        side_effect=[RuntimeError("database failure"), MagicMock(all=list)]
+    )
+    now = datetime.now(UTC) + timedelta(days=2)
+
+    with pytest.raises(RuntimeError, match="database failure"):
+        await sla_scanner.cleanup_orphan_uploads_once(
+            session, upload_dir=tmp_path, now=now
+        )
+    assert orphan.exists()
+    assert (
+        await sla_scanner.cleanup_orphan_uploads_once(
+            session, upload_dir=tmp_path, now=now
+        )
+        == 1
+    )
+    assert not orphan.exists()
