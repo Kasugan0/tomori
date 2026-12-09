@@ -27,9 +27,15 @@ async def test_upload_response_after_account_switch(
     admin = api_login(backend_server, "admin")
     inspector = api_login(backend_server, "inspector1")
     tech = api_login(backend_server, "tech1")
-    point = create_lighting_point(backend_server, admin, point_code="SL-E2E-SESSION-UPLOAD")
+    point = create_lighting_point(
+        backend_server, admin, point_code="SL-E2E-SESSION-UPLOAD"
+    )
     tid = _create_ticket(
-        backend_server, inspector, fault_type="OTHER", title="跨账户上传", point_id=point
+        backend_server,
+        inspector,
+        fault_type="OTHER",
+        title="跨账户上传",
+        point_id=point,
     )
     did = _dispatch(backend_server, admin, tid)
     _api_accept_dispatch(backend_server, tech, did)
@@ -69,20 +75,26 @@ async def test_upload_response_after_account_switch(
 
             await page.route(f"**{evidence_path}", intercept)
             await page.evaluate(
-                """async id => {
+                (
+                    """async id => {
               const {useTicketsStore} = await import('/src/stores/tickets.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
-              const stop = useTicketsStore(pinia).$onAction(({name, args, after, onError}) => {
-                if (name !== 'uploadEvidence' || args[0] !== id || args[3] !== 'acceptance') return;
+              const stop = """
+                    """useTicketsStore(pinia).$onAction(({name, args, after, """
+                    """onError}) => {
+                if (name !== 'uploadEvidence' || args[0] !== """
+                    """id || args[3] !== 'acceptance') return;
                 stop();
                 const markSettled = () => {
                   // Let the click handler resume after the store action settles.
-                  requestAnimationFrame(() => { window.acceptanceUploadSettled = true; });
+                  requestAnimationFrame(() => { """
+                    """window.acceptanceUploadSettled = true; });
                 };
                 after(markSettled);
                 onError(markSettled);
               });
-            }""",
+            }"""
+                ),
                 tid,
             )
             page.on(
@@ -90,7 +102,10 @@ async def test_upload_response_after_account_switch(
                 lambda r: (
                     other_posts.append(r.url)
                     if r.method == "POST"
-                    and (r.url.endswith("/acceptance") or r.url.endswith("/review-resolve"))
+                    and (
+                        r.url.endswith("/acceptance")
+                        or r.url.endswith("/review-resolve")
+                    )
                     else None
                 ),
             )
@@ -110,10 +125,13 @@ async def test_upload_response_after_account_switch(
             }""",
                 list(DEMO_CREDENTIALS["admin"]),
             )
-            token_b = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            token_b = await page.evaluate(
+                "sessionStorage.getItem('tomori_access_token')"
+            )
             async with page.expect_response(
                 lambda response: (
-                    response.request.method == "POST" and response.url.endswith(evidence_path)
+                    response.request.method == "POST"
+                    and response.url.endswith(evidence_path)
                 ),
                 timeout=10_000,
             ) as upload_response:
@@ -121,16 +139,21 @@ async def test_upload_response_after_account_switch(
             response = await upload_response.value
             assert response.status in {200, 201}
             assert [int(item["id"]) for item in await response.json()] == ids
-            await page.wait_for_function("() => window.acceptanceUploadSettled", timeout=10_000)
+            await page.wait_for_function(
+                "() => window.acceptanceUploadSettled", timeout=10_000
+            )
             state = await page.evaluate(
-                """async id => {
+                (
+                    """async id => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {useTicketsStore} = await import('/src/stores/tickets.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
               return {token: useAuthStore(pinia).token,
                       username: useAuthStore(pinia).account?.username,
-                      evidence: useTicketsStore(pinia).getUploadedEvidence(id, 'acceptance')};
-            }""",
+                      evidence: """
+                    """useTicketsStore(pinia).getUploadedEvidence(id, 'acceptance')};
+            }"""
+                ),
                 tid,
             )
             assert state == {

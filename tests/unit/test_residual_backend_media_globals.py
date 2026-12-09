@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 from PIL import Image, PngImagePlugin
 
-from tomori.services import media
 from tomori.services.exceptions import IMAGE_PIXEL_LIMIT_EXCEEDED, AppError
+from tomori.services.media_io import images
 from tomori.vision import config, image_io
 from tomori.vision.errors import VisionError
 
@@ -21,7 +21,9 @@ def png() -> bytes:
     return buffer.getvalue()
 
 
-def test_concurrent_media_and_vision_keep_pillow_globals(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_concurrent_media_and_vision_keep_pillow_globals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     raw = png()
     original_open = Image.open
     pixels = Image.MAX_IMAGE_PIXELS
@@ -41,10 +43,13 @@ def test_concurrent_media_and_vision_keep_pillow_globals(monkeypatch: pytest.Mon
         if kind == "media":
             if limit == 15:
                 with pytest.raises(AppError) as error:
-                    media.validate_and_normalize_image(raw, max_pixels=limit)
+                    images.validate_and_normalize_image(raw, max_pixels=limit)
                 assert error.value.code == IMAGE_PIXEL_LIMIT_EXCEEDED
             else:
-                assert media.validate_and_normalize_image(raw, max_pixels=limit).width == 4
+                assert (
+                    images.validate_and_normalize_image(raw, max_pixels=limit).width
+                    == 4
+                )
         elif limit == 15:
             with pytest.raises(VisionError) as vision_error:
                 image_io.decode_bytes_to_bgr(raw)
@@ -73,7 +78,8 @@ def test_concurrent_media_and_vision_keep_pillow_globals(monkeypatch: pytest.Mon
 
     assert len(observations) >= 4
     assert all(
-        value == pixels and current_filters == filters for value, current_filters in observations
+        value == pixels and current_filters == filters
+        for value, current_filters in observations
     )
     assert pixels == Image.MAX_IMAGE_PIXELS
     assert warnings.filters == filters
@@ -91,7 +97,7 @@ def test_pixel_limits_checked_before_load(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(PngImagePlugin.PngImageFile, "load", load)
     monkeypatch.setattr(config, "MAX_IMAGE_PIXELS", 15)
     with pytest.raises(AppError) as media_error:
-        media.validate_and_normalize_image(raw, max_pixels=15)
+        images.validate_and_normalize_image(raw, max_pixels=15)
     assert media_error.value.code == IMAGE_PIXEL_LIMIT_EXCEEDED
     with pytest.raises(VisionError) as vision_error:
         image_io.decode_bytes_to_bgr(raw)
@@ -99,14 +105,16 @@ def test_pixel_limits_checked_before_load(monkeypatch: pytest.MonkeyPatch) -> No
     assert calls == []
 
 
-def test_external_bomb_warning_as_error_is_mapped(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_external_bomb_warning_as_error_is_mapped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     raw = png()
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 10)
     with warnings.catch_warnings():
         warnings.simplefilter("error", Image.DecompressionBombWarning)
         filters = warnings.filters[:]
         with pytest.raises(AppError) as media_error:
-            media.validate_and_normalize_image(raw, max_pixels=15)
+            images.validate_and_normalize_image(raw, max_pixels=15)
         assert media_error.value.code == IMAGE_PIXEL_LIMIT_EXCEEDED
         with pytest.raises(VisionError) as vision_error:
             image_io.decode_bytes_to_bgr(raw)
@@ -115,7 +123,9 @@ def test_external_bomb_warning_as_error_is_mapped(monkeypatch: pytest.MonkeyPatc
         assert Image.MAX_IMAGE_PIXELS == 10
 
 
-def test_default_bomb_warning_still_rejects_before_load(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_bomb_warning_still_rejects_before_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     raw = png()
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 10)
     monkeypatch.setattr(config, "MAX_IMAGE_PIXELS", 15)
@@ -128,7 +138,7 @@ def test_default_bomb_warning_still_rejects_before_load(monkeypatch: pytest.Monk
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("default", Image.DecompressionBombWarning)
         with pytest.raises(AppError) as media_error:
-            media.validate_and_normalize_image(raw, max_pixels=15)
+            images.validate_and_normalize_image(raw, max_pixels=15)
         assert media_error.value.code == IMAGE_PIXEL_LIMIT_EXCEEDED
         with pytest.raises(VisionError) as vision_error:
             image_io.decode_bytes_to_bgr(raw)

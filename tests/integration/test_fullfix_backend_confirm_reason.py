@@ -19,7 +19,7 @@ from tomori.models.lighting_point import LightingPoint
 from tomori.schemas.ticket import TicketConfirmIn
 from tomori.services.exceptions import AppError
 from tomori.services.grading import evaluate_ticket_grading
-from tomori.services.ticket_service import confirm_ticket_flow
+from tomori.services.tickets.lifecycle import confirm_ticket_flow
 
 
 async def _draft(client: AsyncClient) -> tuple[dict[str, str], int, dict[str, Any]]:
@@ -84,17 +84,26 @@ async def test_override_without_reason_is_rejected_atomically(
     async with AsyncSession(async_engine) as session:
         ticket = await session.get(FaultTicket, ticket_id)
         assert ticket is not None
-        before = (ticket.status, ticket.priority, ticket.description, ticket.confirmed_by_inspector)
+        before = (
+            ticket.status,
+            ticket.priority,
+            ticket.description,
+            ticket.confirmed_by_inspector,
+        )
         audits_before = set(
             (
-                await session.scalars(select(AuditLog.id).where(AuditLog.ticket_id == ticket_id))
+                await session.scalars(
+                    select(AuditLog.id).where(AuditLog.ticket_id == ticket_id)
+                )
             ).all()
         )
 
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, headers, ticket_id, "confirm"
+        ),
     )
     assert response.status_code == 422, response.text
     async with AsyncSession(async_engine) as session:
@@ -107,7 +116,9 @@ async def test_override_without_reason_is_rejected_atomically(
             ticket.confirmed_by_inspector,
         ) == before
         new_audits = (
-            await session.scalars(select(AuditLog).where(AuditLog.ticket_id == ticket_id))
+            await session.scalars(
+                select(AuditLog).where(AuditLog.ticket_id == ticket_id)
+            )
         ).all()
         assert not any(
             audit.id not in audits_before
@@ -128,14 +139,22 @@ async def test_schema_and_service_guard_independently(
         TicketConfirmIn.model_validate(payload)
 
     valid = TicketConfirmIn.model_validate({**payload, "manual_note": "有效理由"})
-    bypassed = TicketConfirmIn.model_construct(**{**valid.__dict__, "manual_note": note})
+    bypassed = TicketConfirmIn.model_construct(
+        **{**valid.__dict__, "manual_note": note}
+    )
     async with AsyncSession(async_engine) as session:
         ticket = await session.get(FaultTicket, ticket_id)
-        actor = await session.scalar(select(Account).where(Account.username == "inspector1"))
+        actor = await session.scalar(
+            select(Account).where(Account.username == "inspector1")
+        )
         assert ticket is not None and actor is not None
         with pytest.raises(AppError) as error:
             await confirm_ticket_flow(
-                session, ticket=ticket, payload=bypassed, actor=actor, actor_role_code="INSPECTOR"
+                session,
+                ticket=ticket,
+                payload=bypassed,
+                actor=actor,
+                actor_role_code="INSPECTOR",
             )
         assert error.value.http_status == 422
         assert ticket.status == "AI_CANDIDATE_PENDING"
@@ -147,12 +166,16 @@ async def test_override_reason_persists_in_success_audit(
 ) -> None:
     headers, ticket_id, payload = await _draft(api_client)
     rule_priority = await _rule_priority(async_engine, ticket_id)
-    override = rule_priority if same_priority else ("P2" if rule_priority == "P1" else "P1")
+    override = (
+        rule_priority if same_priority else ("P2" if rule_priority == "P1" else "P1")
+    )
     payload.update(priority_override=override, manual_note=" 现场人工复核理由  ")
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, headers, ticket_id, "confirm"
+        ),
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "PENDING_DISPATCH"
@@ -194,7 +217,9 @@ async def test_explicit_null_override_and_description_confirm(
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, headers, ticket_id, "confirm"
+        ),
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "PENDING_DISPATCH"
@@ -221,7 +246,9 @@ async def test_omitted_description_preserves_draft_value(
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, headers, ticket_id, "confirm"
+        ),
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "PENDING_DISPATCH"
@@ -239,7 +266,9 @@ async def test_no_override_accepts_empty_description_without_reason(
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers=await ticket_operation_headers(api_client, headers, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, headers, ticket_id, "confirm"
+        ),
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "PENDING_DISPATCH"

@@ -44,7 +44,9 @@ async def test_audit_resource_filter_and_timezone_offsets_preserve_matches(
     timestamp = datetime.now(UTC)
     action = "LOGIN_SUCCEEDED"
 
-    def set_login_audit_time(_mapper: object, _connection: object, audit: AuditLog) -> None:
+    def set_login_audit_time(
+        _mapper: object, _connection: object, audit: AuditLog
+    ) -> None:
         if audit.action == action:
             audit.created_at = timestamp
 
@@ -60,7 +62,9 @@ async def test_audit_resource_filter_and_timezone_offsets_preserve_matches(
     technician_resource_id = str(technician["account"]["id"])
     utc_time = timestamp.isoformat()
     utc_params = {"action": action, "created_from": utc_time, "created_to": utc_time}
-    baseline = await api_client.get("/api/v1/audit-logs", headers=headers, params=utc_params)
+    baseline = await api_client.get(
+        "/api/v1/audit-logs", headers=headers, params=utc_params
+    )
     assert baseline.status_code == 200, baseline.text
     baseline_data = baseline.json()
     assert baseline_data["total"] == 2
@@ -97,7 +101,9 @@ async def test_audit_resource_filter_and_timezone_offsets_preserve_matches(
 
 
 @pytest.mark.parametrize("opaque", [False, True])
-async def test_audit_filter_matches_http_request_id(api_client: AsyncClient, opaque: bool) -> None:
+async def test_audit_filter_matches_http_request_id(
+    api_client: AsyncClient, opaque: bool
+) -> None:
     admin_headers = await auth_headers_for(api_client, "admin")
     tech_headers = await auth_headers_for(api_client, "tech1")
     raw_id = ("audit-trace-" if opaque else "") + str(uuid4())

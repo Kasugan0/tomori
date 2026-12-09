@@ -10,7 +10,7 @@ from uuid import UUID
 
 import pytest
 
-from tomori.services import media
+from tomori.services.media_io import images, storage
 from tomori.services.media_journal import FileJournal
 
 
@@ -19,8 +19,8 @@ class UploadFailure(BaseException):
 
 
 @pytest.fixture
-def upload() -> media.ValidatedMediaFile:
-    return media.ValidatedMediaFile(
+def upload() -> images.ValidatedMediaFile:
+    return images.ValidatedMediaFile(
         content=b"image bytes",
         ext="png",
         mime="image/png",
@@ -41,21 +41,24 @@ NOW = datetime(2025, 1, 2)
 
 
 def test_existing_file_survives_collision(
-    upload: media.ValidatedMediaFile, tmp_path: Path, target: Path
+    upload: images.ValidatedMediaFile, tmp_path: Path, target: Path
 ) -> None:
     target.parent.mkdir(parents=True)
     target.write_bytes(b"old")
     called: list[Path] = []
     with pytest.raises(FileExistsError):
-        media.save_upload_file(
-            upload, tmp_path, now=NOW, on_created=lambda path, created_stat: called.append(path)
+        storage.save_upload_file(
+            upload,
+            tmp_path,
+            now=NOW,
+            on_created=lambda path, created_stat: called.append(path),
         )
     assert target.read_bytes() == b"old"
     assert called == []
 
 
 def test_callback_observes_empty_file_before_write(
-    upload: media.ValidatedMediaFile, tmp_path: Path, target: Path
+    upload: images.ValidatedMediaFile, tmp_path: Path, target: Path
 ) -> None:
     observed: list[tuple[Path, bytes]] = []
 
@@ -63,7 +66,9 @@ def test_callback_observes_empty_file_before_write(
         assert os.path.samestat(created_stat, path.lstat())
         observed.append((path, path.read_bytes()))
 
-    relative, full = media.save_upload_file(upload, tmp_path, now=NOW, on_created=observe)
+    relative, full = storage.save_upload_file(
+        upload, tmp_path, now=NOW, on_created=observe
+    )
     assert observed == [(target, b"")]
     assert full == target
     assert relative == target.relative_to(tmp_path).as_posix()
@@ -71,7 +76,7 @@ def test_callback_observes_empty_file_before_write(
 
 
 def test_callback_failure_preserves_identity_and_removes_owned_file(
-    upload: media.ValidatedMediaFile, tmp_path: Path, target: Path
+    upload: images.ValidatedMediaFile, tmp_path: Path, target: Path
 ) -> None:
     failure = UploadFailure("callback")
 
@@ -80,13 +85,13 @@ def test_callback_failure_preserves_identity_and_removes_owned_file(
         raise failure
 
     with pytest.raises(UploadFailure) as caught:
-        media.save_upload_file(upload, tmp_path, now=NOW, on_created=fail)
+        storage.save_upload_file(upload, tmp_path, now=NOW, on_created=fail)
     assert caught.value is failure
     assert not target.exists()
 
 
 def test_callback_replacement_is_not_removed(
-    upload: media.ValidatedMediaFile, tmp_path: Path, target: Path
+    upload: images.ValidatedMediaFile, tmp_path: Path, target: Path
 ) -> None:
     failure = UploadFailure("callback")
     moved = tmp_path / "original"
@@ -97,7 +102,7 @@ def test_callback_replacement_is_not_removed(
         raise failure
 
     with pytest.raises(UploadFailure) as caught:
-        media.save_upload_file(upload, tmp_path, now=NOW, on_created=replace)
+        storage.save_upload_file(upload, tmp_path, now=NOW, on_created=replace)
     assert caught.value is failure
     assert target.read_bytes() == b"replacement"
     assert moved.read_bytes() == b""
@@ -138,7 +143,7 @@ class FailingFile:
 
 @pytest.mark.parametrize("phase", ["write", "close", "both"])
 def test_io_failure_preserves_identity_and_removes_owned_file(
-    upload: media.ValidatedMediaFile,
+    upload: images.ValidatedMediaFile,
     tmp_path: Path,
     target: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -156,7 +161,7 @@ def test_io_failure_preserves_identity_and_removes_owned_file(
 
     monkeypatch.setattr(Path, "open", open_failing)
     with pytest.raises(UploadFailure) as caught:
-        media.save_upload_file(upload, tmp_path, now=NOW)
+        storage.save_upload_file(upload, tmp_path, now=NOW)
     assert caught.value is failure
     assert not target.exists()
     if phase == "both":
@@ -164,7 +169,7 @@ def test_io_failure_preserves_identity_and_removes_owned_file(
 
 
 def test_fstat_failure_retains_unverified_file_and_closes_handle(
-    upload: media.ValidatedMediaFile,
+    upload: images.ValidatedMediaFile,
     tmp_path: Path,
     target: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -193,8 +198,11 @@ def test_fstat_failure_retains_unverified_file_and_closes_handle(
     monkeypatch.setattr(Path, "open", track_open)
     monkeypatch.setattr(os, "fstat", fail_fstat)
     with pytest.raises(OSError) as caught:
-        media.save_upload_file(
-            upload, tmp_path, now=NOW, on_created=lambda path, created_stat: called.append(path)
+        storage.save_upload_file(
+            upload,
+            tmp_path,
+            now=NOW,
+            on_created=lambda path, created_stat: called.append(path),
         )
     assert caught.value is failure
     assert called == []
@@ -202,12 +210,17 @@ def test_fstat_failure_retains_unverified_file_and_closes_handle(
     assert len(calls) == 2
     assert target.read_bytes() == b""
     assert str(target) in caplog.text
-    assert any(record.exc_info and record.exc_info[1] is failure for record in caplog.records)
-    assert any(record.exc_info and record.exc_info[1] is retry_failure for record in caplog.records)
+    assert any(
+        record.exc_info and record.exc_info[1] is failure for record in caplog.records
+    )
+    assert any(
+        record.exc_info and record.exc_info[1] is retry_failure
+        for record in caplog.records
+    )
 
 
 def test_fstat_retry_cleans_up_and_close_failure_keeps_first_error(
-    upload: media.ValidatedMediaFile,
+    upload: images.ValidatedMediaFile,
     tmp_path: Path,
     target: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -238,8 +251,11 @@ def test_fstat_retry_cleans_up_and_close_failure_keeps_first_error(
     monkeypatch.setattr(Path, "open", track_open)
     monkeypatch.setattr(os, "fstat", fail_once)
     with pytest.raises(OSError) as caught:
-        media.save_upload_file(
-            upload, tmp_path, now=NOW, on_created=lambda path, created_stat: called.append(path)
+        storage.save_upload_file(
+            upload,
+            tmp_path,
+            now=NOW,
+            on_created=lambda path, created_stat: called.append(path),
         )
     assert caught.value is failure
     assert called == []
@@ -250,7 +266,7 @@ def test_fstat_retry_cleans_up_and_close_failure_keeps_first_error(
 
 
 def test_cleanup_failure_is_logged_without_masking_original(
-    upload: media.ValidatedMediaFile,
+    upload: images.ValidatedMediaFile,
     tmp_path: Path,
     target: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -269,14 +285,14 @@ def test_cleanup_failure_is_logged_without_masking_original(
 
     monkeypatch.setattr(Path, "unlink", unlink)
     with pytest.raises(UploadFailure) as caught:
-        media.save_upload_file(upload, tmp_path, now=NOW, on_created=fail)
+        storage.save_upload_file(upload, tmp_path, now=NOW, on_created=fail)
     assert caught.value is failure
     assert target.exists()
     assert "cleanup denied" in caplog.text
 
 
 def test_fd_identity_reaches_journal_after_path_replacement(
-    upload: media.ValidatedMediaFile,
+    upload: images.ValidatedMediaFile,
     tmp_path: Path,
     target: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -295,7 +311,9 @@ def test_fd_identity_reaches_journal_after_path_replacement(
         return created_stat
 
     monkeypatch.setattr(os, "fstat", replace_after_fstat)
-    media.save_upload_file(upload, tmp_path, now=NOW, on_created=journal.track_created)
+    storage.save_upload_file(
+        upload, tmp_path, now=NOW, on_created=journal.track_created
+    )
     assert os.path.samestat(captured[0], moved.lstat())
     assert not os.path.samestat(captured[0], target.lstat())
     with pytest.raises(RuntimeError, match="media identity changed"):

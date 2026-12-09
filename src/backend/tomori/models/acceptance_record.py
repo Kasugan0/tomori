@@ -1,3 +1,10 @@
+"""映射巡检人员对工单维修过程的验收记录。
+
+每个维修过程最多有一条验收记录，结论为 APPROVED 或 REJECTED。驳回时
+须填写非空白意见并关联返修单，通过时返修单引用须为空。记录按工单和
+验收人员分别建立含验收时间的索引。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -66,7 +73,8 @@ class AcceptanceRecord(Base):
             name="decision_enum",
         ),
         CheckConstraint(
-            "decision <> 'REJECTED' OR (comment IS NOT NULL AND length(btrim(comment)) > 0)",
+            "decision <> 'REJECTED' OR (comment IS NOT NULL "
+            "AND length(btrim(comment)) > 0)",
             name="reject_comment_required",
         ),
         CheckConstraint(

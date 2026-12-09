@@ -1,3 +1,13 @@
+"""定义站内通知与异步投递队列的持久化模型。
+
+任务记录接收账号、事件、投递渠道及可选的关联工单与派工。数据库限制渠道和状态枚举，
+要求 `attempt_count` 介于零与 `max_attempts` 之间，且 `max_attempts` 至少为一。
+待处理或失败任务只有在仍可尝试时才可设置 `next_retry_at`，死信任务须记录错误。
+
+状态为 `SENT` 当且仅当 `sent_at` 非空，已读当且仅当 `read_at` 非空。部分索引支持
+查询待投递任务、接收人的未读通知和死信任务。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -111,7 +121,8 @@ class NotificationTask(Base):
             name="channel_enum",
         ),
         CheckConstraint(
-            "attempt_count >= 0 AND max_attempts >= 1 AND attempt_count <= max_attempts",
+            "attempt_count >= 0 AND max_attempts >= 1 "
+            "AND attempt_count <= max_attempts",
             name="attempts_non_negative",
         ),
         CheckConstraint(

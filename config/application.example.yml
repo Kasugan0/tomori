@@ -63,7 +63,6 @@ ALLOWED_IMAGE_EXTENSIONS: "jpg,jpeg,png,webp"
 
 # ── YOLO26 视觉推理与容器权重挂载 ──
 YOLO_WEIGHTS_PATH: "./vision/weights/best.pt"
-YOLO_FALLBACK_MODEL: "yolo26s.pt"
 TOMORI_WEIGHTS_DIR: "./deploy/weights"
 YOLO_WEIGHTS_FILE: "best_e2e.onnx"
 YOLO_DEVICE: "cpu"

@@ -80,12 +80,19 @@ async def _prepare(client: AsyncClient, operation: str) -> TicketWrite:
     inspector = {"Authorization": f"Bearer {inspector_login['access_token']}"}
     response = await client.get("/api/v1/lighting-points", headers=admin)
     assert response.status_code == 200, response.text
-    point = next(p for p in response.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001")
+    point = next(
+        p for p in response.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001"
+    )
     if operation in {"patch", "confirm"}:
         created = await client.post(
             "/api/v1/tickets/ai-candidates",
-            data={"lighting_point_id": str(point["id"]), "scene_lighting_hint": "night"},
-            files=[("files", ("actor-guard.png", make_occluded_fault_png(), "image/png"))],
+            data={
+                "lighting_point_id": str(point["id"]),
+                "scene_lighting_hint": "night",
+            },
+            files=[
+                ("files", ("actor-guard.png", make_occluded_fault_png(), "image/png"))
+            ],
             headers={**inspector, "Idempotency-Key": new_idem_key("actor-draft")},
         )
         assert created.status_code == 201, created.text
@@ -149,11 +156,14 @@ async def _prepare(client: AsyncClient, operation: str) -> TicketWrite:
             payload = {"priority": "P1", "reason": "actor guard regrade"}
         else:
             candidates = await client.get(
-                f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=actor_headers
+                f"/api/v1/tickets/{ticket_id}/dispatch-candidates",
+                headers=actor_headers,
             )
             assert candidates.status_code == 200, candidates.text
             technician = next(
-                item for item in candidates.json()["candidates"] if item["username"] == "tech1"
+                item
+                for item in candidates.json()["candidates"]
+                if item["username"] == "tech1"
             )
             payload = {
                 "technician_account_id": technician["account_id"],
@@ -170,7 +180,9 @@ async def _prepare(client: AsyncClient, operation: str) -> TicketWrite:
     )
 
 
-async def _snapshot(engine: AsyncEngine, ticket_id: int) -> dict[str, list[dict[str, Any]]]:
+async def _snapshot(
+    engine: AsyncEngine, ticket_id: int
+) -> dict[str, list[dict[str, Any]]]:
     result: dict[str, list[dict[str, Any]]] = {}
     async with AsyncSession(engine) as session:
         for model in (
@@ -231,7 +243,9 @@ def _observe(
         events.append("actor:acquired")
         return result
 
-    async def scalar(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def scalar(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         if (
             asyncio.current_task() in watched
             and getattr(statement, "_for_update_arg", None) is not None
@@ -262,7 +276,9 @@ async def _revoke(client: AsyncClient, case: TicketWrite, change: str) -> None:
     assert response.status_code == 200, response.text
 
 
-async def _finish(tasks: list[asyncio.Task[Response]], *releases: asyncio.Event) -> None:
+async def _finish(
+    tasks: list[asyncio.Task[Response]], *releases: asyncio.Event
+) -> None:
     for release in releases:
         release.set()
     for task in tasks:
@@ -271,7 +287,9 @@ async def _finish(tasks: list[asyncio.Task[Response]], *releases: asyncio.Event)
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-@pytest.mark.parametrize("operation", ["patch", "confirm", "cancel", "regrade", "dispatch"])
+@pytest.mark.parametrize(
+    "operation", ["patch", "confirm", "cancel", "regrade", "dispatch"]
+)
 @pytest.mark.parametrize("change", ["disabled", "logout", "none"])
 async def test_ticket_write_rechecks_actor_before_ticket_lock(
     operation: str,
@@ -284,7 +302,9 @@ async def test_ticket_write_rechecks_actor_before_ticket_lock(
     case = await _prepare(api_client, operation)
     headers = case.headers
     if operation != "patch":
-        headers = await ticket_operation_headers(api_client, headers, case.ticket_id, operation)
+        headers = await ticket_operation_headers(
+            api_client, headers, case.ticket_id, operation
+        )
     before = await _snapshot(async_engine, case.ticket_id)
     before_files = _files(isolated_upload_dir)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -304,7 +324,9 @@ async def test_ticket_write_rechecks_actor_before_ticket_lock(
 
     after = await _snapshot(async_engine, case.ticket_id)
     if change == "none":
-        assert response.status_code == (201 if operation == "dispatch" else 200), response.text
+        assert response.status_code == (201 if operation == "dispatch" else 200), (
+            response.text
+        )
         assert response.headers.get("x-idempotent-replay") is None
         assert events == ["actor:enter", "actor:acquired", "ticket"]
         assert after != before
@@ -340,7 +362,9 @@ async def test_ticket_replay_rechecks_actor_without_rerunning_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     case = await _prepare(api_client, operation)
-    headers = await ticket_operation_headers(api_client, case.headers, case.ticket_id, operation)
+    headers = await ticket_operation_headers(
+        api_client, case.headers, case.ticket_id, operation
+    )
     entered, release = asyncio.Event(), asyncio.Event()
     authenticated, resume_auth = asyncio.Event(), asyncio.Event()
     tasks: list[asyncio.Task[Response]] = []
@@ -355,7 +379,9 @@ async def test_ticket_replay_rechecks_actor_without_rerunning_write(
             await asyncio.wait_for(resume_auth.wait(), 15)
         return role
 
-    async def find(session: AsyncSession, identity: OperationIdentity) -> AuditLog | None:
+    async def find(
+        session: AsyncSession, identity: OperationIdentity
+    ) -> AuditLog | None:
         existing = await original_find(session, identity)
         if asyncio.current_task() in tasks:
             events.append("lookup:hit" if existing is not None else "lookup:miss")
@@ -370,7 +396,9 @@ async def test_ticket_replay_rechecks_actor_without_rerunning_write(
             await asyncio.wait_for(authenticated.wait(), 15)
             assert events == []
         winner = await asyncio.wait_for(case.request(api_client, headers), 15)
-        assert winner.status_code == (201 if operation == "dispatch" else 200), winner.text
+        assert winner.status_code == (201 if operation == "dispatch" else 200), (
+            winner.text
+        )
         assert winner.headers.get("x-idempotent-replay") is None
         before = await _snapshot(async_engine, case.ticket_id)
         before_files = _files(isolated_upload_dir)
@@ -401,14 +429,18 @@ async def test_ticket_replay_rechecks_actor_without_rerunning_write(
     async with AsyncSession(async_engine) as session:
         rows = (
             await session.scalars(
-                select(AuditLog).where(AuditLog.idempotency_key == headers["Idempotency-Key"])
+                select(AuditLog).where(
+                    AuditLog.idempotency_key == headers["Idempotency-Key"]
+                )
             )
         ).all()
         assert len(rows) == 1
         assert rows[0].response_body_json == winner.json()
 
 
-@pytest.mark.parametrize("operation", ["patch", "confirm", "cancel", "regrade", "dispatch"])
+@pytest.mark.parametrize(
+    "operation", ["patch", "confirm", "cancel", "regrade", "dispatch"]
+)
 async def test_ticket_forbidden_audit_commits_independently_without_deadlock(
     operation: str,
     api_client: AsyncClient,
@@ -461,7 +493,9 @@ async def test_ticket_forbidden_audit_commits_independently_without_deadlock(
             assert sessions[task].in_transaction()
         async with AsyncSession(async_engine) as observer:
             row = (
-                await observer.scalars(select(AuditLog).where(AuditLog.request_id == request_id))
+                await observer.scalars(
+                    select(AuditLog).where(AuditLog.request_id == request_id)
+                )
             ).one()
             assert row.action == "FORBIDDEN_ACCESS_DENIED"
             assert row.response_status == 403
@@ -474,7 +508,9 @@ async def test_ticket_forbidden_audit_commits_independently_without_deadlock(
 
     monkeypatch.setattr(deps, "record_audit_independently", audit)
     tasks.append(
-        asyncio.create_task(case.request(api_client, request_headers, request_id=str(request_id)))
+        asyncio.create_task(
+            case.request(api_client, request_headers, request_id=str(request_id))
+        )
     )
     try:
         response = await asyncio.wait_for(tasks[0], 15)
@@ -485,12 +521,16 @@ async def test_ticket_forbidden_audit_commits_independently_without_deadlock(
         "FORBIDDEN_ROLE" if operation == "regrade" else "FORBIDDEN_REGION_SCOPE"
     )
     assert len(observed) == 1
-    assert events == ([] if operation == "regrade" else ["actor:enter", "actor:acquired", "ticket"])
+    assert events == (
+        [] if operation == "regrade" else ["actor:enter", "actor:acquired", "ticket"]
+    )
     assert await _snapshot(async_engine, case.ticket_id) == before
     assert _files(isolated_upload_dir) == before_files
     async with AsyncSession(async_engine) as session:
         stored = (
-            await session.scalars(select(AuditLog).where(AuditLog.request_id == request_id))
+            await session.scalars(
+                select(AuditLog).where(AuditLog.request_id == request_id)
+            )
         ).all()
         assert [row.id for row in stored] == observed
         if operation != "patch":
@@ -523,7 +563,9 @@ async def test_ticket_actor_lock_serializes_revocation_with_real_pg_waiter(
     original_execute = AsyncSession.execute
     original_commit = AsyncSession.commit
 
-    async def execute(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def execute(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         task = asyncio.current_task()
         parameters = args[0] if args else kwargs.get("params")
         if (
@@ -573,7 +615,9 @@ async def test_ticket_actor_lock_serializes_revocation_with_real_pg_waiter(
         assert not tasks[0].done()
         assert not tasks[1].done()
         assert events == (
-            ["actor:enter"] if first == "disable" else ["actor:enter", "actor:acquired", "ticket"]
+            ["actor:enter"]
+            if first == "disable"
+            else ["actor:enter", "actor:acquired", "ticket"]
         )
         release.set()
         responses = await asyncio.wait_for(asyncio.gather(*tasks), 15)
@@ -584,7 +628,9 @@ async def test_ticket_actor_lock_serializes_revocation_with_real_pg_waiter(
     outcomes = dict(zip(kinds, responses, strict=True))
     assert outcomes["disable"].status_code == 200, outcomes["disable"].text
     expected_write_status = 401 if first == "disable" else 200
-    assert outcomes["write"].status_code == expected_write_status, outcomes["write"].text
+    assert outcomes["write"].status_code == expected_write_status, outcomes[
+        "write"
+    ].text
     after = await _snapshot(async_engine, case.ticket_id)
     if first == "disable":
         assert outcomes["write"].json()["error"]["code"] == "TOKEN_INVALID"
@@ -594,10 +640,12 @@ async def test_ticket_actor_lock_serializes_revocation_with_real_pg_waiter(
         assert events == ["actor:enter", "actor:acquired", "ticket"]
         for table in before.keys() - {"fault_tickets", "audit_logs"}:
             assert after[table] == before[table]
-        assert [row for row in after["fault_tickets"] if row["id"] != case.ticket_id] == [
-            row for row in before["fault_tickets"] if row["id"] != case.ticket_id
-        ]
-        updated = next(row for row in after["fault_tickets"] if row["id"] == case.ticket_id)
+        assert [
+            row for row in after["fault_tickets"] if row["id"] != case.ticket_id
+        ] == [row for row in before["fault_tickets"] if row["id"] != case.ticket_id]
+        updated = next(
+            row for row in after["fault_tickets"] if row["id"] == case.ticket_id
+        )
         assert updated["title"] == case.payload["title"]
         assert len(after["audit_logs"]) == len(before["audit_logs"]) + 1
     assert _files(isolated_upload_dir) == before_files

@@ -1,3 +1,10 @@
+"""映射派工对应的维修过程和电气安全检查记录。
+
+每条派工最多有一条维修过程记录，安全说明和维修总结去空白后均不能为空，且完工时间
+不得早于开工时间。标记电气安全检查通过时，断电隔离、验电、绝缘、接地和个人防护
+五项检查结果必须全部为真。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -54,8 +61,12 @@ class RepairProcess(Base):
     safety_note: Mapped[str] = mapped_column(String(512), nullable=False)
     root_cause: Mapped[str | None] = mapped_column(String(256), nullable=True)
     repair_summary: Mapped[str] = mapped_column(Text, nullable=False)
-    repair_started_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
-    repair_finished_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    repair_started_at: Mapped[datetime | None] = mapped_column(
+        TZDateTime, nullable=True
+    )
+    repair_finished_at: Mapped[datetime | None] = mapped_column(
+        TZDateTime, nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         TZDateTime,
         nullable=False,

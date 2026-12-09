@@ -1,32 +1,27 @@
 """Regression coverage for atomic demo media cleanup failures."""
 
-import asyncio
-import copy
 import hashlib
 import io
 import logging
 import os
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO, Literal, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock, call
 
 import pytest
 from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tomori.models.fault_evidence import FaultEvidence
-from tomori.services import demo_seed
-from tomori.services.media import validate_and_normalize_image
+from tomori.services import seeding
 
 CONTENT = b"demo media"
 SHA256 = hashlib.sha256(CONTENT).hexdigest()
 
 
 def write(target: Path) -> bool:
-    return demo_seed._write_atomic_exclusive(target, CONTENT, expected_sha256=SHA256)
+    return seeding._write_atomic_exclusive(target, CONTENT, expected_sha256=SHA256)
 
 
 def fail_temporary_unlink(
@@ -78,7 +73,9 @@ def test_primary_io_error_survives_temporary_cleanup_failure(
     assert temporary_paths[0].exists()
     assert str(temporary_paths[0]) in caplog.text
     assert str(secondary) in caplog.text
-    assert any(record.exc_info and record.exc_info[1] is secondary for record in caplog.records)
+    assert any(
+        record.exc_info and record.exc_info[1] is secondary for record in caplog.records
+    )
     assert not target.exists()
 
 
@@ -106,7 +103,8 @@ def test_primary_write_error_survives_close_failure(
             raise primary
 
         def fail_close() -> None:
-            # A real close may flush internally. Restore the method so it releases the fd.
+            # A real close may flush internally.
+            # Restore the method so it releases the fd.
             monkeypatch.setattr(handle, operation, original_operation)
             original_close()
             assert handle.closed
@@ -125,7 +123,7 @@ def test_primary_write_error_survives_close_failure(
     def fdopen_temporary(fd: int, mode: Literal["wb"]) -> BinaryIO:
         return inject_failures(original_fdopen(fd, mode))
 
-    monkeypatch.setattr(demo_seed, "open", open_temporary, raising=False)
+    monkeypatch.setattr(seeding, "open", open_temporary, raising=False)
     monkeypatch.setattr(os, "fdopen", fdopen_temporary)
     with caplog.at_level(logging.ERROR), pytest.raises(OSError) as caught:
         write(target)
@@ -157,7 +155,9 @@ def test_new_target_is_removed_when_temporary_unlink_fails(
     assert temporary_paths[0].read_bytes() == CONTENT
     assert not target.exists()
     assert str(temporary_paths[0]) in caplog.text
-    assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
+    assert any(
+        record.exc_info and record.exc_info[1] is error for record in caplog.records
+    )
 
 
 def test_existing_matching_target_survives_temporary_unlink_failure(
@@ -221,7 +221,9 @@ def test_target_cleanup_failure_preserves_temporary_error(
     assert target.read_bytes() == CONTENT
     assert str(target) in caplog.text
     assert str(secondary) in caplog.text
-    assert any(record.exc_info and record.exc_info[1] is secondary for record in caplog.records)
+    assert any(
+        record.exc_info and record.exc_info[1] is secondary for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize("replacement", ["file", "symlink", "missing"])
@@ -244,7 +246,9 @@ def test_changed_target_is_not_removed(
         elif replacement == "symlink":
             target.symlink_to(replacement_content)
 
-    temporary_paths = fail_temporary_unlink(monkeypatch, error, before_failure=change_target)
+    temporary_paths = fail_temporary_unlink(
+        monkeypatch, error, before_failure=change_target
+    )
     with caplog.at_level(logging.ERROR), pytest.raises(OSError) as caught:
         write(target)
 
@@ -280,77 +284,65 @@ def test_existing_temporary_candidate_is_not_removed(
     assert not target.exists()
 
 
-def test_repair_conflict_then_retry_preserves_history(tmp_path: Path) -> None:
-    images = {}
-    for color in ("red", "green", "blue"):
+@pytest.mark.asyncio
+async def test_publish_conflict_then_retry_preserves_history(tmp_path: Path) -> None:
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    upload_dir = tmp_path / "uploads"
+    targets_dir = upload_dir / "demo"
+    targets_dir.mkdir(parents=True)
+    assets: dict[str, bytes] = {}
+    rows: list[tuple[str, str]] = []
+    for index, color in enumerate(("red", "green", "blue")):
+        filename = f"{index}-{color}.jpg"
         buffer = io.BytesIO()
-        Image.new("RGB", (4, 3), color).save(buffer, format="PNG")
-        images[color] = validate_and_normalize_image(buffer.getvalue(), filename="source.png")
-    media, conflict_media, valid_media = images.values()
-    assert hashlib.sha256(media.content).hexdigest() == media.sha256
-    now = datetime(2024, 1, 1, tzinfo=UTC)
-    evidences = [
-        FaultEvidence(
-            id=index,
-            ticket_id=7,
-            analysis_id=None,
-            evidence_type="INSPECTION_PHOTO",
-            media_mime=media.mime,
-            storage_path=name,
-            file_size_bytes=media.size_bytes,
-            sha256=media.sha256,
-            image_width=media.width,
-            image_height=media.height,
-            ai_result_json=None,
-            ai_is_baseline_mode=False,
-            uploaded_by_account_id=1,
-            captured_at=now,
-            created_at=now,
-        )
-        for index, (name, media) in enumerate(
-            zip(("missing.png", "conflict.png", "valid.png"), images.values(), strict=True), 1
-        )
-    ]
-    columns = [column.key for column in FaultEvidence.__table__.columns]
+        Image.new("RGB", (4, 3), color).save(buffer, format="JPEG")
+        content = buffer.getvalue()
+        assets[filename] = content
+        (assets_dir / filename).write_bytes(content)
+        rows.append((filename, hashlib.sha256(content).hexdigest()))
 
-    def snapshot() -> list[dict[str, object]]:
-        return [
-            {name: copy.deepcopy(getattr(evidence, name)) for name in columns}
-            for evidence in evidences
-        ]
-
-    history = snapshot()
-    missing, conflict, valid = (tmp_path / ev.storage_path for ev in evidences)
+    missing, conflict, valid = (targets_dir / f"{sha}.jpg" for _, sha in rows)
+    missing_bytes, conflict_bytes, valid_bytes = assets.values()
     conflict.write_bytes(b"conflicting bytes")
-    valid.write_bytes(valid_media.content)
+    conflict_stat = conflict.stat()
+    valid.write_bytes(valid_bytes)
     valid_stat = valid.stat()
     result = MagicMock()
-    result.all.return_value = evidences
-    session = AsyncMock(spec=AsyncSession)
-    session.scalars.return_value = result
+    result.tuples.return_value = rows
+    session = AsyncMock(spec_set=AsyncSession)
+    session.execute.return_value = result
 
-    def repair() -> int:
-        return asyncio.run(
-            demo_seed._repair_ticket_evidences(cast(AsyncSession, session), 7, images, tmp_path)
+    async def publish() -> int:
+        return await seeding.publish_demo_media(
+            cast(AsyncSession, session),
+            upload_dir=upload_dir,
+            demo_assets_dir=assets_dir,
         )
 
-    with pytest.raises(RuntimeError, match="checksum mismatch"):
-        repair()
+    with pytest.raises(RuntimeError, match="checksum mismatch") as caught:
+        await publish()
 
-    assert hashlib.sha256(missing.read_bytes()).hexdigest() == media.sha256
+    assert str(conflict) in str(caught.value)
+    assert missing.read_bytes() == missing_bytes
     with Image.open(missing) as image:
         image.load()
         assert image.size == (4, 3)
     assert conflict.read_bytes() == b"conflicting bytes"
-    assert snapshot() == history
-    assert valid.read_bytes() == valid_media.content
+    assert conflict.stat().st_ino == conflict_stat.st_ino
+    assert valid.read_bytes() == valid_bytes
     assert valid.stat().st_ino == valid_stat.st_ino
 
-    conflict.write_bytes(conflict_media.content)
-    assert repair() == 0
-    assert repair() == 0
-    assert snapshot() == history
-    assert valid.read_bytes() == valid_media.content
-    assert valid.stat().st_ino == valid_stat.st_ino
-    assert missing.read_bytes() == media.content
-    assert conflict.read_bytes() == conflict_media.content
+    conflict.write_bytes(conflict_bytes)
+    targets = (missing, conflict, valid)
+    inodes = [target.stat().st_ino for target in targets]
+    assert await publish() == 0
+    assert await publish() == 0
+    assert [target.stat().st_ino for target in targets] == inodes
+    assert [target.read_bytes() for target in targets] == list(assets.values())
+    assert {name: (assets_dir / name).read_bytes() for name in assets} == assets
+    assert session.method_calls == [call.execute(ANY)] * 3
+    for awaited in session.execute.await_args_list:
+        assert " ".join(str(awaited.args[0]).lower().split()) == (
+            "select filename, sha256 from pg_temp.tomori_seed_media order by filename"
+        )

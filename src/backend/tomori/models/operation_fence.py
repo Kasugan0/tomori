@@ -1,3 +1,10 @@
+"""存储当前操作纪元和工单操作的代数。
+
+OperationEpoch 以固定主键 1 标识唯一可用的行，其 epoch 列保存当前纪元的 UUID。
+TicketOperationFence 以 (epoch, owner_account_id, ticket_id) 为复合主键，
+为该纪元内的账号与工单组合保存非负的 generation。
+"""
+
 from __future__ import annotations
 
 from uuid import UUID

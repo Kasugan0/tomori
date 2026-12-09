@@ -1,3 +1,10 @@
+"""定义故障定位与区域派单使用的照明点位模型。
+
+点位编码唯一，杆号可为空。点位必须归属运维区域，外键限制删除仍被点位引用的区域。
+数据库将经度和纬度分别限制在 -180 至 180 度和 -90 至 90 度，要求灯具数量至少为一，
+并限制道路等级、供电类型和点位状态的枚举取值。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -46,7 +53,9 @@ class LightingPoint(Base):
     )
     longitude: Mapped[Decimal] = mapped_column(Numeric(10, 7), nullable=False)
     latitude: Mapped[Decimal] = mapped_column(Numeric(10, 7), nullable=False)
-    install_height_m: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    install_height_m: Mapped[Decimal | None] = mapped_column(
+        Numeric(5, 2), nullable=True
+    )
     lamp_count: Mapped[int] = mapped_column(
         SmallInteger,
         nullable=False,

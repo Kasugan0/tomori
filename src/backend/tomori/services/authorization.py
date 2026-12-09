@@ -29,7 +29,9 @@ async def lock_actor_accounts(
         )
 
 
-async def guard_actor_write(session: AsyncSession, principal: CurrentPrincipal) -> Account:
+async def guard_actor_write(
+    session: AsyncSession, principal: CurrentPrincipal
+) -> Account:
     """持共享锁重新验证写操作的认证主体。"""
     await lock_actor_accounts(session, [principal.account.id], exclusive=False)
     account = await session.scalar(

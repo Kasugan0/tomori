@@ -47,7 +47,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_ROOT = REPO_ROOT / "src" / "backend"
 ALEMBIC_INI_PATH = BACKEND_ROOT / "alembic.ini"
 PG_SESSION_LOCK_PATH = Path("/tmp/tomori-integration-pg.lock")
-_OPERATION_EPOCH_SEED_SQL = "INSERT INTO operation_epoch (id, epoch) VALUES (1, gen_random_uuid())"
+_OPERATION_EPOCH_SEED_SQL = (
+    "INSERT INTO operation_epoch (id, epoch) VALUES (1, gen_random_uuid())"
+)
 
 _DEFAULT_ROLES: tuple[tuple[str, str, str], ...] = (
     (
@@ -95,12 +97,16 @@ def validate_test_database_url(raw_url: str) -> str:
     """Ensure the test database URL targets `tomori_test` and never `tomori_dev`."""
     parsed = urlsplit(raw_url)
     if not parsed.scheme.startswith("postgresql"):
-        raise RuntimeError(f"禁止使用非 PostgreSQL 测试库（严禁 SQLite 替代）: {parsed.scheme!r}")
+        raise RuntimeError(
+            f"禁止使用非 PostgreSQL 测试库（严禁 SQLite 替代）: {parsed.scheme!r}"
+        )
 
     sa_url = make_url(raw_url)
     db_name = sa_url.database or parsed.path.lstrip("/")
     if db_name != "tomori_test" or db_name == "tomori_dev":
-        raise RuntimeError(f"测试库防误连拦截：期望数据库名为 'tomori_test'，实际为 {db_name!r}")
+        raise RuntimeError(
+            f"测试库防误连拦截：期望数据库名为 'tomori_test'，实际为 {db_name!r}"
+        )
     return raw_url
 
 
@@ -119,12 +125,14 @@ def verify_disposable_database(raw_url: str, prefix: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{64}", token):
         raise RuntimeError(f"{prefix}_INSTANCE_TOKEN must be 64 lowercase hex digits")
     if any(
-        os.environ.get(key) for key in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS")
+        os.environ.get(key)
+        for key in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS")
     ):
         raise RuntimeError("libpq host or session overrides are not allowed")
     if "?" in raw_url or "#" in raw_url:
         raise RuntimeError(
-            "a literal loopback PostgreSQL TCP URL without query or fragment is required"
+            "a literal loopback PostgreSQL TCP URL "
+            "without query or fragment is required"
         )
     try:
         url = make_url(raw_url)
@@ -160,11 +168,18 @@ def verify_disposable_database(raw_url: str, prefix: str) -> None:
                 "SELECT pg_catalog.current_database(), current_user, "
                 "pg_catalog.inet_server_addr()::text, "
                 "pg_catalog.shobj_description(oid, 'pg_database') "
-                "FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()"
+                "FROM pg_catalog.pg_database WHERE datname = "
+                "pg_catalog.current_database()"
             ).fetchone()
     except psycopg.Error:
         raise RuntimeError("could not verify database identity") from None
-    if not row or row[0] != url.database or row[1] != url.username or not row[2] or row[3] != token:
+    if (
+        not row
+        or row[0] != url.database
+        or row[1] != url.username
+        or not row[2]
+        or row[3] != token
+    ):
         raise RuntimeError("database identity marker mismatch")
 
 
@@ -210,7 +225,9 @@ def _configure_test_env(test_db_url: str) -> Callable[[], None]:
             os.environ[test_db_key] = test_db_url
             os.environ[db_key] = test_db_url
         os.environ.setdefault("SEED_DEMO", "true")
-        os.environ.setdefault("JWT_SECRET_KEY", "test-only-secret-key-not-for-production")
+        os.environ.setdefault(
+            "JWT_SECRET_KEY", "test-only-secret-key-not-for-production"
+        )
         clear_caches()
     except BaseException:
         restore()
@@ -235,7 +252,10 @@ def test_database_url() -> Iterator[str]:
 
 @pytest.fixture(scope="session")
 def migrated_test_db(test_database_url: str) -> Iterator[str]:
-    """Run Alembic `upgrade head` synchronously against `tomori_test` once per session."""
+    (
+        """Run Alembic `upgrade head` synchronously against `tomori_test` """
+        """once per session."""
+    )
     verify_disposable_database(test_database_url, "TEST_DATABASE")
     if not ALEMBIC_INI_PATH.is_file():
         raise RuntimeError(f"找不到 Alembic 配置文件: {ALEMBIC_INI_PATH}")
@@ -279,14 +299,19 @@ async def db_session(async_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
 
 
 def _ordered_business_table_names() -> list[str]:
-    """Read the 19 tables to reset from SQLAlchemy metadata, excluding `alembic_version`."""
+    (
+        """Read the 19 tables to reset from SQLAlchemy metadata, """
+        """excluding `alembic_version`."""
+    )
     import tomori.models  # noqa: F401
     from tomori.db.base import Base
 
     names = sorted(name for name in Base.metadata.tables if name != "alembic_version")
     required = {"operation_epoch", "ticket_operation_fences"}
     if len(names) != 19 or not required.issubset(names):
-        raise RuntimeError(f"期望 19 张业务表（含 {', '.join(sorted(required))}），实际为 {names}")
+        raise RuntimeError(
+            f"期望 19 张业务表（含 {', '.join(sorted(required))}），实际为 {names}"
+        )
     return names
 
 
@@ -315,7 +340,10 @@ async def real_commit_session(async_engine: AsyncEngine) -> AsyncIterator[AsyncS
 
 @pytest.fixture(scope="session", autouse=True)
 def serialize_integration_pg_session() -> Iterator[None]:
-    """Serialize multi-process integration/E2E runs on `tomori_test` to avoid TRUNCATE deadlocks."""
+    (
+        """Serialize multi-process integration/E2E runs on `tomori_test` """
+        """to avoid TRUNCATE deadlocks."""
+    )
     with interprocess_file_lock(PG_SESSION_LOCK_PATH):
         yield
 
@@ -341,7 +369,8 @@ async def reset_to_post_migration_baseline(engine: AsyncEngine) -> None:
                 text(
                     "INSERT INTO business_rules "
                     "(rule_code, version, rule_value, description, is_active) "
-                    "VALUES (:rule_code, 1, CAST(:rule_value AS jsonb), :description, true)"
+                    "VALUES (:rule_code, 1, CAST(:rule_value AS jsonb), "
+                    ":description, true)"
                 ),
                 {
                     "rule_code": rule_code,
@@ -373,11 +402,14 @@ async def asgi_app(
     async_engine: AsyncEngine,
     isolated_upload_dir: Path,
 ) -> AsyncIterator[FastAPI]:
-    """Create a real FastAPI app bound to `tomori_test` with explicit test-env demo seeding."""
+    (
+        """Create a real FastAPI app bound to `tomori_test` """
+        """with explicit test-env demo seeding."""
+    )
     _ = (migrated_test_db, isolated_upload_dir)
     from tomori.db import session as db_session_mod
     from tomori.main import create_app
-    from tomori.services.auth import seed_demo_data
+    from tomori.services.seeding import seed_demo_data
     from tomori.settings import get_settings
 
     try:
@@ -389,7 +421,7 @@ async def asgi_app(
         settings = get_settings()
         if settings.seed_demo and settings.app_env.strip().lower() != "production":
             async with AsyncSession(async_engine) as seed_session, seed_session.begin():
-                await seed_demo_data(seed_session)
+                await seed_demo_data(seed_session, include_scenarios=False)
 
         app = create_app()
         async with LifespanManager(app):
@@ -474,7 +506,9 @@ async def ticket_operation_headers(
     """Read the caller's fence and build headers once per intended ticket operation."""
     me = await client.get("/api/v1/auth/me", headers=auth_headers)
     assert me.status_code == 200, me.text
-    fence = await client.get(f"/api/v1/tickets/{ticket_id}/operation-fence", headers=auth_headers)
+    fence = await client.get(
+        f"/api/v1/tickets/{ticket_id}/operation-fence", headers=auth_headers
+    )
     assert fence.status_code == 200, fence.text
     snapshot = fence.json()
     assert snapshot["version"] == 1
@@ -504,7 +538,10 @@ def make_static_image(
 
 
 def make_night_normal_lit_png() -> bytes:
-    """Night scene with bright white lamp blob -> D-30 NORMAL_LIT (is_fault_candidate=False)."""
+    (
+        """Night scene with bright white lamp blob -> D-30 NORMAL_LIT """
+        """(is_fault_candidate=False)."""
+    )
     img = Image.new("RGB", (400, 400), (10, 10, 15))
     draw = ImageDraw.Draw(img)
     draw.rectangle((185, 185, 215, 215), fill=(255, 255, 255))
@@ -514,7 +551,10 @@ def make_night_normal_lit_png() -> bytes:
 
 
 def make_occluded_fault_png() -> bytes:
-    """Night scene with medium-green foliage square -> baseline detects streetlight_occluded."""
+    (
+        """Night scene with medium-green foliage square -> baseline detects """
+        """streetlight_occluded."""
+    )
     img = Image.new("RGB", (400, 400), (10, 10, 15))
     draw = ImageDraw.Draw(img)
     draw.rectangle((180, 180, 220, 220), fill=(0, 140, 0))
@@ -533,7 +573,10 @@ def make_animated_bytes(fmt: str) -> bytes:
 
 
 def make_minimal_png_with_dimensions(width: int, height: int) -> bytes:
-    """Craft a minimal valid PNG whose IHDR claims `width x height` (>40MP guard test)."""
+    (
+        """Craft a minimal valid PNG whose IHDR claims `width x height` """
+        """(>40MP guard test)."""
+    )
 
     def _chunk(tag: bytes, payload: bytes) -> bytes:
         crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
@@ -542,7 +585,10 @@ def make_minimal_png_with_dimensions(width: int, height: int) -> bytes:
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     idat = zlib.compress(b"\x00\x00")
     return (
-        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
     )
 
 

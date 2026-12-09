@@ -1,3 +1,10 @@
+"""映射故障单每轮返修的来源验收记录和人工复核决定。
+
+返修单号唯一，同一故障单的返修轮次从 1 起且不可重复，同时最多有一张返修单处于
+非终态。复核标识与状态保持一致，记录人工复核决定时必须同时填写决定人和时间，且
+状态须为复核关闭或已取消。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -61,7 +68,9 @@ class ReworkOrder(Base):
         TZDateTime,
         nullable=True,
     )
-    manual_review_decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    manual_review_decision: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
     manual_review_note: Mapped[str | None] = mapped_column(String(512), nullable=True)
     closed_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -87,7 +96,8 @@ class ReworkOrder(Base):
         CheckConstraint("round_no >= 1", name="round_positive"),
         CheckConstraint(
             "manual_review_decision IS NULL "
-            "OR manual_review_decision IN ('APPROVE_REASSIGN','SPECIAL_CLOSE','TERMINATE_CANCEL')",
+            "OR manual_review_decision IN ('APPROVE_REASSIGN','SPECIAL_CLOSE',"
+            "'TERMINATE_CANCEL')",
             name="manual_review_decision_enum",
         ),
         CheckConstraint(
@@ -111,7 +121,9 @@ class ReworkOrder(Base):
             "uq_rework_orders_active_ticket",
             "ticket_id",
             unique=True,
-            postgresql_where=text("status NOT IN ('PASSED','CLOSED_BY_REVIEW','CANCELLED')"),
+            postgresql_where=text(
+                "status NOT IN ('PASSED','CLOSED_BY_REVIEW','CANCELLED')"
+            ),
         ),
         Index("ix_rework_orders_status_created", "status", "created_at"),
         Index("ix_rework_orders_region_id", "region_id", created_at.desc()),

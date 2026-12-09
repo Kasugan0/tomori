@@ -14,9 +14,11 @@ import numpy as np
 import pytest
 
 from tomori.vision.dataset_prep import splits
-from tomori.vision.dataset_prep.core import _ImageSample
+from tomori.vision.dataset_prep.models import _ImageSample
 
-optimize = pytest.importorskip("scipy.optimize", reason="requires the vision extra with SciPy")
+optimize = pytest.importorskip(
+    "scipy.optimize", reason="requires the vision extra with SciPy"
+)
 
 
 def _sample(name: str, classes: list[int]) -> _ImageSample:
@@ -93,14 +95,23 @@ def test_eleven_group_witness_succeeds_and_repeats() -> None:
 
 def test_residual_solver_keeps_multisample_lineage_groups_together() -> None:
     first = _items()
-    copies = [_sample(f"copy_{item.sample_id}", [box[0] for box in item.boxes]) for item in first]
+    copies = [
+        _sample(f"copy_{item.sample_id}", [box[0] for box in item.boxes])
+        for item in first
+    ]
     for item, copy in zip(first, copies, strict=True):
         item.video_id = copy.video_id = f"video_{item.sample_id}"
     info = _split([*first, *copies])
     assert info["objective"]["result"]["hard_constraint_solver"] is not None
-    assert all(item.split == copy.split for item, copy in zip(first, copies, strict=True))
+    assert all(
+        item.split == copy.split for item, copy in zip(first, copies, strict=True)
+    )
     for sp in ("train", "val", "test"):
-        assert {box[0] for item in first if item.split == sp for box in item.boxes} == {0, 1, 2}
+        assert {box[0] for item in first if item.split == sp for box in item.boxes} == {
+            0,
+            1,
+            2,
+        }
 
 
 def test_all_groups_locked_reports_infeasible() -> None:
@@ -145,9 +156,17 @@ def test_occluded_threshold_at_production_entry(
         assert all(item.split == "previous" for item in items)
         return
     result = splits._assign_group_splits(items, **kwargs)
-    assert result["objective"]["hard_constraints"]["occluded_min_per_split"] == expected_min
+    assert (
+        result["objective"]["hard_constraints"]["occluded_min_per_split"]
+        == expected_min
+    )
     for sp in ("train", "val", "test"):
-        assert {box[0] for item in items if item.split == sp for box in item.boxes} == {0, 1, 2, 3}
+        assert {box[0] for item in items if item.split == sp for box in item.boxes} == {
+            0,
+            1,
+            2,
+            3,
+        }
     for sp in ("val", "test"):
         assert (
             sum(box[0] == 3 for item in items if item.split == sp for box in item.boxes)
@@ -184,7 +203,9 @@ def test_budget_expires_during_preprocessing_without_mutation(
     assert all(item.split == "previous" for item in items)
 
 
-def test_budget_expired_during_model_construction(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_budget_expired_during_model_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     solver = Mock()
     monkeypatch.setattr(optimize, "milp", solver)
     rows_seen = 0
@@ -211,12 +232,14 @@ def test_budget_expired_during_model_construction(monkeypatch: pytest.MonkeyPatc
 
 def test_budget_remaining_is_passed_to_solver(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(time, "monotonic", lambda: 4.0)
-    solver = Mock(return_value=optimize.OptimizeResult(status=1, x=None, message="limit"))
+    solver = Mock(
+        return_value=optimize.OptimizeResult(status=1, x=None, message="limit")
+    )
     monkeypatch.setattr(optimize, "milp", solver)
     with pytest.raises(RuntimeError, match="UNKNOWN"):
         splits._solve_hard_constraints(
             [(i, 1, Counter({0: 1})) for i in range(3)],
-            {sp: 0 for sp in ("train", "val", "test")},
+            dict.fromkeys(("train", "val", "test"), 0),
             {sp: Counter() for sp in ("train", "val", "test")},
             {0},
             0,
@@ -225,7 +248,9 @@ def test_budget_remaining_is_passed_to_solver(monkeypatch: pytest.MonkeyPatch) -
     assert solver.call_args.kwargs["options"]["time_limit"] == 6.0
 
 
-def test_deadline_returns_previously_validated_best(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deadline_returns_previously_validated_best(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     greedy_checks = 0
 
     def clock() -> float:
@@ -276,7 +301,9 @@ def test_solver_respects_locked_counts_and_occluded_minimum() -> None:
     classes = [[0, 3, 3], [0, 3, 3], [], []]
     assignment, _ = _solve(classes, base=Counter({0: 1, 3: 1}), min_occl=2)
     for sp in ("val", "test"):
-        counts = Counter(cid for i, c in enumerate(classes) if assignment[i] == sp for cid in c)
+        counts = Counter(
+            cid for i, c in enumerate(classes) if assignment[i] == sp for cid in c
+        )
         assert counts[0] >= 1
         assert counts[3] >= 2
     with pytest.raises(RuntimeError, match="INFEASIBLE"):
@@ -307,12 +334,16 @@ def test_infeasible_preserves_samples() -> None:
 def test_solver_failure_status_preserves_samples(
     monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
-    solver = Mock(return_value=optimize.OptimizeResult(status=status, x=None, message="synthetic"))
+    solver = Mock(
+        return_value=optimize.OptimizeResult(status=status, x=None, message="synthetic")
+    )
     monkeypatch.setattr(optimize, "milp", solver)
     items = _items()
     for item in items:
         item.split = "previous"
-    with pytest.raises(RuntimeError, match="UNKNOWN" if status == 1 else f"status={status}"):
+    with pytest.raises(
+        RuntimeError, match="UNKNOWN" if status == 1 else f"status={status}"
+    ):
         _split(items)
     assert all(s.split == "previous" for s in items)
     options = solver.call_args.kwargs["options"]
@@ -320,7 +351,9 @@ def test_solver_failure_status_preserves_samples(
     assert options["node_limit"] == 100_000
 
 
-def test_limited_solver_with_valid_incumbent_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_limited_solver_with_valid_incumbent_is_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     solve = optimize.milp
 
     def limited(*args: Any, **kwargs: Any) -> Any:
@@ -332,7 +365,10 @@ def test_limited_solver_with_valid_incumbent_is_accepted(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(optimize, "milp", limited)
     info = _split(_items())
-    assert info["objective"]["result"]["hard_constraint_solver"]["status"] == "FEASIBLE_LIMIT"
+    assert (
+        info["objective"]["result"]["hard_constraint_solver"]["status"]
+        == "FEASIBLE_LIMIT"
+    )
 
 
 @pytest.mark.parametrize("status", [0, 1])
@@ -342,7 +378,9 @@ def test_limited_solver_with_valid_incumbent_is_accepted(monkeypatch: pytest.Mon
 def test_invalid_incumbents_do_not_mutate_samples(
     monkeypatch: pytest.MonkeyPatch, status: int, values: list[float] | None
 ) -> None:
-    result = optimize.OptimizeResult(status=status, x=None if values is None else np.array(values))
+    result = optimize.OptimizeResult(
+        status=status, x=None if values is None else np.array(values)
+    )
     monkeypatch.setattr(optimize, "milp", Mock(return_value=result))
     items = _items()
     with pytest.raises(RuntimeError, match="UNKNOWN|非法整数候选|Python 整数校验"):
@@ -368,12 +406,15 @@ def test_missing_dependency_is_explicit_and_preserves_samples(
 
 
 @pytest.mark.parametrize(
-    "assignment", [{}, {i: "invalid" for i in range(11)}, {i: "train" for i in range(11)}]
+    "assignment",
+    [{}, dict.fromkeys(range(11), "invalid"), dict.fromkeys(range(11), "train")],
 )
 def test_revalidates_assignment_before_mutation(
     monkeypatch: pytest.MonkeyPatch, assignment: dict[int, str]
 ) -> None:
-    monkeypatch.setattr(splits, "_solve_hard_constraints", lambda *args: (assignment, {}))
+    monkeypatch.setattr(
+        splits, "_solve_hard_constraints", lambda *args: (assignment, {})
+    )
     items = _items()
     with pytest.raises(RuntimeError, match="非法分配|整数校验"):
         _split(items)
@@ -392,9 +433,13 @@ def test_non_integer_or_negative_counts_rejected(count: Any) -> None:
         )
 
 
-def test_exact_integer_matrix_boundary_and_overflow(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_exact_integer_matrix_boundary_and_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     limit = 2**52
-    solver = Mock(return_value=optimize.OptimizeResult(status=0, x=np.array([0, 1, 0, 0, 0, 1])))
+    solver = Mock(
+        return_value=optimize.OptimizeResult(status=0, x=np.array([0, 1, 0, 0, 0, 1]))
+    )
     monkeypatch.setattr(optimize, "milp", solver)
     assignment, _ = splits._solve_hard_constraints(
         [(0, 1, Counter({3: limit})), (1, 1, Counter({3: limit}))],
@@ -418,7 +463,9 @@ def test_exact_integer_matrix_boundary_and_overflow(monkeypatch: pytest.MonkeyPa
     solver.assert_not_called()
 
 
-def test_huge_counts_are_capped_before_double_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_huge_counts_are_capped_before_double_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     solve = optimize.milp
 
     def bounded(*args: Any, **kwargs: Any) -> Any:
@@ -438,7 +485,10 @@ def test_huge_counts_are_capped_before_double_conversion(monkeypatch: pytest.Mon
 
 
 def _oracle_valid(
-    classes: list[list[int]], candidate: tuple[int, ...], base: Counter[int] | None, minimum: int
+    classes: list[list[int]],
+    candidate: tuple[int, ...],
+    base: Counter[int] | None,
+    minimum: int,
 ) -> bool:
     counts = [Counter(base), Counter(), Counter()]
     images = [int(base is not None), 0, 0]
@@ -461,7 +511,11 @@ def test_small_synthetic_instances_match_independent_exhaustive_oracle() -> None
             [cid for cid in range(4) for _ in range(rng.randrange(3))]
             for _ in range(rng.randrange(3, 8))
         ]
-        base = Counter({cid: rng.randrange(1, 3) for cid in range(4)}) if rng.randrange(2) else None
+        base = (
+            Counter({cid: rng.randrange(1, 3) for cid in range(4)})
+            if rng.randrange(2)
+            else None
+        )
         minimum = rng.randrange(4)
         witness = next(
             (
@@ -480,7 +534,8 @@ def test_small_synthetic_instances_match_independent_exhaustive_oracle() -> None
             assignment, _ = _solve(classes, base=base, min_occl=minimum)
             assert set(assignment) == set(range(len(classes)))
             candidate = tuple(
-                ("train", "val", "test").index(assignment[i]) for i in range(len(classes))
+                ("train", "val", "test").index(assignment[i])
+                for i in range(len(classes))
             )
             assert _oracle_valid(classes, candidate, base, minimum)
     assert feasible > 0

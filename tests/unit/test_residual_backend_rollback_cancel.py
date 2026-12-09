@@ -30,12 +30,16 @@ class RollbackSession:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["non2xx", "exception", "cancel", "rollback-fail"])
-async def test_double_cancel_joins_one_rollback(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+async def test_double_cancel_joins_one_rollback(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
     session = RollbackSession()
     if mode == "rollback-fail":
         session.failure = RuntimeError("rollback failed")
     original: BaseException = (
-        asyncio.CancelledError("first cancel") if mode == "cancel" else RuntimeError("business")
+        asyncio.CancelledError("first cancel")
+        if mode == "cancel"
+        else RuntimeError("business")
     )
 
     async def no_record(*args: object, **kwargs: object) -> None:

@@ -10,14 +10,17 @@ def _artifact_capture() -> None:
 
 
 @pytest.mark.parametrize("next_token", ["token-B", "token-A"])
-async def test_same_tick_request_keeps_original_session(frontend_url: str, next_token: str) -> None:
+async def test_same_tick_request_keeps_original_session(
+    frontend_url: str, next_token: str
+) -> None:
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         try:
             page = await browser.new_page()
             await page.goto(frontend_url, wait_until="networkidle")
             result = await page.evaluate(
-                """async nextToken => {
+                (
+                    """async nextToken => {
               const {apiClient} = await import('/src/shared/api.ts');
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
@@ -39,7 +42,9 @@ async def test_same_tick_request_keeps_original_session(frontend_url: str, next_
                 auth.clearSession();
                 auth.token = 'token-A';
                 const generationA = auth.sessionGeneration;
-                const pending = apiClient.post('/tickets/123/cancel', {cancel_reason: 'test'});
+                const pending = """
+                    """apiClient.post('/tickets/123/cancel', {cancel_reason: """
+                    """'test'});
                 auth.clearSession();
                 auth.token = nextToken;
                 const generationB = auth.sessionGeneration;
@@ -52,7 +57,8 @@ async def test_same_tick_request_keeps_original_session(frontend_url: str, next_
                 );
                 return {captured, generationA, generationB, outcome, token: auth.token};
               } finally { apiClient.defaults.adapter = original; }
-            }""",
+            }"""
+                ),
                 next_token,
             )
             assert result["captured"]["authorization"] == "Bearer token-A"

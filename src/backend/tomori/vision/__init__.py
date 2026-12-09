@@ -4,13 +4,16 @@
 1. 只处理单帧静态图片，不接实时监控，不接 RTSP / 视频流。
 2. 不连接、不控制任何灯具硬件设备。
 3. 不做能耗预测。
-4. AI 只产出故障**候选**，必须经巡查员人工确认（`requires_inspector_confirmation=True`）。
+4. AI 只产出故障**候选**，必须经巡查员人工确认
+   （`requires_inspector_confirmation=True`）。
 5. 永不替代现场断电与电气安全检查（`replaces_electrical_safety_check=False`），
    永不产出 `FLICKERING` / `ELECTRIC_HAZARD`。
 
 注意：本包顶层仅导出轻量契约、配置与客户端符号；CLI 子模块（`dataset_prep` / `eda` /
-`trainer`）通过 PEP 562 `__getattr__` 延迟按需导入，既保证纯后端环境缺失 `--extra vision`
-时安全导入，又避免 `python -m tomori.vision.<cli>` 触发 `runpy RuntimeWarning`。
+`trainer`）通过 PEP 562 `__getattr__` 延迟按需导入，既保证纯后端环境缺失
+`--extra vision` 时安全导入。CLI 入口为 `python -m tomori.vision.eda`、
+`python -m tomori.vision.trainer`，以及
+`python -m tomori.vision.dataset_prep.manifest_cli`。
 """
 
 from __future__ import annotations
@@ -35,7 +38,12 @@ if TYPE_CHECKING:
         PrepResult,
         prepare_dataset,
     )
-    from tomori.vision.eda import DatasetFacts, analyze_dataset, discover_dataset, run_eda
+    from tomori.vision.eda import (
+        DatasetFacts,
+        analyze_dataset,
+        discover_dataset,
+        run_eda,
+    )
     from tomori.vision.trainer import TrainArtifacts, TrainConfig, run_training_pipeline
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {

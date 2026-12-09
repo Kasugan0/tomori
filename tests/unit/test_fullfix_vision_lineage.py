@@ -3,13 +3,15 @@ from typing import Any
 
 import pytest
 
-from tomori.vision.dataset_prep.core import (
+from tomori.vision.dataset_prep.cleaning import _clean_samples
+from tomori.vision.dataset_prep.dedupe import (
+    _cluster_and_dedupe_phash,
+    _dedupe_exact_and_rf,
+)
+from tomori.vision.dataset_prep.models import (
     DatasetPrepConfig,
     DatasetSourceSpec,
     SourceStats,
-    _clean_samples,
-    _cluster_and_dedupe_phash,
-    _dedupe_exact_and_rf,
     _ImageSample,
 )
 from tomori.vision.dataset_prep.splits import _assign_group_splits
@@ -49,7 +51,9 @@ def dedupe(
     samples: list[_ImageSample], *, rf: bool = False, phash: bool = True
 ) -> list[_ImageSample]:
     stats = {s.source_name: SourceStats(s.source_name, "") for s in samples}
-    samples = _dedupe_exact_and_rf(samples, dedupe_rf_siblings=rf, stats_by_source=stats)
+    samples = _dedupe_exact_and_rf(
+        samples, dedupe_rf_siblings=rf, stats_by_source=stats
+    )
     return _cluster_and_dedupe_phash(
         samples, phash_threshold=0, dedupe=phash, stats_by_source=stats
     )
@@ -91,7 +95,9 @@ def test_same_video_name_in_different_sources_does_not_group() -> None:
 
 @pytest.mark.parametrize("bridge", ["sha", "phash"])
 def test_cross_source_duplicate_bridges_video_and_taint(bridge: str) -> None:
-    a = sample("a", video="left", sha="same" if bridge == "sha" else "a", phash=1, preaug=True)
+    a = sample(
+        "a", video="left", sha="same" if bridge == "sha" else "a", phash=1, preaug=True
+    )
     b = sample(
         "b",
         video="right",
@@ -132,7 +138,10 @@ def test_multihop_sha_video_phash_and_taint() -> None:
 
 def test_rf_sha_count_and_phash_bridge() -> None:
     distinct = dedupe(
-        [sample("a", rf="a", sha="same", phash=1), sample("b", rf="b", sha="same", phash=1)]
+        [
+            sample("a", rf="a", sha="same", phash=1),
+            sample("b", rf="b", sha="same", phash=1),
+        ]
     )
     assert len(distinct) == 1 and distinct[0].val_test_eligible
     result = dedupe(
@@ -156,7 +165,9 @@ def test_removed_rf_hash_matches_near_phash() -> None:
         sample("b", rf="r", phash=7),
         sample("c", video="v", phash=3),
     ]
-    samples = _dedupe_exact_and_rf(samples, dedupe_rf_siblings=True, stats_by_source=stats)
+    samples = _dedupe_exact_and_rf(
+        samples, dedupe_rf_siblings=True, stats_by_source=stats
+    )
     assert len(samples) == 2
     result = _cluster_and_dedupe_phash(
         samples, phash_threshold=1, dedupe=True, stats_by_source=stats
@@ -177,7 +188,9 @@ def test_no_phash_dedupe_propagates_before_removing_bridge() -> None:
     )
     assert len(samples) == 3
     assert (
-        samples[0].lineage_video_keys == samples[2].lineage_video_keys == {("s", "a"), ("s", "c")}
+        samples[0].lineage_video_keys
+        == samples[2].lineage_video_keys
+        == {("s", "a"), ("s", "c")}
     )
     samples[0].phash_cluster = 11
     samples[2].phash_cluster = 12
@@ -220,7 +233,11 @@ def test_multiclass_occluded_with_locked_lineage_group() -> None:
     assert {item.split for item in others} == {"val", "test"}
     assert info["objective"]["result"]["hard_ok"]
     for sp in ("train", "val", "test"):
-        assert {box[0] for item in items if item.split == sp for box in item.boxes} == {0, 1, 3}
+        assert {box[0] for item in items if item.split == sp for box in item.boxes} == {
+            0,
+            1,
+            3,
+        }
 
 
 def test_fallback_finds_multiclass_hard_solution() -> None:
@@ -235,7 +252,11 @@ def test_fallback_finds_multiclass_hard_solution() -> None:
     assert result["hard_ok"]
     assert result["hard_constraint_solver"]["status"] in {"FEASIBLE", "FEASIBLE_LIMIT"}
     for sp in ("train", "val", "test"):
-        assert {box[0] for item in items if item.split == sp for box in item.boxes} == {0, 1, 2}
+        assert {box[0] for item in items if item.split == sp for box in item.boxes} == {
+            0,
+            1,
+            2,
+        }
 
 
 def test_more_than_ten_groups_finds_hard_solution() -> None:
@@ -253,12 +274,15 @@ def test_more_than_ten_groups_finds_hard_solution() -> None:
     assert result["fallback_combos_evaluated"] == 0
     assert result["hard_constraint_solver"]["status"] in {"FEASIBLE", "FEASIBLE_LIMIT"}
     partitions = [
-        {i for i, item in enumerate(items) if item.split == sp} for sp in ("train", "val", "test")
+        {i for i, item in enumerate(items) if item.split == sp}
+        for sp in ("train", "val", "test")
     ]
     assert len(items) == 11
     assert set.union(*partitions) == set(range(11))
     assert all(
-        not left & right for i, left in enumerate(partitions) for right in partitions[i + 1 :]
+        not left & right
+        for i, left in enumerate(partitions)
+        for right in partitions[i + 1 :]
     )
     for partition in partitions:
         assert {cid for idx in partition for cid in classes[idx]} == {0, 1, 2}
@@ -288,7 +312,9 @@ def test_enumeration_limit_changes_evaluated_combinations() -> None:
         split(make(), enumeration_limit=-1)
 
 
-def test_clean_preserves_admitted_empty_and_respects_keep_emptied(tmp_path: Path) -> None:
+def test_clean_preserves_admitted_empty_and_respects_keep_emptied(
+    tmp_path: Path,
+) -> None:
     import cv2
     import numpy as np
 
@@ -297,7 +323,9 @@ def test_clean_preserves_admitted_empty_and_respects_keep_emptied(tmp_path: Path
     for keep in (False, True):
         cfg = DatasetPrepConfig(
             sources=(
-                DatasetSourceSpec("s", tmp_path, include_unlabeled=True, keep_emptied_by_drop=keep),
+                DatasetSourceSpec(
+                    "s", tmp_path, include_unlabeled=True, keep_emptied_by_drop=keep
+                ),
             ),
             output_dir=tmp_path / "out",
             clean_drop_occluded=True,

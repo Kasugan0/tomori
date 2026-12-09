@@ -25,8 +25,9 @@ from tomori.models.audit_log import AuditLog
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
 from tomori.models.lighting_point import LightingPoint
-from tomori.services import ticket_service
 from tomori.services.authorization import guard_actor_write
+from tomori.services.tickets import service as ticket_service
+from tomori.services.tickets.ai import _run_vision_on_file
 
 
 async def _ai(
@@ -75,7 +76,7 @@ async def test_scope_revoked_during_inference_is_rechecked(
     scope_id = await _scope(async_engine, "inspector1", "INSPECT")
     entered = asyncio.Event()
     release = asyncio.Event()
-    original = ticket_service._run_vision_on_file
+    original = _run_vision_on_file
 
     async def paused_vision(*args: Any, **kwargs: Any) -> Any:
         result = await original(*args, **kwargs)
@@ -93,7 +94,9 @@ async def test_scope_revoked_during_inference_is_rechecked(
     try:
         await asyncio.wait_for(entered.wait(), 15)
         revoked = await asyncio.wait_for(
-            api_client.delete(f"/api/v1/scope-authorizations/{scope_id}", headers=admin),
+            api_client.delete(
+                f"/api/v1/scope-authorizations/{scope_id}", headers=admin
+            ),
             15,
         )
         assert revoked.status_code == 200, revoked.text
@@ -121,7 +124,7 @@ async def test_zero_candidate_rechecks_point_region_after_inference(
     point, outside = await _points(api_client, admin)
     entered = asyncio.Event()
     release = asyncio.Event()
-    original = ticket_service._run_vision_on_file
+    original = _run_vision_on_file
 
     async def paused_vision(*args: Any, **kwargs: Any) -> Any:
         result = await original(*args, **kwargs)
@@ -171,7 +174,7 @@ async def test_actor_disabled_during_inference_is_rejected(
     point, _ = await _points(api_client, admin)
     entered = asyncio.Event()
     release = asyncio.Event()
-    original = ticket_service._run_vision_on_file
+    original = _run_vision_on_file
 
     async def paused_vision(*args: Any, **kwargs: Any) -> Any:
         result = await original(*args, **kwargs)
@@ -215,7 +218,7 @@ async def test_actor_guard_precedes_point_lock(
     inspector = await auth_headers_for(api_client, "inspector1")
     point, _ = await _points(api_client, admin)
     events: list[str] = []
-    original_vision = ticket_service._run_vision_on_file
+    original_vision = _run_vision_on_file
     original_guard = guard_actor_write
     original_scalar = AsyncSession.scalar
 
@@ -229,7 +232,9 @@ async def test_actor_guard_precedes_point_lock(
         events.append("actor")
         return result
 
-    async def scalar(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def scalar(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         if getattr(statement, "_for_update_arg", None) is not None and any(
             column.get("entity") is LightingPoint
             for column in getattr(statement, "column_descriptions", ())

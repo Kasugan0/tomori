@@ -11,7 +11,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from tomori.vision import config
-from tomori.vision.errors import INTERNAL_ERROR, VisionError
 
 RawClass = Literal[
     "streetlight_on",
@@ -108,7 +107,9 @@ class FaultCandidate(BaseModel):
     def _fault_type_consistent(self) -> FaultCandidate:
         # 正常/抑制态（streetlight_on 参照框等）必须无故障类型；故障态必须给出故障类型
         if self.is_fault_candidate and self.candidate_fault_type is None:
-            raise ValueError(f"故障候选 {self.candidate_id} 的 candidate_fault_type 不得为空")
+            raise ValueError(
+                f"故障候选 {self.candidate_id} 的 candidate_fault_type 不得为空"
+            )
         if not self.is_fault_candidate and self.candidate_fault_type is not None:
             raise ValueError(
                 f"非故障候选 {self.candidate_id} 的 candidate_fault_type 必须为空，"
@@ -142,9 +143,17 @@ class FaultCandidateResult(BaseModel):
 
     @model_validator(mode="after")
     def _soft_red_lines(self) -> FaultCandidateResult:
-        if self.inference_mode == "baseline_pretrained_opencv" and not self.ai_is_baseline_mode:
-            raise ValueError("inference_mode 为基线模式时 ai_is_baseline_mode 必须为 True")
-        if self.inference_mode != "baseline_pretrained_opencv" and self.ai_is_baseline_mode:
+        if (
+            self.inference_mode == "baseline_pretrained_opencv"
+            and not self.ai_is_baseline_mode
+        ):
+            raise ValueError(
+                "inference_mode 为基线模式时 ai_is_baseline_mode 必须为 True"
+            )
+        if (
+            self.inference_mode != "baseline_pretrained_opencv"
+            and self.ai_is_baseline_mode
+        ):
             raise ValueError("ai_is_baseline_mode 必须与 inference_mode 一致")
         # 1) 基线模式必须自证，且置信度不得突破 DB CHECK 的 0.65 封顶
         if self.inference_mode == "baseline_pretrained_opencv":
@@ -157,27 +166,30 @@ class FaultCandidateResult(BaseModel):
                 if candidate.fused_confidence > config.BASELINE_CONFIDENCE_CAP:
                     raise ValueError(
                         f"基线模式候选 {candidate.candidate_id} 的 fused_confidence "
-                        f"{candidate.fused_confidence} 超过封顶 {config.BASELINE_CONFIDENCE_CAP}"
+                        f"{candidate.fused_confidence} 超过封顶 "
+                        f"{config.BASELINE_CONFIDENCE_CAP}"
                     )
         # 2) max_fused_confidence 必须等于候选中最大 fused_confidence（无候选则 0）
         expected_max = max((c.fused_confidence for c in self.candidates), default=0.0)
         if abs(self.max_fused_confidence - expected_max) > 1e-9:
             raise ValueError(
-                f"max_fused_confidence {self.max_fused_confidence} 与候选取值 {expected_max} 不一致"
+                f"max_fused_confidence {self.max_fused_confidence} "
+                f"与候选取值 {expected_max} 不一致"
             )
         # 3) primary 必须指向真候选的故障类型
         if self.primary_fault_type_suggestion is not None:
             fault_candidates = [c for c in self.candidates if c.is_fault_candidate]
             if not fault_candidates:
                 raise ValueError(
-                    "primary_fault_type_suggestion 非空但没有任何 is_fault_candidate=true 的候选"
+                    "primary_fault_type_suggestion 非空但没有任何 "
+                    "is_fault_candidate=true 的候选"
                 )
             if self.primary_fault_type_suggestion not in {
                 c.candidate_fault_type for c in fault_candidates
             }:
                 raise ValueError(
-                    f"primary_fault_type_suggestion {self.primary_fault_type_suggestion} "
-                    "不来自任何故障候选"
+                    "primary_fault_type_suggestion "
+                    f"{self.primary_fault_type_suggestion} 不来自任何故障候选"
                 )
         # 4) 视觉侧永不产出时序/电气类故障（DB CHECK 同款约束）
         for candidate in self.candidates:
@@ -187,13 +199,3 @@ class FaultCandidateResult(BaseModel):
 
     def to_json_dict(self) -> dict[str, object]:
         return self.model_dump(mode="json")
-
-
-def ensure_fault_types_allowed(fault_type: str | None) -> None:
-    """供编排层在构造前显式校验，避免靠异常兜底。"""
-    if fault_type is not None and fault_type not in config.FAULT_TYPES:
-        raise VisionError(
-            INTERNAL_ERROR,
-            f"未知故障类型 {fault_type}",
-            {"fault_type": fault_type, "allowed": list(config.FAULT_TYPES)},
-        )

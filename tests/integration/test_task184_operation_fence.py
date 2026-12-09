@@ -25,8 +25,12 @@ from tomori.models.operation_fence import OperationEpoch, TicketOperationFence
 from tomori.services.authorization import guard_actor_write
 
 
-async def _fence(client: AsyncClient, headers: dict[str, str], ticket: int) -> dict[str, Any]:
-    response = await client.get(f"/api/v1/tickets/{ticket}/operation-fence", headers=headers)
+async def _fence(
+    client: AsyncClient, headers: dict[str, str], ticket: int
+) -> dict[str, Any]:
+    response = await client.get(
+        f"/api/v1/tickets/{ticket}/operation-fence", headers=headers
+    )
     assert response.status_code == 200, response.text
     assert response.headers["Cache-Control"] == "no-store"
     return dict(response.json())
@@ -42,7 +46,9 @@ async def _setup(client: AsyncClient) -> tuple[dict[str, str], OperationIdentity
     fence = await _fence(client, headers, ticket)
     epoch = UUID(fence["epoch"])
     assert fence == {"version": 1, "epoch": str(epoch), "generation": "0"}
-    identity = OperationIdentity(epoch, me.json()["account"]["id"], ticket, "regrade", uuid4(), 0)
+    identity = OperationIdentity(
+        epoch, me.json()["account"]["id"], ticket, "regrade", uuid4(), 0
+    )
     return headers, identity, detail.json()["priority"]
 
 
@@ -77,8 +83,12 @@ async def _receipt(
         "base_generation": str(op.base_generation),
     }
     if abandon:
-        return await client.post(path + "/abandon", headers=headers, json={**fields, "version": 1})
-    response = await client.get(path, headers=headers, params={**fields, "version": "1"})
+        return await client.post(
+            path + "/abandon", headers=headers, json={**fields, "version": 1}
+        )
+    response = await client.get(
+        path, headers=headers, params={**fields, "version": "1"}
+    )
     if response.is_success:
         assert response.headers["Cache-Control"] == "no-store"
     return response
@@ -89,7 +99,9 @@ def _ok(response: Response) -> dict[str, Any]:
     return dict(response.json())
 
 
-def _error(response: Response, http_status: int, code: str, status: str | None = None) -> None:
+def _error(
+    response: Response, http_status: int, code: str, status: str | None = None
+) -> None:
     assert response.status_code == http_status, response.text
     (request_id,) = response.headers.get_list("X-Request-Id")
     error = _assert_six_field_envelope(
@@ -118,13 +130,17 @@ async def test_malformed_operation_identity(
     )
     _error(
         await api_client.get(
-            path, headers=headers, params={**fields, "version": "1", "base_generation": "00"}
+            path,
+            headers=headers,
+            params={**fields, "version": "1", "base_generation": "00"},
         ),
         400,
         "OPERATION_IDENTITY_INVALID",
     )
     _error(
-        await api_client.post(path + "/abandon", headers=headers, json={**fields, "version": "1"}),
+        await api_client.post(
+            path + "/abandon", headers=headers, json={**fields, "version": "1"}
+        ),
         400,
         "OPERATION_IDENTITY_INVALID",
     )
@@ -147,7 +163,9 @@ async def _effects(engine: AsyncEngine, ticket: int) -> tuple[str, list[str | No
         return priority, list(keys)
 
 
-@pytest.mark.parametrize("abandon_first", [False, True], ids=["commit-first", "abandon-first"])
+@pytest.mark.parametrize(
+    "abandon_first", [False, True], ids=["commit-first", "abandon-first"]
+)
 async def test_competing_write_and_abandon(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
@@ -179,7 +197,9 @@ async def test_competing_write_and_abandon(
         try:
             await advanced.wait()
             assert await _effects(async_engine, op.ticket_id) == (initial, [])
-            _conflict(await _write(api_client, headers, sibling, target), "OPERATION_BUSY")
+            _conflict(
+                await _write(api_client, headers, sibling, target), "OPERATION_BUSY"
+            )
             loser = (
                 await _write(api_client, headers, op, target)
                 if abandon_first
@@ -216,7 +236,9 @@ async def test_competing_write_and_abandon(
         "OPERATION_FENCED",
         "FENCED_RESULT_UNKNOWN",
     )
-    assert _ok(await _receipt(api_client, headers, sibling)) == {"status": "FENCED_RESULT_UNKNOWN"}
+    assert _ok(await _receipt(api_client, headers, sibling)) == {
+        "status": "FENCED_RESULT_UNKNOWN"
+    }
     assert (await _fence(api_client, headers, op.ticket_id))["generation"] == "1"
     assert await _effects(async_engine, op.ticket_id) == expected
 
@@ -248,12 +270,15 @@ async def test_epoch_change_separates_receipts_and_generations(
         "response_body": committed,
     }
 
-    # Simulate a restored database rotating its epoch while the prior success audit survives.
+    # Simulate a restored database rotating its epoch while the prior success audit
+    # survives.
     epoch = uuid4()
     locked = asyncio.Event()
     rotated = asyncio.Event()
 
-    async def pause_after_guard(session: AsyncSession, principal: CurrentPrincipal) -> Account:
+    async def pause_after_guard(
+        session: AsyncSession, principal: CurrentPrincipal
+    ) -> Account:
         account = await guard_actor_write(session, principal)
         locked.set()
         await rotated.wait()
@@ -266,7 +291,9 @@ async def test_epoch_change_separates_receipts_and_generations(
             await locked.wait()
             async with async_engine.begin() as connection:
                 await connection.execute(
-                    update(OperationEpoch).where(OperationEpoch.id == 1).values(epoch=epoch)
+                    update(OperationEpoch)
+                    .where(OperationEpoch.id == 1)
+                    .values(epoch=epoch)
                 )
         finally:
             rotated.set()
@@ -283,7 +310,9 @@ async def test_epoch_change_separates_receipts_and_generations(
     }
     current = replace(op, epoch=epoch)
     assert _ok(await _receipt(api_client, headers, current)) == {"status": "UNKNOWN"}
-    assert _ok(await _write(api_client, headers, current, initial))["priority"] == initial
+    assert (
+        _ok(await _write(api_client, headers, current, initial))["priority"] == initial
+    )
     assert (await _fence(api_client, headers, op.ticket_id))["generation"] == "1"
     assert await _effects(async_engine, op.ticket_id) == (
         initial,
@@ -310,7 +339,8 @@ async def test_same_operation_uuid_is_independent_for_two_admins(
     assert created.status_code == 201, created.text
     login = _ok(
         await api_client.post(
-            "/api/v1/auth/login", json={"username": username, "pass" + "word": credential}
+            "/api/v1/auth/login",
+            json={"username": username, "pass" + "word": credential},
         )
     )
     second_admin = {"Authorization": f"Bearer {login['access_token']}"}
@@ -327,7 +357,9 @@ async def test_same_operation_uuid_is_independent_for_two_admins(
         "epoch": str(op.epoch),
         "generation": "0",
     }
-    assert _ok(await _receipt(api_client, second_admin, second_op)) == {"status": "UNKNOWN"}
+    assert _ok(await _receipt(api_client, second_admin, second_op)) == {
+        "status": "UNKNOWN"
+    }
 
     second = _ok(await _write(api_client, second_admin, second_op, initial))
     assert second["priority"] == initial
@@ -344,11 +376,20 @@ async def test_same_operation_uuid_is_independent_for_two_admins(
         replay = await _write(api_client, headers, identity, priority)
         assert _ok(replay) == expected
         assert replay.headers["X-Idempotent-Replay"] == "true"
-    assert await _effects(async_engine, op.ticket_id) == (initial, [op.key, second_op.key])
+    assert await _effects(async_engine, op.ticket_id) == (
+        initial,
+        [op.key, second_op.key],
+    )
     async with AsyncSession(async_engine) as observer:
         rows = await observer.execute(
-            select(AuditLog.actor_account_id, AuditLog.idempotency_key, AuditLog.response_status)
-            .where(AuditLog.ticket_id == op.ticket_id, AuditLog.action == "TICKET_REGRADED")
+            select(
+                AuditLog.actor_account_id,
+                AuditLog.idempotency_key,
+                AuditLog.response_status,
+            )
+            .where(
+                AuditLog.ticket_id == op.ticket_id, AuditLog.action == "TICKET_REGRADED"
+            )
             .order_by(AuditLog.id)
         )
         assert rows.tuples().all() == [
@@ -365,7 +406,9 @@ async def test_failure_after_fence_flush_rolls_back_business_audit_and_generatio
     fence_key = (op.epoch, op.owner_account_id, op.ticket_id)
     advance = operation_fence.advance_generation
 
-    async def fail_after_flush(session: AsyncSession, identity: OperationIdentity) -> None:
+    async def fail_after_flush(
+        session: AsyncSession, identity: OperationIdentity
+    ) -> None:
         assert identity == op
         await advance(session, identity)
         await session.flush()
@@ -380,22 +423,29 @@ async def test_failure_after_fence_flush_rolls_back_business_audit_and_generatio
         )
         assert audit is not None and audit.response_status == 200
         assert (
-            audit.response_body_json is not None and audit.response_body_json["priority"] == target
+            audit.response_body_json is not None
+            and audit.response_body_json["priority"] == target
         )
-        generation = await session.get(TicketOperationFence, fence_key, populate_existing=True)
+        generation = await session.get(
+            TicketOperationFence, fence_key, populate_existing=True
+        )
         assert generation is not None and generation.generation == 1
         raise RuntimeError("injected after operation generation flush")
 
     with monkeypatch.context() as patch:
         patch.setattr(operation_fence, "advance_generation", fail_after_flush)
-        with pytest.raises(RuntimeError, match="injected after operation generation flush"):
+        with pytest.raises(
+            RuntimeError, match="injected after operation generation flush"
+        ):
             await _write(api_client, headers, op, target)
 
     assert await _effects(async_engine, op.ticket_id) == (initial, [])
     async with AsyncSession(async_engine) as observer:
         assert await observer.get(TicketOperationFence, fence_key) is None
         assert (
-            await observer.scalar(select(AuditLog.id).where(AuditLog.idempotency_key == op.key))
+            await observer.scalar(
+                select(AuditLog.id).where(AuditLog.idempotency_key == op.key)
+            )
             is None
         )
     assert (await _fence(api_client, headers, op.ticket_id))["generation"] == "0"

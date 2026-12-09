@@ -57,7 +57,9 @@ def test_running_timeout_holds_slot_until_worker_finishes(
             assert started.wait(5)
             return future
 
-        monkeypatch.setattr(client, "_INFER_POOL", SimpleNamespace(submit=submit_after_start))
+        monkeypatch.setattr(
+            client, "_INFER_POOL", SimpleNamespace(submit=submit_after_start)
+        )
         try:
             with pytest.raises(VisionError) as timeout:
                 pipeline()

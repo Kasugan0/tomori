@@ -21,7 +21,9 @@ async def test_two_scanners_release_cross_stage_locks_without_deadlock(
     tickets = []
     dispatches = []
     for fault_type in ("LAMP_OUT", "OCCLUDED"):
-        ticket = await _create_manual_ticket(api_client, inspector, fault_type=fault_type)
+        ticket = await _create_manual_ticket(
+            api_client, inspector, fault_type=fault_type
+        )
         tickets.append(int(ticket["id"]))
         dispatch = await _dispatch_to_tech1(api_client, admin, tickets[-1])
         dispatches.append(int(dispatch["id"]))
@@ -38,7 +40,9 @@ async def test_two_scanners_release_cross_stage_locks_without_deadlock(
         await session.execute(
             update(FaultTicket)
             .where(FaultTicket.id == tickets[1])
-            .values(response_deadline_at=None, repair_deadline_at=now - timedelta(hours=1))
+            .values(
+                response_deadline_at=None, repair_deadline_at=now - timedelta(hours=1)
+            )
         )
         await session.execute(
             update(DispatchRecord)
@@ -90,7 +94,9 @@ async def test_two_scanners_release_cross_stage_locks_without_deadlock(
             second_task = asyncio.create_task(scan(second))
             await asyncio.wait_for(second_locked.wait(), timeout=10)
             proceed.set()
-            results = await asyncio.wait_for(asyncio.gather(first_task, second_task), timeout=10)
+            results = await asyncio.wait_for(
+                asyncio.gather(first_task, second_task), timeout=10
+            )
         finally:
             proceed.set()
             tasks = [task for task in (first_task, second_task) if task is not None]
@@ -109,12 +115,17 @@ async def test_two_scanners_release_cross_stage_locks_without_deadlock(
             ).all()
         )
         stored_tickets = list(
-            (await session.scalars(select(FaultTicket).where(FaultTicket.id.in_(tickets)))).all()
+            (
+                await session.scalars(
+                    select(FaultTicket).where(FaultTicket.id.in_(tickets))
+                )
+            ).all()
         )
         assert len(records) == len(stored_tickets) == 2
         assert all(record.status == "TIMEOUT_REASSIGNED" for record in records)
         assert all(ticket.status == "PENDING_DISPATCH" for ticket in stored_tickets)
         assert (
-            sum(result["timeout_reassigned"] for result in results) + retry["timeout_reassigned"]
+            sum(result["timeout_reassigned"] for result in results)
+            + retry["timeout_reassigned"]
             == 2
         )

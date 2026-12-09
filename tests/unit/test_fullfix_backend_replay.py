@@ -8,14 +8,20 @@ from tomori.api import idempotency
 from tomori.api.deps import CurrentPrincipal, RequestContext
 from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
-from tomori.services.exceptions import FORBIDDEN_REGION_SCOPE, RESOURCE_NOT_FOUND, AppError
+from tomori.services.exceptions import (
+    FORBIDDEN_REGION_SCOPE,
+    RESOURCE_NOT_FOUND,
+    AppError,
+)
 
 
 @pytest.fixture
 def replay_actor() -> tuple[AsyncMock, CurrentPrincipal]:
     account = Account(id=1, username="inspector", status="ACTIVE", token_version=1)
     principal = CurrentPrincipal(
-        account=account, role_code="INSPECTOR", authenticated_token_version=account.token_version
+        account=account,
+        role_code="INSPECTOR",
+        authenticated_token_version=account.token_version,
     )
     session = AsyncMock()
     session.scalar.return_value = account
@@ -59,7 +65,11 @@ async def test_orphan_replay_rechecks_each_current_evidence(
     replay_actor: tuple[AsyncMock, CurrentPrincipal],
 ) -> None:
     session, principal = replay_actor
-    session.scalar.side_effect = [principal.account, SimpleNamespace(id=1), SimpleNamespace(id=2)]
+    session.scalar.side_effect = [
+        principal.account,
+        SimpleNamespace(id=1),
+        SimpleNamespace(id=2),
+    ]
     check = AsyncMock()
     monkeypatch.setattr(idempotency, "check_evidence_read_access", check)
     existing = SimpleNamespace(

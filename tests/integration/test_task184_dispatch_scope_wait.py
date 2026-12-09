@@ -11,7 +11,11 @@ from httpx import AsyncClient, Request, Response
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
+from integration.conftest import (
+    auth_headers_for,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from integration.test_api_state_machine import _create_manual_ticket, _dispatch_to_tech1
 from integration.test_task238_scope_api_concurrency import _account, _wait_on_scope
 from tomori.models.audit_log import AuditLog
@@ -39,14 +43,21 @@ async def _prepare(client: AsyncClient, action: _Action) -> _Intent:
     inspector = await auth_headers_for(client, "inspector1")
     ticket = await _create_manual_ticket(client, inspector)
     ticket_id, region_id = int(ticket["id"]), int(ticket["region_id"])
-    candidates = await client.get(f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin)
+    candidates = await client.get(
+        f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin
+    )
     assert candidates.status_code == 200, candidates.text
-    tech = next(row for row in candidates.json()["candidates"] if row["username"] == "tech1")
+    tech = next(
+        row for row in candidates.json()["candidates"] if row["username"] == "tech1"
+    )
     tech_id, scope_id = int(tech["account_id"]), int(tech["scope_authorization_id"])
     dispatch_id = None
     if action != "dispatch":
         dispatch = await _dispatch_to_tech1(
-            client, admin, ticket_id, username="tech1" if action == "accept" else "tech2"
+            client,
+            admin,
+            ticket_id,
+            username="tech1" if action == "accept" else "tech2",
         )
         dispatch_id = int(dispatch["id"])
     if action == "accept":
@@ -55,7 +66,10 @@ async def _prepare(client: AsyncClient, action: _Action) -> _Intent:
         request = client.build_request(
             "POST",
             f"/api/v1/dispatches/{dispatch_id}/accept",
-            headers={**technician, "Idempotency-Key": new_idem_key("scope-wait-accept")},
+            headers={
+                **technician,
+                "Idempotency-Key": new_idem_key("scope-wait-accept"),
+            },
         )
     else:
         payload: dict[str, int | str] = {
@@ -92,7 +106,9 @@ async def _block_request(
     waiter_pid = asyncio.get_running_loop().create_future()
     original = AsyncSession.execute
 
-    async def observe(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def observe(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         if "pg_advisory_xact_lock_shared" in str(statement) and (
             args[0] if args else kwargs.get("params")
         ) == {"lock_name": lock_name}:
@@ -114,7 +130,10 @@ async def _block_request(
             pid = waiter_pid.result()
             assert pid != blocker
             await _wait_on_scope(
-                engine, {"holder": blocker, "waiter": pid}, ("exclusive", "shared"), task
+                engine,
+                {"holder": blocker, "waiter": pid},
+                ("exclusive", "shared"),
+                task,
             )
             await while_waiting(holder, pid)
             assert not task.done()
@@ -126,7 +145,11 @@ async def _block_request(
 
 
 async def _wait_past(
-    holder: AsyncSession, pid: int, lock_type: str, configured_at: datetime, cutoff: datetime
+    holder: AsyncSession,
+    pid: int,
+    lock_type: str,
+    configured_at: datetime,
+    cutoff: datetime,
 ) -> None:
     started = await holder.scalar(
         text(
@@ -140,10 +163,14 @@ async def _wait_past(
         text("SELECT pg_sleep_until(:release_at)"),
         {"release_at": cutoff + timedelta(microseconds=1)},
     )
-    assert await holder.scalar(text("SELECT clock_timestamp() > :cutoff"), {"cutoff": cutoff})
+    assert await holder.scalar(
+        text("SELECT clock_timestamp() > :cutoff"), {"cutoff": cutoff}
+    )
 
 
-async def _assert_accepted(engine: AsyncEngine, intent: _Intent, response: Response) -> None:
+async def _assert_accepted(
+    engine: AsyncEngine, intent: _Intent, response: Response
+) -> None:
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "ACCEPTED"
     assert intent.dispatch_id is not None
@@ -151,7 +178,11 @@ async def _assert_accepted(engine: AsyncEngine, intent: _Intent, response: Respo
         dispatch = await session.get(DispatchRecord, intent.dispatch_id)
         ticket = await session.get(FaultTicket, intent.ticket_id)
         assert ticket is not None and ticket.status == "IN_REPAIR"
-        assert dispatch is not None and dispatch.status == "ACCEPTED" and dispatch.accepted_at
+        assert (
+            dispatch is not None
+            and dispatch.status == "ACCEPTED"
+            and dispatch.accepted_at
+        )
         assert dispatch.scope_authorization_id == intent.scope_id
 
 
@@ -159,17 +190,22 @@ async def _assert_denial(engine: AsyncEngine, intent: _Intent, region_id: int) -
     async with AsyncSession(engine) as session:
         ticket = await session.get(FaultTicket, intent.ticket_id)
         assert ticket is not None and ticket.region_id == region_id
-        assert ticket.status == ("PENDING_DISPATCH" if intent.dispatch_id is None else "DISPATCHED")
+        assert ticket.status == (
+            "PENDING_DISPATCH" if intent.dispatch_id is None else "DISPATCHED"
+        )
         records = await session.scalars(
             select(DispatchRecord).where(DispatchRecord.ticket_id == intent.ticket_id)
         )
         assert [(r.id, r.status, r.accepted_at) for r in records] == (
-            [] if intent.dispatch_id is None else [(intent.dispatch_id, "PENDING_ACCEPT", None)]
+            []
+            if intent.dispatch_id is None
+            else [(intent.dispatch_id, "PENDING_ACCEPT", None)]
         )
         assert (
             await session.scalar(
                 select(AuditLog.id).where(
-                    AuditLog.idempotency_key == intent.request.headers["Idempotency-Key"]
+                    AuditLog.idempotency_key
+                    == intent.request.headers["Idempotency-Key"]
                 )
             )
             is None
@@ -243,7 +279,9 @@ async def test_clock_crosses_boundary_during_scope_wait(
                 )
             )
         ).one()
-        assert scope.valid_from <= now and (scope.valid_to is None or scope.valid_to > now)
+        assert scope.valid_from <= now and (
+            scope.valid_to is None or scope.valid_to > now
+        )
         scope.valid_to = cutoff
 
     async def cross_boundary(holder: AsyncSession, pid: int) -> None:
@@ -283,19 +321,28 @@ async def test_ticket_region_changes_during_scope_wait(
         assert destination is not None
 
     async def move_ticket(holder: AsyncSession, _: int) -> None:
-        # Active tickets prevent point relocation via HTTP. Change the ticket snapshot directly
+        # Active tickets prevent point relocation via HTTP. Change the ticket snapshot
+        # directly
         # to exercise the comparison between the pre-lock and post-lock ticket region.
         ticket = await holder.get(FaultTicket, intent.ticket_id, with_for_update=True)
         assert ticket is not None and ticket.region_id == intent.repair[1]
         ticket.region_id = destination
 
     response = await _block_request(
-        api_client, async_engine, monkeypatch, intent.request, intent.repair, move_ticket
+        api_client,
+        async_engine,
+        monkeypatch,
+        intent.request,
+        intent.repair,
+        move_ticket,
     )
     assert response.status_code == 422, response.text
     error = response.json()["error"]
     assert error["code"] == "INVALID_STATE_TRANSITION"
-    assert error["details"] == {"entity": "fault_tickets", "ticket_id": intent.ticket_id}
+    assert error["details"] == {
+        "entity": "fault_tickets",
+        "ticket_id": intent.ticket_id,
+    }
     await _assert_denial(async_engine, intent, destination)
 
 
@@ -311,9 +358,13 @@ async def _hold_dispatch_row_past(
     waiter_pid = asyncio.get_running_loop().create_future()
     original = AsyncSession.scalar
 
-    async def observe(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def observe(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         sql = " ".join(str(statement).upper().split())
-        if "FROM DISPATCH_RECORDS " in sql and sql.endswith(("FOR UPDATE", "FOR NO KEY UPDATE")):
+        if "FROM DISPATCH_RECORDS " in sql and sql.endswith(
+            ("FOR UPDATE", "FOR NO KEY UPDATE")
+        ):
             pid = await original(session, text("SELECT pg_backend_pid()"))
             assert isinstance(pid, int)
             waiter_pid.set_result(pid)
@@ -322,7 +373,9 @@ async def _hold_dispatch_row_past(
     task: asyncio.Task[Response] | None = None
     try:
         async with AsyncSession(engine) as holder, holder.begin(), asyncio.timeout(15):
-            record = await holder.get(DispatchRecord, intent.dispatch_id, with_for_update=True)
+            record = await holder.get(
+                DispatchRecord, intent.dispatch_id, with_for_update=True
+            )
             assert record is not None and record.status == "PENDING_ACCEPT"
             blocker = await holder.scalar(text("SELECT pg_backend_pid()"))
             monkeypatch.setattr(AsyncSession, "scalar", observe)
@@ -345,7 +398,9 @@ async def _hold_dispatch_row_past(
                 )
                 if blocked:
                     break
-                assert not task.done(), "request completed without waiting on the dispatch row"
+                assert not task.done(), (
+                    "request completed without waiting on the dispatch row"
+                )
                 await asyncio.sleep(0.02)
             await _wait_past(holder, pid, "transactionid", now, cutoff)
             assert not task.done()
@@ -365,7 +420,10 @@ async def test_accept_deadline_passes_while_dispatch_row_locked(
         dispatch = await setup.get(DispatchRecord, intent.dispatch_id)
         now = await setup.scalar(select(func.clock_timestamp()))
         assert isinstance(now, datetime)
-        assert dispatch is not None and dispatch.dispatched_at <= now < dispatch.accept_deadline_at
+        assert (
+            dispatch is not None
+            and dispatch.dispatched_at <= now < dispatch.accept_deadline_at
+        )
         cutoff = now + timedelta(seconds=5)
         dispatch.accept_deadline_at = cutoff
 

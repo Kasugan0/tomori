@@ -22,14 +22,18 @@ from tomori.models.fault_ticket import FaultTicket
 from tomori.models.notification_task import NotificationTask
 from tomori.models.scope_authorization import ScopeAuthorization
 from tomori.schemas.dispatch import TicketDispatchIn, TicketReassignIn
-from tomori.services.dispatch import dispatch_ticket, reassign_ticket
+from tomori.services.dispatching.service import dispatch_ticket, reassign_ticket
 from tomori.services.exceptions import AppError
 
 
-async def _prepare(client: AsyncClient, *, dispatched: bool) -> tuple[int, dict[str, Any]]:
+async def _prepare(
+    client: AsyncClient, *, dispatched: bool
+) -> tuple[int, dict[str, Any]]:
     admin = await auth_headers_for(client, "admin")
     inspector = await auth_headers_for(client, "inspector1")
-    points = (await client.get("/api/v1/lighting-points", headers=admin)).json()["items"]
+    points = (await client.get("/api/v1/lighting-points", headers=admin)).json()[
+        "items"
+    ]
     point = next(p for p in points if p["point_code"] == "SL-ZZ-JS-0001")
     response = await client.post(
         "/api/v1/tickets",
@@ -44,7 +48,9 @@ async def _prepare(client: AsyncClient, *, dispatched: bool) -> tuple[int, dict[
     assert response.status_code == 201, response.text
     ticket_id = int(response.json()["id"])
     candidates = (
-        await client.get(f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin)
+        await client.get(
+            f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin
+        )
     ).json()["candidates"]
     first = next(c for c in candidates if c["username"] == "tech1")
     target = next(c for c in candidates if c["username"] == "tech2")
@@ -55,16 +61,22 @@ async def _prepare(client: AsyncClient, *, dispatched: bool) -> tuple[int, dict[
                 "technician_account_id": first["account_id"],
                 "scope_authorization_id": first["scope_authorization_id"],
             },
-            headers=await ticket_operation_headers(client, admin, ticket_id, "dispatch"),
+            headers=await ticket_operation_headers(
+                client, admin, ticket_id, "dispatch"
+            ),
         )
         assert response.status_code == 201, response.text
     return ticket_id, target
 
 
-async def _snapshot(engine: AsyncEngine, ticket_id: int) -> tuple[list[Any], list[Any], list[Any]]:
+async def _snapshot(
+    engine: AsyncEngine, ticket_id: int
+) -> tuple[list[Any], list[Any], list[Any]]:
     async with AsyncSession(engine) as session:
         ticket = (
-            await session.execute(select(FaultTicket.__table__).where(FaultTicket.id == ticket_id))
+            await session.execute(
+                select(FaultTicket.__table__).where(FaultTicket.id == ticket_id)
+            )
         ).all()
         dispatches = (
             await session.execute(
@@ -83,7 +95,9 @@ async def _snapshot(engine: AsyncEngine, ticket_id: int) -> tuple[list[Any], lis
         return list(ticket), list(dispatches), list(notifications)
 
 
-async def _remove_manage(engine: AsyncEngine, ticket_id: int, *, all_regions: bool) -> None:
+async def _remove_manage(
+    engine: AsyncEngine, ticket_id: int, *, all_regions: bool
+) -> None:
     async with AsyncSession(engine) as session:
         admin = await session.scalar(select(Account).where(Account.username == "admin"))
         ticket = await session.get(FaultTicket, ticket_id)
@@ -101,22 +115,29 @@ async def _remove_manage(engine: AsyncEngine, ticket_id: int, *, all_regions: bo
         if not all_regions:
             assert any(scope.region_id != ticket.region_id for scope in scopes)
         statement = update(ScopeAuthorization).where(
-            ScopeAuthorization.account_id == admin.id, ScopeAuthorization.scope_type == "MANAGE"
+            ScopeAuthorization.account_id == admin.id,
+            ScopeAuthorization.scope_type == "MANAGE",
         )
         if not all_regions:
-            statement = statement.where(ScopeAuthorization.region_id == ticket.region_id)
+            statement = statement.where(
+                ScopeAuthorization.region_id == ticket.region_id
+            )
         await session.execute(statement.values(is_active=False))
         await session.commit()
 
 
-@pytest.mark.parametrize("all_regions", [True, False], ids=["no-manage", "other-region"])
+@pytest.mark.parametrize(
+    "all_regions", [True, False], ids=["no-manage", "other-region"]
+)
 async def test_admin_reassign_requires_manage_in_ticket_region(
     api_client: AsyncClient, async_engine: AsyncEngine, all_regions: bool
 ) -> None:
     ticket_id, target = await _prepare(api_client, dispatched=True)
     login = await login_user(api_client, "admin")
     admin = {"Authorization": f"Bearer {login['access_token']}"}
-    fence = await api_client.get(f"/api/v1/tickets/{ticket_id}/operation-fence", headers=admin)
+    fence = await api_client.get(
+        f"/api/v1/tickets/{ticket_id}/operation-fence", headers=admin
+    )
     assert fence.status_code == 200, fence.text
     snapshot = fence.json()
     headers = build_ticket_operation_headers(
@@ -158,7 +179,9 @@ async def test_admin_reassign_with_manage_succeeds(
             "reason": "改派",
             "escalate": True,
         },
-        headers=await ticket_operation_headers(api_client, admin, ticket_id, "reassign"),
+        headers=await ticket_operation_headers(
+            api_client, admin, ticket_id, "reassign"
+        ),
     )
     assert response.status_code == 200, response.text
     async with AsyncSession(async_engine) as session:

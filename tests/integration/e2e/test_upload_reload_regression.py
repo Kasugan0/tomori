@@ -25,7 +25,9 @@ async def test_full_reload_discards_staged_acceptance_ids(
     admin = api_login(backend_server, "admin")
     inspector = api_login(backend_server, "inspector1")
     tech = api_login(backend_server, "tech1")
-    point = create_lighting_point(backend_server, admin, point_code="SL-E2E-RELOAD-UPLOAD")
+    point = create_lighting_point(
+        backend_server, admin, point_code="SL-E2E-RELOAD-UPLOAD"
+    )
     tid = _create_ticket(
         backend_server, inspector, fault_type="OTHER", title="刷新暂存", point_id=point
     )
@@ -49,7 +51,10 @@ async def test_full_reload_discards_staged_acceptance_ids(
                 str(e2e_upload_files["acceptance_photo"])
             )
             async with page.expect_response(
-                lambda r: r.url.endswith(f"/tickets/{tid}/evidences") and r.request.method == "POST"
+                lambda r: (
+                    r.url.endswith(f"/tickets/{tid}/evidences")
+                    and r.request.method == "POST"
+                )
             ) as info:
                 await page.get_by_role("button", name="立即上传", exact=False).click()
             response = await info.value

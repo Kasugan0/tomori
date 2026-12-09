@@ -1,4 +1,12 @@
-"""验收、返修、人工复核、站内通知、操作审计与 SLA 扫描 Schema。"""
+"""定义验收、返修、人工复核和运维管理的接口模式。
+
+验收请求要求证据编号为互不重复的严格正整数，并在驳回时要求非空白意见。人工复核
+的特殊结案理由去除首尾空白后至少有 10 个字符，且须提供带时区的督促时间、非空白的
+受督促单位和至少一个督促凭证编号。其他裁决的督促时间和单位须为空值，凭证列表须为空。
+
+响应模型涵盖验收与返修记录、通知任务、操作审计、SLA 扫描结果与看板汇总，其中
+审计日志输出将请求编号、资源编号与客户端 IP 类型统一转为字符串。
+"""
 
 from __future__ import annotations
 
@@ -28,7 +36,9 @@ class AcceptanceSubmitIn(BaseModel):
 
     decision: AcceptanceDecision
     comment: str | None = Field(default=None, max_length=512)
-    evidence_ids: list[Annotated[int, Field(gt=0, strict=True)]] = Field(default_factory=list)
+    evidence_ids: list[Annotated[int, Field(gt=0, strict=True)]] = Field(
+        default_factory=list
+    )
 
     @field_validator("evidence_ids")
     @classmethod
@@ -115,8 +125,14 @@ class ReviewResolveIn(BaseModel):
                 raise ValueError("SPECIAL_CLOSE 必须提供受督促单位 urged_unit")
             if not self.urge_evidence_ids:
                 raise ValueError("SPECIAL_CLOSE 必须提供督促凭证 urge_evidence_ids")
-        elif self.urged_at is not None or self.urged_unit is not None or self.urge_evidence_ids:
-            raise ValueError("urged_at / urged_unit / urge_evidence_ids 仅 SPECIAL_CLOSE 允许携带")
+        elif (
+            self.urged_at is not None
+            or self.urged_unit is not None
+            or self.urge_evidence_ids
+        ):
+            raise ValueError(
+                "urged_at / urged_unit / urge_evidence_ids 仅 SPECIAL_CLOSE 允许携带"
+            )
         return self
 
 

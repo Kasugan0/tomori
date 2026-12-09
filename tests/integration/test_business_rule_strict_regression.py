@@ -25,7 +25,9 @@ async def test_invalid_rule_publish_leaves_active_version_and_audit_unchanged(
     api_client: AsyncClient, async_engine: AsyncEngine, value: object
 ) -> None:
     headers = await auth_headers_for(api_client, "admin")
-    before = (await api_client.get("/api/v1/business-rules", headers=headers)).json()["items"]
+    before = (await api_client.get("/api/v1/business-rules", headers=headers)).json()[
+        "items"
+    ]
     async with async_engine.connect() as conn:
         count = await conn.scalar(
             select(func.count())
@@ -35,7 +37,10 @@ async def test_invalid_rule_publish_leaves_active_version_and_audit_unchanged(
     response = await api_client.post(
         "/api/v1/business-rules",
         headers=headers,
-        json={"rule_code": "ai_candidate_ttl_hours", "rule_value": {"ttl_hours": value}},
+        json={
+            "rule_code": "ai_candidate_ttl_hours",
+            "rule_value": {"ttl_hours": value},
+        },
     )
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "INVALID_RULE_PAYLOAD"
@@ -86,8 +91,13 @@ async def test_publish_strict_grading_ids_and_normalizes_valid_value(
         json={"rule_code": "grading_rules", "rule_value": value},
     )
     assert response.status_code == 201
-    assert response.json()["rule_value"]["rules"][0]["rule_id"] == original["rules"][0]["rule_id"]
-    rows = (await api_client.get("/api/v1/business-rules", headers=headers)).json()["items"]
+    assert (
+        response.json()["rule_value"]["rules"][0]["rule_id"]
+        == original["rules"][0]["rule_id"]
+    )
+    rows = (await api_client.get("/api/v1/business-rules", headers=headers)).json()[
+        "items"
+    ]
     assert (
         next(row for row in rows if row["id"] == response.json()["id"])["rule_value"]
         == response.json()["rule_value"]
@@ -105,9 +115,13 @@ async def test_invalid_historical_activation_preserves_current_and_description(
     )
     assert response.status_code == 201
     active_id = response.json()["id"]
-    rows = (await api_client.get("/api/v1/business-rules", headers=headers)).json()["items"]
+    rows = (await api_client.get("/api/v1/business-rules", headers=headers)).json()[
+        "items"
+    ]
     old = next(
-        row for row in rows if row["rule_code"] == "ai_candidate_ttl_hours" and row["version"] == 1
+        row
+        for row in rows
+        if row["rule_code"] == "ai_candidate_ttl_hours" and row["version"] == 1
     )
     async with async_engine.begin() as conn:
         await conn.execute(
@@ -127,9 +141,13 @@ async def test_invalid_historical_activation_preserves_current_and_description(
     )
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "INVALID_RULE_PAYLOAD"
-    rows = (await api_client.get("/api/v1/business-rules", headers=headers)).json()["items"]
+    rows = (await api_client.get("/api/v1/business-rules", headers=headers)).json()[
+        "items"
+    ]
     active = [
-        row for row in rows if row["rule_code"] == "ai_candidate_ttl_hours" and row["is_active"]
+        row
+        for row in rows
+        if row["rule_code"] == "ai_candidate_ttl_hours" and row["is_active"]
     ]
     assert [row["id"] for row in active] == [active_id]
     assert active[0]["version"] == 2
@@ -154,8 +172,15 @@ async def test_invalid_historical_activation_preserves_current_and_description(
                 .where(FaultTicket.id == ticket_id)
                 .values(created_at=now - timedelta(hours=96))
             )
-        assert await expire_stale_ai_candidates_once(session, now=now - timedelta(minutes=1)) == 0
-        ticket = await session.scalar(select(FaultTicket).where(FaultTicket.id == ticket_id))
+        assert (
+            await expire_stale_ai_candidates_once(
+                session, now=now - timedelta(minutes=1)
+            )
+            == 0
+        )
+        ticket = await session.scalar(
+            select(FaultTicket).where(FaultTicket.id == ticket_id)
+        )
         assert ticket is not None and ticket.status == "AI_CANDIDATE_PENDING"
         assert await expire_stale_ai_candidates_once(session, now=now) == 1
         await session.refresh(ticket)
@@ -167,7 +192,9 @@ async def test_sla_policy_rejects_96_hours_and_consumes_valid_response_minutes(
     api_client: AsyncClient, async_engine: AsyncEngine
 ) -> None:
     headers = await auth_headers_for(api_client, "admin")
-    before = (await api_client.get("/api/v1/business-rules", headers=headers)).json()["items"]
+    before = (await api_client.get("/api/v1/business-rules", headers=headers)).json()[
+        "items"
+    ]
     async with async_engine.connect() as conn:
         audit_count = await conn.scalar(
             select(func.count())
@@ -177,13 +204,18 @@ async def test_sla_policy_rejects_96_hours_and_consumes_valid_response_minutes(
     invalid = await api_client.post(
         "/api/v1/business-rules",
         headers=headers,
-        json={"rule_code": "sla_policy", "rule_value": {"statutory_deadline_hours": 96}},
+        json={
+            "rule_code": "sla_policy",
+            "rule_value": {"statutory_deadline_hours": 96},
+        },
     )
     assert invalid.status_code == 422
     error = invalid.json()["error"]
     assert error["code"] == "INVALID_RULE_PAYLOAD"
     assert error["details"]["rule_code"] == "sla_policy"
-    assert any(e["loc"] == ["statutory_deadline_hours"] for e in error["details"]["errors"])
+    assert any(
+        e["loc"] == ["statutory_deadline_hours"] for e in error["details"]["errors"]
+    )
     assert (await api_client.get("/api/v1/business-rules", headers=headers)).json()[
         "items"
     ] == before
@@ -206,9 +238,13 @@ async def test_sla_policy_rejects_96_hours_and_consumes_valid_response_minutes(
         },
     )
     assert valid.status_code == 201, valid.text
-    rows = (await api_client.get("/api/v1/business-rules", headers=headers)).json()["items"]
+    rows = (await api_client.get("/api/v1/business-rules", headers=headers)).json()[
+        "items"
+    ]
     active_ids = [
-        row["id"] for row in rows if row["rule_code"] == "sla_policy" and row["is_active"]
+        row["id"]
+        for row in rows
+        if row["rule_code"] == "sla_policy" and row["is_active"]
     ]
     assert active_ids == [valid.json()["id"]]
     confirmed_at = datetime(2026, 11, 24, 14, 0, 0, tzinfo=UTC)

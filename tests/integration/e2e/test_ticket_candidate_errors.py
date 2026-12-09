@@ -74,21 +74,34 @@ async def test_ticket_candidate_error_context(
                       .router.push(`/tickets/${id}`)""",
                         b,
                     )
-                await expect(page.get_by_test_id("workorder-detail-no")).to_have_text(no_b)
+                await expect(page.get_by_test_id("workorder-detail-no")).to_have_text(
+                    no_b
+                )
             release.set()
             await asyncio.wait_for(delivered.wait(), 10)
             if case == "current401":
                 await page.wait_for_url("**/login?**")
-                assert await page.evaluate("sessionStorage.getItem('tomori_access_token')") is None
+                assert (
+                    await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+                    is None
+                )
             elif case == "current500":
                 await page.get_by_text("详情候选注入失败", exact=False).first.wait_for(
                     state="visible"
                 )
-                assert await page.evaluate("sessionStorage.getItem('tomori_access_token')") == admin
+                assert (
+                    await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+                    == admin
+                )
             else:
                 await page.wait_for_function("window.__candidateResponseStatus === 500")
-                assert await page.get_by_text("详情候选注入失败", exact=False).count() == 0
-                assert await page.evaluate("sessionStorage.getItem('tomori_access_token')") == admin
+                assert (
+                    await page.get_by_text("详情候选注入失败", exact=False).count() == 0
+                )
+                assert (
+                    await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+                    == admin
+                )
                 assert (
                     await page.get_by_test_id("workorder-detail-no").inner_text()
                 ).strip() == no_b

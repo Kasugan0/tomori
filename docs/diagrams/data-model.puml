@@ -132,7 +132,8 @@ fault_tickets |o--o{ notification_tasks
 
 legend bottom
   分组仅用于排版，不是数据库 schema 或权限边界；各实体已标注主要 FK 列。
-  为保持清晰，图内仅画出主干关系线；其余外键（共 41 条）、字段、删除规则与约束见 schema.sql。
+  图内仅绘制部分外键；schema.sql 共定义 42 条外键约束（复合外键计 1 条）。
+  图外的两张操作控制表没有外键；完整字段、删除规则与约束见 schema.sql。
   活跃派工、活跃返修及授权的部分唯一约束不代表历史记录一对一。
 endlegend
 @enduml

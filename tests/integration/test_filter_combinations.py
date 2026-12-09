@@ -1,18 +1,28 @@
-"""P2 deep filter-combination tests: multi-param AND semantics + param boundaries.
-
-Honest parameter surface (verified against `api/v1/*` — task brief's `channel=`/`status=`/
-`related_ticket_id=`/`date_from` params do NOT all exist; real params tested instead):
-
-- `GET /audit-logs`: `action`+`actor_account_id`+`resource_type` AND-combination,
-  `resource_id` numeric-only guard, `created_from`/`created_to` boundaries,
-  `response_status`, `ticket_id`;
-- `GET /notifications`: `is_read`+`event_type` AND-combination (no `channel`/`related_ticket_id`
-  params exist — unknown params are ignored by FastAPI, asserted as boundary);
-- `GET /facility-assets`: `asset_type`+`lighting_point_id`+`importance` AND-combination
-  (no `status` param exists);
-- `GET /repair-processes`: `ticket_id`+`technician_account_id` AND-combination
-  (no `status` param exists — `RepairProcess` has no status column).
-"""
+(
+    """P2 deep filter-combination tests: multi-"""
+    """param AND semantics + param boundaries.\n"""
+    """\nHonest parameter surface (verified agai"""
+    """nst `api/v1/*` — task brief's `channel=`"""
+    """/`status=`/\n`related_ticket_id=`/`date_f"""
+    """rom` params do NOT all exist; real param"""
+    """s tested instead):\n\n- `GET /audit-logs`:"""
+    """ `action`+`actor_account_id`+`resource_t"""
+    """ype` AND-combination,\n  `resource_id` nu"""
+    """meric-only guard, `created_from`/`create"""
+    """d_to` boundaries,\n  `response_status`, `"""
+    """ticket_id`;\n- `GET /notifications`: `is_"""
+    """read`+`event_type` AND-combination (no `"""
+    """channel`/`related_ticket_id`\n  params ex"""
+    """ist — unknown params are ignored by Fast"""
+    """API, asserted as boundary);\n- `GET /faci"""
+    """lity-assets`: `asset_type`+`lighting_poi"""
+    """nt_id`+`importance` AND-combination\n  (n"""
+    """o `status` param exists);\n- `GET /repair"""
+    """-processes`: `ticket_id`+`technician_acc"""
+    """ount_id` AND-combination\n  (no `status` """
+    """param exists — `RepairProcess` has no st"""
+    """atus column).\n"""
+)
 
 from __future__ import annotations
 
@@ -23,9 +33,16 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
+from integration.conftest import (
+    auth_headers_for,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from tomori.models.account import Account
-from tomori.services.state_machine import create_notification_task, transition_notification
+from tomori.services.state_machine import (
+    create_notification_task,
+    transition_notification,
+)
 
 
 def _paginated(body: dict[str, Any]) -> None:
@@ -37,7 +54,11 @@ def _paginated(body: dict[str, Any]) -> None:
 async def test_audit_logs_multi_filter_combination_and_date_boundaries(
     api_client: AsyncClient,
 ) -> None:
-    """`/audit-logs`: action+actor+resource_type AND-combination + date bounds + numeric guard."""
+    (
+        """`/audit-logs`: action+actor+resource_typ"""
+        """e AND-combination + date bounds + numeri"""
+        """c guard."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     accs = (await api_client.get("/api/v1/accounts", headers=admin_hdr)).json()["items"]
@@ -49,7 +70,9 @@ async def test_audit_logs_multi_filter_combination_and_date_boundaries(
         json={"username": "inspector1", "password": "wrong-secret-x"},
     )
 
-    points = (await api_client.get("/api/v1/lighting-points", headers=insp_hdr)).json()["items"]
+    points = (await api_client.get("/api/v1/lighting-points", headers=insp_hdr)).json()[
+        "items"
+    ]
     point = next(p for p in points if p["point_code"] == "SL-ZZ-JS-0001")
     ticket_ids = []
     for actor, label, fault in (
@@ -119,7 +142,9 @@ async def test_audit_logs_multi_filter_combination_and_date_boundaries(
     failed_id = failed_rows[0]["id"]
     cutoff = failed_rows[0]["created_at"]
     all_failed = await api_client.get(
-        "/api/v1/audit-logs", params={"action": "LOGIN_FAILED", "page_size": 100}, headers=admin_hdr
+        "/api/v1/audit-logs",
+        params={"action": "LOGIN_FAILED", "page_size": 100},
+        headers=admin_hdr,
     )
     assert all_failed.status_code == 200
     expected_before = {
@@ -186,7 +211,9 @@ async def test_audit_logs_multi_filter_combination_and_date_boundaries(
     assert all(row["response_status"] == 201 for row in status_rows)
 
     # 5) ticket_id filter on nonexistent ticket -> empty
-    r_tid = await api_client.get("/api/v1/audit-logs?ticket_id=999999", headers=admin_hdr)
+    r_tid = await api_client.get(
+        "/api/v1/audit-logs?ticket_id=999999", headers=admin_hdr
+    )
     assert r_tid.status_code == 200
     assert r_tid.json()["items"] == []
 
@@ -199,11 +226,17 @@ async def test_notifications_is_read_event_type_combination_and_unknown_param_bo
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """`/notifications`: is_read+event_type AND-combination; unknown `channel` param ignored."""
+    (
+        """`/notifications`: is_read+event_type AND"""
+        """-combination; unknown `channel` param ig"""
+        """nored."""
+    )
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s, s.begin():
-        inspector = await s.scalar(select(Account).where(Account.username == "inspector1"))
+        inspector = await s.scalar(
+            select(Account).where(Account.username == "inspector1")
+        )
         assert inspector is not None
         n1 = create_notification_task(
             s,
@@ -240,7 +273,12 @@ async def test_notifications_is_read_event_type_combination_and_unknown_param_bo
             body="配送失败进入死信",
         )
         await s.flush()
-        n1_id, n2_id, dead_id, same_read_id = n1.id, n2.id, dead_letter.id, same_event_read.id
+        n1_id, n2_id, dead_id, same_read_id = (
+            n1.id,
+            n2.id,
+            dead_letter.id,
+            same_event_read.id,
+        )
         n2.is_read = True
         n2.read_at = datetime.now(UTC)
         await transition_notification(s, dead_letter, to_status="PROCESSING")
@@ -265,7 +303,8 @@ async def test_notifications_is_read_event_type_combination_and_unknown_param_bo
     assert n2_id not in ids
     assert same_read_id not in ids
     assert all(
-        not n["is_read"] and n["event_type"] == "AI_CANDIDATE_CREATED" for n in body["items"]
+        not n["is_read"] and n["event_type"] == "AI_CANDIDATE_CREATED"
+        for n in body["items"]
     )
 
     # is_read=true -> n2 present, n1 absent
@@ -300,7 +339,9 @@ async def test_facility_assets_asset_type_point_importance_combination(
 ) -> None:
     """`/facility-assets`: asset_type+lighting_point_id+importance AND-combination."""
     admin_hdr = await auth_headers_for(api_client, "admin")
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     pt = pts[0]
 
     r_create = await api_client.post(
@@ -350,13 +391,20 @@ async def test_facility_assets_asset_type_point_importance_combination(
 async def test_repair_processes_ticket_and_technician_combination(
     api_client: AsyncClient,
 ) -> None:
-    """Repair filters distinguish another ticket by the same technician and ownership."""
+    (
+        """Repair filters distinguish another ticke"""
+        """t by the same technician and ownership."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
-    tech_headers = {name: await auth_headers_for(api_client, name) for name in ("tech1", "tech2")}
+    tech_headers = {
+        name: await auth_headers_for(api_client, name) for name in ("tech1", "tech2")
+    }
     accs = (await api_client.get("/api/v1/accounts", headers=admin_hdr)).json()["items"]
     tech_ids = {a["username"]: a["id"] for a in accs if a["username"] in tech_headers}
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     point = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     records = []
     for technician, fault in (
@@ -380,20 +428,27 @@ async def test_repair_processes_ticket_and_technician_combination(
             f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin_hdr
         )
         assert candidates.status_code == 200
-        candidate = next(c for c in candidates.json()["candidates"] if c["username"] == technician)
+        candidate = next(
+            c for c in candidates.json()["candidates"] if c["username"] == technician
+        )
         dispatched = await api_client.post(
             f"/api/v1/tickets/{ticket_id}/dispatch",
             json={
                 "technician_account_id": candidate["account_id"],
                 "scope_authorization_id": candidate["scope_authorization_id"],
             },
-            headers=await ticket_operation_headers(api_client, admin_hdr, ticket_id, "dispatch"),
+            headers=await ticket_operation_headers(
+                api_client, admin_hdr, ticket_id, "dispatch"
+            ),
         )
         assert dispatched.status_code == 201, dispatched.text
         dispatch_id = dispatched.json()["id"]
         accepted = await api_client.post(
             f"/api/v1/dispatches/{dispatch_id}/accept",
-            headers={**tech_headers[technician], "Idempotency-Key": new_idem_key("p2rpa")},
+            headers={
+                **tech_headers[technician],
+                "Idempotency-Key": new_idem_key("p2rpa"),
+            },
         )
         assert accepted.status_code == 200, accepted.text
         now = datetime.now(UTC)
@@ -413,11 +468,16 @@ async def test_repair_processes_ticket_and_technician_combination(
                 "repair_summary": "P2 完工",
                 "materials": [],
             },
-            headers={**tech_headers[technician], "Idempotency-Key": new_idem_key("p2rpc")},
+            headers={
+                **tech_headers[technician],
+                "Idempotency-Key": new_idem_key("p2rpc"),
+            },
         )
         assert completed.status_code == 200, completed.text
         listed = await api_client.get(
-            "/api/v1/repair-processes", params={"ticket_id": ticket_id}, headers=admin_hdr
+            "/api/v1/repair-processes",
+            params={"ticket_id": ticket_id},
+            headers=admin_hdr,
         )
         assert listed.status_code == 200
         assert len(listed.json()["items"]) == 1
@@ -430,14 +490,19 @@ async def test_repair_processes_ticket_and_technician_combination(
         ({"ticket_id": tid, "technician_account_id": tech_ids["tech2"]}, set()),
     ):
         response = await api_client.get(
-            "/api/v1/repair-processes", params={**params, "page_size": 100}, headers=admin_hdr
+            "/api/v1/repair-processes",
+            params={**params, "page_size": 100},
+            headers=admin_hdr,
         )
         assert response.status_code == 200, response.text
         _paginated(response.json())
         assert {row["id"] for row in response.json()["items"]} == expected
         assert response.json()["total"] == len(expected)
 
-    for technician, expected in (("tech1", {target_id, records[1][1]}), ("tech2", {records[2][1]})):
+    for technician, expected in (
+        ("tech1", {target_id, records[1][1]}),
+        ("tech2", {records[2][1]}),
+    ):
         response = await api_client.get(
             "/api/v1/repair-processes?page_size=100", headers=tech_headers[technician]
         )

@@ -1,12 +1,12 @@
 """模型原始检测结果到 `FaultCandidateResult` 的契约映射与安全边界强制层。
 
 落位 `docs/DESIGN.md` §5.1–§5.2：
-- `D-30` 硬契约：夜间 / 黄昏 `streetlight_on` 必须作为 `NORMAL_LIT`（`is_fault_candidate=False`）
-  参照框回传，严禁过滤丢弃；
-- `V1–V3` 三层安全边界：显式维护 `ALLOWED_FAULT_TYPES` / `FORBIDDEN_FAULT_TYPES` 白黑名单，
-  任何企图映射出 `ELECTRIC_HAZARD` 或 `FLICKERING` 的输入直接拒绝，并对每个候选与根结果
-  恒注入 `requires_inspector_confirmation=True`、`replaces_electrical_safety_check=False`、
-  `disclaimer=DISCLAIMER`。
+- `D-30` 硬契约：夜间 / 黄昏 `streetlight_on` 必须作为 `NORMAL_LIT`
+  （`is_fault_candidate=False`）参照框回传，严禁过滤丢弃；
+- `V1–V3` 三层安全边界：显式维护 `ALLOWED_FAULT_TYPES` / `FORBIDDEN_FAULT_TYPES`
+  白黑名单，任何企图映射出 `ELECTRIC_HAZARD` 或 `FLICKERING` 的输入直接拒绝，
+  并对每个候选与根结果恒注入 `requires_inspector_confirmation=True`、
+  `replaces_electrical_safety_check=False`、`disclaimer=DISCLAIMER`。
 """
 
 from __future__ import annotations
@@ -38,7 +38,9 @@ from tomori.vision.metrics import ImageQuality
 ALLOWED_FAULT_TYPES: Final[frozenset[str]] = frozenset(
     {"LAMP_OUT", "FIXTURE_DAMAGED", "OCCLUDED", "OTHER"}
 )
-FORBIDDEN_FAULT_TYPES: Final[frozenset[str]] = frozenset({"ELECTRIC_HAZARD", "FLICKERING"})
+FORBIDDEN_FAULT_TYPES: Final[frozenset[str]] = frozenset(
+    {"ELECTRIC_HAZARD", "FLICKERING"}
+)
 
 _SEVERITY_RANK: Final[dict[SeverityHint, int]] = {
     "P1": 1,
@@ -149,7 +151,11 @@ def _normalize_quality_grade(value: str) -> Literal["pass", "warn", "fail"]:
 def _normalize_raw_class(raw_class: str) -> RawClass:
     normalized = raw_class.strip()
     upper = normalized.upper()
-    if upper in _FORBIDDEN_RAW_CLASS_ALIASES or "ELECTRIC_HAZARD" in upper or "FLICKERING" in upper:
+    if (
+        upper in _FORBIDDEN_RAW_CLASS_ALIASES
+        or "ELECTRIC_HAZARD" in upper
+        or "FLICKERING" in upper
+    ):
         raise VisionError(
             INTERNAL_ERROR,
             f"V3 安全边界禁止映射时序或电气安全类检测标签: {raw_class}",
@@ -196,12 +202,16 @@ def _clip_and_normalize_box(
     x2 = max(0, min(int(raw_x2), image_width))
     y2 = max(0, min(int(raw_y2), image_height))
     if x2 <= x1 or y2 <= y1:
-        raise VisionError(INTERNAL_ERROR, "检测框裁剪后必须具有正面积", {"box": list(box)})
+        raise VisionError(
+            INTERNAL_ERROR, "检测框裁剪后必须具有正面积", {"box": list(box)}
+        )
 
-    nx1 = max(0.0, min(1.0, round(x1 / image_width, 4)))
-    ny1 = max(0.0, min(1.0, round(y1 / image_height, 4)))
-    nx2 = max(nx1, min(1.0, round(x2 / image_width, 4)))
-    ny2 = max(ny1, min(1.0, round(y2 / image_height, 4)))
+    nx1, nx2 = round(x1 / image_width, 4), round(x2 / image_width, 4)
+    ny1, ny2 = round(y1 / image_height, 4), round(y2 / image_height, 4)
+    if nx1 == nx2:
+        nx1, nx2 = x1 / image_width, x2 / image_width
+    if ny1 == ny2:
+        ny1, ny2 = y1 / image_height, y2 / image_height
     return (x1, y1, x2, y2), (nx1, ny1, nx2, ny2)
 
 
@@ -230,7 +240,7 @@ def map_detection(
     severity_hint: SeverityHint
     fusion_status: FusionStatus
     confidence_cap = config.BASELINE_CONFIDENCE_CAP if is_baseline else 1.0
-    raw_fused_conf: float
+    raw_fused_conf = yolo_conf
     diagnostic_summary: str
 
     if raw_class == "streetlight_on":
@@ -241,18 +251,16 @@ def map_detection(
             is_fault_candidate = False
             severity_hint = "none"
             fusion_status = "baseline_heuristic" if is_baseline else "consistent"
-            if is_baseline:
-                raw_fused_conf = min(confidence_cap, yolo_conf)
-            elif (
-                metrics.roi_v_p95 >= config.ROI_HIGHLIGHT_V
-                and metrics.luminance_contrast >= config.ROI_MIN_LUMINANCE_CONTRAST
-            ):
-                raw_fused_conf = min(1.0, yolo_conf * 1.05)
-            else:
-                raw_fused_conf = yolo_conf * 0.92
+            if not is_baseline:
+                strong_lit = (
+                    metrics.roi_v_p95 >= config.ROI_HIGHLIGHT_V
+                    and metrics.luminance_contrast >= config.ROI_MIN_LUMINANCE_CONTRAST
+                )
+                raw_fused_conf = yolo_conf * (1.05 if strong_lit else 0.92)
             diagnostic_summary = (
                 f"夜间/低照度正常亮灯参照框（ROI V95={metrics.roi_v_p95:.1f}，"
-                f"对比度={metrics.luminance_contrast:.1f}），按 D-30 回传但不计入故障候选"
+                f"对比度={metrics.luminance_contrast:.1f}），"
+                "按 D-30 回传但不计入故障候选"
             )
         else:
             # 分支 2：streetlight_on + day（强高亮或高置信非基线 → 疑似常亮；否则抑制）
@@ -267,12 +275,8 @@ def map_detection(
                 is_fault_candidate = True
                 severity_hint = "P4"
                 fusion_status = "baseline_heuristic" if is_baseline else "consistent"
-                if is_baseline:
-                    raw_fused_conf = min(confidence_cap, yolo_conf)
-                elif strong_lit:
-                    raw_fused_conf = min(1.0, yolo_conf * 1.05)
-                else:
-                    raw_fused_conf = yolo_conf * 0.95
+                if not is_baseline:
+                    raw_fused_conf = yolo_conf * (1.05 if strong_lit else 0.95)
                 diagnostic_summary = (
                     f"白天疑似常亮灯具（ROI V95={metrics.roi_v_p95:.1f}，"
                     f"对比度={metrics.luminance_contrast:.1f}），归入 OTHER（P4），"
@@ -285,7 +289,6 @@ def map_detection(
                 severity_hint = "none"
                 fusion_status = "daytime_unpowered_suppressed"
                 confidence_cap = min(confidence_cap, config.CONFLICT_CONFIDENCE_CAP)
-                raw_fused_conf = min(confidence_cap, yolo_conf)
                 diagnostic_summary = (
                     f"白天疑似亮灯但物理高亮特征较弱（ROI V95={metrics.roi_v_p95:.1f}，"
                     f"对比度={metrics.luminance_contrast:.1f}），按环境反光冲突抑制"
@@ -304,22 +307,19 @@ def map_detection(
             if strong_highlight_conflict:
                 fusion_status = "low_confidence_conflict"
                 confidence_cap = min(confidence_cap, config.CONFLICT_CONFIDENCE_CAP)
-                raw_fused_conf = min(confidence_cap, yolo_conf)
                 diagnostic_summary = (
                     f"模型判为灭灯但局部高亮反差显著（ROI V95={metrics.roi_v_p95:.1f}，"
                     f"对比度={metrics.luminance_contrast:.1f}），疑似过曝或邻近反光，请巡查员重点复核"
                 )
             else:
                 fusion_status = "baseline_heuristic" if is_baseline else "consistent"
-                if is_baseline:
-                    raw_fused_conf = min(confidence_cap, yolo_conf)
-                elif (
-                    metrics.roi_v_p95 < config.ROI_HIGHLIGHT_V
-                    and metrics.luminance_contrast < config.ROI_MIN_LUMINANCE_CONTRAST
-                ):
-                    raw_fused_conf = min(1.0, yolo_conf * 1.03)
-                else:
-                    raw_fused_conf = yolo_conf * 0.95
+                if not is_baseline:
+                    weak_lit = (
+                        metrics.roi_v_p95 < config.ROI_HIGHLIGHT_V
+                        and metrics.luminance_contrast
+                        < config.ROI_MIN_LUMINANCE_CONTRAST
+                    )
+                    raw_fused_conf = yolo_conf * (1.03 if weak_lit else 0.95)
                 diagnostic_summary = (
                     f"夜间/低照度灯头未点亮（ROI V95={metrics.roi_v_p95:.1f}，"
                     f"对比度={metrics.luminance_contrast:.1f}），建议巡查员确认是否上报灭灯故障"
@@ -331,9 +331,9 @@ def map_detection(
             is_fault_candidate = False
             severity_hint = "none"
             fusion_status = "daytime_unpowered_suppressed"
-            raw_fused_conf = min(confidence_cap, yolo_conf) if is_baseline else yolo_conf
             diagnostic_summary = (
-                "白天正常灭灯场景（昼夜物理边界抑制），不计入故障候选；如确需报修请巡查员手动确认"
+                "白天正常灭灯场景（昼夜物理边界抑制），不计入故障候选；"
+                "如确需报修请巡查员手动确认"
             )
     elif raw_class == "streetlight_damaged":
         # 分支 5：streetlight_damaged（全天候破损候选）
@@ -342,12 +342,8 @@ def map_detection(
         is_fault_candidate = True
         severity_hint = "P1" if metrics.edge_density >= 0.25 else "P2"
         fusion_status = "baseline_heuristic" if is_baseline else "consistent"
-        if is_baseline:
-            raw_fused_conf = min(confidence_cap, yolo_conf)
-        elif metrics.edge_density >= 0.15:
-            raw_fused_conf = min(1.0, yolo_conf * 1.03)
-        else:
-            raw_fused_conf = yolo_conf
+        if not is_baseline and metrics.edge_density >= 0.15:
+            raw_fused_conf = yolo_conf * 1.03
         diagnostic_summary = (
             f"检测到灯具结构明显破损（边缘密度={metrics.edge_density:.3f}，"
             f"建议等级={severity_hint}），请巡查员确认并优先完成现场电气安全检查"
@@ -361,12 +357,11 @@ def map_detection(
         is_fault_candidate = True
         severity_hint = "P3"
         fusion_status = "baseline_heuristic" if is_baseline else "consistent"
-        if is_baseline:
-            raw_fused_conf = min(confidence_cap, yolo_conf)
-        elif metrics.green_foliage_ratio >= config.OCCLUSION_OVERLAP_MIN:
-            raw_fused_conf = min(1.0, yolo_conf * 1.03)
-        else:
-            raw_fused_conf = yolo_conf
+        if (
+            not is_baseline
+            and metrics.green_foliage_ratio >= config.OCCLUSION_OVERLAP_MIN
+        ):
+            raw_fused_conf = yolo_conf * 1.03
         diagnostic_summary = (
             f"检测到灯具存在遮挡（绿植占比={metrics.green_foliage_ratio:.1%}），"
             "建议巡查员核实并安排修剪或清障"
@@ -417,7 +412,9 @@ def build_result(
     annotated_image_url: str | None = None,
     analysis_id: str | None = None,
 ) -> FaultCandidateResult:
-    """将整图检测列表汇总构造为 `FaultCandidateResult`（`fault_evidences.ai_result_json`）。"""
+    """将整图检测列表汇总构造为 `FaultCandidateResult`
+    （`fault_evidences.ai_result_json`）。
+    """
     _validate_image_dimensions(image_width, image_height)
     mode = _validate_inference_mode(inference_mode)
     is_baseline = mode == "baseline_pretrained_opencv"
@@ -444,23 +441,17 @@ def build_result(
         for idx, det in enumerate(detections, start=1)
     ]
 
-    for candidate in candidates:
-        validate_fault_type(candidate.candidate_fault_type)
-
     fault_candidates = [c for c in candidates if c.is_fault_candidate]
     primary_fault_type_suggestion: FaultType | None = None
     if fault_candidates:
         primary = min(
             fault_candidates,
-            key=lambda c: (-c.fused_confidence, _SEVERITY_RANK[c.suggested_severity_hint]),
+            key=lambda c: (
+                -c.fused_confidence,
+                _SEVERITY_RANK[c.suggested_severity_hint],
+            ),
         )
-        primary_fault_type_suggestion = validate_fault_type(primary.candidate_fault_type)
-        if primary_fault_type_suggestion is None:
-            raise VisionError(
-                INTERNAL_ERROR,
-                f"真故障候选 {primary.candidate_id} 缺少 candidate_fault_type",
-                {"candidate_id": primary.candidate_id},
-            )
+        primary_fault_type_suggestion = primary.candidate_fault_type
 
     max_fused_confidence = max((c.fused_confidence for c in candidates), default=0.0)
     resolved_analysis_id = analysis_id if analysis_id is not None else str(uuid.uuid4())

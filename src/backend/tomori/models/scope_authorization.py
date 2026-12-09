@@ -1,3 +1,10 @@
+"""映射账号在运维区域内的授权记录。
+
+授权类型限于 INSPECT、REPAIR 和 MANAGE。同一账号、区域和授权类型组合
+最多有一条启用记录。有效期必须有起点，结束时间可为空，填写时须晚于
+起点。记录可保留授予人和备注。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime

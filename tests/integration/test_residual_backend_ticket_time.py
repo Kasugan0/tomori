@@ -14,7 +14,9 @@ from tomori.models.fault_ticket import FaultTicket
 async def _create_ticket(client: AsyncClient, headers: dict[str, str]) -> int:
     points = await client.get("/api/v1/lighting-points", headers=headers)
     assert points.status_code == 200, points.text
-    point = next(row for row in points.json()["items"] if row["point_code"] == "SL-ZZ-JS-0001")
+    point = next(
+        row for row in points.json()["items"] if row["point_code"] == "SL-ZZ-JS-0001"
+    )
     response = await client.post(
         "/api/v1/tickets",
         headers={**headers, "Idempotency-Key": new_idem_key("ticket-time")},
@@ -37,7 +39,9 @@ async def test_naive_ticket_time_rejected_without_ticket_writes(
     await _create_ticket(api_client, headers)
     async with AsyncSession(async_engine) as session:
         before = (
-            await session.execute(select(FaultTicket.__table__).order_by(FaultTicket.id))
+            await session.execute(
+                select(FaultTicket.__table__).order_by(FaultTicket.id)
+            )
         ).all()
 
     response = await api_client.get(
@@ -51,7 +55,9 @@ async def test_naive_ticket_time_rejected_without_ticket_writes(
     ]
     async with AsyncSession(async_engine) as session:
         after = (
-            await session.execute(select(FaultTicket.__table__).order_by(FaultTicket.id))
+            await session.execute(
+                select(FaultTicket.__table__).order_by(FaultTicket.id)
+            )
         ).all()
     assert before == after
 
@@ -80,6 +86,10 @@ async def test_ticket_time_defaults_and_aware_inclusive_boundaries(
         ({"created_from": (lower + timedelta(microseconds=1)).isoformat()}, False),
         ({"created_to": (upper - timedelta(microseconds=1)).isoformat()}, False),
     ):
-        response = await api_client.get("/api/v1/tickets", headers=headers, params=params)
+        response = await api_client.get(
+            "/api/v1/tickets", headers=headers, params=params
+        )
         assert response.status_code == 200, response.text
-        assert (ticket_id in {item["id"] for item in response.json()["items"]}) is expected
+        assert (
+            ticket_id in {item["id"] for item in response.json()["items"]}
+        ) is expected

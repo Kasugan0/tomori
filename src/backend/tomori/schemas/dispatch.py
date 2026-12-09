@@ -1,4 +1,13 @@
-"""区域派工、改派、维修完工安全检查与耗材明细 Schema。"""
+"""定义区域派工与维修记录的接口模式。
+
+模块提供派工候选及五类排除原因响应，以及派工、改派、拒单和异常升级的请求模型。
+新建派工仅开放手动与自动推荐模式，改派使用独立模型并连同拒单、升级要求非空白理由。
+
+完工请求、维修过程修订请求与过程记录响应均可承载电气安全清单和耗材明细。
+清单接受 False 来记录未通过的检查项。耗材数量和单价以 Decimal 校验输入精度，
+以 float 输出。完工和修订请求校验提交的摘要是否为空白，并在同时提供起止时间时
+校验时间顺序。
+"""
 
 from __future__ import annotations
 
@@ -188,6 +197,11 @@ class MaterialUsageOut(ORMModel):
     created_at: datetime | None = None
 
 
+def _check_repair_time_order(start: datetime | None, finish: datetime | None) -> None:
+    if start is not None and finish is not None and finish < start:
+        raise ValueError("repair_finished_at 不得早于 repair_started_at")
+
+
 class CompleteRepairIn(BaseModel):
     """维修完工提交请求体（POST /dispatches/{id}/complete）。"""
 
@@ -210,12 +224,7 @@ class CompleteRepairIn(BaseModel):
 
     @model_validator(mode="after")
     def _validate_time_order(self) -> CompleteRepairIn:
-        if (
-            self.repair_started_at is not None
-            and self.repair_finished_at is not None
-            and self.repair_finished_at < self.repair_started_at
-        ):
-            raise ValueError("repair_finished_at 不得早于 repair_started_at")
+        _check_repair_time_order(self.repair_started_at, self.repair_finished_at)
         return self
 
 
@@ -241,12 +250,7 @@ class RepairProcessPatchIn(BaseModel):
 
     @model_validator(mode="after")
     def _validate_time_order(self) -> RepairProcessPatchIn:
-        if (
-            self.repair_started_at is not None
-            and self.repair_finished_at is not None
-            and self.repair_finished_at < self.repair_started_at
-        ):
-            raise ValueError("repair_finished_at 不得早于 repair_started_at")
+        _check_repair_time_order(self.repair_started_at, self.repair_finished_at)
         return self
 
 

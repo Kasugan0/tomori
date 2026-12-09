@@ -1,6 +1,7 @@
 """图像解码：OpenCV `cv2.imdecode` 双路径异常隔离 + EXIF 归一化。
 
-EXIF 归一化责任在视觉侧（`docs/DESIGN.md` §5.1 / `stage1-vision-spec-input.md` §4.1 不变量 4）：
+EXIF 归一化责任在视觉侧（`docs/DESIGN.md` §5.1 /
+`stage1-vision-spec-input.md` §4.1 不变量 4）：
 先 `ImageOps.exif_transpose()` 转正再推理，并把**归一化后**的宽高写入契约。
 
 `cv2.imdecode` 已实测双分支行为（OpenCV 5.1.0）：
@@ -50,7 +51,12 @@ def decode_imdecode_bgr(raw: bytes) -> _U8:
             raise VisionError(
                 IMAGE_PIXEL_LIMIT_EXCEEDED,
                 "图片像素总量超过 OpenCV 安全上限",
-                {"width": 0, "height": 0, "pixels": 0, "limit": config.MAX_IMAGE_PIXELS},
+                {
+                    "width": 0,
+                    "height": 0,
+                    "pixels": 0,
+                    "limit": config.MAX_IMAGE_PIXELS,
+                },
             ) from exc
         raise VisionError(
             UNSUPPORTED_IMAGE_FORMAT,
@@ -100,7 +106,10 @@ def decode_bytes_to_bgr(raw: bytes) -> _U8:
         with Image.open(io.BytesIO(raw)) as pil_img:
             width, height = pil_img.size
             pixels = width * height
-            if pixels > config.MAX_IMAGE_PIXELS or max(width, height) > config.MAX_IMAGE_EDGE:
+            if (
+                pixels > config.MAX_IMAGE_PIXELS
+                or max(width, height) > config.MAX_IMAGE_EDGE
+            ):
                 raise VisionError(
                     IMAGE_PIXEL_LIMIT_EXCEEDED,
                     f"图片尺寸 {width}x{height} 超出安全像素上限",
@@ -115,6 +124,12 @@ def decode_bytes_to_bgr(raw: bytes) -> _U8:
             upright = ImageOps.exif_transpose(pil_img)
             if upright is None:
                 upright = pil_img
+            if upright.mode == "I;16":
+                # Pillow 直接转 RGB 会将大于 255 的灰度值全部截为白色。
+                gray = (np.asarray(upright) >> 8).astype(np.uint8)
+                return np.asarray(
+                    cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), dtype=np.uint8
+                )
             rgb = upright.convert("RGB")
             array = np.asarray(rgb, dtype=np.uint8)
     except VisionError:
@@ -125,7 +140,12 @@ def decode_bytes_to_bgr(raw: bytes) -> _U8:
             "图片像素总量超过安全上限，疑似解压炸弹",
             {"width": 0, "height": 0, "pixels": 0, "limit": config.MAX_IMAGE_PIXELS},
         ) from exc
-    except (UnidentifiedImageError, OSError) as exc:
+    except (OSError, ModuleNotFoundError) as exc:
+        if isinstance(exc, ModuleNotFoundError) and not (
+            exc.name == "pi_heif"
+            and isinstance(exc.__context__, UnidentifiedImageError)
+        ):
+            raise
         raise VisionError(
             UNSUPPORTED_IMAGE_FORMAT,
             f"图片解码失败：{exc}",
@@ -152,7 +172,9 @@ def decode_bytes_to_bgr(raw: bytes) -> _U8:
 
 
 def decode_to_bgr(path: Path) -> _U8:
-    """读取文件字节并委托 `decode_bytes_to_bgr` 解码为 EXIF 转正后的 BGR `np.ndarray`。"""
+    """读取文件字节并委托 `decode_bytes_to_bgr`
+    解码为 EXIF 转正后的 BGR `np.ndarray`。
+    """
     try:
         with path.open("rb") as fh:
             raw = fh.read(config.MAX_UPLOAD_BYTES + 1)
@@ -170,6 +192,10 @@ def decode_to_bgr(path: Path) -> _U8:
         raise VisionError(
             IMAGE_SIZE_EXCEEDED,
             f"单张图片超过上限 {config.MAX_UPLOAD_BYTES} 字节",
-            {"file_index": 0, "size_bytes": len(raw), "max_bytes": config.MAX_UPLOAD_BYTES},
+            {
+                "file_index": 0,
+                "size_bytes": len(raw),
+                "max_bytes": config.MAX_UPLOAD_BYTES,
+            },
         )
     return decode_bytes_to_bgr(raw)

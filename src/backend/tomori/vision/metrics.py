@@ -66,10 +66,6 @@ def scene_lighting(hsv: _U8) -> str:
     return "twilight"
 
 
-def _is_nightish(scene: str) -> bool:
-    return scene in {"night", "twilight"}
-
-
 def roi_metrics(
     bgr: _U8, hsv: _U8, box: tuple[int, int, int, int], *, gray: _U8 | None = None
 ) -> RoiMetrics:
@@ -104,7 +100,9 @@ def roi_metrics(
     inner_y2 = min(outer_v.shape[0], inner_y2)
     outer_mask[inner_y1:inner_y2, inner_x1:inner_x2] = False
     bg_values = outer_v[outer_mask]
-    bg_ring_v_median = float(np.median(bg_values)) if bg_values.size else float(np.median(v))
+    bg_ring_v_median = (
+        float(np.median(bg_values)) if bg_values.size else float(np.median(v))
+    )
 
     if gray is None:
         gray = cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
@@ -129,7 +127,9 @@ def green_foliage_ratio(hsv: _U8, box: tuple[int, int, int, int]) -> float:
     roi = hsv[y1:y2, x1:x2]
     if roi.size == 0:
         return 0.0
-    lower = np.array([config.FOLIAGE_HUE_MIN, config.FOLIAGE_SAT_MIN, config.FOLIAGE_VAL_MIN])
+    lower = np.array(
+        [config.FOLIAGE_HUE_MIN, config.FOLIAGE_SAT_MIN, config.FOLIAGE_VAL_MIN]
+    )
     upper = np.array([config.FOLIAGE_HUE_MAX, 255, 255])
     mask = cv2.inRange(roi, lower, upper)
     return float(np.count_nonzero(mask) / mask.size)
@@ -156,7 +156,8 @@ def assess_quality(bgr: _U8, hsv: _U8, gray: _U8 | None = None) -> ImageQuality:
     elif lap < config.LAPLACIAN_BLUR_WARN:
         grade = "warn"
         warnings_out.append(
-            f"图像偏模糊（拉普拉斯方差 {lap:.2f} < {config.LAPLACIAN_BLUR_WARN}），建议重拍"
+            f"图像偏模糊（拉普拉斯方差 {lap:.2f} < "
+            f"{config.LAPLACIAN_BLUR_WARN}），建议重拍"
         )
 
     if overexposed_ratio > config.OVEREXPOSED_RATIO_FAIL:
@@ -168,7 +169,9 @@ def assess_quality(bgr: _U8, hsv: _U8, gray: _U8 | None = None) -> ImageQuality:
     elif overexposed_ratio > config.OVEREXPOSED_RATIO_WARN:
         if grade == "pass":
             grade = "warn"
-        warnings_out.append(f"存在过曝区域（{overexposed_ratio:.1%}），灯头状态可能受影响")
+        warnings_out.append(
+            f"存在过曝区域（{overexposed_ratio:.1%}），灯头状态可能受影响"
+        )
 
     if underexposed_ratio > config.UNDEREXPOSED_RATIO_FAIL:
         grade = "fail"
@@ -179,7 +182,9 @@ def assess_quality(bgr: _U8, hsv: _U8, gray: _U8 | None = None) -> ImageQuality:
     elif underexposed_ratio > config.UNDEREXPOSED_RATIO_WARN:
         if grade == "pass":
             grade = "warn"
-        warnings_out.append(f"画面整体偏暗（欠曝 {underexposed_ratio:.1%}），夜间巡查属正常范围")
+        warnings_out.append(
+            f"画面整体偏暗（欠曝 {underexposed_ratio:.1%}），夜间巡查属正常范围"
+        )
 
     return ImageQuality(
         quality_grade=grade,
@@ -190,7 +195,3 @@ def assess_quality(bgr: _U8, hsv: _U8, gray: _U8 | None = None) -> ImageQuality:
         scene_lighting=scene,
         warnings=warnings_out,
     )
-
-
-def is_nightish(scene: str) -> bool:
-    return _is_nightish(scene)

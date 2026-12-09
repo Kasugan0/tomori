@@ -13,7 +13,11 @@ from PIL import Image
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, make_night_normal_lit_png, new_idem_key
+from integration.conftest import (
+    auth_headers_for,
+    make_night_normal_lit_png,
+    new_idem_key,
+)
 from integration.test_candidate_persistence_regression import _audit_rows, _point_id
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_evidence import FaultEvidence
@@ -40,7 +44,9 @@ async def _orphan(
     assert response.json()["ticket"] is None
     evidence = response.json()["evidences"][0]
     candidate = next(
-        c for c in evidence["ai_result_json"]["candidates"] if not c["is_fault_candidate"]
+        c
+        for c in evidence["ai_result_json"]["candidates"]
+        if not c["is_fault_candidate"]
     )
     return evidence["id"], candidate["candidate_id"]
 
@@ -52,7 +58,9 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
     inspector = await auth_headers_for(api_client, "inspector1")
     point = await _point_id(api_client, admin, "SL-ZZ-JS-0001")
     evidence, candidate = await _orphan(api_client, inspector, point)
-    second_evidence, second_candidate = await _orphan(api_client, inspector, point, variant=True)
+    second_evidence, second_candidate = await _orphan(
+        api_client, inspector, point, variant=True
+    )
     assert second_evidence != evidence
     async with AsyncSession(async_engine) as session:
         hashes = (
@@ -64,7 +72,11 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
         ).all()
         assert len(hashes) == 2 and len(set(hashes)) == 2
     other_evidence, other_candidate = await _orphan(api_client, admin, point)
-    decision = {"evidence_id": evidence, "candidate_id": candidate, "decision": "rejected"}
+    decision = {
+        "evidence_id": evidence,
+        "candidate_id": candidate,
+        "decision": "rejected",
+    }
     second_decision = {
         "evidence_id": second_evidence,
         "candidate_id": second_candidate,
@@ -80,7 +92,10 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
     key = new_idem_key("ref-manual")
 
     async def persisted_state() -> tuple[
-        list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, bytes]
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        dict[str, bytes],
     ]:
         async with AsyncSession(async_engine) as session:
             evidence_rows = [
@@ -94,7 +109,9 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
             tickets = [
                 dict(row)
                 for row in (
-                    await session.execute(select(FaultTicket.__table__).order_by(FaultTicket.id))
+                    await session.execute(
+                        select(FaultTicket.__table__).order_by(FaultTicket.id)
+                    )
                 ).mappings()
             ]
             success_audits = [
@@ -102,7 +119,10 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
                 for row in (
                     await session.execute(
                         select(AuditLog.__table__)
-                        .where(AuditLog.response_status >= 200, AuditLog.response_status < 300)
+                        .where(
+                            AuditLog.response_status >= 200,
+                            AuditLog.response_status < 300,
+                        )
                         .order_by(AuditLog.id)
                     )
                 ).mappings()
@@ -118,7 +138,11 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
 
     before = await persisted_state()
     evidence_rows, _, _, before_files = before
-    assert {row["id"] for row in evidence_rows} == {evidence, second_evidence, other_evidence}
+    assert {row["id"] for row in evidence_rows} == {
+        evidence,
+        second_evidence,
+        other_evidence,
+    }
     expected_paths: set[str] = set()
     for row in evidence_rows:
         assert row["ticket_id"] is None
@@ -133,7 +157,9 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
         size = (row["image_width"], row["image_height"])
         with Image.open(io.BytesIO(raw_bytes)) as raw:
             assert raw.format == "PNG" and raw.size == size
-            expected_pixel = (255, 0, 0) if row["id"] == second_evidence else (10, 10, 15)
+            expected_pixel = (
+                (255, 0, 0) if row["id"] == second_evidence else (10, 10, 15)
+            )
             assert raw.getpixel((0, 0)) == expected_pixel
         with Image.open(io.BytesIO(before_files[annotated_path])) as annotated:
             assert annotated.format == "JPEG" and annotated.size == size
@@ -144,7 +170,13 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
     for invalid in (
         [decision, decision],
         [{**decision, "candidate_id": "unknown"}],
-        [{"evidence_id": other_evidence, "candidate_id": other_candidate, "decision": "rejected"}],
+        [
+            {
+                "evidence_id": other_evidence,
+                "candidate_id": other_candidate,
+                "decision": "rejected",
+            }
+        ],
     ):
         response = await api_client.post(
             "/api/v1/tickets",
@@ -185,7 +217,10 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
     assert await persisted_state() == after_create
     mismatch = await api_client.post(
         "/api/v1/tickets",
-        json={**payload, "candidate_decisions": [{**decision, "decision": "confirmed"}]},
+        json={
+            **payload,
+            "candidate_decisions": [{**decision, "decision": "confirmed"}],
+        },
         headers={**inspector, "Idempotency-Key": key},
     )
     assert (
@@ -194,7 +229,9 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
     )
     assert await persisted_state() == after_create
     audits = await _audit_rows(async_engine, created.json()["id"])
-    snapshot = next(a.business_snapshot_json for a in audits if a.action == "TICKET_CREATED")
+    snapshot = next(
+        a.business_snapshot_json for a in audits if a.action == "TICKET_CREATED"
+    )
     assert snapshot is not None
     assert {
         (entry["evidence_id"], entry["candidate_id"], entry["decision"])
@@ -209,7 +246,9 @@ async def test_manual_decision_validation_audit_idempotency_and_rollback(
         assert ticket is not None and ticket.fault_type == "OTHER"
         rows = (
             await session.scalars(
-                select(FaultEvidence).where(FaultEvidence.id.in_([evidence, second_evidence]))
+                select(FaultEvidence).where(
+                    FaultEvidence.id.in_([evidence, second_evidence])
+                )
             )
         ).all()
         assert len(rows) == 2
@@ -258,11 +297,16 @@ async def test_manual_multipart_decisions_and_omitted_compatibility(
         if a.action == "TICKET_CREATED"
     )
     assert audit.business_snapshot_json is not None
-    assert audit.business_snapshot_json["candidate_decisions"][0]["fault_type"] == "LAMP_OUT"
+    assert (
+        audit.business_snapshot_json["candidate_decisions"][0]["fault_type"]
+        == "LAMP_OUT"
+    )
     async with AsyncSession(async_engine) as session:
         bound_ids = (
             await session.scalars(
-                select(FaultEvidence.id).where(FaultEvidence.ticket_id == response.json()["id"])
+                select(FaultEvidence.id).where(
+                    FaultEvidence.ticket_id == response.json()["id"]
+                )
             )
         ).all()
         assert set(bound_ids) == set(evidence_ids)
@@ -286,8 +330,16 @@ async def test_invalid_decisions_without_evidence_and_malformed_multipart(
     inspector = await auth_headers_for(api_client, "inspector1")
     point = await _point_id(api_client, admin, "SL-ZZ-JS-0001")
     key = new_idem_key("manual-invalid")
-    decision = {"evidence_id": 999999, "candidate_id": "unknown", "decision": "rejected"}
-    payload = {"lighting_point_id": point, "fault_type": "OTHER", "title": "invalid decisions"}
+    decision = {
+        "evidence_id": 999999,
+        "candidate_id": "unknown",
+        "decision": "rejected",
+    }
+    payload = {
+        "lighting_point_id": point,
+        "fault_type": "OTHER",
+        "title": "invalid decisions",
+    }
     invalid = await api_client.post(
         "/api/v1/tickets",
         json={**payload, "candidate_decisions": [decision]},
@@ -336,7 +388,10 @@ async def test_invalid_decisions_without_evidence_and_malformed_multipart(
         assert invalid_json.status_code == 422, invalid_json.text
         invalid_decision = await api_client.post(
             "/api/v1/tickets",
-            json={**payload, "candidate_decisions": [{**decision, "evidence_id": invalid_value}]},
+            json={
+                **payload,
+                "candidate_decisions": [{**decision, "evidence_id": invalid_value}],
+            },
             headers={**inspector, "Idempotency-Key": key},
         )
         assert invalid_decision.status_code == 422, invalid_decision.text

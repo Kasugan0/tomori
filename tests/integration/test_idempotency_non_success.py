@@ -63,7 +63,12 @@ async def test_non_success_rolls_back_and_preserves_response(
         assert not session.in_transaction()
         account = await session.get(Account, account_id)
         assert account is not None and account.full_name == original_name
-        assert await session.scalar(select(AuditLog).where(AuditLog.idempotency_key == key)) is None
+        assert (
+            await session.scalar(
+                select(AuditLog).where(AuditLog.idempotency_key == key)
+            )
+            is None
+        )
 
 
 async def test_success_replays_and_exception_rolls_back(
@@ -73,7 +78,9 @@ async def test_success_replays_and_exception_rolls_back(
     inspector_headers = await auth_headers_for(api_client, "inspector1")
     points = await api_client.get("/api/v1/lighting-points", headers=admin_headers)
     assert points.status_code == 200, points.text
-    point = next(p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001")
+    point = next(
+        p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001"
+    )
     created = await api_client.post(
         "/api/v1/tickets",
         json={
@@ -129,7 +136,11 @@ async def test_success_replays_and_exception_rolls_back(
         first = await invoke()
         second = await invoke()
         assert first.status_code == second.status_code == 200
-        assert json.loads(bytes(first.body)) == json.loads(bytes(second.body)) == {"ok": True}
+        assert (
+            json.loads(bytes(first.body))
+            == json.loads(bytes(second.body))
+            == {"ok": True}
+        )
         assert calls == 1
     async with AsyncSession(async_engine) as session:
         actor = await session.get(Account, account_id)

@@ -40,7 +40,9 @@ def test_valid_class_indices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         "_load_yaml_dict",
         lambda _: {"names": {"0": config.RAW_CLASSES[0]}, "train": "image.png"},
     )
-    assert trainer.validate_data_yaml(tmp_path / "data.yaml")[1] == [config.RAW_CLASSES[0]]
+    assert trainer.validate_data_yaml(tmp_path / "data.yaml")[1] == [
+        config.RAW_CLASSES[0]
+    ]
 
 
 def test_eda_same_stem_unlabelled_and_manifest(
@@ -66,14 +68,19 @@ def test_eda_same_stem_unlabelled_and_manifest(
     assert boxes["boxes_per_image"]["count"] == 3
     assert boxes["boxes_per_image"]["mean"] == 0.67
     assert report["imgsz_comparison"]["boxes_compared"] == 2
-    assert report["datasets"][0]["merged_manifest"]["verification"] == "unverified_manifest_claims"
+    assert (
+        report["datasets"][0]["merged_manifest"]["verification"]
+        == "unverified_manifest_claims"
+    )
     assert "未复核" in (tmp_path / "report" / "dataset-eda-report.md").read_text()
 
 
 def test_existing_publication_rejected_before_model_import(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1))
+    monkeypatch.setattr(
+        trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1)
+    )
     run = tmp_path / "run"
     run.mkdir()
     (run / "metrics.json").write_text("old")
@@ -108,7 +115,9 @@ def test_failed_export_verification_does_not_publish(
             return str(exported)
 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeModel))
-    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1))
+    monkeypatch.setattr(
+        trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1)
+    )
 
     def fail_verification(*_args: Any, **_kwargs: Any) -> NoReturn:
         raise ValueError("invalid export")
@@ -136,10 +145,14 @@ def test_input_hash_failure_prevents_evaluation_and_publication(
 ) -> None:
     pt = tmp_path / "original.pt"
     pt.write_bytes(b"original")
-    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1))
+    monkeypatch.setattr(
+        trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1)
+    )
     model_calls: list[object] = []
     monkeypatch.setitem(
-        sys.modules, "ultralytics", SimpleNamespace(YOLO=lambda path: model_calls.append(path))
+        sys.modules,
+        "ultralytics",
+        SimpleNamespace(YOLO=lambda path: model_calls.append(path)),
     )
 
     def fail_hash(_path: Path) -> NoReturn:
@@ -187,7 +200,9 @@ def test_staged_export_publishes_last(
             return str(exported)
 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeModel))
-    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1))
+    monkeypatch.setattr(
+        trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1)
+    )
     monkeypatch.setattr(
         trainer,
         "validate_data_yaml",
@@ -236,7 +251,9 @@ def test_staged_export_publishes_last(
         result = trainer.run_training_pipeline(cfg)
         assert result.best_e2e_onnx.read_bytes() == b"exported onnx"
         assert (
-            trainer.resolve_published_artifacts(tmp_path / "runs" / "streetlight_v1.json").best_pt
+            trainer.resolve_published_artifacts(
+                tmp_path / "runs" / "streetlight_v1.json"
+            ).best_pt
             == result.best_pt
         )
         for line in result.sha256sums.read_text().splitlines():
@@ -249,7 +266,9 @@ def test_staged_export_publishes_last(
 
 
 @pytest.mark.parametrize("kind", ["directory", "image", "list", "txt"])
-def test_nonempty_train_formats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+def test_nonempty_train_formats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
     images = tmp_path / "images"
     images.mkdir()
     image = images / "one.png"
@@ -309,12 +328,16 @@ def test_existing_polish_directory_rejected_before_loading(
     polish.mkdir()
     asset = polish / "best.pt"
     asset.write_bytes(b"original polish")
-    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1))
+    monkeypatch.setattr(
+        trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1)
+    )
 
     def forbid_loading(*_args: Any, **_kwargs: Any) -> NoReturn:
         pytest.fail("model must not be loaded")
 
-    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=forbid_loading))
+    monkeypatch.setitem(
+        sys.modules, "ultralytics", SimpleNamespace(YOLO=forbid_loading)
+    )
     cfg = trainer.TrainConfig(
         data_yaml=tmp_path / "data.yaml",
         project_dir=tmp_path,
@@ -335,7 +358,9 @@ def test_relative_dataset_root_policy(
     root = tmp_path / "dataset" if exists else configured / "dataset"
     root.mkdir(parents=True)
     Image.new("RGB", (10, 10)).save(root / "image.png")
-    monkeypatch.setitem(sys.modules, "ultralytics.utils", SimpleNamespace(DATASETS_DIR=configured))
+    monkeypatch.setitem(
+        sys.modules, "ultralytics.utils", SimpleNamespace(DATASETS_DIR=configured)
+    )
     monkeypatch.setattr(
         trainer,
         "_load_yaml_dict",

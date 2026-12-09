@@ -25,8 +25,12 @@ def test_sha_manifest_contains_actual_existing_bytes(tmp_path: Path) -> None:
     assert manifest.read_text() == f"{hashlib.sha256(payload).hexdigest()}  best.pt\n"
 
 
-@pytest.mark.parametrize("kwargs", [{"batch": 0}, {"epochs": 0}, {"patience": -1}, {"lrf": 0}])
-def test_train_config_rejects_invalid_values(tmp_path: Path, kwargs: dict[str, Any]) -> None:
+@pytest.mark.parametrize(
+    "kwargs", [{"batch": 0}, {"epochs": 0}, {"patience": -1}, {"lrf": 0}]
+)
+def test_train_config_rejects_invalid_values(
+    tmp_path: Path, kwargs: dict[str, Any]
+) -> None:
     with pytest.raises(ValueError):
         TrainConfig(data_yaml=tmp_path / "data.yaml", **kwargs)
 
@@ -65,9 +69,15 @@ def test_training_export_writes_evaluated_heads_and_manifest(
             return str(output)
 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeModel))
-    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({"test": "test"}, ["a"], 2))
-    monkeypatch.setattr(trainer, "extract_det_metrics", lambda result, _: {"mAP50": result / 10})
-    monkeypatch.setattr(trainer, "_verify_exported_onnx", lambda *_, **__: {"shape": "ok"})
+    monkeypatch.setattr(
+        trainer, "validate_data_yaml", lambda _: ({"test": "test"}, ["a"], 2)
+    )
+    monkeypatch.setattr(
+        trainer, "extract_det_metrics", lambda result, _: {"mAP50": result / 10}
+    )
+    monkeypatch.setattr(
+        trainer, "_verify_exported_onnx", lambda *_, **__: {"shape": "ok"}
+    )
     cfg = TrainConfig(
         data_yaml=tmp_path / "data.yaml",
         project_dir=tmp_path / "runs",
@@ -75,7 +85,9 @@ def test_training_export_writes_evaluated_heads_and_manifest(
         weights_override=weight,
     )
     result = trainer.run_training_pipeline(cfg)
-    published = trainer.resolve_published_artifacts(cfg.project_dir / f"{cfg.run_name}.json")
+    published = trainer.resolve_published_artifacts(
+        cfg.project_dir / f"{cfg.run_name}.json"
+    )
     assert published.best_pt == result.best_pt
     assert weight.read_bytes() == result.best_pt.read_bytes() == b"model"
     assert [(k, v.get("split"), v.get("nms")) for k, v in calls[:4]] == [
@@ -204,7 +216,9 @@ def test_training_polish_promotes_final_weights(
         mosaic_polish_epochs=2,
     )
     result = trainer.run_training_pipeline(cfg)
-    published = trainer.resolve_published_artifacts(cfg.project_dir / f"{cfg.run_name}.json")
+    published = trainer.resolve_published_artifacts(
+        cfg.project_dir / f"{cfg.run_name}.json"
+    )
     assert published.best_pt == result.best_pt
     assert published.best_pt.read_bytes() == b"polished"
     assert (published.best_pt.parent / "best_pre_polish.pt").read_bytes() == b"original"
@@ -233,7 +247,9 @@ def test_validate_data_yaml_real_files_and_errors(tmp_path: Path) -> None:
     train.mkdir()
     (train / "a.JPG").write_bytes(b"image")
     (train / "other.txt").write_text("ignored")
-    data.write_text("names: {0: streetlight_on, 1: streetlight_off}\nnc: 2\ntrain: images\n")
+    data.write_text(
+        "names: {0: streetlight_on, 1: streetlight_off}\nnc: 2\ntrain: images\n"
+    )
     _, names, count = trainer.validate_data_yaml(data)
     assert names == ["streetlight_on", "streetlight_off"]
     assert count == 1
@@ -351,7 +367,9 @@ def test_exported_onnx_verifier_checks_shapes_and_reads_metadata(
         def get_modelmeta(self) -> SimpleNamespace:
             return SimpleNamespace(custom_metadata_map={"key": "value"})
 
-    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=Session))
+    monkeypatch.setitem(
+        sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=Session)
+    )
     actual = trainer._verify_exported_onnx(path, 1280)
     assert calls == [(str(path), ["CPUExecutionProvider"])]
     assert actual == {

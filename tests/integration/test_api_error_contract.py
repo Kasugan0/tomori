@@ -1,4 +1,7 @@
-"""L2 error envelope (6 fields), exact 39 error codes, banned codes, and leak prevention."""
+(
+    """L2 error envelope (6 fields), exact 39 error codes, banned codes, """
+    """and leak prevention."""
+)
 
 from __future__ import annotations
 
@@ -107,7 +110,10 @@ def _assert_six_field_envelope(
 
 
 def test_exact_39_error_codes_and_zero_banned_legacy_codes() -> None:
-    """Verify all 39 authoritative codes, status mappings, message keys, and zero banned codes."""
+    (
+        """Verify all 39 authoritative codes, status mappings, message keys, """
+        """and zero banned codes."""
+    )
     assert len(AUTHORITATIVE_39_ERROR_CODES) == 39
     assert svc_exc.HTTP_STATUS_BY_CODE == AUTHORITATIVE_39_ERROR_CODES
     assert api_errors.HTTP_STATUS_BY_CODE == AUTHORITATIVE_39_ERROR_CODES
@@ -141,8 +147,8 @@ def test_exact_39_error_codes_and_zero_banned_legacy_codes() -> None:
             assert error["message_key"] == f"error.{code.lower()}"
 
 
-def test_app_mounts_exact_63_business_endpoints_plus_health_and_no_put_rules() -> None:
-    """Verify 63 business (method, path) routes + GET /health and zero PUT /business-rules."""
+def test_app_mounts_exact_business_endpoints_plus_health_and_no_put_rules() -> None:
+    """Check every registered v1 method and path against the public contract."""
     from tomori.main import create_app
 
     app = create_app()
@@ -200,6 +206,7 @@ def test_app_mounts_exact_63_business_endpoints_plus_health_and_no_put_rules() -
         ("POST", "/api/v1/tickets/{ticket_id}/dispatch"),
         ("POST", "/api/v1/tickets/{ticket_id}/reassign"),
         ("GET", "/api/v1/dispatches"),
+        ("GET", "/api/v1/dispatches/{dispatch_id}"),
         ("POST", "/api/v1/dispatches/{dispatch_id}/accept"),
         ("POST", "/api/v1/dispatches/{dispatch_id}/reject"),
         ("POST", "/api/v1/dispatches/{dispatch_id}/escalate"),
@@ -236,7 +243,9 @@ async def test_ticket_operation_routes_reject_invalid_identity(
         "decision": "confirmed",
     }
     dispatch = {"technician_account_id": 1, "scope_authorization_id": 1}
-    requests: tuple[tuple[str, str, dict[str, str], Mapping[str, object] | None], ...] = (
+    requests: tuple[
+        tuple[str, str, dict[str, str], Mapping[str, object] | None], ...
+    ] = (
         (
             "POST",
             "1/confirm",
@@ -272,7 +281,10 @@ async def test_ticket_operation_routes_reject_invalid_identity(
 
 
 def test_sanitize_details_strips_sensitive_keys() -> None:
-    """build_error_response strips traceback/stack/sql/file_path/secret/password keys."""
+    (
+        """build_error_response strips """
+        """traceback/stack/sql/file_path/secret/password keys."""
+    )
     resp = build_error_response(
         code="INTERNAL_ERROR",
         message="err",
@@ -298,7 +310,10 @@ def test_sanitize_details_strips_sensitive_keys() -> None:
 async def test_error_response_must_not_duplicate_x_request_id_header(
     api_client: AsyncClient,
 ) -> None:
-    """Error responses must emit exactly one X-Request-Id header matching error.request_id."""
+    (
+        """Error responses must emit exactly one X-Request-Id header matching """
+        """error.request_id."""
+    )
     r401 = await api_client.get("/api/v1/auth/me")
     assert r401.status_code == 401
     rid = r401.json()["error"]["request_id"]
@@ -310,13 +325,20 @@ async def test_live_http_error_envelopes_across_status_classes_and_no_500_leakag
     api_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Validate 6-field error envelopes across 400..503 HTTP calls and zero 500 leakage."""
+    (
+        """Validate 6-field error envelopes across 400..503 HTTP calls and zero """
+        """500 leakage."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
 
-    rules = (await api_client.get("/api/v1/business-rules", headers=admin_hdr)).json()["items"]
+    rules = (await api_client.get("/api/v1/business-rules", headers=admin_hdr)).json()[
+        "items"
+    ]
     rule_id = rules[0]["id"]
 
     # 401 TOKEN_MISSING
@@ -378,7 +400,9 @@ async def test_live_http_error_envelopes_across_status_classes_and_no_500_leakag
         headers={**insp_hdr, "Idempotency-Key": new_idem_key("err-px")},
     )
     assert r422_px.status_code == 422
-    _assert_six_field_envelope(r422_px.json(), expected_code="IMAGE_PIXEL_LIMIT_EXCEEDED")
+    _assert_six_field_envelope(
+        r422_px.json(), expected_code="IMAGE_PIXEL_LIMIT_EXCEEDED"
+    )
 
     # 503 VISION_DISABLED
     monkeypatch.setenv("YOLO_INFERENCE_ENABLED", "false")

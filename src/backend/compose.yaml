@@ -3,6 +3,8 @@ name: tomori
 x-backend-build: &backend_build
   context: .
   dockerfile: deploy/backend.Dockerfile
+  additional_contexts:
+    seed: ../database
 
 services:
   db:
@@ -15,7 +17,7 @@ services:
       TOMORI_CONFIG_DIR: /app/config
       TOMORI_COMPOSE_BUILTIN_DB: "1"
       TOMORI_PG_HOST: db
-      TOMORI_PG_PORT: ${TOMORI_PG_INTERNAL_PORT:-5432}
+      TOMORI_PG_PORT: "5432"
       DATABASE_URL:
       TEST_DATABASE_URL:
       E2E_DATABASE_URL:
@@ -50,7 +52,7 @@ services:
       TEST_DATABASE_URL:
       E2E_DATABASE_URL:
       TOMORI_PG_HOST: db
-      TOMORI_PG_PORT: ${TOMORI_PG_INTERNAL_PORT:-5432}
+      TOMORI_PG_PORT: "5432"
       APP_ENV:
       TZ:
       SEED_DEMO: ${SEED_DEMO:-true}
@@ -85,7 +87,7 @@ services:
       TEST_DATABASE_URL:
       E2E_DATABASE_URL:
       TOMORI_PG_HOST: db
-      TOMORI_PG_PORT: ${TOMORI_PG_INTERNAL_PORT:-5432}
+      TOMORI_PG_PORT: "5432"
       APP_ENV:
       TZ:
       SEED_DEMO: "false"

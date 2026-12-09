@@ -19,11 +19,18 @@ from tomori.models.audit_log import AuditLog
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
 from tomori.models.lighting_point import LightingPoint
-from tomori.services import ticket_service
+from tomori.services.tickets import service as ticket_service
+from tomori.services.tickets.ai import _run_vision_on_file
 
-_hold_migration: ContextVar[bool] = ContextVar("ai_region_hold_migration", default=False)
-_capture_waiter_pid: ContextVar[bool] = ContextVar("ai_region_capture_waiter_pid", default=False)
-_hold_race_commit: ContextVar[bool] = ContextVar("ai_region_hold_race_commit", default=False)
+_hold_migration: ContextVar[bool] = ContextVar(
+    "ai_region_hold_migration", default=False
+)
+_capture_waiter_pid: ContextVar[bool] = ContextVar(
+    "ai_region_capture_waiter_pid", default=False
+)
+_hold_race_commit: ContextVar[bool] = ContextVar(
+    "ai_region_hold_race_commit", default=False
+)
 
 
 async def _ai(client: AsyncClient, headers: dict[str, str], point_id: int) -> Response:
@@ -57,7 +64,9 @@ async def _assert_waiting(
                 )
                 if blocked:
                     return
-                assert not task.done(), "request finished without waiting on the point lock"
+                assert not task.done(), (
+                    "request finished without waiting on the point lock"
+                )
                 await asyncio.sleep(0.02)
 
 
@@ -127,7 +136,9 @@ async def _race_with_bound_pids(
         assert waiter_pid is not None
         await _assert_waiting(engine, holder_pid, waiter_pid, second_task)
         release.set()
-        return await asyncio.wait_for(asyncio.gather(first_task, second_task), timeout=15)
+        return await asyncio.wait_for(
+            asyncio.gather(first_task, second_task), timeout=15
+        )
     finally:
         release.set()
         tasks = [task for task in (first_task, second_task) if task is not None]
@@ -155,7 +166,7 @@ async def test_migration_commits_while_ai_is_in_inference(
     holder_pid = None
     waiter_pid = None
     waiter_ready = asyncio.Event()
-    original_vision = ticket_service._run_vision_on_file
+    original_vision = _run_vision_on_file
     original_commit = AsyncSession.commit
     original_scalar = AsyncSession.scalar
 
@@ -224,7 +235,9 @@ async def test_migration_commits_while_ai_is_in_inference(
         assert waiter_pid is not None
         await _assert_waiting(async_engine, holder_pid, waiter_pid, ai_task)
         release_migration.set()
-        moved, rejected = await asyncio.wait_for(asyncio.gather(migration_task, ai_task), 15)
+        moved, rejected = await asyncio.wait_for(
+            asyncio.gather(migration_task, ai_task), 15
+        )
     finally:
         release_inference.set()
         release_migration.set()
@@ -294,7 +307,9 @@ async def test_ai_commit_blocks_migration_and_preserves_associations(
             )
         ).all()
         assert current is not None and current.region_id == point["region_id"]
-        assert stored_ticket is not None and stored_ticket.region_id == current.region_id
+        assert (
+            stored_ticket is not None and stored_ticket.region_id == current.region_id
+        )
         assert stored_ticket.lighting_point_id == current.id
         assert len(evidences) == 1 and evidences[0].id == evidence[0]["id"]
         assert evidences[0].ticket_id == stored_ticket.id

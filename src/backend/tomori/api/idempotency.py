@@ -1,4 +1,6 @@
-"""12 端点并发幂等执行引擎（P1-4 定案：pg_try_advisory_xact_lock + audit_logs append-only）。
+(
+    "12 端点并发幂等执行引擎（P1-4 定案：pg_try_advisory_xact_lock"
+    """ + audit_logs append-only）。
 
 严格对齐 `docs/DESIGN.md` §3.5 与 `docs/API.md` §6.2–§6.5：
 1. 校验 `Idempotency-Key` 缺失 (`400 IDEMPOTENCY_KEY_REQUIRED`) /
@@ -14,6 +16,7 @@
 6. 重放命中时原样返回原状态码与响应体，并附带 `X-Idempotent-Replay: true`
    （注意：该响应头为**本项目自定义扩展，非 IETF 草案内容**，不可写成标准）。
 """
+)
 
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from fastapi.responses import JSONResponse
@@ -72,7 +75,9 @@ class IdempotentOutcome:
 def validate_idempotency_key(raw_key: str | None) -> str:
     """校验 `Idempotency-Key` 头存在且符合 `^[A-Za-z0-9_-]{8,128}$`。"""
     if raw_key is None or raw_key.strip() == "":
-        raise AppError(IDEMPOTENCY_KEY_REQUIRED, "该写操作必须携带 Idempotency-Key 请求头")
+        raise AppError(
+            IDEMPOTENCY_KEY_REQUIRED, "该写操作必须携带 Idempotency-Key 请求头"
+        )
     key = raw_key.strip()
     if not _KEY_PATTERN.fullmatch(key):
         raise AppError(
@@ -175,7 +180,9 @@ async def _authorize_replay(
         )
         if ticket is None:
             raise AppError(RESOURCE_NOT_FOUND, "重放关联的工单不存在")
-        await check_ticket_read_access(session, ctx=ctx, principal=principal, ticket=ticket)
+        await check_ticket_read_access(
+            session, ctx=ctx, principal=principal, ticket=ticket
+        )
         return
 
     body = existing.response_body_json
@@ -184,14 +191,20 @@ async def _authorize_replay(
         raise AppError(RESOURCE_NOT_FOUND, "无法确认重放响应关联的证据")
     for item in evidences:
         evidence_id = item.get("id") if isinstance(item, dict) else None
-        if not isinstance(evidence_id, int) or isinstance(evidence_id, bool) or evidence_id <= 0:
+        if (
+            not isinstance(evidence_id, int)
+            or isinstance(evidence_id, bool)
+            or evidence_id <= 0
+        ):
             raise AppError(RESOURCE_NOT_FOUND, "无法确认重放响应关联的证据")
         evidence = await session.scalar(
             select(FaultEvidence).where(FaultEvidence.id == evidence_id)
         )
         if evidence is None:
             raise AppError(RESOURCE_NOT_FOUND, "重放关联的证据不存在")
-        await check_evidence_read_access(session, ctx=ctx, principal=principal, evidence=evidence)
+        await check_evidence_read_access(
+            session, ctx=ctx, principal=principal, evidence=evidence
+        )
 
 
 async def _await_rollback(task: asyncio.Task[None]) -> None:
@@ -203,6 +216,110 @@ async def _await_rollback(task: asyncio.Task[None]) -> None:
         except BaseException as rollback_error:
             cancelled.add_note(f"rollback failed: {rollback_error!r}")
         raise
+
+
+async def _find_replay_record(
+    session: AsyncSession, actor: Account, ctx: RequestContext, key: str
+) -> AuditLog | None:
+    existing = await _find_completed_2xx_record(
+        session,
+        actor_account_id=actor.id,
+        method=ctx.method,
+        path=ctx.path,
+        idempotency_key=key,
+    )
+    if existing is not None:
+        return existing
+
+    acquired = await session.scalar(
+        text(
+            "SELECT pg_try_advisory_xact_lock("
+            "hashtextextended("
+            "CAST(:actor_id AS text) || ':' || :method || ':' || :path || ':' || "
+            r":ikey, 0"
+            ")"
+            ")"
+        ),
+        {"actor_id": actor.id, "method": ctx.method, "path": ctx.path, "ikey": key},
+    )
+    if not acquired:
+        raise AppError(
+            IDEMPOTENCY_REQUEST_IN_PROGRESS,
+            "相同幂等键的请求正在处理中，请稍后重试",
+        )
+
+    # Another transaction may have committed after the first read and before the lock.
+    return await _find_completed_2xx_record(
+        session,
+        actor_account_id=actor.id,
+        method=ctx.method,
+        path=ctx.path,
+        idempotency_key=key,
+    )
+
+
+def _outcome_response(outcome: IdempotentOutcome, request_id: str) -> JSONResponse:
+    headers = {"X-Request-Id": request_id}
+    if outcome.location:
+        headers["Location"] = outcome.location
+    return JSONResponse(
+        status_code=outcome.status_code, content=outcome.body, headers=headers
+    )
+
+
+def _append_success_audits(
+    session: AsyncSession,
+    outcome: IdempotentOutcome,
+    principal: CurrentPrincipal,
+    ctx: RequestContext,
+    *,
+    method: str,
+    path: str,
+    key: str,
+    payload_hash: str,
+) -> None:
+    request_uuid = canonical_audit_request_id(ctx.request_id)
+    user_agent = ctx.user_agent[:256] if ctx.user_agent else None
+    session.add(
+        AuditLog(
+            request_id=request_uuid,
+            actor_account_id=principal.account.id,
+            actor_username=principal.account.username,
+            actor_role_code=principal.role_code,
+            action=outcome.action,
+            resource_type=outcome.resource_type,
+            resource_id=outcome.resource_id,
+            ticket_id=outcome.ticket_id,
+            method=method,
+            path=path,
+            request_payload=outcome.sanitized_request_payload,
+            request_payload_hash=payload_hash,
+            idempotency_key=key,
+            response_status=outcome.status_code,
+            error_code=None,
+            business_snapshot_json=audit_snapshot_with_raw_request_id(
+                outcome.business_snapshot_json, ctx.request_id
+            ),
+            response_body_json=outcome.body,
+            client_ip=ctx.client_ip,
+            user_agent=user_agent,
+        )
+    )
+    for extra in outcome.extra_audits:
+        extra.request_id = request_uuid
+        extra.business_snapshot_json = audit_snapshot_with_raw_request_id(
+            extra.business_snapshot_json, ctx.request_id
+        )
+        extra.actor_account_id = principal.account.id
+        extra.actor_username = principal.account.username
+        extra.actor_role_code = principal.role_code
+        extra.method = method
+        extra.path = path
+        extra.idempotency_key = None  # Only the primary audit owns the replay key.
+        extra.response_status = outcome.status_code
+        extra.client_ip = ctx.client_ip
+        extra.user_agent = user_agent
+        session.add(extra)
 
 
 async def run_idempotent(
@@ -221,15 +338,7 @@ async def run_idempotent(
     handler: Callable[[AsyncSession], Awaitable[IdempotentOutcome]],
     media_journal: FileJournal | None = None,
 ) -> JSONResponse:
-    """在单事务内完成：键校验 → 快速查重 → 事务咨询锁 → 锁内二次查重 → 业务执行 → append-only 提交。
-
-    无论 FastAPI 依赖注入期间是否已因前置 SELECT 触发 SQLAlchemy autobegin，
-    都在同一事务末尾显式 commit()（成功）或 rollback()（异常/4xx/5xx），
-    绝不依赖 AsyncSession 上下文退出时的隐式回滚。
-    """
-    key = validate_idempotency_key(idempotency_key)
-    norm_method = method.upper()
-    norm_path = path[:256]
+    """Replay or execute a write and explicitly finish the current transaction."""
     principal = CurrentPrincipal(
         account=actor,
         role_code=actor_role_code,
@@ -237,120 +346,59 @@ async def run_idempotent(
     )
     ctx = RequestContext(
         request_id=request_id,
-        method=norm_method,
-        path=norm_path,
+        method=method,
+        path=path,
         client_ip=client_ip,
         user_agent=user_agent,
     )
 
+    return await run_idempotent_request(
+        session,
+        principal,
+        ctx,
+        idempotency_key=idempotency_key,
+        payload_hash=payload_hash,
+        handler=handler,
+        media_journal=media_journal,
+    )
+
+
+async def run_idempotent_request(
+    session: AsyncSession,
+    principal: CurrentPrincipal,
+    ctx: RequestContext,
+    *,
+    idempotency_key: str | None,
+    payload_hash: str,
+    handler: Callable[[AsyncSession], Awaitable[IdempotentOutcome]],
+    media_journal: FileJournal | None = None,
+) -> JSONResponse:
+    key = validate_idempotency_key(idempotency_key)
+    ctx = replace(ctx, method=ctx.method.upper(), path=ctx.path[:256])
     rollback_task: asyncio.Task[None] | None = None
     try:
-        # 1) 第一次无锁快速只读查询（热重放命中免争锁）
-        existing = await _find_completed_2xx_record(
-            session,
-            actor_account_id=actor.id,
-            method=norm_method,
-            path=norm_path,
-            idempotency_key=key,
-        )
+        existing = await _find_replay_record(session, principal.account, ctx, key)
         if existing is not None:
             await _authorize_replay(session, existing, principal=principal, ctx=ctx)
-            resp = _check_or_replay(existing, current_hash=payload_hash, request_id=request_id)
-            await session.commit()
-            return resp
-
-        # 2) 非阻塞事务级咨询锁抢占（Lead P1-4 裁决口径）
-        lock_sql = text(
-            "SELECT pg_try_advisory_xact_lock("
-            "hashtextextended("
-            "CAST(:actor_id AS text) || ':' || :method || ':' || :path || ':' || :ikey, 0"
-            ")"
-            ")"
-        )
-        acquired = await session.scalar(
-            lock_sql,
-            {
-                "actor_id": actor.id,
-                "method": norm_method,
-                "path": norm_path,
-                "ikey": key,
-            },
-        )
-        if not acquired:
-            raise AppError(
-                IDEMPOTENCY_REQUEST_IN_PROGRESS,
-                "相同幂等键的请求正在处理中，请稍后重试",
-            )
-
-        # 3) 锁内二次读取 audit_logs（消除 TOCTOU 竞态）
-        existing_after_lock = await _find_completed_2xx_record(
-            session,
-            actor_account_id=actor.id,
-            method=norm_method,
-            path=norm_path,
-            idempotency_key=key,
-        )
-        if existing_after_lock is not None:
-            await _authorize_replay(session, existing_after_lock, principal=principal, ctx=ctx)
-            resp = _check_or_replay(
-                existing_after_lock, current_hash=payload_hash, request_id=request_id
+            response = _check_or_replay(
+                existing, current_hash=payload_hash, request_id=ctx.request_id
             )
             await session.commit()
-            return resp
+            return response
 
-        # 4) 执行业务写操作（若抛异常，catch 分支回滚事务，自动释放咨询锁且不占用幂等键）
         outcome = await handler(session)
-
-        headers: dict[str, str] = {"X-Request-Id": request_id}
-        if outcome.location:
-            headers["Location"] = outcome.location
-        response = JSONResponse(
-            status_code=outcome.status_code, content=outcome.body, headers=headers
-        )
-
-        # 5) 严格 append-only：仅 2xx 写入 1 行带幂等键的审计行（不写占位行，无 UPDATE）
+        response = _outcome_response(outcome, ctx.request_id)
         if 200 <= outcome.status_code < 300:
-            req_uuid = canonical_audit_request_id(request_id)
-
-            audit_row = AuditLog(
-                request_id=req_uuid,
-                actor_account_id=actor.id,
-                actor_username=actor.username,
-                actor_role_code=actor_role_code,
-                action=outcome.action,
-                resource_type=outcome.resource_type,
-                resource_id=outcome.resource_id,
-                ticket_id=outcome.ticket_id,
-                method=norm_method,
-                path=norm_path,
-                request_payload=outcome.sanitized_request_payload,
-                request_payload_hash=payload_hash,
-                idempotency_key=key,
-                response_status=outcome.status_code,
-                error_code=None,
-                business_snapshot_json=audit_snapshot_with_raw_request_id(
-                    outcome.business_snapshot_json, request_id
-                ),
-                response_body_json=outcome.body,
-                client_ip=client_ip,
-                user_agent=user_agent[:256] if user_agent else None,
+            _append_success_audits(
+                session,
+                outcome,
+                principal,
+                ctx,
+                method=ctx.method,
+                path=ctx.path,
+                key=key,
+                payload_hash=payload_hash,
             )
-            session.add(audit_row)
-            for extra in outcome.extra_audits:
-                extra.request_id = req_uuid
-                extra.business_snapshot_json = audit_snapshot_with_raw_request_id(
-                    extra.business_snapshot_json, request_id
-                )
-                extra.actor_account_id = actor.id
-                extra.actor_username = actor.username
-                extra.actor_role_code = actor_role_code
-                extra.method = norm_method
-                extra.path = norm_path
-                extra.idempotency_key = None  # 附带语义审计行不占幂等唯一索引
-                extra.response_status = outcome.status_code
-                extra.client_ip = client_ip
-                extra.user_agent = user_agent[:256] if user_agent else None
-                session.add(extra)
             await session.flush()
             if media_journal is None:
                 await session.commit()
@@ -364,12 +412,10 @@ async def run_idempotent(
         return response
     except BaseException as original:
         try:
-            if media_journal is None:
-                if rollback_task is None:
-                    rollback_task = asyncio.create_task(session.rollback())
-                await _await_rollback(rollback_task)
-            else:
+            if media_journal is not None:
                 await media_journal.rollback_and_cleanup(session)
+            elif rollback_task is None:
+                await _await_rollback(asyncio.create_task(session.rollback()))
         except BaseException as cleanup_error:
             original.add_note(f"rollback or media cleanup failed: {cleanup_error!r}")
         raise

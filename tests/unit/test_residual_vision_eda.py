@@ -25,7 +25,9 @@ def _load_eda() -> ModuleType:
 eda = _load_eda()
 
 
-def test_publication_and_cli_paths(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_publication_and_cli_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     source = tmp_path / "input"
     source.mkdir()
     out = tmp_path / "out"
@@ -33,7 +35,10 @@ def test_publication_and_cli_paths(tmp_path: Path, capsys: pytest.CaptureFixture
     summary = json.loads(capsys.readouterr().out)
     assert summary["publication"]["json_path"] == str(out / "dataset_eda.json")
     assert summary["publication"]["markdown_path"] == str(out / "dataset-eda-report.md")
-    assert json.loads((out / "dataset_eda.json").read_text())["datasets"][0]["name"] == "synthetic"
+    assert (
+        json.loads((out / "dataset_eda.json").read_text())["datasets"][0]["name"]
+        == "synthetic"
+    )
     assert "## synthetic" in (out / "dataset-eda-report.md").read_text()
 
 
@@ -77,11 +82,16 @@ def test_competing_publishers_never_overwrite_empty_race_target(tmp_path: Path) 
         results = [future.result(timeout=10) for future in futures]
     winners = [name for name in results if name != "exists"]
     assert len(winners) == 1
-    assert json.loads((out / "dataset_eda.json").read_text())["datasets"][0]["name"] == winners[0]
+    assert (
+        json.loads((out / "dataset_eda.json").read_text())["datasets"][0]["name"]
+        == winners[0]
+    )
     assert f"## {winners[0]}" in (out / "dataset-eda-report.md").read_text()
 
 
-def test_racing_empty_destination_survives_commit(tmp_path: Path, monkeypatch: Any) -> None:
+def test_racing_empty_destination_survives_commit(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     out = tmp_path / "out"
     original = eda._rename_noreplace
 
@@ -113,7 +123,9 @@ def test_interrupted_after_real_rename_preserves_published_reports(
     assert (out / "dataset-eda-report.md").is_file()
 
 
-def test_parent_fsync_failure_preserves_published_reports(tmp_path: Path, monkeypatch: Any) -> None:
+def test_parent_fsync_failure_preserves_published_reports(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     out = tmp_path / "out"
     original = eda._fsync_dir
 
@@ -149,7 +161,9 @@ def test_partial_write_is_cleaned_before_commit(
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("content", [b"{bad", b"\xff", b"[]", b"{}x", b'{"splits": []}'])
+@pytest.mark.parametrize(
+    "content", [b"{bad", b"\xff", b"[]", b"{}x", b'{"splits": []}']
+)
 def test_bad_manifest_fails_before_publish(tmp_path: Path, content: bytes) -> None:
     source = tmp_path / "src"
     source.mkdir()

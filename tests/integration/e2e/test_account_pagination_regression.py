@@ -42,7 +42,13 @@ def test_account_second_page_option_and_failure(
             assert response.status_code == 201, response.text
             created = response.json()
             request.addfinalizer(
-                partial(_retire, backend_server, admin, f"accounts/{created['id']}", "DISABLED")
+                partial(
+                    _retire,
+                    backend_server,
+                    admin,
+                    f"accounts/{created['id']}",
+                    "DISABLED",
+                )
             )
             if i == 0:
                 account = created
@@ -54,14 +60,23 @@ def test_account_second_page_option_and_failure(
     login(page, frontend_url, "admin")
     page.goto(f"{frontend_url}/audit", wait_until="networkidle")
     page.get_by_placeholder("全部操作人").click()
-    page.get_by_role("option", name=f"{account['full_name']} ({account['username']})").click()
+    page.get_by_role(
+        "option", name=f"{account['full_name']} ({account['username']})"
+    ).click()
     with page.expect_response(
-        lambda r: urlsplit(r.url).path == "/api/v1/audit-logs" and r.request.method == "GET"
+        lambda r: (
+            urlsplit(r.url).path == "/api/v1/audit-logs" and r.request.method == "GET"
+        )
     ) as filtered:
         page.get_by_role("button", name="筛选", exact=True).click()
     assert filtered.value.status == 200
-    assert parse_qs(urlsplit(filtered.value.url).query)["actor_account_id"] == [str(account["id"])]
-    assert all(item["actor_account_id"] == account["id"] for item in filtered.value.json()["items"])
+    assert parse_qs(urlsplit(filtered.value.url).query)["actor_account_id"] == [
+        str(account["id"])
+    ]
+    assert all(
+        item["actor_account_id"] == account["id"]
+        for item in filtered.value.json()["items"]
+    )
     hits: list[str] = []
 
     def fail(route: Any) -> None:
@@ -79,7 +94,9 @@ def test_account_second_page_option_and_failure(
     try:
         page.reload(wait_until="networkidle")
         assert hits
-        assert "账号后页错误" in page.get_by_test_id("error-banner-message").inner_text()
+        assert (
+            "账号后页错误" in page.get_by_test_id("error-banner-message").inner_text()
+        )
     finally:
         failure = sys.exception()
         try:
@@ -90,7 +107,9 @@ def test_account_second_page_option_and_failure(
             failure.add_note(f"注销分页路由失败: {cleanup_error!r}")
 
 
-def test_audit_numeric_filters_send_exact_query_parameters(page: Page, frontend_url: str) -> None:
+def test_audit_numeric_filters_send_exact_query_parameters(
+    page: Page, frontend_url: str
+) -> None:
     """Number inputs must send GET filters; clearing and reset must omit them."""
     unexpected: list[str] = []
 
@@ -117,7 +136,9 @@ def test_audit_numeric_filters_send_exact_query_parameters(page: Page, frontend_
             route.fulfill(json={"items": [], "total": 0, "page": 1, "page_size": 100})
         else:
             unexpected.append(f"{request.method} {path}")
-            route.fulfill(status=599, json={"error": {"code": "UNEXPECTED_TEST_REQUEST"}})
+            route.fulfill(
+                status=599, json={"error": {"code": "UNEXPECTED_TEST_REQUEST"}}
+            )
 
     page.route("**/api/v1/**", mock_api)
     try:
@@ -137,7 +158,12 @@ def test_audit_numeric_filters_send_exact_query_parameters(page: Page, frontend_
                 and response.request.method == "GET"
             )
 
-        for ticket_value, status_value in (("42", ""), ("", "503"), ("42", "503"), ("", "")):
+        for ticket_value, status_value in (
+            ("42", ""),
+            ("", "503"),
+            ("42", "503"),
+            ("", ""),
+        ):
             ticket_id.fill(ticket_value)
             status.fill(status_value)
             with page.expect_response(audit_response) as response_info:

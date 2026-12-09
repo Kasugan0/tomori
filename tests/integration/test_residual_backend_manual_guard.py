@@ -12,7 +12,12 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, login_user, make_static_image, new_idem_key
+from integration.conftest import (
+    auth_headers_for,
+    login_user,
+    make_static_image,
+    new_idem_key,
+)
 from integration.test_task147_region_race import _points
 from tomori.api.v1 import tickets
 from tomori.models.audit_log import AuditLog
@@ -25,10 +30,15 @@ _BOUNDARY = "manual-guard-boundary"
 
 
 def _body(point_id: int) -> bytes:
-    fields = {"lighting_point_id": str(point_id), "fault_type": "LAMP_OUT", "title": "Manual guard"}
+    fields = {
+        "lighting_point_id": str(point_id),
+        "fault_type": "LAMP_OUT",
+        "title": "Manual guard",
+    }
     parts = [
         (
-            f'--{_BOUNDARY}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+            f"--{_BOUNDARY}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
         ).encode()
         for name, value in fields.items()
     ]
@@ -48,7 +58,9 @@ async def _results(engine: AsyncEngine) -> tuple[set[int], set[int], set[int]]:
         ticket_ids = set(await session.scalars(select(FaultTicket.id)))
         evidence_ids = set(await session.scalars(select(FaultEvidence.id)))
         audit_ids = set(
-            await session.scalars(select(AuditLog.id).where(AuditLog.action == "TICKET_CREATED"))
+            await session.scalars(
+                select(AuditLog.id).where(AuditLog.action == "TICKET_CREATED")
+            )
         )
     return ticket_ids, evidence_ids, audit_ids
 
@@ -79,7 +91,9 @@ async def test_manual_stream_rechecks_actor_before_point_lock(
         events.append("actor")
         return await original_guard(*args, **kwargs)
 
-    async def scalar(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def scalar(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         if getattr(statement, "_for_update_arg", None) is not None:
             columns = [
                 column["name"]

@@ -29,7 +29,8 @@ _BOUNDARY = "evidence-stream-boundary"
 def _body() -> bytes:
     return (
         (
-            f'--{_BOUNDARY}\r\nContent-Disposition: form-data; name="evidence_type"\r\n\r\n'
+            f"--{_BOUNDARY}\r\n"
+            'Content-Disposition: form-data; name="evidence_type"\r\n\r\n'
             "INSPECTION_PHOTO\r\n"
             f'--{_BOUNDARY}\r\nContent-Disposition: form-data; name="files"; '
             'filename="evidence.png"\r\nContent-Type: image/png\r\n\r\n'
@@ -77,13 +78,18 @@ async def test_slow_body_rechecks_state_after_parsing(
         yield body[-10:]
 
     if change == "status":
-        cancel_headers = await ticket_operation_headers(api_client, headers, ticket_id, "cancel")
+        cancel_headers = await ticket_operation_headers(
+            api_client, headers, ticket_id, "cancel"
+        )
     before_files = _files(isolated_upload_dir)
     upload = asyncio.create_task(
         api_client.post(
             f"/api/v1/tickets/{ticket_id}/evidences",
             content=stream(),
-            headers={**headers, "Content-Type": f"multipart/form-data; boundary={_BOUNDARY}"},
+            headers={
+                **headers,
+                "Content-Type": f"multipart/form-data; boundary={_BOUNDARY}",
+            },
         )
     )
     try:
@@ -143,11 +149,16 @@ async def test_actual_body_limit_without_reliable_length(
             yield chunk
             remaining -= len(chunk)
 
-    request_headers = {**headers, "Content-Type": f"multipart/form-data; boundary={_BOUNDARY}"}
+    request_headers = {
+        **headers,
+        "Content-Type": f"multipart/form-data; boundary={_BOUNDARY}",
+    }
     if declared_length is not None:
         request_headers["Content-Length"] = declared_length
     response = await api_client.post(
-        f"/api/v1/tickets/{ticket_id}/evidences", content=stream(), headers=request_headers
+        f"/api/v1/tickets/{ticket_id}/evidences",
+        content=stream(),
+        headers=request_headers,
     )
     assert response.status_code == 413, response.text
     assert await _business_snapshot(async_engine) == before
@@ -168,14 +179,17 @@ async def test_other_multipart_endpoints_enforce_actual_body_size(
     over: bool,
 ) -> None:
     headers = await auth_headers_for(api_client, "inspector1")
-    points = (await api_client.get("/api/v1/lighting-points", headers=headers)).json()["items"]
+    points = (await api_client.get("/api/v1/lighting-points", headers=headers)).json()[
+        "items"
+    ]
     point_id = next(p["id"] for p in points if p["point_code"] == "SL-ZZ-JS-0001")
     fields = {"lighting_point_id": str(point_id)}
     if endpoint == "manual":
         fields.update({"fault_type": "LAMP_OUT", "title": "streamed manual report"})
     prefix = b"".join(
         (
-            f'--{_BOUNDARY}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+            f"--{_BOUNDARY}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
         ).encode()
         for name, value in fields.items()
     )
@@ -215,7 +229,9 @@ async def test_other_multipart_endpoints_enforce_actual_body_size(
         assert await _business_snapshot(async_engine) == before
         assert _files(isolated_upload_dir) == before_files
     else:
-        assert response.status_code in ({200, 201} if endpoint == "ai" else {201}), response.text
+        assert response.status_code in ({200, 201} if endpoint == "ai" else {201}), (
+            response.text
+        )
         result = response.json()
         if endpoint == "ai":
             assert result["evidences"]

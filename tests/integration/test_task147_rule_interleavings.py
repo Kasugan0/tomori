@@ -78,7 +78,9 @@ async def _assert_rule_audit(
 ) -> None:
     request_id = response.headers["x-request-id"]
     audits = (
-        await session.scalars(select(AuditLog).where(AuditLog.request_id == UUID(request_id)))
+        await session.scalars(
+            select(AuditLog).where(AuditLog.request_id == UUID(request_id))
+        )
     ).all()
     assert len(audits) == 1
     audit = audits[0]
@@ -99,7 +101,9 @@ async def test_first_rule_publications_share_code_lock(
     headers = await auth_headers_for(api_client, "admin")
     code = "ai_candidate_ttl_hours"
     async with AsyncSession(async_engine) as session, session.begin():
-        await session.execute(delete(BusinessRule).where(BusinessRule.rule_code == code))
+        await session.execute(
+            delete(BusinessRule).where(BusinessRule.rule_code == code)
+        )
     responses = await _ordered_requests(
         async_engine,
         monkeypatch,
@@ -116,7 +120,9 @@ async def test_first_rule_publications_share_code_lock(
     assert [r.json()["version"] for r in responses] == [1, 2]
     async with AsyncSession(async_engine) as session:
         rows = (
-            await session.scalars(select(BusinessRule).where(BusinessRule.rule_code == code))
+            await session.scalars(
+                select(BusinessRule).where(BusinessRule.rule_code == code)
+            )
         ).all()
         assert len(rows) == 2
         assert [row.id for row in rows if row.is_active] == [responses[1].json()["id"]]
@@ -168,7 +174,9 @@ async def test_rule_publish_and_reactivation_serialize(
     )
     requests = [post, patch] if first_operation == "post" else [patch, post]
     responses = await _ordered_requests(async_engine, monkeypatch, requests)
-    post_response, patch_response = responses if first_operation == "post" else responses[::-1]
+    post_response, patch_response = (
+        responses if first_operation == "post" else responses[::-1]
+    )
     assert post_response.status_code == 201
     assert patch_response.status_code == 200
     assert post_response.json()["version"] == prior_version + 2
@@ -176,12 +184,17 @@ async def test_rule_publish_and_reactivation_serialize(
     new_id = post_response.json()["id"]
     async with AsyncSession(async_engine) as session:
         rows = (
-            await session.scalars(select(BusinessRule).where(BusinessRule.rule_code == code))
+            await session.scalars(
+                select(BusinessRule).where(BusinessRule.rule_code == code)
+            )
         ).all()
         assert len({r.version for r in rows}) == len(rows)
         active = [row.id for row in rows if row.is_active]
         assert active == [old_id if first_operation == "post" else new_id]
-        assert post_response.headers["x-request-id"] != patch_response.headers["x-request-id"]
+        assert (
+            post_response.headers["x-request-id"]
+            != patch_response.headers["x-request-id"]
+        )
         await _assert_rule_audit(
             session,
             post_response,

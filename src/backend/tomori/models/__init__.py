@@ -1,8 +1,4 @@
-"""ORM 模型汇总。
-
-任何 consumer（`migrations/env.py`、服务层、测试）只应 `import tomori.models`，
-以确保 `Base.metadata` 收齐全部表。
-"""
+"""集中导出 ORM 模型。导入本包会将各模型的表注册到 Base.metadata。"""
 
 from __future__ import annotations
 

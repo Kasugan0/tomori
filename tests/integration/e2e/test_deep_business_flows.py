@@ -1,15 +1,20 @@
-"""P1/P2 deep business E2E: rework->manual_review, dispatch reject x3, deadline, notifications,
+(
+    """P1/P2 deep business E2E: rework->manual_review, dispatch reject x3, deadline,"""
+    """ notifications,
 SLA scan visibility, forbidden page, point region guard, safety-missing items.
 
 Driving model (deterministic, no sleeps):
-- Business state reached via real API calls (`api_login`/`api_post`/`api_get`) against the
+- Business state reached via real API calls"""
+    """ (`api_login`/`api_post`/`api_get`) against the
   real `uvicorn` on 18142 and real PG `tomori_test`;
 - timestamp backdating (`accept_deadline_at`/`repair_deadline_at`) uses the same SYNC
   `create_engine` pattern as `conftest._reset_and_reseed_rules` (column update, never a
   status write) — mirrors the documented `POST /sla/scan` determinism requirement;
-- UI assertions via frozen `data-testid` anchors only; `ElMessageBox.confirm` has no testid
+- UI assertions via frozen `data-testid` anchors only;"""
+    """ `ElMessageBox.confirm` has no testid
   (see `conftest.MESSAGE_BOX_NOTE`).
 """
+)
 
 from __future__ import annotations
 
@@ -126,7 +131,10 @@ SAFETY_OK: dict[str, Any] = {
 
 
 def _sync_exec(sql: str, params: dict[str, Any]) -> None:
-    """SYNC column write (timestamps only) against tomori_test — never status forging."""
+    (
+        """SYNC column write (timestamps only) against tomori_test —"""
+        """ never status forging."""
+    )
     engine = create_engine(SYNC_DATABASE_URL, poolclass=NullPool)
     try:
         with engine.begin() as conn:
@@ -160,7 +168,9 @@ def _tech2_token(backend_url: str) -> str:
     return api_login(backend_url, "tech2")
 
 
-def _js_point_id(backend_url: str, token: str, point_code: str = "SL-ZZ-JS-0001") -> int:
+def _js_point_id(
+    backend_url: str, token: str, point_code: str = "SL-ZZ-JS-0001"
+) -> int:
     items = api_get(backend_url, token, "/api/v1/lighting-points").json()["items"]
     return int(next(p for p in items if p["point_code"] == point_code)["id"])
 
@@ -172,6 +182,7 @@ def _create_ticket(
     fault_type: str,
     title: str,
     point_id: int,
+    manual_note: str | None = None,
 ) -> int:
     r = _api_post_idem(
         backend_url,
@@ -182,16 +193,19 @@ def _create_ticket(
             "fault_type": fault_type,
             "title": title,
             "safety_flag": False,
+            **({"manual_note": manual_note} if manual_note is not None else {}),
         },
     )
     assert r.status_code == 201, r.text
     return int(r.json()["id"])
 
 
-def _dispatch(backend_url: str, admin_token: str, tid: int, username: str = "tech1") -> int:
-    cands = api_get(backend_url, admin_token, f"/api/v1/tickets/{tid}/dispatch-candidates").json()[
-        "candidates"
-    ]
+def _dispatch(
+    backend_url: str, admin_token: str, tid: int, username: str = "tech1"
+) -> int:
+    cands = api_get(
+        backend_url, admin_token, f"/api/v1/tickets/{tid}/dispatch-candidates"
+    ).json()["candidates"]
     cand = next(c for c in cands if c["username"] == username)
     r = _api_post_ticket_operation(
         backend_url,
@@ -207,7 +221,9 @@ def _dispatch(backend_url: str, admin_token: str, tid: int, username: str = "tec
     return int(r.json()["id"])
 
 
-def _api_reject_dispatch(backend_url: str, tech_token: str, did: int, reason: str) -> None:
+def _api_reject_dispatch(
+    backend_url: str, tech_token: str, did: int, reason: str
+) -> None:
     r = _api_post_idem(
         backend_url,
         tech_token,
@@ -251,17 +267,25 @@ def _api_reject_acceptance(
     return body
 
 
-def _ui_reject_dispatch(page: Page, frontend_url: str, backend_url: str, did: int) -> None:
-    """UI-driven dispatch reject: reject btn -> reason -> confirm -> ElMessageBox 确认拒单."""
+def _ui_reject_dispatch(
+    page: Page, frontend_url: str, backend_url: str, did: int
+) -> None:
+    (
+        """UI-driven dispatch reject: reject btn -> reason -> confirm ->"""
+        """ ElMessageBox 确认拒单."""
+    )
     _ = backend_url
     page.goto(f"{frontend_url}/repairs/{did}", wait_until="networkidle")
     page.get_by_test_id("repair-reject-btn").click()
     page.get_by_test_id("repair-reject-reason-input").fill("现场不具备维修条件（E2E）")
     page.get_by_test_id("repair-reject-confirm-btn").click()
-    # handleReject 先 ElMessageBox.confirm「确认拒单」；对话框按钮与 repair-reject-confirm-btn
+    # handleReject 先 ElMessageBox.confirm「确认拒单」；对话框按钮与
+    # repair-reject-confirm-btn
     # 同名（均「确认拒单」），须在 dialog 作用域内定位（见 conftest.MESSAGE_BOX_NOTE）。
     with page.expect_response(
-        lambda resp: resp.url.endswith(f"/dispatches/{did}/reject") and resp.status == 200,
+        lambda resp: (
+            resp.url.endswith(f"/dispatches/{did}/reject") and resp.status == 200
+        ),
         timeout=15000,
     ):
         page.get_by_role("dialog", name="确认拒单").get_by_role(
@@ -272,7 +296,10 @@ def _ui_reject_dispatch(page: Page, frontend_url: str, backend_url: str, did: in
 def test_rework_three_rounds_to_manual_review_and_admin_resolve_ui(
     page: Page, frontend_url: str, backend_server: str
 ) -> None:
-    """3 轮验收驳回 -> MANUAL_REVIEW + rework_order IN_MANUAL_REVIEW + admin 复核裁决可见。"""
+    (
+        """3 轮验收驳回 -> MANUAL_REVIEW + rework_order"""
+        """ IN_MANUAL_REVIEW + admin 复核裁决可见。"""
+    )
     backend = backend_server
     admin_t = _admin_token(backend)
     insp_t = _inspector_token(backend)
@@ -287,7 +314,9 @@ def test_rework_three_rounds_to_manual_review_and_admin_resolve_ui(
         did = _dispatch(backend, admin_t, tid)
         _api_accept_dispatch(backend, tech_t, did)
         _api_complete_dispatch(backend, tech_t, did)
-        body = _api_reject_acceptance(backend, insp_t, tid, comment=f"第{round_no}轮验收不合格")
+        body = _api_reject_acceptance(
+            backend, insp_t, tid, comment=f"第{round_no}轮验收不合格"
+        )
         status = body["ticket"]["status"]
         if round_no < 3:
             assert status == "REWORK_PENDING_DISPATCH", status
@@ -307,16 +336,22 @@ def test_rework_three_rounds_to_manual_review_and_admin_resolve_ui(
     login(page, frontend_url, "admin")
     page.goto(f"{frontend_url}/tickets/{tid}", wait_until="networkidle")
     page.get_by_test_id("workorder-manual-review-notice").wait_for()
-    assert page.get_by_test_id("workorder-detail-rework-count").inner_text().strip() == "3"
+    assert (
+        page.get_by_test_id("workorder-detail-rework-count").inner_text().strip() == "3"
+    )
     assert page.locator('[data-testid="rework-history-list"] > *').count() >= 3
     # Resolve via UI: TERMINATE_CANCEL (reason >=1 char) -> ticket CANCELLED
     page.get_by_test_id("escalation-manual-review-btn").click()
     page.locator('input[name="review-resolution"][value="TERMINATE_CANCEL"]').check()
-    page.get_by_test_id("escalation-resolve-reason-input").fill("长期无人接单，终止工单")
+    page.get_by_test_id("escalation-resolve-reason-input").fill(
+        "长期无人接单，终止工单"
+    )
     page.get_by_test_id("escalation-resolve-btn").click()
     # handleReviewResolve 先 ElMessageBox.confirm「确认裁决」（无 testid）
     with page.expect_response(
-        lambda resp: resp.url.endswith(f"/tickets/{tid}/review-resolve") and resp.status == 200,
+        lambda resp: (
+            resp.url.endswith(f"/tickets/{tid}/review-resolve") and resp.status == 200
+        ),
         timeout=15000,
     ):
         confirm_message_box(page, "确认裁决")
@@ -327,7 +362,10 @@ def test_rework_three_rounds_to_manual_review_and_admin_resolve_ui(
 def test_dispatch_reject_count3_via_ui_escalates_to_manual_review(
     page: Page, frontend_url: str, backend_server: str
 ) -> None:
-    """3 次 UI 拒单 -> ticket MANUAL_REVIEW + dispatch_reject_count=3 + MANUAL_REVIEW_REQUIRED."""
+    (
+        """3 次 UI 拒单 -> ticket MANUAL_REVIEW + dispatch_reject_count=3"""
+        """ + MANUAL_REVIEW_REQUIRED."""
+    )
     backend = backend_server
     admin_t = _admin_token(backend)
     insp_t = _inspector_token(backend)
@@ -370,14 +408,21 @@ def test_dispatch_reject_count3_via_ui_escalates_to_manual_review(
 def test_dispatch_accept_deadline_overdue_422_ui_error(
     page: Page, frontend_url: str, backend_server: str
 ) -> None:
-    """accept_deadline_at 过期后 UI 接单 -> 422 INVALID_STATE_TRANSITION + error-banner 可见。"""
+    (
+        """accept_deadline_at 过期后 UI 接单 -> 422 INVALID_STATE_TRANSITION"""
+        """ + error-banner 可见。"""
+    )
     backend = backend_server
     admin_t = _admin_token(backend)
     insp_t = _inspector_token(backend)
 
     pt = _js_point_id(backend, admin_t, "SL-ZZ-JS-0001")
     tid = _create_ticket(
-        backend, insp_t, fault_type="FIXTURE_DAMAGED", title="E2E 接单超时边界", point_id=pt
+        backend,
+        insp_t,
+        fault_type="FIXTURE_DAMAGED",
+        title="E2E 接单超时边界",
+        point_id=pt,
     )
     did = _dispatch(backend, admin_t, tid)
 
@@ -391,19 +436,27 @@ def test_dispatch_accept_deadline_overdue_422_ui_error(
     login(page, frontend_url, "tech1")
     page.goto(f"{frontend_url}/repairs/{did}", wait_until="networkidle")
     with page.expect_response(
-        lambda resp: resp.url.endswith(f"/dispatches/{did}/accept") and resp.status == 422,
+        lambda resp: (
+            resp.url.endswith(f"/dispatches/{did}/accept") and resp.status == 422
+        ),
         timeout=15000,
     ):
         page.get_by_test_id("repair-accept-btn").click()
     # Global error banner carries the precise error code
     page.get_by_test_id("error-banner").wait_for()
-    assert "INVALID_STATE_TRANSITION" in page.get_by_test_id("error-banner-code").inner_text()
+    assert (
+        "INVALID_STATE_TRANSITION"
+        in page.get_by_test_id("error-banner-code").inner_text()
+    )
 
 
 def test_notification_dead_letter_retry_acknowledge_and_read_ui(
     page: Page, frontend_url: str, backend_server: str
 ) -> None:
-    """DEAD_LETTER -> UI retry -> PENDING；UI acknowledge -> SENT + acknowledged_by；标已读。"""
+    (
+        """DEAD_LETTER -> UI retry -> PENDING；UI acknowledge -> SENT"""
+        """ + acknowledged_by；标已读。"""
+    )
     backend = backend_server
     admin_t = _admin_token(backend)
 
@@ -415,9 +468,13 @@ def test_notification_dead_letter_retry_acknowledge_and_read_ui(
         engine = create_async_engine(E2E_DATABASE_URL)
         try:
             async with AsyncSession(engine) as s:
-                admin = await s.scalar(select(Account).where(Account.username == "admin"))
+                admin = await s.scalar(
+                    select(Account).where(Account.username == "admin")
+                )
                 assert admin is not None
-                admin_id_local = admin.id  # capture before commit (object expires after)
+                admin_id_local = (
+                    admin.id
+                )  # capture before commit (object expires after)
                 email_dl = create_notification_task(
                     s,
                     recipient_account_id=admin.id,
@@ -454,7 +511,9 @@ def test_notification_dead_letter_retry_acknowledge_and_read_ui(
             t0 = datetime.now(UTC)
             for off in (0, 60, 360):  # EMAIL/SMS 默认 dispatcher 必然失败
                 async with AsyncSession(engine) as s:
-                    await process_due_notifications_once(s, now=t0 + timedelta(seconds=off))
+                    await process_due_notifications_once(
+                        s, now=t0 + timedelta(seconds=off)
+                    )
             async with AsyncSession(engine) as s:
                 await process_due_notifications_once(
                     s, dispatcher=lambda _task: True, now=t0 + timedelta(seconds=361)
@@ -484,15 +543,21 @@ def test_notification_dead_letter_retry_acknowledge_and_read_ui(
     login(page, frontend_url, "admin")
 
     # ── retry: DEAD_LETTER -> PENDING (attempt_count reset 0, sent_at NULL) ──
-    page.goto(f"{frontend_url}/notifications?tab=dead-letters", wait_until="networkidle")
+    page.goto(
+        f"{frontend_url}/notifications?tab=dead-letters", wait_until="networkidle"
+    )
     row = page.get_by_test_id(f"notification-row-{dl_id}")
     row.wait_for()
     with page.expect_response(
-        lambda resp: resp.url.endswith(f"/notifications/{dl_id}/retry") and resp.status == 200,
+        lambda resp: (
+            resp.url.endswith(f"/notifications/{dl_id}/retry") and resp.status == 200
+        ),
         timeout=15000,
     ):
         row.get_by_test_id("notification-retry-btn").click()
-    after = api_get(backend, admin_t, "/api/v1/notifications/dead-letters?page_size=100").json()
+    after = api_get(
+        backend, admin_t, "/api/v1/notifications/dead-letters?page_size=100"
+    ).json()
     assert dl_id not in {n["id"] for n in after["items"]}
     st = _sync_rows(
         "SELECT status, attempt_count, sent_at FROM notification_tasks WHERE id=:id",
@@ -505,7 +570,8 @@ def test_notification_dead_letter_retry_acknowledge_and_read_ui(
     row2.wait_for()
     with page.expect_response(
         lambda resp: (
-            resp.url.endswith(f"/notifications/{ack_id}/acknowledge") and resp.status == 200
+            resp.url.endswith(f"/notifications/{ack_id}/acknowledge")
+            and resp.status == 200
         ),
         timeout=15000,
     ):
@@ -515,14 +581,21 @@ def test_notification_dead_letter_retry_acknowledge_and_read_ui(
         "FROM notification_tasks WHERE id=:id",
         {"id": ack_id},
     )[0]
-    assert st2[0] == "SENT" and st2[1] == admin_id and st2[2] is not None and st2[3] is not None
+    assert (
+        st2[0] == "SENT"
+        and st2[1] == admin_id
+        and st2[2] is not None
+        and st2[3] is not None
+    )
 
     # ── mark read on mine tab ──
     page.goto(f"{frontend_url}/notifications", wait_until="networkidle")
     mine_row = page.get_by_test_id(f"notification-row-{mine_id}")
     mine_row.wait_for()
     with page.expect_response(
-        lambda resp: resp.url.endswith(f"/notifications/{mine_id}/read") and resp.status == 200,
+        lambda resp: (
+            resp.url.endswith(f"/notifications/{mine_id}/read") and resp.status == 200
+        ),
         timeout=15000,
     ):
         mine_row.get_by_role("button", name="标记已读").click()
@@ -584,7 +657,13 @@ def test_sla_scan_overdue_badges_and_notifications_visible(
         {
             tid: {
                 key: row[key]
-                for key in ("id", "status", "repair_deadline_at", "is_sla_overdue", "overdue_stage")
+                for key in (
+                    "id",
+                    "status",
+                    "repair_deadline_at",
+                    "is_sla_overdue",
+                    "overdue_stage",
+                )
             }
             for tid, row in before.items()
         },
@@ -642,7 +721,13 @@ def test_sla_scan_overdue_badges_and_notifications_visible(
         {
             tid: {
                 key: row[key]
-                for key in ("id", "status", "repair_deadline_at", "is_sla_overdue", "overdue_stage")
+                for key in (
+                    "id",
+                    "status",
+                    "repair_deadline_at",
+                    "is_sla_overdue",
+                    "overdue_stage",
+                )
             }
             for tid, row in ui_details.items()
         },
@@ -652,13 +737,20 @@ def test_sla_scan_overdue_badges_and_notifications_visible(
         {
             tid: {
                 key: row[key]
-                for key in ("id", "status", "repair_deadline_at", "is_sla_overdue", "overdue_stage")
+                for key in (
+                    "id",
+                    "status",
+                    "repair_deadline_at",
+                    "is_sla_overdue",
+                    "overdue_stage",
+                )
             }
             for tid, row in after.items()
         },
     )
     print(
-        "SLA timeout audit IDs:", {tid: [row["id"] for row in rows] for tid, rows in audits.items()}
+        "SLA timeout audit IDs:",
+        {tid: [row["id"] for row in rows] for tid, rows in audits.items()},
     )
     for ticket_id, expected_status in expected_statuses.items():
         assert after[ticket_id]["id"] == ticket_id
@@ -694,15 +786,21 @@ def test_forbidden_page_shows_role_target_and_back_button(
 def test_lighting_point_region_change_with_active_ticket_shows_error(
     page: Page, frontend_url: str, backend_server: str
 ) -> None:
-    """PATCH point region with active ticket -> dialog shows POINT_HAS_ACTIVE_TICKET error."""
+    (
+        """PATCH point region with active ticket -> dialog shows"""
+        """ POINT_HAS_ACTIVE_TICKET error."""
+    )
     backend = backend_server
     admin_t = _admin_token(backend)
     insp_t = _inspector_token(backend)
 
-    # Fresh point (region 2 = ZZ-JS-01) -> no (point,fault_type) collision with other tests
+    # Fresh point (region 2 = ZZ-JS-01) -> no (point,fault_type) collision with other
+    # tests
     point_code = f"SL-E2E-PG-{uuid.uuid4().hex[:6]}"
     pt = create_lighting_point(backend, admin_t, point_code=point_code)
-    _create_ticket(backend, insp_t, fault_type="LAMP_OUT", title="E2E 点位区域守卫", point_id=pt)
+    _create_ticket(
+        backend, insp_t, fault_type="LAMP_OUT", title="E2E 点位区域守卫", point_id=pt
+    )
 
     # Region name for the ZD option (fetched at runtime, not hardcoded)
     zd_name = next(
@@ -736,20 +834,29 @@ def test_lighting_point_region_change_with_active_ticket_shows_error(
 def test_repair_complete_missing_safety_items_gated_in_ui(
     page: Page, frontend_url: str, backend_server: str
 ) -> None:
-    """Unchecked safety items -> complete submit disabled + gate-hints lists missing items.
+    (
+        """Unchecked safety items -> complete submit disabled"""
+        """ + gate-hints lists missing items.
 
     事实校正（诚实标记）：`canSubmitComplete` 前端门禁要求 master 开关 + 5 项全勾 +
-    `safety_note`/`repair_summary` 非空 + `arrived_at` 打卡 —— 缺任何一项提交按钮即禁用，
+    `safety_note`/`repair_summary` 非空 + `arrived_at` 打卡"""
+        """ —— 缺任何一项提交按钮即禁用，
     `ELECTRICAL_SAFETY_CHECK_REQUIRED` 的 `422`/`is-missing-error` 是服务端兜底路径，
     **UI 上不可达**，故本用例断言「禁按 + gate-hints-box 缺失项文案」而非伪造 422。
     """
+    )
     backend = backend_server
     admin_t = _admin_token(backend)
     insp_t = _inspector_token(backend)
 
     pt = _js_point_id(backend, admin_t, "SL-ZZ-JS-0002")
     tid = _create_ticket(
-        backend, insp_t, fault_type="ELECTRIC_HAZARD", title="E2E 六件套缺失", point_id=pt
+        backend,
+        insp_t,
+        fault_type="ELECTRIC_HAZARD",
+        title="E2E 六件套缺失",
+        point_id=pt,
+        manual_note="现场发现灯杆检修口有裸露导线",
     )
     did = _dispatch(backend, admin_t, tid)
 
@@ -757,14 +864,17 @@ def test_repair_complete_missing_safety_items_gated_in_ui(
     page.goto(f"{frontend_url}/repairs/{did}", wait_until="networkidle")
 
     with page.expect_response(
-        lambda resp: resp.url.endswith(f"/dispatches/{did}/accept") and resp.status == 200,
+        lambda resp: (
+            resp.url.endswith(f"/dispatches/{did}/accept") and resp.status == 200
+        ),
         timeout=15000,
     ):
         page.get_by_test_id("repair-accept-btn").click()
     page.get_by_test_id("repair-arrival-checkin-btn").click()
 
     # Master checkbox enables the 5 item checkboxes; leave 2 unchecked so the
-    # 422 ELECTRICAL_SAFETY_CHECK_REQUIRED carries missing_items -> is-missing-error rows.
+    # 422 ELECTRICAL_SAFETY_CHECK_REQUIRED carries missing_items -> is-missing-error
+    # rows.
     page.get_by_test_id("repair-safety-checkbox").check()
     for n in (
         "repair-safety-item-power-isolated",
@@ -794,7 +904,9 @@ def test_health_structure_and_admin_notifications_visibility_smoke(
     """admin 通知中心可见真实通知行（业务事件产生，非仅结构容器）。"""
     admin_token = api_login(backend_server, "admin")
     insp_token = api_login(backend_server, "inspector1")
-    pt_id = create_lighting_point(backend_server, admin_token, point_code="SL-E2E-NOTIF-001")
+    pt_id = create_lighting_point(
+        backend_server, admin_token, point_code="SL-E2E-NOTIF-001"
+    )
     # 真实业务副作用：人工建单 -> TICKET_CONFIRMED 通知本区域 ADMIN
     r_ticket = _api_post_idem(
         backend_server,
@@ -841,7 +953,10 @@ def _make_manual_review_ticket(backend_url: str, point_code: str) -> tuple[int, 
 
 
 def test_special_close_uploads_urge_evidence_and_resolves(
-    page: Page, frontend_url: str, backend_server: str, e2e_upload_files: dict[str, object]
+    page: Page,
+    frontend_url: str,
+    backend_server: str,
+    e2e_upload_files: dict[str, object],
 ) -> None:
     """SPECIAL_CLOSE 全流程：督促凭证上传 ID 精确出现在裁决体 -> CLOSED。"""
     backend = backend_server
@@ -853,7 +968,9 @@ def test_special_close_uploads_urge_evidence_and_resolves(
     page.locator('input[name="review-resolution"][value="SPECIAL_CLOSE"]').check()
 
     # 必填门禁：未填督促三件套前按钮 disabled
-    page.get_by_test_id("escalation-resolve-reason-input").fill("督促单位两次未果，特批关闭结案")
+    page.get_by_test_id("escalation-resolve-reason-input").fill(
+        "督促单位两次未果，特批关闭结案"
+    )
     page.get_by_test_id("escalation-urged-unit-input").fill("市政运维中心")
     assert page.get_by_test_id("escalation-resolve-btn").is_disabled()
 
@@ -865,7 +982,10 @@ def test_special_close_uploads_urge_evidence_and_resolves(
     uploaded_ids: list[int] = []
 
     def _capture_upload(resp: Any) -> None:
-        if resp.url.endswith(f"/tickets/{tid}/evidences") and resp.request.method == "POST":
+        if (
+            resp.url.endswith(f"/tickets/{tid}/evidences")
+            and resp.request.method == "POST"
+        ):
             assert resp.status in {200, 201}
             for item in resp.json():
                 uploaded_ids.append(int(item["id"]))
@@ -887,8 +1007,12 @@ def test_special_close_uploads_urge_evidence_and_resolves(
     assert resolve_body["resolution"] == "SPECIAL_CLOSE"
     assert resolve_body["urge_evidence_ids"] == uploaded_ids
     assert resolve_body["urged_unit"] == "市政运维中心"
-    parsed_urged_at = datetime.fromisoformat(resolve_body["urged_at"].replace("Z", "+00:00"))
-    assert parsed_urged_at.tzinfo is not None and parsed_urged_at.utcoffset() is not None
+    parsed_urged_at = datetime.fromisoformat(
+        resolve_body["urged_at"].replace("Z", "+00:00")
+    )
+    assert (
+        parsed_urged_at.tzinfo is not None and parsed_urged_at.utcoffset() is not None
+    )
 
     final = api_get(backend, admin_t, f"/api/v1/tickets/{tid}").json()
     assert final["status"] == "CLOSED"
@@ -897,7 +1021,10 @@ def test_special_close_uploads_urge_evidence_and_resolves(
 
 
 def test_special_close_upload_failure_blocks_resolve(
-    page: Page, frontend_url: str, backend_server: str, e2e_upload_files: dict[str, object]
+    page: Page,
+    frontend_url: str,
+    backend_server: str,
+    e2e_upload_files: dict[str, object],
 ) -> None:
     """客户端拦截的上传 500 -> 不发 review-resolve、待传文件保留；重试只成功上传一份。
 
@@ -910,7 +1037,9 @@ def test_special_close_upload_failure_blocks_resolve(
     page.goto(f"{frontend_url}/tickets/{tid}", wait_until="networkidle")
     page.get_by_test_id("escalation-manual-review-btn").click()
     page.locator('input[name="review-resolution"][value="SPECIAL_CLOSE"]').check()
-    page.get_by_test_id("escalation-resolve-reason-input").fill("督促单位两次未果，特批关闭结案")
+    page.get_by_test_id("escalation-resolve-reason-input").fill(
+        "督促单位两次未果，特批关闭结案"
+    )
     page.get_by_test_id("escalation-urged-unit-input").fill("市政运维中心")
     page.get_by_test_id("escalation-urged-at-input").fill("2026-11-26T19:00")
     page.get_by_test_id("escalation-urge-evidence-input").set_input_files(
@@ -920,7 +1049,9 @@ def test_special_close_upload_failure_blocks_resolve(
     resolve_posted: list[str] = []
 
     def _watch_resolve(request: Any) -> None:
-        if request.method == "POST" and request.url.endswith(f"/tickets/{tid}/review-resolve"):
+        if request.method == "POST" and request.url.endswith(
+            f"/tickets/{tid}/review-resolve"
+        ):
             resolve_posted.append(request.url)
 
     page.on("request", _watch_resolve)
@@ -943,7 +1074,9 @@ def test_special_close_upload_failure_blocks_resolve(
     ):
         page.get_by_test_id("escalation-resolve-btn").click()
         confirm_message_box(page, "确认裁决")
-    expect(page.get_by_test_id("error-banner-message")).to_contain_text("注入的上传失败")
+    expect(page.get_by_test_id("error-banner-message")).to_contain_text(
+        "注入的上传失败"
+    )
     assert resolve_posted == []
     assert page.locator(".pending-file-item").count() == 1
     after = api_get(backend, admin_t, f"/api/v1/tickets/{tid}").json()
@@ -972,7 +1105,9 @@ def test_special_close_upload_failure_blocks_resolve(
     assert len(uploads) == 1
     final = api_get(backend, admin_t, f"/api/v1/tickets/{tid}").json()
     assert final["status"] == "CLOSED"
-    urge_ids = [e["id"] for e in final["evidences"] if e["evidence_type"] == "ACCEPTANCE_PHOTO"]
+    urge_ids = [
+        e["id"] for e in final["evidences"] if e["evidence_type"] == "ACCEPTANCE_PHOTO"
+    ]
     assert urge_ids == [uploads[0]["id"]], "失败重试不得产生重复凭证"
 
 
@@ -997,9 +1132,9 @@ def test_technician_notification_links_to_dispatch_and_todo(
     )
     _dispatch(backend, admin_t, tid)  # tech1 首派
     # 管理员真实改派 -> 新 tech 通知携带 related_dispatch_id（dispatch.py:972-988）
-    cands = api_get(backend, admin_t, f"/api/v1/tickets/{tid}/dispatch-candidates").json()[
-        "candidates"
-    ]
+    cands = api_get(
+        backend, admin_t, f"/api/v1/tickets/{tid}/dispatch-candidates"
+    ).json()["candidates"]
     cand2 = next(c for c in cands if c["username"] == "tech2")
     r_reassign = _api_post_ticket_operation(
         backend,
@@ -1019,7 +1154,9 @@ def test_technician_notification_links_to_dispatch_and_todo(
         engine = create_async_engine(E2E_DATABASE_URL)
         try:
             async with AsyncSession(engine) as s:
-                tech = await s.scalar(select(Account).where(Account.username == "tech2"))
+                tech = await s.scalar(
+                    select(Account).where(Account.username == "tech2")
+                )
                 assert tech is not None
                 task = create_notification_task(
                     s,
@@ -1057,7 +1194,8 @@ def test_technician_notification_links_to_dispatch_and_todo(
     linked = next(
         n
         for n in mine
-        if n["event_type"] == "TICKET_DISPATCHED" and n.get("related_dispatch_id") == did
+        if n["event_type"] == "TICKET_DISPATCHED"
+        and n.get("related_dispatch_id") == did
     )
     plain = next(n for n in mine if n["id"] == plain_notif_id)
 
@@ -1121,13 +1259,18 @@ def test_repair_accept_succeeds_despite_refresh_failure(
         )
 
     def ticket_get_pred(url: Any) -> bool:
-        return bool(url.endswith(f"/api/v1/tickets/{tid}") or f"/api/v1/tickets/{tid}?" in url)
+        return bool(
+            url.endswith(f"/api/v1/tickets/{tid}") or f"/api/v1/tickets/{tid}?" in url
+        )
 
     page.route(ticket_get_pred, _fail_ticket_get)
 
     with (
         page.expect_response(
-            lambda r: r.url.endswith(f"/dispatches/{did}/accept") and r.request.method == "POST"
+            lambda r: (
+                r.url.endswith(f"/dispatches/{did}/accept")
+                and r.request.method == "POST"
+            )
         ) as accept_info,
         page.expect_response(
             lambda r: ticket_get_pred(r.url) and r.status == 500
@@ -1146,7 +1289,9 @@ def test_repair_accept_succeeds_despite_refresh_failure(
     expect(banner).to_be_visible()
     expect(banner).to_have_attribute("data-http-status", "500")
     expect(banner.get_by_test_id("error-banner-code")).to_have_text("INJECTED_REFRESH")
-    expect(banner.get_by_test_id("error-banner-message")).to_have_text("injected（请求编号：-）")
+    expect(banner.get_by_test_id("error-banner-message")).to_have_text(
+        "injected（请求编号：-）"
+    )
 
     # 恢复网络后真实后端确认 ACCEPTED
     page.unroute(ticket_get_pred, handler=_fail_ticket_get)

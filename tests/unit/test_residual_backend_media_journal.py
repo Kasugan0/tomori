@@ -69,7 +69,9 @@ async def test_commit_success_and_failure(tmp_path: Path) -> None:
             await journal.commit(cast(AsyncSession, session))
         await journal.rollback_and_cleanup(cast(AsyncSession, session))
         assert path.exists()
-        assert journal.state is (JournalState.UNKNOWN if failure else JournalState.COMMITTED)
+        assert journal.state is (
+            JournalState.UNKNOWN if failure else JournalState.COMMITTED
+        )
 
 
 @pytest.mark.asyncio
@@ -138,7 +140,9 @@ async def test_precommit_failure_rolls_back_before_commit(
     assert session.rolled_back and not session.started.is_set() and not path.exists()
 
 
-def test_annotation_identity_retries_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_annotation_identity_retries_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     journal = FileJournal()
     real_fstat = os.fstat
     calls = 0

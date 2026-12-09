@@ -21,10 +21,11 @@ depends_on: str | Sequence[str] | None = None
 
 
 def _run_integrity_assertions() -> None:
-    """Verify Scheme B circular/forward FKs and 5 DESIGN.md §4.5 integrity assertions."""
+    "Verify Scheme B circular/forward FKs and 5 DESIGN.md §4.5 integrity assertions."
     conn = op.get_bind()
 
-    # Verify Scheme B circular FK pair (1 inline + 1 delayed ALTER = 2 rows in pg_constraint)
+    # Verify the Scheme B circular FK pair in pg_constraint
+    # (1 inline + 1 delayed ALTER = 2 rows).
     circular_fks = set(
         conn.execute(
             sa.text(
@@ -51,11 +52,13 @@ def _run_integrity_assertions() -> None:
     }
     if circular_fks != expected_circular_fks:
         raise RuntimeError(
-            f"Circular FK verification failed: expected {sorted(expected_circular_fks)}, "
+            "Circular FK verification failed: "
+            f"expected {sorted(expected_circular_fks)}, "
             f"got {sorted(circular_fks)}"
         )
 
-    # Verify forward delayed FK from dispatch_records -> rework_orders (1 row in pg_constraint)
+    # Verify the delayed FK from dispatch_records to rework_orders
+    # (1 row in pg_constraint).
     forward_fks = (
         conn.execute(
             sa.text(
@@ -93,7 +96,8 @@ def _run_integrity_assertions() -> None:
     ).fetchall()
     if bad_region_rows:
         raise RuntimeError(
-            f"Integrity assertion 1 failed: fault_tickets/lighting_points region_id mismatch "
+            "Integrity assertion 1 failed: "
+            "fault_tickets/lighting_points region_id mismatch "
             f"({len(bad_region_rows)} rows)"
         )
 
@@ -116,7 +120,8 @@ def _run_integrity_assertions() -> None:
     ).fetchall()
     if bad_dispatch_scope_rows:
         raise RuntimeError(
-            f"Integrity assertion 2 failed: dispatch_records without matching REPAIR scope "
+            "Integrity assertion 2 failed: "
+            "dispatch_records without matching REPAIR scope "
             f"({len(bad_dispatch_scope_rows)} rows)"
         )
 
@@ -190,12 +195,15 @@ def _run_integrity_assertions() -> None:
     )
     missing_tables = expected_tables - found_tables
     if missing_tables:
-        raise RuntimeError(f"Integrity assertion 5 failed: missing tables {sorted(missing_tables)}")
+        raise RuntimeError(
+            f"Integrity assertion 5 failed: missing tables {sorted(missing_tables)}"
+        )
 
 
 def upgrade() -> None:
     """Create delayed circular and forward FKs, then run integrity assertions."""
-    # 1. Scheme B circular reverse FK: rework_orders.source_acceptance_id -> acceptance_records.id
+    # 1. Scheme B circular reverse FK:
+    # rework_orders.source_acceptance_id -> acceptance_records.id
     op.create_foreign_key(
         "fk_rework_orders_source_acceptance_id_acceptance_records",
         "rework_orders",

@@ -139,7 +139,10 @@ async def test_concurrent_opposite_reparenting_is_acyclic(
         AsyncSession(async_engine) as observer,
     ):
         await holder.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended('tomori:region-tree', 0))")
+            text(
+                "SELECT "
+                "pg_advisory_xact_lock(hashtextextended('tomori:region-tree', 0))"
+            )
         )
         pid = await holder.scalar(text("SELECT pg_backend_pid()"))
         assert pid is not None
@@ -179,7 +182,9 @@ async def test_concurrent_opposite_reparenting_is_acyclic(
     assert sorted(response.status_code for response in responses) == [200, 422]
     rejected = next(response for response in responses if response.status_code == 422)
     assert rejected.json()["error"]["code"] == "VALIDATION_ERROR"
-    winner = (a, b)[next(i for i, response in enumerate(responses) if response.status_code == 200)]
+    winner = (a, b)[
+        next(i for i, response in enumerate(responses) if response.status_code == 200)
+    ]
     loser = b if winner == a else a
     async with AsyncSession(async_engine) as session:
         rows = (await session.scalars(select(MaintenanceRegion))).all()

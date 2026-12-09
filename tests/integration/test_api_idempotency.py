@@ -1,4 +1,7 @@
-"""L2 API 12 idempotent POST endpoints, replay/mismatch, and real-PG concurrency tests."""
+(
+    """L2 API 12 idempotent POST endpoints, replay/mismatch, and real-PG """
+    """concurrency tests."""
+)
 
 from __future__ import annotations
 
@@ -37,14 +40,19 @@ async def _assert_idempotent_json_cycle(
     expected_status: int,
     operation: tuple[int, str] | None = None,
 ) -> dict[str, Any]:
-    """Verify missing/invalid key -> first 2xx -> replay -> payload mismatch for one POST."""
+    (
+        """Verify missing/invalid key -> first 2xx -> replay -> payload """
+        """mismatch for one POST."""
+    )
     if operation is None:
         request_headers = {**headers, "Idempotency-Key": new_idem_key("idem-ok")}
         missing_code = "IDEMPOTENCY_KEY_REQUIRED"
         invalid_code = "IDEMPOTENCY_KEY_INVALID"
     else:
         ticket_id, kind = operation
-        request_headers = await ticket_operation_headers(client, headers, ticket_id, kind)
+        request_headers = await ticket_operation_headers(
+            client, headers, ticket_id, kind
+        )
         missing_code = invalid_code = "OPERATION_IDENTITY_INVALID"
     key = request_headers["Idempotency-Key"]
 
@@ -52,7 +60,9 @@ async def _assert_idempotent_json_cycle(
     missing_key_headers = request_headers.copy()
     del missing_key_headers["Idempotency-Key"]
     r_req = await client.post(path, json=payload, headers=missing_key_headers)
-    assert r_req.status_code == 400, f"{path} missing key -> {r_req.status_code}: {r_req.text}"
+    assert r_req.status_code == 400, (
+        f"{path} missing key -> {r_req.status_code}: {r_req.text}"
+    )
     assert r_req.json()["error"]["code"] == missing_code
 
     # 2. Invalid Idempotency-Key -> 400
@@ -62,7 +72,9 @@ async def _assert_idempotent_json_cycle(
             json=payload,
             headers={**request_headers, "Idempotency-Key": bad_key},
         )
-        assert r_inv.status_code == 400, f"{path} invalid key -> {r_inv.status_code}: {r_inv.text}"
+        assert r_inv.status_code == 400, (
+            f"{path} invalid key -> {r_inv.status_code}: {r_inv.text}"
+        )
         assert r_inv.json()["error"]["code"] == invalid_code
 
     # 3. Valid request -> expected 2xx (no X-Idempotent-Replay)
@@ -71,7 +83,9 @@ async def _assert_idempotent_json_cycle(
         json=payload,
         headers=request_headers,
     )
-    assert r_ok.status_code == expected_status, f"{path} ok -> {r_ok.status_code}: {r_ok.text}"
+    assert r_ok.status_code == expected_status, (
+        f"{path} ok -> {r_ok.status_code}: {r_ok.text}"
+    )
     assert r_ok.headers.get("x-idempotent-replay") is None
     first_body: dict[str, Any] = r_ok.json()
 
@@ -92,13 +106,21 @@ async def _assert_idempotent_json_cycle(
             json=mismatch_payload,
             headers=request_headers,
         )
-        assert r_mis.status_code == 422, f"{path} mismatch -> {r_mis.status_code}: {r_mis.text}"
+        assert r_mis.status_code == 422, (
+            f"{path} mismatch -> {r_mis.status_code}: {r_mis.text}"
+        )
         assert r_mis.json()["error"]["code"] == "IDEMPOTENCY_PAYLOAD_MISMATCH"
 
     # 6. Exactly 1 audit_logs row for this idempotency key
     async with AsyncSession(engine, expire_on_commit=False) as s:
         cnt = int(
-            (await s.scalar(select(func.count(AuditLog.id)).where(AuditLog.idempotency_key == key)))
+            (
+                await s.scalar(
+                    select(func.count(AuditLog.id)).where(
+                        AuditLog.idempotency_key == key
+                    )
+                )
+            )
             or 0
         )
         assert cnt == 1
@@ -114,7 +136,9 @@ async def test_all_12_idempotent_posts_cycle(
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     tech1_hdr = await auth_headers_for(api_client, "tech1")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     pt1 = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     pt2 = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0002")
 
@@ -228,7 +252,9 @@ async def test_all_12_idempotent_posts_cycle(
 
     # ── #6: POST /tickets/{id}/dispatch ──
     cands = (
-        await api_client.get(f"/api/v1/tickets/{manual_tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{manual_tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     t1_c = next(c for c in cands if c["username"] == "tech1")
     t2_c = next(c for c in cands if c["username"] == "tech2")
@@ -283,19 +309,23 @@ async def test_all_12_idempotent_posts_cycle(
         expected_status=200,
     )
 
-    # Re-dispatch so we can test #9 accept, #10 complete, #11 acceptance, #12 review-resolve
+    # Re-dispatch so we can test #9 accept, #10 complete, #11 acceptance, #12
+    # review-resolve
     r_d3 = await api_client.post(
         f"/api/v1/tickets/{manual_tid}/dispatch",
         json={
             "technician_account_id": t1_c["account_id"],
             "scope_authorization_id": t1_c["scope_authorization_id"],
         },
-        headers=await ticket_operation_headers(api_client, admin_hdr, manual_tid, "dispatch"),
+        headers=await ticket_operation_headers(
+            api_client, admin_hdr, manual_tid, "dispatch"
+        ),
     )
     assert r_d3.status_code == 201
     d3_id = int(r_d3.json()["id"])
 
-    # ── #9: POST /dispatches/{id}/accept (body-less endpoint: payload_hash derived from route) ──
+    # ── #9: POST /dispatches/{id}/accept (body-less endpoint: payload_hash derived from
+    # route) ──
     await _assert_idempotent_json_cycle(
         api_client,
         async_engine,
@@ -386,7 +416,9 @@ async def test_all_12_idempotent_posts_cycle(
             "technician_account_id": t1_c["account_id"],
             "scope_authorization_id": t1_c["scope_authorization_id"],
         },
-        headers=await ticket_operation_headers(api_client, admin_hdr, rev_tid, "dispatch"),
+        headers=await ticket_operation_headers(
+            api_client, admin_hdr, rev_tid, "dispatch"
+        ),
     )
     dr_id = int(r_dr.json()["id"])
     await api_client.post(
@@ -414,11 +446,16 @@ async def test_ordinary_idempotent_replay_preserves_request_id_contract(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Audit the original opaque ID on every business row and echo the replay's own ID."""
+    (
+        """Audit the original opaque ID on every business row and echo the """
+        """replay's own ID."""
+    )
     inspector_headers = await auth_headers_for(api_client, "inspector1")
     points = await api_client.get("/api/v1/lighting-points", headers=inspector_headers)
     assert points.status_code == 200, points.text
-    point = next(p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001")
+    point = next(
+        p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001"
+    )
     path = "/api/v1/tickets"
     key = new_idem_key("request-id")
     headers = {**inspector_headers, "Idempotency-Key": key}
@@ -482,10 +519,15 @@ async def test_concurrent_gather_invariants_without_artificial_delay(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Natural asyncio.gather on POST /tickets preserves §6.5 invariants: +1 ticket, 1 audit key."""
+    (
+        """Natural asyncio.gather on POST /tickets preserves §6.5 invariants: """
+        """+1 ticket, 1 audit key."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
 
     shared_key = new_idem_key("gather-nat")
@@ -514,7 +556,9 @@ async def test_concurrent_gather_invariants_without_artificial_delay(
         a_cnt = int(
             (
                 await s.scalar(
-                    select(func.count(AuditLog.id)).where(AuditLog.idempotency_key == shared_key)
+                    select(func.count(AuditLog.id)).where(
+                        AuditLog.idempotency_key == shared_key
+                    )
                 )
             )
             or 0
@@ -533,7 +577,9 @@ async def test_concurrent_advisory_lock_triggers_409_in_progress_real_pg(
 
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
 
     real_analyze_image = vision_client_mod.analyze_image
@@ -571,7 +617,10 @@ async def test_concurrent_advisory_lock_triggers_409_in_progress_real_pg(
             await asyncio.wait_for(async_lock_held.wait(), timeout=10)
             return await api_client.post(
                 "/api/v1/tickets/ai-candidates",
-                data={"lighting_point_id": str(pt["id"]), "scene_lighting_hint": "night"},
+                data={
+                    "lighting_point_id": str(pt["id"]),
+                    "scene_lighting_hint": "night",
+                },
                 files=[("files", ("occ.png", occluded_png, "image/png"))],
                 headers={**insp_hdr, "Idempotency-Key": shared_key},
             )
@@ -598,7 +647,8 @@ async def test_concurrent_advisory_lock_triggers_409_in_progress_real_pg(
     assert r2.status_code == 409, r2.text
     assert r2.json()["error"]["code"] == "IDEMPOTENCY_REQUEST_IN_PROGRESS"
 
-    # Once Req 1 commits & frees the advisory lock, Req 3 with same key & payload replays 201
+    # Once Req 1 commits & frees the advisory lock, Req 3 with same key & payload
+    # replays 201
     r3 = await api_client.post(
         "/api/v1/tickets/ai-candidates",
         data={"lighting_point_id": str(pt["id"]), "scene_lighting_hint": "night"},

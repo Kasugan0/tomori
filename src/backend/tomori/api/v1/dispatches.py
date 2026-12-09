@@ -1,24 +1,38 @@
-"""派工流转、改派、维修过程与耗材使用路由（10 个端点，docs/API.md §2.4）。"""
+"""派工记录、流转、维修过程与耗材使用路由。"""
 
 from __future__ import annotations
 
-from typing import cast
+from functools import partial
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Path, Query
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select
+from sqlalchemy import Row, Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from tomori.api.access import audit_manage_denied
 from tomori.api.deps import (
     CurrentPrincipal,
     RequestContext,
-    audit_forbidden_attempt,
     get_request_context,
     require_roles,
 )
-from tomori.api.idempotency import IdempotentOutcome, hash_json_payload, run_idempotent
+from tomori.api.errors import error_responses
+from tomori.api.idempotency import (
+    IdempotentOutcome,
+    hash_json_payload,
+    run_idempotent_request,
+)
 from tomori.api.operation_fence import run_fenced
-from tomori.api.operation_preflight import OperationRequest, operation_preflight
+from tomori.api.operation_preflight import (
+    OPERATION_ERRORS,
+    OPERATION_WRITE_OPENAPI,
+    OperationRequest,
+    operation_preflight,
+)
+from tomori.api.v1._dispatch_responses import (
+    build_repair_process_out,
+    enrich_dispatch_out,
+)
 from tomori.db.session import get_session
 from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
@@ -28,13 +42,7 @@ from tomori.models.lighting_point import LightingPoint
 from tomori.models.maintenance_region import MaintenanceRegion
 from tomori.models.material_usage import MaterialUsage
 from tomori.models.repair_process import RepairProcess
-from tomori.schemas.common import (
-    DispatchStatus,
-    FaultType,
-    PaginatedResponse,
-    PriorityCode,
-    TicketStatus,
-)
+from tomori.schemas.common import DispatchStatus, PaginatedResponse
 from tomori.schemas.dispatch import (
     CompleteRepairIn,
     CompleteRepairResponseOut,
@@ -47,16 +55,15 @@ from tomori.schemas.dispatch import (
     TicketReassignIn,
 )
 from tomori.services.authorization import guard_actor_write
-from tomori.services.dispatch import (
+from tomori.services.dispatching.repair import patch_repair_process
+from tomori.services.dispatching.service import (
     accept_dispatch,
     complete_dispatch,
     escalate_dispatch,
-    patch_repair_process,
     reassign_ticket,
     reject_dispatch,
 )
 from tomori.services.exceptions import (
-    FORBIDDEN_REGION_SCOPE,
     FORBIDDEN_ROLE,
     RESOURCE_NOT_FOUND,
     AppError,
@@ -65,106 +72,53 @@ from tomori.services.request_identity import (
     audit_snapshot_with_raw_request_id,
     canonical_audit_request_id,
 )
-from tomori.services.ticket_service import ticket_to_out
+from tomori.services.tickets.detail import dispatch_record_out, ticket_to_out
 
 router = APIRouter(tags=["dispatches"])
 
+_REASSIGN_PREFLIGHT = operation_preflight("reassign", ("ADMIN",))
 
-async def _enrich_dispatch_out(
-    session: AsyncSession,
-    dispatch: DispatchRecord,
+
+def _dispatch_outcome(
     *,
-    ticket: FaultTicket | None = None,
-) -> DispatchRecordOut:
-    t = ticket or await session.scalar(
-        select(FaultTicket).where(FaultTicket.id == dispatch.ticket_id)
+    body: dict[str, object],
+    resource_type: str,
+    resource_id: int,
+    ticket_id: int,
+    request_payload: dict[str, object],
+    audits: list[AuditLog],
+) -> IdempotentOutcome:
+    """用首条审计填充主审计字段，其余条目交给幂等执行器一并持久化。"""
+    primary_audit = audits[0]
+    return IdempotentOutcome(
+        status_code=200,
+        body=body,
+        action=primary_audit.action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        ticket_id=ticket_id,
+        business_snapshot_json=primary_audit.business_snapshot_json,
+        sanitized_request_payload=request_payload,
+        extra_audits=audits[1:],
     )
-    tech = await session.scalar(select(Account).where(Account.id == dispatch.technician_account_id))
-    reg_name = await session.scalar(
-        select(MaintenanceRegion.name).where(MaintenanceRegion.id == dispatch.region_id)
-    )
-    pt = (
-        await session.scalar(select(LightingPoint).where(LightingPoint.id == t.lighting_point_id))
-        if t is not None
-        else None
-    )
-    await session.flush()
-    await session.refresh(dispatch)
-    out = DispatchRecordOut.model_validate(dispatch)
-    if t is not None:
-        out.ticket_no = t.ticket_no
-        out.ticket_status = cast(TicketStatus, t.status)
-        out.ticket_priority = cast("PriorityCode | None", t.priority)
-        out.ticket_fault_type = cast(FaultType, t.fault_type)
-        out.ticket_title = t.title
-        out.repair_deadline_at = t.repair_deadline_at
-    if pt is not None:
-        out.point_code = pt.point_code
-        out.point_name = pt.name
-    out.region_name = reg_name
-    if tech is not None:
-        out.technician_username = tech.username
-        out.technician_full_name = tech.full_name
-    return out
-
-
-async def _build_repair_process_out(
-    session: AsyncSession,
-    rp: RepairProcess,
-) -> RepairProcessOut:
-    await session.flush()
-    await session.refresh(rp)
-    mats = (
-        await session.scalars(
-            select(MaterialUsage)
-            .where(MaterialUsage.repair_process_id == rp.id)
-            .order_by(MaterialUsage.id.asc())
-        )
-    ).all()
-    out = RepairProcessOut.model_validate(rp)
-    out.materials = [
-        MaterialUsageOut(
-            id=m.id,
-            repair_process_id=m.repair_process_id,
-            ticket_id=m.ticket_id,
-            material_code=m.material_code,
-            material_name=m.material_name,
-            quantity=float(m.quantity),
-            unit=m.unit,  # type: ignore[arg-type]
-            unit_price=float(m.unit_price) if m.unit_price is not None else None,
-            created_at=m.created_at,
-        )
-        for m in mats
-    ]
-    return out
 
 
 # 1. POST /tickets/{id}/reassign (幂等 #7)
 @router.post(
     "/tickets/{ticket_id}/reassign",
+    openapi_extra=OPERATION_WRITE_OPENAPI,
+    responses=OPERATION_ERRORS,
     response_model=DispatchRecordOut,
     summary="管理员改派 / 升级改派（仅 ADMIN）",
 )
 async def reassign_ticket_route(
     ticket_id: int,
     payload: TicketReassignIn,
-    operation: OperationRequest = Depends(operation_preflight("reassign", ("ADMIN",))),  # noqa: B008
+    operation: OperationRequest = Depends(_REASSIGN_PREFLIGHT),
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
     principal = operation.principal
-
-    async def on_manage_denied(ticket: FaultTicket) -> None:
-        await audit_forbidden_attempt(
-            ctx,
-            account=principal.account,
-            role_code=principal.role_code,
-            error_code=FORBIDDEN_REGION_SCOPE,
-            resource_type="FAULT_TICKET",
-            resource_id=ticket.id,
-            ticket_id=ticket.id,
-            reason=f"missing MANAGE scope for region_id={ticket.region_id}",
-        )
 
     async def _handler(tx: AsyncSession) -> IdempotentOutcome:
         new_disp, updated_ticket, audits = await reassign_ticket(
@@ -173,20 +127,16 @@ async def reassign_ticket_route(
             payload=payload,
             actor=principal.account,
             actor_role_code=principal.role_code,
-            on_manage_denied=on_manage_denied,
+            on_manage_denied=partial(audit_manage_denied, ctx, principal),
         )
-        d_out = await _enrich_dispatch_out(tx, new_disp, ticket=updated_ticket)
-        primary_audit = audits[0]
-        return IdempotentOutcome(
-            status_code=200,
+        d_out = await enrich_dispatch_out(tx, new_disp, ticket=updated_ticket)
+        return _dispatch_outcome(
             body=d_out.model_dump(mode="json"),
-            action=primary_audit.action,
             resource_type="DISPATCH",
             resource_id=new_disp.id,
             ticket_id=updated_ticket.id,
-            business_snapshot_json=primary_audit.business_snapshot_json,
-            sanitized_request_payload=payload.model_dump(mode="json"),
-            extra_audits=audits[1:],
+            request_payload=payload.model_dump(mode="json"),
+            audits=audits,
         )
 
     return await run_fenced(
@@ -197,6 +147,46 @@ async def reassign_ticket_route(
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
         allowed_roles=operation.allowed_roles,
         handler=_handler,
+    )
+
+
+type _DispatchFields = tuple[DispatchRecord, FaultTicket, str, str, str, str, str]
+
+
+def _visible_dispatches(
+    principal: CurrentPrincipal, technician_account_id: int | None = None
+) -> Select[_DispatchFields]:
+    stmt = (
+        select(
+            DispatchRecord,
+            FaultTicket,
+            MaintenanceRegion.name,
+            LightingPoint.point_code,
+            LightingPoint.name,
+            Account.username,
+            Account.full_name,
+        )
+        .join(FaultTicket, FaultTicket.id == DispatchRecord.ticket_id)
+        .join(MaintenanceRegion, MaintenanceRegion.id == DispatchRecord.region_id)
+        .join(LightingPoint, LightingPoint.id == FaultTicket.lighting_point_id)
+        .join(Account, Account.id == DispatchRecord.technician_account_id)
+    )
+    if principal.role_code == "TECHNICIAN":
+        technician_account_id = principal.account.id
+    if technician_account_id is not None:
+        stmt = stmt.where(DispatchRecord.technician_account_id == technician_account_id)
+
+    return stmt
+
+
+def _dispatch_row_out(row: Row[_DispatchFields]) -> DispatchRecordOut:
+    dispatch, ticket, region, point_code, point_name, username, full_name = row._tuple()
+    return dispatch_record_out(
+        dispatch,
+        ticket=ticket,
+        region_name=region,
+        point=(point_code, point_name),
+        technician=(username, full_name),
     )
 
 
@@ -215,55 +205,48 @@ async def list_dispatches(
     principal: CurrentPrincipal = Depends(require_roles("ADMIN", "TECHNICIAN")),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> PaginatedResponse[DispatchRecordOut]:
-    stmt = (
-        select(
-            DispatchRecord,
-            FaultTicket,
-            MaintenanceRegion.name,
-            LightingPoint.point_code,
-            LightingPoint.name,
-            Account.username,
-            Account.full_name,
-        )
-        .join(FaultTicket, FaultTicket.id == DispatchRecord.ticket_id)
-        .join(MaintenanceRegion, MaintenanceRegion.id == DispatchRecord.region_id)
-        .join(LightingPoint, LightingPoint.id == FaultTicket.lighting_point_id)
-        .join(Account, Account.id == DispatchRecord.technician_account_id)
-    )
-    if principal.role_code == "TECHNICIAN":
-        stmt = stmt.where(DispatchRecord.technician_account_id == principal.account.id)
-    elif technician_account_id is not None:
-        stmt = stmt.where(DispatchRecord.technician_account_id == technician_account_id)
-
+    stmt = _visible_dispatches(principal, technician_account_id)
     if dispatch_status is not None:
         stmt = stmt.where(DispatchRecord.status == dispatch_status)
     if ticket_id is not None:
         stmt = stmt.where(DispatchRecord.ticket_id == ticket_id)
 
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
+    total = (
+        await session.scalar(select(func.count()).select_from(stmt.subquery()))
+    ) or 0
     rows = (
         await session.execute(
-            stmt.order_by(DispatchRecord.id.desc()).offset((page - 1) * page_size).limit(page_size)
+            stmt.order_by(DispatchRecord.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
         )
     ).all()
-    items: list[DispatchRecordOut] = []
-    for disp, t, rname, pcode, pname, uname, fname in rows:
-        out = DispatchRecordOut.model_validate(disp)
-        out.ticket_no = t.ticket_no
-        out.ticket_status = cast(TicketStatus, t.status)
-        out.ticket_priority = cast("PriorityCode | None", t.priority)
-        out.ticket_fault_type = cast(FaultType, t.fault_type)
-        out.ticket_title = t.title
-        out.repair_deadline_at = t.repair_deadline_at
-        out.region_name = rname
-        out.point_code = pcode
-        out.point_name = pname
-        out.technician_username = uname
-        out.technician_full_name = fname
-        items.append(out)
+    items = [_dispatch_row_out(row) for row in rows]
     return PaginatedResponse[DispatchRecordOut](
         items=items, total=int(total), page=page, page_size=page_size
     )
+
+
+@router.get(
+    "/dispatches/{dispatch_id}",
+    response_model=DispatchRecordOut,
+    responses=error_responses(404),
+    summary="查询单条派工记录（维修员仅可查看本人记录）",
+)
+async def get_dispatch(
+    dispatch_id: int = Path(ge=1, le=2**63 - 1),
+    principal: CurrentPrincipal = Depends(require_roles("ADMIN", "TECHNICIAN")),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> DispatchRecordOut:
+    stmt = _visible_dispatches(principal).where(DispatchRecord.id == dispatch_id)
+    row = (await session.execute(stmt)).one_or_none()
+    if row is None:
+        raise AppError(
+            RESOURCE_NOT_FOUND,
+            "派工记录不存在",
+            {"resource_type": "DISPATCH", "resource_id": dispatch_id},
+        )
+    return _dispatch_row_out(row)
 
 
 # 3. POST /dispatches/{id}/accept (幂等 #8)
@@ -288,32 +271,24 @@ async def accept_dispatch_route(
             actor=principal.account,
             actor_role_code=principal.role_code,
         )
-        out = await _enrich_dispatch_out(tx, updated_disp, ticket=updated_ticket)
-        primary_audit = audits[0]
-        return IdempotentOutcome(
-            status_code=200,
+        out = await enrich_dispatch_out(tx, updated_disp, ticket=updated_ticket)
+        return _dispatch_outcome(
             body=out.model_dump(mode="json"),
-            action=primary_audit.action,
             resource_type="DISPATCH",
             resource_id=updated_disp.id,
             ticket_id=updated_ticket.id,
-            business_snapshot_json=primary_audit.business_snapshot_json,
-            sanitized_request_payload={},
-            extra_audits=audits[1:],
+            request_payload={},
+            audits=audits,
         )
 
-    return await run_idempotent(
+    return await run_idempotent_request(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        authenticated_token_version=principal.authenticated_token_version,
-        method=ctx.method,
-        path=ctx.path,
+        principal,
+        ctx,
         idempotency_key=idempotency_key,
-        payload_hash=hash_json_payload({"dispatch_id": dispatch_id, "action": "accept"}),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
+        payload_hash=hash_json_payload(
+            {"dispatch_id": dispatch_id, "action": "accept"}
+        ),
         handler=_handler,
     )
 
@@ -341,32 +316,22 @@ async def reject_dispatch_route(
             actor=principal.account,
             actor_role_code=principal.role_code,
         )
-        out = await _enrich_dispatch_out(tx, updated_disp, ticket=updated_ticket)
-        primary_audit = audits[0]
-        return IdempotentOutcome(
-            status_code=200,
+        out = await enrich_dispatch_out(tx, updated_disp, ticket=updated_ticket)
+        return _dispatch_outcome(
             body=out.model_dump(mode="json"),
-            action=primary_audit.action,
             resource_type="DISPATCH",
             resource_id=updated_disp.id,
             ticket_id=updated_ticket.id,
-            business_snapshot_json=primary_audit.business_snapshot_json,
-            sanitized_request_payload=payload.model_dump(mode="json"),
-            extra_audits=audits[1:],
+            request_payload=payload.model_dump(mode="json"),
+            audits=audits,
         )
 
-    return await run_idempotent(
+    return await run_idempotent_request(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        authenticated_token_version=principal.authenticated_token_version,
-        method=ctx.method,
-        path=ctx.path,
+        principal,
+        ctx,
         idempotency_key=idempotency_key,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
         handler=_handler,
     )
 
@@ -382,6 +347,7 @@ async def escalate_dispatch_route(
     payload: DispatchEscalateIn,
     principal: CurrentPrincipal = Depends(require_roles("TECHNICIAN")),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
+    ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> DispatchRecordOut:
     await guard_actor_write(session, principal)
     updated_disp, updated_ticket = await escalate_dispatch(
@@ -390,8 +356,9 @@ async def escalate_dispatch_route(
         escalate_reason=payload.escalate_reason,
         actor=principal.account,
         actor_role_code=principal.role_code,
+        request_id=ctx.request_id,
     )
-    out = await _enrich_dispatch_out(session, updated_disp, ticket=updated_ticket)
+    out = await enrich_dispatch_out(session, updated_disp, ticket=updated_ticket)
     await session.commit()
     return out
 
@@ -421,7 +388,7 @@ async def complete_dispatch_route(
         )
         await tx.flush()
         await tx.refresh(updated_ticket)
-        d_out = await _enrich_dispatch_out(tx, updated_disp, ticket=updated_ticket)
+        d_out = await enrich_dispatch_out(tx, updated_disp, ticket=updated_ticket)
         t_out = ticket_to_out(updated_ticket)
         resp_body = CompleteRepairResponseOut(
             dispatch=d_out,
@@ -431,31 +398,21 @@ async def complete_dispatch_route(
         ).model_dump(mode="json")
         # 兼容 stage1-backend-spec-api.md:266 中的历史别名字段
         resp_body["dispatcher"] = resp_body["dispatch"]
-        primary_audit = audits[0]
-        return IdempotentOutcome(
-            status_code=200,
+        return _dispatch_outcome(
             body=resp_body,
-            action=primary_audit.action,
             resource_type="REPAIR",
             resource_id=repair.id,
             ticket_id=updated_ticket.id,
-            business_snapshot_json=primary_audit.business_snapshot_json,
-            sanitized_request_payload=payload.model_dump(mode="json"),
-            extra_audits=audits[1:],
+            request_payload=payload.model_dump(mode="json"),
+            audits=audits,
         )
 
-    return await run_idempotent(
+    return await run_idempotent_request(
         session,
-        actor=principal.account,
-        actor_role_code=principal.role_code,
-        authenticated_token_version=principal.authenticated_token_version,
-        method=ctx.method,
-        path=ctx.path,
+        principal,
+        ctx,
         idempotency_key=idempotency_key,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
-        request_id=ctx.request_id,
-        client_ip=ctx.client_ip,
-        user_agent=ctx.user_agent,
         handler=_handler,
     )
 
@@ -482,13 +439,17 @@ async def list_repair_processes(
     if ticket_id is not None:
         stmt = stmt.where(RepairProcess.ticket_id == ticket_id)
 
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
+    total = (
+        await session.scalar(select(func.count()).select_from(stmt.subquery()))
+    ) or 0
     rows = (
         await session.scalars(
-            stmt.order_by(RepairProcess.id.desc()).offset((page - 1) * page_size).limit(page_size)
+            stmt.order_by(RepairProcess.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
         )
     ).all()
-    items = [await _build_repair_process_out(session, rp) for rp in rows]
+    items = [await build_repair_process_out(session, rp) for rp in rows]
     return PaginatedResponse[RepairProcessOut](
         items=items, total=int(total), page=page, page_size=page_size
     )
@@ -505,16 +466,21 @@ async def get_repair_process(
     principal: CurrentPrincipal = Depends(require_roles("ADMIN", "TECHNICIAN")),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> RepairProcessOut:
-    rp = await session.scalar(select(RepairProcess).where(RepairProcess.id == repair_process_id))
+    rp = await session.scalar(
+        select(RepairProcess).where(RepairProcess.id == repair_process_id)
+    )
     if rp is None:
         raise AppError(
             RESOURCE_NOT_FOUND,
             "维修过程记录不存在",
             {"resource_type": "REPAIR", "resource_id": repair_process_id},
         )
-    if principal.role_code != "ADMIN" and rp.technician_account_id != principal.account.id:
+    if (
+        principal.role_code != "ADMIN"
+        and rp.technician_account_id != principal.account.id
+    ):
         raise AppError(FORBIDDEN_ROLE, "仅 ADMIN 或本人维修人员可查看此维修过程")
-    return await _build_repair_process_out(session, rp)
+    return await build_repair_process_out(session, rp)
 
 
 # 9. PATCH /repair-processes/{id}
@@ -534,7 +500,9 @@ async def patch_repair_process_route(
     before: dict[str, object] = {}
 
     async def capture_before(repair: RepairProcess) -> None:
-        before.update((await _build_repair_process_out(session, repair)).model_dump(mode="json"))
+        before.update(
+            (await build_repair_process_out(session, repair)).model_dump(mode="json")
+        )
 
     updated = await patch_repair_process(
         session,
@@ -544,7 +512,7 @@ async def patch_repair_process_route(
         actor_role_code=principal.role_code,
         before_update=capture_before,
     )
-    after = await _build_repair_process_out(session, updated)
+    after = await build_repair_process_out(session, updated)
     req_uuid = canonical_audit_request_id(ctx.request_id)
     session.add(
         AuditLog(
@@ -560,7 +528,8 @@ async def patch_repair_process_route(
             path=ctx.path[:256],
             response_status=200,
             business_snapshot_json=audit_snapshot_with_raw_request_id(
-                {"before": before, "after": after.model_dump(mode="json")}, ctx.request_id
+                {"before": before, "after": after.model_dump(mode="json")},
+                ctx.request_id,
             ),
             client_ip=ctx.client_ip,
             user_agent=ctx.user_agent[:256] if ctx.user_agent else None,
@@ -594,26 +563,17 @@ async def list_material_usages(
     if repair_process_id is not None:
         stmt = stmt.where(MaterialUsage.repair_process_id == repair_process_id)
 
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
+    total = (
+        await session.scalar(select(func.count()).select_from(stmt.subquery()))
+    ) or 0
     rows = (
         await session.scalars(
-            stmt.order_by(MaterialUsage.id.desc()).offset((page - 1) * page_size).limit(page_size)
+            stmt.order_by(MaterialUsage.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
         )
     ).all()
-    items = [
-        MaterialUsageOut(
-            id=m.id,
-            repair_process_id=m.repair_process_id,
-            ticket_id=m.ticket_id,
-            material_code=m.material_code,
-            material_name=m.material_name,
-            quantity=float(m.quantity),
-            unit=m.unit,  # type: ignore[arg-type]
-            unit_price=float(m.unit_price) if m.unit_price is not None else None,
-            created_at=m.created_at,
-        )
-        for m in rows
-    ]
+    items = [MaterialUsageOut.model_validate(material) for material in rows]
     return PaginatedResponse[MaterialUsageOut](
         items=items, total=int(total), page=page, page_size=page_size
     )

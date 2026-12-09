@@ -1,13 +1,21 @@
-"""P1 business transition negative path gap tests: wrong-source-state 422 + detail keys.
-
-All transitions exercised through the real API against real PG17:
-- ticket transitions: `confirm`/`cancel`/`regrade`/`review-resolve`/`acceptance`/`reassign`
-- dispatch transitions: `accept`/`reject`/`complete`/`escalate`
-- error `details` keys asserted precisely (`allowed_from`/`from_status`/`ticket_status`)
-- `deps` `FORBIDDEN_REGION_SCOPE` combos (scope gate precedes state gate)
-- `services/grading.py` `VALIDATION_ERROR` on malformed inputs (service-level)
-- `api/idempotency.py`: 4xx doesn't consume keys; replay only for 2xx
-"""
+(
+    """P1 business transition negative path gap"""
+    """ tests: wrong-source-state 422 + detail """
+    """keys.\n\nAll transitions exercised through"""
+    """ the real API against real PG17:\n- ticke"""
+    """t transitions: `confirm`/`cancel`/`regra"""
+    """de`/`review-resolve`/`acceptance`/`reass"""
+    """ign`\n- dispatch transitions: `accept`/`r"""
+    """eject`/`complete`/`escalate`\n- error `de"""
+    """tails` keys asserted precisely (`allowed"""
+    """_from`/`from_status`/`ticket_status`)\n- """
+    """`deps` `FORBIDDEN_REGION_SCOPE` combos ("""
+    """scope gate precedes state gate)\n- `servi"""
+    """ces/grading.py` `VALIDATION_ERROR` on ma"""
+    """lformed inputs (service-level)\n- `api/id"""
+    """empotency.py`: 4xx doesn't consume keys;"""
+    """ replay only for 2xx\n"""
+)
 
 from __future__ import annotations
 
@@ -53,9 +61,9 @@ async def _mk_ticket(
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     pt = next(
         p
-        for p in (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
-            "items"
-        ]
+        for p in (
+            await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+        ).json()["items"]
         if p["point_code"] == point_code
     )
     r = await api_client.post(
@@ -75,14 +83,18 @@ async def _mk_ticket(
 async def _mk_ai_draft(
     api_client: AsyncClient, *, idem_prefix: str
 ) -> tuple[int, dict[str, Any], dict[str, Any]]:
-    """Create an AI_CANDIDATE_PENDING draft (baseline occluded image). Returns (id, hdrs)."""
+    (
+        """Create an AI_CANDIDATE_PENDING draft (ba"""
+        """seline occluded image). Returns (id, hdr"""
+        """s)."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     pt = next(
         p
-        for p in (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
-            "items"
-        ]
+        for p in (
+            await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+        ).json()["items"]
         if p["point_code"] == "SL-ZZ-JS-0002"
     )
     buf = io.BytesIO()
@@ -101,9 +113,13 @@ async def _mk_ai_draft(
     return int(r.json()["ticket"]["id"]), admin_hdr, insp_hdr
 
 
-async def _dispatch(api_client: AsyncClient, tid: int, admin_hdr: dict[str, Any]) -> int:
+async def _dispatch(
+    api_client: AsyncClient, tid: int, admin_hdr: dict[str, Any]
+) -> int:
     cands = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     cand = next(c for c in cands if c["username"] == "tech1")
     r = await api_client.post(
@@ -121,14 +137,19 @@ async def _dispatch(api_client: AsyncClient, tid: int, admin_hdr: dict[str, Any]
 async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys(
     api_client: AsyncClient,
 ) -> None:
-    """confirm/cancel/regrade/review-resolve wrong-state -> 422 INVALID_STATE_TRANSITION."""
+    (
+        """confirm/cancel/regrade/review-resolve wr"""
+        """ong-state -> 422 INVALID_STATE_TRANSITIO"""
+        """N."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
     # manual ticket is PENDING_DISPATCH (not AI_CANDIDATE_PENDING)
     tid, _, _ = await _mk_ticket(api_client, title="P1 流转负路径", idem_prefix="p1t")
 
-    # confirm requires AI_CANDIDATE_PENDING -> 422; schema-valid decisions reach state gate
+    # confirm requires AI_CANDIDATE_PENDING -> 422; schema-valid decisions reach state
+    # gate
     r_confirm = await api_client.post(
         f"/api/v1/tickets/{tid}/confirm",
         json={
@@ -143,7 +164,8 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
     assert r_confirm.status_code == 422
     assert _err(r_confirm)["code"] == "INVALID_STATE_TRANSITION"
 
-    # cancel allowed_from = AI_CANDIDATE_PENDING | PENDING_DISPATCH -> cancel is legal here;
+    # cancel allowed_from = AI_CANDIDATE_PENDING | PENDING_DISPATCH -> cancel is legal
+    # here;
     # drive to DISPATCHED first, then cancel must be 422
     await _dispatch(api_client, tid, admin_hdr)
     r_cancel = await api_client.post(
@@ -166,7 +188,9 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
         api_client, title="P1 改派负路径", idem_prefix="p1u", fault_type="OCCLUDED"
     )
     cands = (
-        await api_client.get(f"/api/v1/tickets/{tid2}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid2}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     cand2 = cands[0]
     r_reassign = await api_client.post(
@@ -191,7 +215,9 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
             "resolution": "TERMINATE_CANCEL",
             "reason": "试图在非复核态直接裁决",
         },
-        headers=await ticket_operation_headers(api_client, admin_hdr, tid2, "review_resolve"),
+        headers=await ticket_operation_headers(
+            api_client, admin_hdr, tid2, "review_resolve"
+        ),
     )
     assert r_review.status_code == 422
     assert _err(r_review)["code"] == "INVALID_STATE_TRANSITION"
@@ -203,7 +229,9 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
             "resolution": "SPECIAL_CLOSE",
             "reason": "试图在非复核态直接裁决",
         },
-        headers=await ticket_operation_headers(api_client, admin_hdr, tid2, "review_resolve"),
+        headers=await ticket_operation_headers(
+            api_client, admin_hdr, tid2, "review_resolve"
+        ),
     )
     assert r_sc_fields.status_code == 422
     assert _err(r_sc_fields)["code"] == "VALIDATION_ERROR"
@@ -212,7 +240,9 @@ async def test_ticket_transitions_wrong_source_state_return_422_with_detail_keys
     r_acc = await api_client.post(
         f"/api/v1/tickets/{tid2}/acceptance",
         json={"decision": "APPROVED", "comment": "未验收先裁决"},
-        headers=await ticket_operation_headers(api_client, insp_hdr, tid2, "acceptance"),
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, tid2, "acceptance"
+        ),
     )
     assert r_acc.status_code == 422
     assert _err(r_acc)["code"] == "INVALID_STATE_TRANSITION"
@@ -246,7 +276,9 @@ async def test_dispatch_transitions_wrong_source_state_return_422(
     tech1_hdr = await auth_headers_for(api_client, "tech1")
     tech2_hdr = await auth_headers_for(api_client, "tech2")
     admin_hdr = await auth_headers_for(api_client, "admin")
-    tid, _, _ = await _mk_ticket(api_client, title="P1 派工流转负路径", idem_prefix="p1w")
+    tid, _, _ = await _mk_ticket(
+        api_client, title="P1 派工流转负路径", idem_prefix="p1w"
+    )
     did = await _dispatch(api_client, tid, admin_hdr)
 
     # 404: accept on nonexistent dispatch
@@ -330,14 +362,18 @@ async def test_dispatch_transitions_wrong_source_state_return_422(
 async def test_region_scope_gate_precedes_state_gate_on_transitions(
     api_client: AsyncClient,
 ) -> None:
-    """deps: FORBIDDEN_REGION_SCOPE fires BEFORE INVALID_STATE_TRANSITION on cross-region."""
+    (
+        """deps: FORBIDDEN_REGION_SCOPE fires BEFOR"""
+        """E INVALID_STATE_TRANSITION on cross-regi"""
+        """on."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     zd_pt = next(
         p
-        for p in (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
-            "items"
-        ]
+        for p in (
+            await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+        ).json()["items"]
         if p["point_code"] == "SL-ZZ-ZD-0001"
     )
     r_t = await api_client.post(
@@ -357,7 +393,9 @@ async def test_region_scope_gate_precedes_state_gate_on_transitions(
     inspector_id = int(me.json()["account"]["id"])
     # The inspector cannot read the cross-region fence. Use the global epoch with the
     # inspector's own identity and the initial generation for this newly created ticket.
-    fence = await api_client.get(f"/api/v1/tickets/{zd_tid}/operation-fence", headers=admin_hdr)
+    fence = await api_client.get(
+        f"/api/v1/tickets/{zd_tid}/operation-fence", headers=admin_hdr
+    )
     assert fence.status_code == 200, fence.text
     epoch = str(fence.json()["epoch"])
 
@@ -418,7 +456,9 @@ async def test_grading_service_rejects_malformed_inputs_with_validation_error(
     async_engine: AsyncEngine,
 ) -> None:
     """services/grading.py: each illegal factor -> VALIDATION_ERROR (exact code)."""
-    _ = await auth_headers_for(api_client, "admin")  # ensure seed present via client fixture
+    _ = await auth_headers_for(
+        api_client, "admin"
+    )  # ensure seed present via client fixture
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         for kwargs in (
             {"fault_type": "GHOST_FAULT"},
@@ -447,14 +487,18 @@ async def test_idempotency_4xx_does_not_consume_key_and_2xx_only_replays(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Same key: 422 then 201 (not replay); replay of success returns X-Idempotent-Replay."""
+    (
+        """Same key: 422 then 201 (not replay); rep"""
+        """lay of success returns X-Idempotent-Repl"""
+        """ay."""
+    )
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     admin_hdr = await auth_headers_for(api_client, "admin")
     pt = next(
         p
-        for p in (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
-            "items"
-        ]
+        for p in (
+            await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+        ).json()["items"]
         if p["point_code"] == "SL-ZZ-JS-0001"
     )
     key = new_idem_key("p1y")

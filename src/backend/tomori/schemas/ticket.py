@@ -1,4 +1,12 @@
-"""故障单、AI 候选分析结果与故障证据相关 Pydantic v2 Schema。"""
+"""定义故障工单、证据与 AI 候选分析的接口模式。
+
+请求模型涵盖人工报障、草稿编辑与确认、撤销和改级。接受或拒绝候选时，故障类型和
+人工说明须为空值。改判时须指定故障类型，改为闪烁或电气隐患时还须填写非空白说明。
+
+AI 候选输出标明须经巡查员确认，电气安全检查仍须独立完成。没有故障候选时，
+分析响应可返回证据列表并将工单置空。工单详情汇集证据、派工、维修、验收、返修和
+时间线记录。
+"""
 
 from __future__ import annotations
 
@@ -32,7 +40,11 @@ if TYPE_CHECKING:
     from tomori.schemas.dispatch import DispatchRecordOut, RepairProcessOut
     from tomori.schemas.operations import AcceptanceRecordOut, ReworkOrderOut
 
-_MANUAL_NOTE_REQUIRED_TYPES: frozenset[str] = frozenset({"FLICKERING", "ELECTRIC_HAZARD"})
+_MANUAL_NOTE_REQUIRED_TYPES: frozenset[str] = frozenset(
+    {"FLICKERING", "ELECTRIC_HAZARD"}
+)
+DEFAULT_SCENE_LIGHTING_HINT: Literal["auto"] = "auto"
+DEFAULT_UPLOAD_EVIDENCE_TYPE: Literal["REPAIR_PHOTO"] = "REPAIR_PHOTO"
 
 
 class ImageQualityOut(ORMModel):
@@ -201,10 +213,25 @@ class TicketCreateJsonIn(BaseModel):
     title: str = Field(min_length=1, max_length=128)
     description: str | None = None
     safety_flag: bool = False
-    manual_note: str | None = None
-    evidence_ids: list[Annotated[int, Field(strict=True, gt=0)]] = Field(default_factory=list)
+    manual_note: str | None = Field(
+        default=None,
+        description="FLICKERING 或 ELECTRIC_HAZARD 必填，去除首尾空白后须非空。",
+    )
+    evidence_ids: list[Annotated[int, Field(strict=True, gt=0)]] = Field(
+        default_factory=list
+    )
     # 可选：对 evidence_ids 绑入证据内 AI 候选的逐条处置留痕（零故障分析→人工报障路径）
     candidate_decisions: list[CandidateDecisionIn] | None = None
+
+    @model_validator(mode="after")
+    def _validate_manual_note(self) -> TicketCreateJsonIn:
+        if self.fault_type in _MANUAL_NOTE_REQUIRED_TYPES and not (
+            self.manual_note and self.manual_note.strip()
+        ):
+            raise ValueError(
+                "人工报障选择 FLICKERING 或 ELECTRIC_HAZARD 时必须填写 manual_note"
+            )
+        return self
 
 
 class TicketUpdateDraftIn(BaseModel):
@@ -221,7 +248,9 @@ class TicketUpdateDraftIn(BaseModel):
         if self.fault_type in _MANUAL_NOTE_REQUIRED_TYPES and not (
             self.manual_note and self.manual_note.strip()
         ):
-            raise ValueError("改判为 FLICKERING 或 ELECTRIC_HAZARD 时必须填写 manual_note")
+            raise ValueError(
+                "改判为 FLICKERING 或 ELECTRIC_HAZARD 时必须填写 manual_note"
+            )
         return self
 
 
@@ -240,7 +269,9 @@ class CandidateDecisionIn(BaseModel):
             if self.fault_type in _MANUAL_NOTE_REQUIRED_TYPES and not (
                 self.manual_note and self.manual_note.strip()
             ):
-                raise ValueError("改判为 FLICKERING 或 ELECTRIC_HAZARD 时必须填写 manual_note")
+                raise ValueError(
+                    "改判为 FLICKERING 或 ELECTRIC_HAZARD 时必须填写 manual_note"
+                )
         elif self.fault_type is not None or self.manual_note is not None:
             raise ValueError("仅 modified 候选可携带 fault_type 或 manual_note")
         return self

@@ -1,10 +1,14 @@
-"""Three-role isolation E2E: route guards, nav visibility and API-level 403 enforcement.
-
-All anchors are frozen `data-testid`s. The `router.beforeEach` guard in
-`src/frontend/src/router/index.ts` redirects authenticated users without the required role to
-`/403` (`forbidden-page`), while the backend independently returns
-`403 FORBIDDEN_ROLE` — both layers are asserted so a UI-only regression cannot pass.
-"""
+(
+    """Three-role isolation E2E: route guards, nav visibility and API-level 403 """
+    """enforcement.\n"""
+    """\n"""
+    """All anchors are frozen `data-testid`s. The `router.beforeEach` guard in\n"""
+    """`src/frontend/src/router/index.ts` redirects authenticated users without the """
+    """required role to\n"""
+    """`/403` (`forbidden-page`), while the backend independently returns\n"""
+    """`403 FORBIDDEN_ROLE` — both layers are asserted so a UI-only regression """
+    """cannot pass.\n"""
+)
 
 from __future__ import annotations
 
@@ -26,7 +30,9 @@ from integration.e2e.conftest import (
 )
 
 
-def _post_idem(backend_url: str, token: str, path: str, json_body: dict[str, Any]) -> Any:
+def _post_idem(
+    backend_url: str, token: str, path: str, json_body: dict[str, Any]
+) -> Any:
     """Authenticated POST with a fresh Idempotency-Key (production contract)."""
     import uuid
 
@@ -46,15 +52,24 @@ def test_inspector_cannot_reach_admin_routes_and_sees_no_admin_nav(
     frontend_url: str,
     backend_server: str,
 ) -> None:
-    """inspector1 访问 /admin/*、/dashboard、/dispatch 均被重定向 /403，且侧栏无 ADMIN 入口."""
+    (
+        """inspector1 访问 /admin/*、/dashboard、/dispatch 均被重定向 /403，"""
+        """且侧栏无 ADMIN 入口."""
+    )
     _ = backend_server
     page.set_viewport_size({"width": 1280, "height": 800})
     login(page, frontend_url, "inspector1")
     page.wait_for_url("**/inspection/new", timeout=20_000)
-    assert page.get_by_test_id("shell-user-role").get_attribute("data-role") == "INSPECTOR"
+    assert (
+        page.get_by_test_id("shell-user-role").get_attribute("data-role") == "INSPECTOR"
+    )
 
     # INSPECTOR 可见的桌面导航：巡查报障 / 故障工单 / 站内通知
-    for testid in ("nav-desktop-inspection", "nav-desktop-workorders", "nav-desktop-notifications"):
+    for testid in (
+        "nav-desktop-inspection",
+        "nav-desktop-workorders",
+        "nav-desktop-notifications",
+    ):
         assert page.get_by_test_id(testid).count() == 1, testid
     # ADMIN 专属入口必须完全不存在（v-for + roles 过滤后不渲染）
     for testid in (
@@ -70,7 +85,13 @@ def test_inspector_cannot_reach_admin_routes_and_sees_no_admin_nav(
     ):
         assert page.get_by_test_id(testid).count() == 0, f"inspector 不应看到 {testid}"
 
-    for admin_path in ("/dashboard", "/admin/accounts", "/admin/rules", "/dispatch", "/audit"):
+    for admin_path in (
+        "/dashboard",
+        "/admin/accounts",
+        "/admin/rules",
+        "/dispatch",
+        "/audit",
+    ):
         page.goto(f"{frontend_url}{admin_path}", wait_until="networkidle")
         page.wait_for_url(re.compile(r".*/403\?from="), timeout=20_000)
         assert page.get_by_test_id("forbidden-page").is_visible()
@@ -94,7 +115,10 @@ def test_technician_sees_only_repair_workbench_no_dispatch_board(
     page.set_viewport_size({"width": 1280, "height": 800})
     login(page, frontend_url, "tech1")
     page.wait_for_url("**/repairs", timeout=20_000)
-    assert page.get_by_test_id("shell-user-role").get_attribute("data-role") == "TECHNICIAN"
+    assert (
+        page.get_by_test_id("shell-user-role").get_attribute("data-role")
+        == "TECHNICIAN"
+    )
 
     assert page.get_by_test_id("nav-desktop-repairs").count() == 1
     assert page.get_by_test_id("nav-desktop-notifications").count() == 1
@@ -119,7 +143,9 @@ def test_technician_sees_only_repair_workbench_no_dispatch_board(
     assert sla_response.status_code == 403
     assert sla_response.json()["error"]["code"] == "FORBIDDEN_ROLE"
 
-    candidates_response = api_get(backend_server, token, "/api/v1/tickets/1/dispatch-candidates")
+    candidates_response = api_get(
+        backend_server, token, "/api/v1/tickets/1/dispatch-candidates"
+    )
     assert candidates_response.status_code == 403
     assert candidates_response.json()["error"]["code"] == "FORBIDDEN_ROLE"
 
@@ -127,7 +153,9 @@ def test_technician_sees_only_repair_workbench_no_dispatch_board(
     assert accounts_response.status_code == 403
     assert accounts_response.json()["error"]["code"] == "FORBIDDEN_ROLE"
 
-    own_dispatch_response = api_get(backend_server, token, "/api/v1/dispatches?page_size=5")
+    own_dispatch_response = api_get(
+        backend_server, token, "/api/v1/dispatches?page_size=5"
+    )
     assert own_dispatch_response.status_code == 200
     me = api_get(backend_server, token, "/api/v1/auth/me")
     assert me.status_code == 200
@@ -138,7 +166,9 @@ def test_technician_sees_only_repair_workbench_no_dispatch_board(
         # to make the ownership assertion meaningful (real business side effect).
         admin_token = api_login(backend_server, "admin")
         insp_token = api_login(backend_server, "inspector1")
-        pt_id = create_lighting_point(backend_server, admin_token, point_code="SL-E2E-ISO-001")
+        pt_id = create_lighting_point(
+            backend_server, admin_token, point_code="SL-E2E-ISO-001"
+        )
         r_ticket = _post_idem(
             backend_server,
             insp_token,
@@ -152,12 +182,16 @@ def test_technician_sees_only_repair_workbench_no_dispatch_board(
         )
         assert r_ticket.status_code == 201, r_ticket.text
         tid = int(r_ticket.json()["id"])
-        cands = api_get(backend_server, admin_token, f"/api/v1/tickets/{tid}/dispatch-candidates")
+        cands = api_get(
+            backend_server, admin_token, f"/api/v1/tickets/{tid}/dispatch-candidates"
+        )
         cand = next(c for c in cands.json()["candidates"] if c["username"] == "tech1")
         auth_headers = {"Authorization": f"Bearer {admin_token}"}
         url = f"{backend_server}/api/v1/tickets/{tid}"
         with _localhost_client() as client:
-            admin_me = client.get(f"{backend_server}/api/v1/auth/me", headers=auth_headers)
+            admin_me = client.get(
+                f"{backend_server}/api/v1/auth/me", headers=auth_headers
+            )
             assert admin_me.status_code == 200, admin_me.text
             fence = client.get(f"{url}/operation-fence", headers=auth_headers)
             assert fence.status_code == 200, fence.text
@@ -180,7 +214,9 @@ def test_technician_sees_only_repair_workbench_no_dispatch_board(
             )
         assert r_disp.status_code == 201, r_disp.text
         # Re-query own dispatches after creating the real one
-        own_dispatch_response = api_get(backend_server, token, "/api/v1/dispatches?page_size=5")
+        own_dispatch_response = api_get(
+            backend_server, token, "/api/v1/dispatches?page_size=5"
+        )
         own_items = own_dispatch_response.json()["items"]
         assert own_items, "生产路径建单派工后 tech1 必须有可见派工"
     assert all(item["technician_account_id"] == my_account_id for item in own_items), (
@@ -254,5 +290,7 @@ def test_role_home_redirect_after_login(
     page.set_viewport_size({"width": 1280, "height": 800})
     login(page, frontend_url, account_key)
     page.wait_for_url(f"**{home_path}", timeout=20_000)
-    assert page.get_by_test_id("shell-user-role").get_attribute("data-role") == role_code
+    assert (
+        page.get_by_test_id("shell-user-role").get_attribute("data-role") == role_code
+    )
     assert page.url.endswith(home_path)

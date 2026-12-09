@@ -28,10 +28,14 @@ def test_preserves_pytest_and_release_failures(
     dest = tmp_path / "result"
     monkeypatch.setattr(sys, "argv", ["run_split", "--log-dir", str(dest)])
 
-    def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def fake_run(
+        command: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
         if "collect" in command:
             (dest / "collection.json").write_text(
-                json.dumps({"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}),
+                json.dumps(
+                    {"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}
+                ),
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(command, 0)
@@ -60,7 +64,9 @@ def test_seed_group_failure_is_reported_and_lock_released(
     def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if "collect" in command:
             (dest / "collection.json").write_text(
-                json.dumps({"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}),
+                json.dumps(
+                    {"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}
+                ),
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(command, 0)
@@ -88,21 +94,29 @@ def test_seed_group_failure_is_reported_and_lock_released(
     assert len(releases) == 3
 
 
-def test_exception_still_releases_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_exception_still_releases_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     dest = tmp_path / "result"
     monkeypatch.setattr(sys, "argv", ["run_split", "--log-dir", str(dest)])
     calls: list[str] = []
 
-    def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def fake_run(
+        command: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
         if "collect" in command:
             (dest / "collection.json").write_text(
-                json.dumps({"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}),
+                json.dumps(
+                    {"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}
+                ),
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(command, 0)
         raise RuntimeError("injected failure")
 
-    def fake_release(*, owner: str | None = None, stream: TextIO | None = None, **_kw: Any) -> int:
+    def fake_release(
+        *, owner: str | None = None, stream: TextIO | None = None, **_kw: Any
+    ) -> int:
         _ = (owner, stream)
         calls.append("release")
         return 0
@@ -136,10 +150,14 @@ def test_state_write_error_still_releases_guard(
             raise OSError("injected state write failure")
         return original_write(path, *args, **kwargs)
 
-    def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def fake_run(
+        command: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
         if "collect" in command:
             (dest / "collection.json").write_text(
-                json.dumps({"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}),
+                json.dumps(
+                    {"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}
+                ),
                 encoding="utf-8",
             )
         return subprocess.CompletedProcess(command, 0)
@@ -180,7 +198,9 @@ def test_guard_covers_all_four_e2e_ports_and_rejects_busy_strict_vision_port(
     assert [port for port, _ in e2e_guard.E2E_PORTS] == [18142, 15174, 18143, 15175]
 
     lock_dir = tmp_path / "runtime" / "e2e.lock"
-    monkeypatch.setattr(e2e_guard, "verify_tomori_test_db", lambda *_a, **_kw: ("tomori_test", "u"))
+    monkeypatch.setattr(
+        e2e_guard, "verify_tomori_test_db", lambda *_a, **_kw: ("tomori_test", "u")
+    )
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
@@ -224,7 +244,9 @@ def test_guard_claim_contention_owner_verification_and_force_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     lock_dir = tmp_path / "runtime" / "e2e.lock"
-    monkeypatch.setattr(e2e_guard, "verify_tomori_test_db", lambda *_a, **_kw: ("tomori_test", "u"))
+    monkeypatch.setattr(
+        e2e_guard, "verify_tomori_test_db", lambda *_a, **_kw: ("tomori_test", "u")
+    )
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_probe:
         free_probe.bind(("127.0.0.1", 0))
@@ -305,7 +327,9 @@ def test_guard_claim_contention_owner_verification_and_force_release(
         assert not lock_dir.exists()
 
 
-def test_run_split_and_guard_cli_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_split_and_guard_cli_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     calls: list[tuple[str, Any]] = []
 
     def fake_status() -> int:
@@ -316,7 +340,9 @@ def test_run_split_and_guard_cli_dispatch(tmp_path: Path, monkeypatch: pytest.Mo
         calls.append(("claim", owner))
         return 0
 
-    def fake_release(*, owner: str | None = None, force: bool = False, **_kw: Any) -> int:
+    def fake_release(
+        *, owner: str | None = None, force: bool = False, **_kw: Any
+    ) -> int:
         calls.append(("release", (owner, force)))
         return 0
 
@@ -328,9 +354,14 @@ def test_run_split_and_guard_cli_dispatch(tmp_path: Path, monkeypatch: pytest.Mo
     assert run_split.main(["--claim-lock", "--owner", "ci"]) == 0
     assert run_split.main(["--release-lock", "--owner", "ci", "--force"]) == 0
     assert e2e_guard.main(["status"]) == 0
-    assert e2e_guard.main(["claim", "--owner", "cli", "--lock-dir", str(tmp_path / "l")]) == 0
     assert (
-        e2e_guard.main(["release", "--owner", "cli", "--force", "--lock-dir", str(tmp_path / "l")])
+        e2e_guard.main(["claim", "--owner", "cli", "--lock-dir", str(tmp_path / "l")])
+        == 0
+    )
+    assert (
+        e2e_guard.main(
+            ["release", "--owner", "cli", "--force", "--lock-dir", str(tmp_path / "l")]
+        )
         == 0
     )
     assert calls == [
@@ -344,9 +375,13 @@ def test_run_split_and_guard_cli_dispatch(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_direct_script_invocation_without_pythonpath_succeeds() -> None:
-    """Direct script runs (`python tests/integration/e2e/run_split.py`) work without PYTHONPATH."""
+    """Direct script runs (`python tests/integration/e2e/run_split.py`) \
+work without PYTHONPATH."""
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    for script in ("tests/integration/e2e/run_split.py", "tests/integration/e2e/guard.py"):
+    for script in (
+        "tests/integration/e2e/run_split.py",
+        "tests/integration/e2e/guard.py",
+    ):
         res = subprocess.run(
             [sys.executable, script, "--help"],
             cwd=run_split.ROOT,
@@ -362,7 +397,8 @@ def test_direct_script_invocation_without_pythonpath_succeeds() -> None:
 def test_run_split_child_passes_backend_pyproject_and_rootdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Embedded `pytest.main` must explicitly pass `-c src/backend/pyproject.toml --rootdir`."""
+    """Embedded `pytest.main` must explicitly pass \
+`-c src/backend/pyproject.toml --rootdir`."""
     captured: list[list[str]] = []
 
     def fake_main(args: list[str], plugins: list[Any]) -> int:
@@ -426,14 +462,25 @@ def test_main_restores_sigterm_handler_and_releases_lease_on_group_timeout(
                     raise subprocess.TimeoutExpired("child", timeout)
                 return None, None
 
-        monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: FakeProcess())
-        monkeypatch.setattr(os, "killpg", lambda _pid, sig: events.append(f"signal:{sig}"))
+        monkeypatch.setattr(
+            subprocess, "Popen", lambda *_args, **_kwargs: FakeProcess()
+        )
+        monkeypatch.setattr(
+            os, "killpg", lambda _pid, sig: events.append(f"signal:{sig}")
+        )
 
-        def fake_or_real_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        def fake_or_real_run(
+            command: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[Any]:
             if "collect" in command:
                 assert kwargs["timeout"] == run_split.COLLECT_TIMEOUT
                 (dest / "collection.json").write_text(
-                    json.dumps({"items": {"a": "sync", "b": "async", "c": "seed"}, "errors": []}),
+                    json.dumps(
+                        {
+                            "items": {"a": "sync", "b": "async", "c": "seed"},
+                            "errors": [],
+                        }
+                    ),
                     encoding="utf-8",
                 )
                 return subprocess.CompletedProcess(command, 0)
@@ -444,8 +491,12 @@ def test_main_restores_sigterm_handler_and_releases_lease_on_group_timeout(
             return 0
 
         monkeypatch.setattr(run_split, "run_process", fake_or_real_run)
-        monkeypatch.setattr(e2e_guard, "resolve_e2e_database_url", lambda: "synthetic-url")
-        monkeypatch.setattr(e2e_guard, "verify_e2e_database", lambda _url: ("db", "user"))
+        monkeypatch.setattr(
+            e2e_guard, "resolve_e2e_database_url", lambda: "synthetic-url"
+        )
+        monkeypatch.setattr(
+            e2e_guard, "verify_e2e_database", lambda _url: ("db", "user")
+        )
         monkeypatch.setattr(e2e_guard, "claim_e2e", lambda **_kw: 0)
         monkeypatch.setattr(e2e_guard, "release_e2e", fake_release)
 
@@ -454,7 +505,9 @@ def test_main_restores_sigterm_handler_and_releases_lease_on_group_timeout(
 
         assert signal.getsignal(signal.SIGTERM) is previous_handler
         assert releases == ["released"]
-        state = json.loads((dest / "exit-codes.json").read_text(encoding="utf-8"))["sync"]
+        state = json.loads((dest / "exit-codes.json").read_text(encoding="utf-8"))[
+            "sync"
+        ]
         assert state["claim"] == 0
         assert "TimeoutExpired" in str(state["pytest"])
         assert state["release"] == 0
@@ -570,7 +623,9 @@ time.sleep(15)
         processes.append(proc)
         deadline = time.monotonic() + 10
         try:
-            while not all((tmp_path / name).exists() for name in ("ready", "child-ready")):
+            while not all(
+                (tmp_path / name).exists() for name in ("ready", "child-ready")
+            ):
                 if proc.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("process group did not become ready")
                 time.sleep(0.01)
@@ -618,7 +673,9 @@ def test_e2e_cli_helpers_enforce_timeout(monkeypatch: pytest.MonkeyPatch) -> Non
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(run_split, "run_process", fake_run)
-    monkeypatch.setattr(e2e_conftest, "verify_tomori_test_db", lambda _url: ("db", "user"))
+    monkeypatch.setattr(
+        e2e_conftest, "verify_tomori_test_db", lambda _url: ("db", "user")
+    )
     e2e_conftest._run_alembic_upgrade_head()
     e2e_conftest._run_seed_demo()
     assert seen_timeouts == [run_split.CLI_TIMEOUT, run_split.CLI_TIMEOUT]
@@ -634,7 +691,9 @@ def test_e2e_reset_seeds_epoch_after_truncate_in_same_transaction(
 
     events: list[str] = []
 
-    def execute(statement: TextClause, _parameters: dict[str, str] | None = None) -> None:
+    def execute(
+        statement: TextClause, _parameters: dict[str, str] | None = None
+    ) -> None:
         events.append(statement.text)
 
     @contextmanager
@@ -646,7 +705,9 @@ def test_e2e_reset_seeds_epoch_after_truncate_in_same_transaction(
     engine = SimpleNamespace(begin=begin, dispose=lambda: events.append("dispose"))
     monkeypatch.setattr(sqlalchemy, "create_engine", lambda *_args, **_kwargs: engine)
     monkeypatch.setattr(fixtures, "verify_tomori_test_db", lambda _url: ("db", "user"))
-    monkeypatch.setattr(fixtures, "_ordered_business_table_names", lambda: ("operation_epoch",))
+    monkeypatch.setattr(
+        fixtures, "_ordered_business_table_names", lambda: ("operation_epoch",)
+    )
     monkeypatch.setattr(fixtures, "_DEFAULT_ROLES", ())
     monkeypatch.setattr(fixtures, "_default_business_rule_seeds", lambda: ())
 
@@ -661,7 +722,9 @@ def test_e2e_reset_seeds_epoch_after_truncate_in_same_transaction(
     ]
 
 
-def test_e2e_operations_guard_before_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_e2e_operations_guard_before_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import sqlalchemy
     from integration.e2e import conftest as fixtures
 
@@ -675,9 +738,13 @@ def test_e2e_operations_guard_before_side_effects(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(fixtures, "SYNC_DATABASE_URL", "explicit-url")
     monkeypatch.setattr(fixtures, "verify_tomori_test_db", reject)
     monkeypatch.setattr(
-        sqlalchemy, "create_engine", lambda *_args, **_kwargs: pytest.fail("created engine")
+        sqlalchemy,
+        "create_engine",
+        lambda *_args, **_kwargs: pytest.fail("created engine"),
     )
-    monkeypatch.setattr(run_split, "run_process", lambda *a, **kw: pytest.fail("spawned"))
+    monkeypatch.setattr(
+        run_split, "run_process", lambda *a, **kw: pytest.fail("spawned")
+    )
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("spawned"))
     for operation in (
         fixtures._run_alembic_upgrade_head,
@@ -695,7 +762,9 @@ def test_e2e_guard_delegates_explicit_url(monkeypatch: pytest.MonkeyPatch) -> No
 
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        shared, "verify_disposable_database", lambda url, prefix: calls.append((url, prefix))
+        shared,
+        "verify_disposable_database",
+        lambda url, prefix: calls.append((url, prefix)),
     )
     url = "postgresql+psycopg://user:secret@127.0.0.1:1234/testdb"
     assert e2e_guard.verify_tomori_test_db(url) == ("testdb", "user")
@@ -705,7 +774,9 @@ def test_e2e_guard_delegates_explicit_url(monkeypatch: pytest.MonkeyPatch) -> No
         e2e_guard.verify_tomori_test_db()
 
 
-def test_guard_hides_database_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_guard_hides_database_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def reject(*_args: Any, **_kwargs: Any) -> tuple[str, str]:
         raise RuntimeError("secret-password")
 
@@ -713,11 +784,15 @@ def test_guard_hides_database_errors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     output = io.StringIO()
     assert e2e_guard.claim_e2e(lock_dir=tmp_path / "lock", ports=(), stream=output) == 1
     assert "secret-password" not in output.getvalue()
-    assert e2e_guard.status_e2e(lock_dir=tmp_path / "lock", ports=(), stream=output) == 1
+    assert (
+        e2e_guard.status_e2e(lock_dir=tmp_path / "lock", ports=(), stream=output) == 1
+    )
     assert "secret-password" not in output.getvalue()
 
 
-def test_lock_timeout_and_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lock_timeout_and_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if sys.platform == "win32":
         pytest.skip("POSIX mock")
     import errno
@@ -737,7 +812,9 @@ def test_lock_timeout_and_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         pytest.fail("acquired busy lock")
     assert operations == [fcntl.LOCK_EX | fcntl.LOCK_NB]
     operations.clear()
-    monkeypatch.setattr(fcntl, "flock", lambda _fd, operation: operations.append(operation))
+    monkeypatch.setattr(
+        fcntl, "flock", lambda _fd, operation: operations.append(operation)
+    )
     with pytest.raises(ValueError), e2e_guard.interprocess_file_lock(tmp_path / "lock"):
         raise ValueError("failure")
     assert operations == [fcntl.LOCK_EX | fcntl.LOCK_NB, fcntl.LOCK_UN]

@@ -54,18 +54,28 @@ def test_asset_second_page_option_and_failure(
             assert response.status_code == 201, response.text
             asset_id = response.json()["id"]
             request.addfinalizer(
-                partial(_retire, backend_server, admin, f"facility-assets/{asset_id}", "RETIRED")
+                partial(
+                    _retire,
+                    backend_server,
+                    admin,
+                    f"facility-assets/{asset_id}",
+                    "RETIRED",
+                )
             )
-    second = api_get(backend_server, admin, "/api/v1/facility-assets?page=2&page_size=100")
+    second = api_get(
+        backend_server, admin, "/api/v1/facility-assets?page=2&page_size=100"
+    )
     assert second.status_code == 200 and second.json()["items"]
     target = next(a for a in second.json()["items"] if a["lighting_point_id"] == point)
     login(page, frontend_url, "inspector1")
     select_option(page, "inspection-pole-select", f"inspection-pole-option-{code}")
-    select = page.get_by_text("关联设施资产（可选）").locator("..").locator(".el-select")
-    select.click()
-    page.get_by_role("option", name=f"{target['asset_code']} · {target['name']}").wait_for(
-        state="visible"
+    select = (
+        page.get_by_text("关联设施资产（可选）").locator("..").locator(".el-select")
     )
+    select.click()
+    page.get_by_role(
+        "option", name=f"{target['asset_code']} · {target['name']}"
+    ).wait_for(state="visible")
     hits: list[str] = []
 
     def fail(route: Any) -> None:
@@ -83,7 +93,9 @@ def test_asset_second_page_option_and_failure(
     try:
         page.reload(wait_until="networkidle")
         assert hits
-        assert "资产后页错误" in page.get_by_test_id("error-banner-message").inner_text()
+        assert (
+            "资产后页错误" in page.get_by_test_id("error-banner-message").inner_text()
+        )
     finally:
         failure = sys.exception()
         try:

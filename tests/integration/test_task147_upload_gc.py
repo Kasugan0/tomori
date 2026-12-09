@@ -18,9 +18,9 @@ from integration.conftest import auth_headers_for, make_static_image
 from integration.test_api_state_machine import _create_manual_ticket
 from tomori.models.account import Account
 from tomori.models.fault_evidence import FaultEvidence
-from tomori.services.media import validate_and_normalize_image
+from tomori.services.media_io.images import validate_and_normalize_image
 from tomori.services.media_journal import FileJournal
-from tomori.services.ticket_service import _lock_upload_files
+from tomori.services.tickets.evidence import _lock_upload_files
 from tomori.workers.sla_scanner import cleanup_orphan_uploads_once
 
 NOW = datetime(2025, 1, 2, tzinfo=UTC)
@@ -53,9 +53,17 @@ async def test_shared_upload_lock_skips_gc_until_transaction_ends(
         )
         assert deleted == 0
         assert orphan.exists() and unmanaged.exists() and recent.exists()
-        assert temporary.exists() and recent_temporary.exists() and unmanaged_temporary.exists()
+        assert (
+            temporary.exists()
+            and recent_temporary.exists()
+            and unmanaged_temporary.exists()
+        )
         assert not await gc.scalar(
-            text("SELECT pg_try_advisory_xact_lock(hashtextextended('tomori:upload-files', 0))")
+            text(
+                "SELECT "
+                "pg_try_advisory_xact_lock(hashtextextended('tomori:upload-files', "
+                "0))"
+            )
         )
         await gc.rollback()
         await getattr(upload, end_transaction)()
@@ -171,24 +179,31 @@ async def test_committed_evidence_preserves_original_and_annotated_images(
             async with AsyncSession(async_engine) as gc:
                 assert (
                     await asyncio.wait_for(
-                        cleanup_orphan_uploads_once(gc, upload_dir=tmp_path, now=NOW), timeout=5
+                        cleanup_orphan_uploads_once(gc, upload_dir=tmp_path, now=NOW),
+                        timeout=5,
                     )
                     == 0
                 )
                 assert orphan.exists()
-                assert original.exists() and annotated.exists() and url_annotated.exists()
+                assert (
+                    original.exists() and annotated.exists() and url_annotated.exists()
+                )
                 await gc.rollback()
             await writer.commit()
 
         async with AsyncSession(async_engine) as gc:
-            assert await cleanup_orphan_uploads_once(gc, upload_dir=tmp_path, now=NOW) == 1
+            assert (
+                await cleanup_orphan_uploads_once(gc, upload_dir=tmp_path, now=NOW) == 1
+            )
             assert not orphan.exists()
             assert original.exists() and annotated.exists() and url_annotated.exists()
             await gc.commit()
     finally:
         async with AsyncSession(async_engine) as cleanup:
             if evidence_id is not None:
-                await cleanup.execute(delete(FaultEvidence).where(FaultEvidence.id == evidence_id))
+                await cleanup.execute(
+                    delete(FaultEvidence).where(FaultEvidence.id == evidence_id)
+                )
             if account_id is not None:
                 await cleanup.execute(delete(Account).where(Account.id == account_id))
             await cleanup.commit()
@@ -264,7 +279,8 @@ async def test_api_upload_holds_gc_lock_until_commit(
                         SELECT count(*) FROM pg_locks
                         WHERE pid = :holder AND locktype = 'advisory'
                           AND database = (
-                              SELECT oid FROM pg_database WHERE datname = current_database()
+                              SELECT oid FROM """
+                        """pg_database WHERE datname = current_database()
                           )
                           AND relation IS NULL AND objsubid = 1
                           AND classid::bigint = :classid AND objid::bigint = :objid
@@ -281,7 +297,9 @@ async def test_api_upload_holds_gc_lock_until_commit(
 
             async def acquire_exclusive_lock() -> None:
                 async with AsyncSession(async_engine) as probe:
-                    probe_info["pid"] = await probe.scalar(text("SELECT pg_backend_pid()"))
+                    probe_info["pid"] = await probe.scalar(
+                        text("SELECT pg_backend_pid()")
+                    )
                     probe_ready.set()
                     await probe.execute(
                         text("SELECT pg_advisory_xact_lock(CAST(:lock_key AS bigint))"),
@@ -297,7 +315,8 @@ async def test_api_upload_holds_gc_lock_until_commit(
                 """
                 SELECT EXISTS (
                     SELECT 1 FROM pg_locks AS waiting
-                    JOIN pg_locks AS holding USING (locktype, database, classid, objid, objsubid)
+                    JOIN pg_locks AS holding USING (locktype, """
+                """database, classid, objid, objsubid)
                     WHERE waiting.pid = :waiter AND holding.pid = :holder
                       AND waiting.locktype = 'advisory'
                       AND waiting.database = (
@@ -305,7 +324,8 @@ async def test_api_upload_holds_gc_lock_until_commit(
                       )
                       AND waiting.relation IS NULL AND holding.relation IS NULL
                       AND waiting.objsubid = 1
-                      AND waiting.classid::bigint = :classid AND waiting.objid::bigint = :objid
+                      AND waiting.classid::bigint = :classid """
+                """AND waiting.objid::bigint = :objid
                       AND waiting.mode = 'ExclusiveLock' AND NOT waiting.granted
                       AND holding.mode = 'ShareLock' AND holding.granted
                       AND :holder = ANY(pg_blocking_pids(:waiter))
@@ -317,18 +337,23 @@ async def test_api_upload_holds_gc_lock_until_commit(
                 while True:
                     await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
                     if await observer.scalar(
-                        blocked, {"holder": holder_pid, "waiter": probe_pid, **lock_identity}
+                        blocked,
+                        {"holder": holder_pid, "waiter": probe_pid, **lock_identity},
                     ):
                         return
                     if waiter is not None and waiter.done():
-                        raise AssertionError("exclusive lock probe finished without waiting")
+                        raise AssertionError(
+                            "exclusive lock probe finished without waiting"
+                        )
                     await asyncio.sleep(0.02)
 
             await asyncio.wait_for(wait_for_probe(), timeout=10)
             async with AsyncSession(async_engine) as gc:
                 assert (
                     await asyncio.wait_for(
-                        cleanup_orphan_uploads_once(gc, upload_dir=isolated_upload_dir, now=gc_now),
+                        cleanup_orphan_uploads_once(
+                            gc, upload_dir=isolated_upload_dir, now=gc_now
+                        ),
                         timeout=5,
                     )
                     == 0
@@ -347,7 +372,9 @@ async def test_api_upload_holds_gc_lock_until_commit(
             assert evidence.storage_path == upload_info["storage_path"]
         async with AsyncSession(async_engine) as gc:
             await asyncio.wait_for(
-                cleanup_orphan_uploads_once(gc, upload_dir=isolated_upload_dir, now=gc_now),
+                cleanup_orphan_uploads_once(
+                    gc, upload_dir=isolated_upload_dir, now=gc_now
+                ),
                 timeout=5,
             )
             await gc.commit()

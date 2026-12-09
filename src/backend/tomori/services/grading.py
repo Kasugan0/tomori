@@ -2,8 +2,10 @@
 
 严格遵循 `docs/DESIGN.md` §3.3 与 `docs/API.md` §7.4：
 - 仅基于四项输入 (`fault_type`, `road_level`, `asset_importance`, `safety_flag`)
-  从高到低依次求值 `grading_rules`，命中首个分支即返回，其余由 `default_priority` (`P4`) 兜底。
-- 4 因子完备覆盖 `6 × 3 × 4 × 2 = 144` 种组合（默认规则命中分布 `94 + 34 + 14 + 2 = 144`）。
+  从高到低依次求值 `grading_rules`，命中首个分支即返回，其余由 `default_priority`
+  (`P4`) 兜底。
+- 4 因子完备覆盖 `6 × 3 × 4 × 2 = 144` 种组合（默认规则命中分布 `94 + 34 + 14 + 2 =
+144`）。
 - 废除一切浮点和魔数权重：`fault_tickets.grading_score` 恒为 `None`。
 - 无资产绑定时 `asset_importance` 为 `None`（绝不虚构 `"NONE"` 或 35 分）。
 - 严禁依赖 `fastapi`，所有业务规则异常统一抛 `AppError`。
@@ -105,7 +107,10 @@ DEFAULT_GRADING_RULES: Final[dict[str, Any]] = {
             "priority": "P2",
             "any": [
                 {"road_level": "EXPRESS"},
-                {"road_level": "MAIN", "fault_type_in": ["FIXTURE_DAMAGED", "LAMP_OUT"]},
+                {
+                    "road_level": "MAIN",
+                    "fault_type_in": ["FIXTURE_DAMAGED", "LAMP_OUT"],
+                },
                 {"asset_importance_in": ["CRITICAL", "HIGH"]},
             ],
         },
@@ -115,9 +120,17 @@ DEFAULT_GRADING_RULES: Final[dict[str, Any]] = {
             "any": [
                 {
                     "road_level": "BRANCH",
-                    "fault_type_in": ["LAMP_OUT", "OCCLUDED", "FLICKERING", "FIXTURE_DAMAGED"],
+                    "fault_type_in": [
+                        "LAMP_OUT",
+                        "OCCLUDED",
+                        "FLICKERING",
+                        "FIXTURE_DAMAGED",
+                    ],
                 },
-                {"road_level": "MAIN", "fault_type_in": ["OCCLUDED", "FLICKERING", "OTHER"]},
+                {
+                    "road_level": "MAIN",
+                    "fault_type_in": ["OCCLUDED", "FLICKERING", "OTHER"],
+                },
             ],
         },
     ],
@@ -164,7 +177,9 @@ class _StrictGradingClause(BaseModel):
     fault_type_in: list[FaultType] | None = Field(default=None, min_length=1)
     road_level: RoadLevel | None = None
     road_level_in: list[RoadLevel] | None = Field(default=None, min_length=1)
-    asset_importance_in: list[AssetImportance] | None = Field(default=None, min_length=1)
+    asset_importance_in: list[AssetImportance] | None = Field(
+        default=None, min_length=1
+    )
     safety_flag: StrictBool | None = None
 
     @model_validator(mode="after")
@@ -244,13 +259,17 @@ class _StrictSlaPolicyPayload(BaseModel):
     statutory_deadline_hours: StrictInt = Field(ge=48, le=48)
     response_minutes: StrictInt | None = Field(default=None, gt=0)
     emergency_notice_hours: StrictInt = Field(default=24, gt=0)
-    applies_to_priorities: list[PriorityCode] = Field(default_factory=_default_priorities)
+    applies_to_priorities: list[PriorityCode] = Field(
+        default_factory=_default_priorities
+    )
 
     @model_validator(mode="after")
     def _validate_priorities(self) -> _StrictSlaPolicyPayload:
         expected: set[PriorityCode] = {"P1", "P2", "P3", "P4"}
         if set(self.applies_to_priorities) != expected:
-            raise ValueError("applies_to_priorities 必须覆盖 P1..P4 全部四个等级（含 P4 观察）")
+            raise ValueError(
+                "applies_to_priorities 必须覆盖 P1..P4 全部四个等级（含 P4 观察）"
+            )
         return self
 
 
@@ -310,7 +329,8 @@ _STRICT_RULE_MODELS: Final[dict[str, type[BaseModel]]] = {
 
 
 def validate_rule_payload(rule_code: str, rule_value: Any) -> dict[str, Any]:
-    """严格校验 5 类业务规则载荷，任何结构或语义违规一律抛出 `422 INVALID_RULE_PAYLOAD`。"""
+    """严格校验 5 类业务规则载荷，任何结构或语义违规一律抛出 `422
+    INVALID_RULE_PAYLOAD`。"""
     if not isinstance(rule_code, str) or rule_code not in _STRICT_RULE_MODELS:
         raise AppError(
             INVALID_RULE_PAYLOAD,
@@ -353,7 +373,8 @@ validate_rule_payload_strict = validate_rule_payload
 
 
 class GradingOutcome(dict[str, Any]):
-    """确定性分级结果（既是匹配 `grading_snapshot_json` 结构的 `dict`，也提供强类型属性访问）。
+    """确定性分级结果（既是匹配 `grading_snapshot_json` 结构的
+    `dict`，也提供强类型属性访问）。
 
     `grading_score` 在任何情形下恒为 `None`。
     """
@@ -417,7 +438,8 @@ async def get_active_rule(
     session: AsyncSession,
     rule_code: str,
 ) -> tuple[int, dict[str, Any]]:
-    """读取指定 `rule_code` 当前活跃版本 `(version, rule_value)`；未命中时回退种子默认值。"""
+    """读取指定 `rule_code` 当前活跃版本 `(version, rule_value)`；
+    未命中时回退种子默认值。"""
     if rule_code not in VALID_RULE_CODES:
         raise AppError(
             INVALID_RULE_PAYLOAD,
@@ -444,7 +466,11 @@ def _condition_matches(
     safety_flag: bool,
 ) -> bool:
     """单条合取条件求值：所有非空键必须同时满足 (`AND`)。"""
-    if "fault_type" in cond and cond["fault_type"] is not None and fault_type != cond["fault_type"]:
+    if (
+        "fault_type" in cond
+        and cond["fault_type"] is not None
+        and fault_type != cond["fault_type"]
+    ):
         return False
     if (
         "fault_type_in" in cond
@@ -452,7 +478,11 @@ def _condition_matches(
         and fault_type not in cond["fault_type_in"]
     ):
         return False
-    if "road_level" in cond and cond["road_level"] is not None and road_level != cond["road_level"]:
+    if (
+        "road_level" in cond
+        and cond["road_level"] is not None
+        and road_level != cond["road_level"]
+    ):
         return False
     if (
         "road_level_in" in cond
@@ -463,7 +493,10 @@ def _condition_matches(
     if (
         "asset_importance_in" in cond
         and cond["asset_importance_in"] is not None
-        and (asset_importance is None or asset_importance not in cond["asset_importance_in"])
+        and (
+            asset_importance is None
+            or asset_importance not in cond["asset_importance_in"]
+        )
     ):
         return False
     return not (
@@ -482,7 +515,8 @@ def evaluate_grading(
     *,
     rule_version: int = 1,
 ) -> GradingOutcome:
-    """确定性规则表求值（4 因子 `6 × 3 × 4 × 2 = 144` 组合完备覆盖：`94 + 34 + 14 + 2 = 144`）。"""
+    """确定性规则表求值（4 因子 `6 × 3 × 4 × 2 = 144` 组合完备覆盖：
+    `94 + 34 + 14 + 2 = 144`）。"""
     if fault_type not in FAULT_TYPES:
         raise AppError(
             VALIDATION_ERROR,
@@ -516,7 +550,9 @@ def evaluate_grading(
     emergency_action = fault_type == "ELECTRIC_HAZARD" or safety_flag
 
     matched_priority = str(effective_rule.get("default_priority", "P4"))
-    matched_rule_id = str(effective_rule.get("default_rule_id", "R4_FALLBACK_OBSERVATION"))
+    matched_rule_id = str(
+        effective_rule.get("default_rule_id", "R4_FALLBACK_OBSERVATION")
+    )
 
     for branch in effective_rule.get("rules", ()):
         any_list = branch.get("any", ())
@@ -575,7 +611,8 @@ async def evaluate_ticket_grading(
 def verify_grading_completeness(
     rule_value: Mapping[str, Any] | None = None,
 ) -> dict[str, int]:
-    """穷举全部 `6 × 3 × 4 × 2 = 144` 种合法输入组合，返回各 `matched_rule_id` 命中数。"""
+    """穷举全部 `6 × 3 × 4 × 2 = 144` 种合法输入组合，返回各
+    `matched_rule_id` 命中数。"""
     counts: dict[str, int] = {}
     for ft in FAULT_TYPES:
         for rl in ROAD_LEVELS:

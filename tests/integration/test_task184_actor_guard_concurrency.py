@@ -17,7 +17,9 @@ from tomori.models.audit_log import AuditLog
 from tomori.models.scope_authorization import ScopeAuthorization
 
 
-async def _wait_for_advisory_waiter(engine: AsyncEngine, holder: int, waiter: int) -> None:
+async def _wait_for_advisory_waiter(
+    engine: AsyncEngine, holder: int, waiter: int
+) -> None:
     assert holder != waiter
     statement = text("""
         SELECT EXISTS (
@@ -105,9 +107,15 @@ async def test_actor_guard_serializes_account_write(
     original_commit = AsyncSession.commit
     tasks: list[asyncio.Task[Response]] = []
 
-    async def capture(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def capture(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         task = asyncio.current_task()
-        if task in tasks and task not in pids and "pg_advisory_xact_lock" in str(statement):
+        if (
+            task in tasks
+            and task not in pids
+            and "pg_advisory_xact_lock" in str(statement)
+        ):
             assert task is not None
             result = await original_execute(session, text("SELECT pg_backend_pid()"))
             pids[task] = result.scalar_one()
@@ -169,7 +177,9 @@ async def test_actor_guard_serializes_account_write(
         await asyncio.wait_for(captured.wait(), 15)
         await _wait_for_advisory_waiter(async_engine, pids[tasks[0]], pids[tasks[1]])
         release.set()
-        results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 15)
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True), 15
+        )
     finally:
         release.set()
         for task in tasks:
@@ -182,12 +192,14 @@ async def test_actor_guard_serializes_account_write(
         assert isinstance(results[0], RuntimeError)
     else:
         assert isinstance(results[0], Response)
-        assert results[0].status_code == (200 if first == "disable" else write_status), results[
-            0
-        ].text
+        assert results[0].status_code == (
+            200 if first == "disable" else write_status
+        ), results[0].text
     assert isinstance(results[1], Response)
     expected_second = (
-        401 if first == "disable" and not rollback else (write_status if second == "write" else 200)
+        401
+        if first == "disable" and not rollback
+        else (write_status if second == "write" else 200)
     )
     assert results[1].status_code == expected_second, results[1].text
     if expected_second == 401:
@@ -203,9 +215,13 @@ async def test_actor_guard_serializes_account_write(
         assert stored_actor.status == (
             "DISABLED" if disable_committed and revocation == "status" else "ACTIVE"
         )
-        assert stored_actor.token_version == actor.json()["token_version"] + int(disable_committed)
+        assert stored_actor.token_version == actor.json()["token_version"] + int(
+            disable_committed
+        )
         created = (
-            await session.scalars(select(Account).where(Account.username == created_name))
+            await session.scalars(
+                select(Account).where(Account.username == created_name)
+            )
         ).all()
         assert len(created) == int(write_committed and operation == "account")
         if operation != "account":
@@ -218,9 +234,13 @@ async def test_actor_guard_serializes_account_write(
                     )
                 )
             ).all()
-            assert len(scopes) == (int(write_committed) if operation == "scope_create" else 1)
+            assert len(scopes) == (
+                int(write_committed) if operation == "scope_create" else 1
+            )
             if scopes:
-                assert scopes[0].is_active == (operation == "scope_create" or not write_committed)
+                assert scopes[0].is_active == (
+                    operation == "scope_create" or not write_committed
+                )
         actions = (
             await session.scalars(
                 select(AuditLog.action).where(
@@ -250,7 +270,11 @@ async def test_actor_guard_serializes_account_write(
                     AuditLog.resource_type == "ACCOUNT",
                     AuditLog.resource_id == actor_id,
                     AuditLog.action
-                    == ("ACCOUNT_DISABLED" if revocation == "status" else "PASSWORD_CHANGED"),
+                    == (
+                        "ACCOUNT_DISABLED"
+                        if revocation == "status"
+                        else "PASSWORD_CHANGED"
+                    ),
                 )
             )
         ).all()
@@ -292,14 +316,18 @@ async def test_mutual_admin_resets_use_same_advisory_lock_order(
     acquired: dict[asyncio.Task[Any], list[str]] = {}
     captured = asyncio.Event()
 
-    async def capture(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def capture(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         task = asyncio.current_task()
         if task in tasks and "pg_advisory_xact_lock" in str(statement):
             assert task is not None
             name = args[0]["lock_name"]
             acquired.setdefault(task, []).append(name)
             if task not in pids:
-                result = await original_execute(session, text("SELECT pg_backend_pid()"))
+                result = await original_execute(
+                    session, text("SELECT pg_backend_pid()")
+                )
                 pids[task] = result.scalar_one()
                 if len(pids) == 2:
                     captured.set()
@@ -317,9 +345,12 @@ async def test_mutual_admin_resets_use_same_advisory_lock_order(
             tasks.append(
                 asyncio.create_task(
                     api_client.post(
-                        f"/api/v1/accounts/{accounts[1 - index]['id']}/reset-{'pass' + 'word'}",
+                        f"/api/v1/accounts/{accounts[1 - index]['id']}/"
+                        f"reset-{'pass' + 'word'}",
                         headers=headers[index],
-                        json={"new_" + "pass" + "word": f"Replacement-{uuid4().hex}aA1!"},
+                        json={
+                            "new_" + "pass" + "word": f"Replacement-{uuid4().hex}aA1!"
+                        },
                     )
                 )
             )
@@ -344,7 +375,9 @@ async def test_mutual_admin_resets_use_same_advisory_lock_order(
     rejected = next(response for response in responses if response.status_code == 401)
     assert rejected.json()["error"]["code"] == "TOKEN_INVALID"
     async with AsyncSession(async_engine) as session:
-        stored = (await session.scalars(select(Account).where(Account.id.in_(ids)))).all()
+        stored = (
+            await session.scalars(select(Account).where(Account.id.in_(ids)))
+        ).all()
         assert sorted(account.token_version for account in stored) == sorted(
             [accounts[0]["token_version"], accounts[1]["token_version"] + 1]
         )

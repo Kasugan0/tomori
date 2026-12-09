@@ -1,3 +1,10 @@
+"""映射维修过程中使用的材料明细。
+
+每次维修按材料编码唯一记录用量和单位，单位限于 PCS、M、KG 和 SET。用量必须大于
+或等于零，单价可留空且填写时同样须大于或等于零。删除所属维修过程会级联清理明细，
+所属故障单受外键保护。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime

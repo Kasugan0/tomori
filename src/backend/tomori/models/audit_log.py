@@ -1,3 +1,14 @@
+"""定义操作审计日志及幂等响应重放记录的持久化模型。
+
+该模型仅包含 `created_at` 而不设更新时间列，用于追加记录请求、操作者、资源、
+响应结果及业务快照。操作者账号删除后 `actor_account_id` 置空，工单 ID（`ticket_id`）
+不设外键。数据库校验 HTTP 方法、100 至 599 的状态码及可选的 64 位小写十六进制
+请求摘要格式，并要求状态码达到 400 时提供错误码。
+
+部分唯一索引覆盖幂等键非空的 2xx 记录，按操作者账号、HTTP 方法、路径和幂等键
+约束唯一性；由于 `actor_account_id` 允许为空，其为空时不触发唯一冲突。
+"""
+
 from __future__ import annotations
 
 import uuid
@@ -24,7 +35,10 @@ __all__ = ["AuditLog"]
 
 
 class AuditLog(Base):
-    """⑦ 操作审计表（严格 append-only：无 updated_at、无 deleted_at，兼承载 2xx 幂等重放记录）。"""
+    (
+        "⑦ 操作审计表（严格 append-only：无 updated_at、无 deleted_at，"
+        r"兼承载 2xx 幂等重放记录）。"
+    )
 
     __tablename__ = "audit_logs"
 
@@ -48,8 +62,12 @@ class AuditLog(Base):
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     response_status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    business_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
-    response_body_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    business_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    response_body_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
     client_ip: Mapped[str | None] = mapped_column(INET, nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(256), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -83,7 +101,8 @@ class AuditLog(Base):
             "idempotency_key",
             unique=True,
             postgresql_where=text(
-                "idempotency_key IS NOT NULL AND response_status >= 200 AND response_status < 300"
+                "idempotency_key IS NOT NULL "
+                "AND response_status >= 200 AND response_status < 300"
             ),
         ),
         Index("ix_audit_logs_created_at", created_at.desc()),

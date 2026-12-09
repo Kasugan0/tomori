@@ -30,7 +30,9 @@ def upgrade() -> None:
         sa.Column("owner_account_id", sa.BigInteger(), primary_key=True),
         sa.Column("ticket_id", sa.BigInteger(), primary_key=True),
         sa.Column("generation", sa.BigInteger(), nullable=False),
-        sa.CheckConstraint("generation >= 0", name=op.f("ck_ticket_operation_fences_generation")),
+        sa.CheckConstraint(
+            "generation >= 0", name=op.f("ck_ticket_operation_fences_generation")
+        ),
     )
     op.execute("INSERT INTO operation_epoch (id, epoch) VALUES (1, gen_random_uuid())")
 

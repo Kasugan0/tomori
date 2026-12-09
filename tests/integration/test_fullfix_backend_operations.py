@@ -18,9 +18,13 @@ from tomori.services.state_machine import (
 from tomori.workers.notifier import process_due_notifications_once
 
 
-async def _task(engine: AsyncEngine, *, dead_letter: bool = False, processing: bool = False) -> int:
+async def _task(
+    engine: AsyncEngine, *, dead_letter: bool = False, processing: bool = False
+) -> int:
     async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
-        recipient = await session.scalar(select(Account).where(Account.username == "inspector1"))
+        recipient = await session.scalar(
+            select(Account).where(Account.username == "inspector1")
+        )
         assert recipient is not None
         task = create_notification_task(
             session,
@@ -39,12 +43,16 @@ async def _task(engine: AsyncEngine, *, dead_letter: bool = False, processing: b
         now = datetime.now(UTC)
         for seconds in (0, 60, 360):
             async with AsyncSession(engine, expire_on_commit=False) as session:
-                await process_due_notifications_once(session, now=now + timedelta(seconds=seconds))
+                await process_due_notifications_once(
+                    session, now=now + timedelta(seconds=seconds)
+                )
     return task_id
 
 
 @pytest.mark.parametrize("field", ["created_from", "created_to"])
-async def test_audit_rejects_naive_datetime(api_client: AsyncClient, field: str) -> None:
+async def test_audit_rejects_naive_datetime(
+    api_client: AsyncClient, field: str
+) -> None:
     headers = await auth_headers_for(api_client, "admin")
     response = await api_client.get(
         "/api/v1/audit-logs", headers=headers, params={field: "2026-01-01T00:00:00"}
@@ -73,7 +81,9 @@ async def test_notification_transition_audit_http_context(
     async with AsyncSession(async_engine) as session:
         audits = (
             await session.scalars(
-                select(AuditLog).where(AuditLog.action == action, AuditLog.resource_id == task_id)
+                select(AuditLog).where(
+                    AuditLog.action == action, AuditLog.resource_id == task_id
+                )
             )
         ).all()
         assert len(audits) == 1

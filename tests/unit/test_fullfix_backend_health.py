@@ -9,7 +9,9 @@ from tomori.services.exceptions import AppError
 
 
 @pytest.mark.asyncio
-async def test_health_reports_configured_upload_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_health_reports_configured_upload_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         health, "get_settings", lambda: SimpleNamespace(max_upload_size_bytes=3145728)
     )
@@ -37,7 +39,9 @@ async def test_health_hides_failure_details_but_preserves_success(
         ready=ready, mode="baseline" if ready else None, detail="internal detail"
     )
     fake_client = ModuleType("tomori.vision.client")
-    fake_client.__dict__["VisionClient"] = lambda: SimpleNamespace(check_readiness=lambda: probe)
+    fake_client.__dict__["get_default_vision_client"] = lambda: SimpleNamespace(
+        check_readiness=lambda: probe
+    )
     monkeypatch.setitem(sys.modules, "tomori.vision.client", fake_client)
     session = AsyncMock()
     session.scalar.return_value = 1
@@ -45,7 +49,9 @@ async def test_health_hides_failure_details_but_preserves_success(
     result = await health.health_check(session=session)
 
     assert result["vision"]["ready"] is ready
-    assert result["vision"]["detail"] == ("internal detail" if ready else "视觉推理暂不可用")
+    assert result["vision"]["detail"] == (
+        "internal detail" if ready else "视觉推理暂不可用"
+    )
 
 
 @pytest.mark.asyncio
@@ -60,7 +66,9 @@ async def test_health_does_not_return_vision_exception_details(
     def fail() -> None:
         raise RuntimeError("SYNTHETIC_SECRET_AND_PATH")
 
-    fake_client.__dict__["VisionClient"] = lambda: SimpleNamespace(check_readiness=fail)
+    fake_client.__dict__["get_default_vision_client"] = lambda: SimpleNamespace(
+        check_readiness=fail
+    )
     monkeypatch.setitem(sys.modules, "tomori.vision.client", fake_client)
     session = AsyncMock()
     session.scalar.return_value = 1

@@ -21,7 +21,9 @@ def upgrade() -> None:
         op.f("ck_material_usages_quantity_positive"), "material_usages", type_="check"
     )
     op.create_check_constraint(
-        op.f("ck_material_usages_quantity_non_negative"), "material_usages", "quantity >= 0"
+        op.f("ck_material_usages_quantity_non_negative"),
+        "material_usages",
+        "quantity >= 0",
     )
 
 
@@ -31,13 +33,18 @@ def downgrade() -> None:
         """
         DO $$ BEGIN
             IF EXISTS (SELECT 1 FROM material_usages WHERE quantity = 0) THEN
-                RAISE EXCEPTION 'Cannot downgrade: material_usages contains zero quantities';
+        """
+        "        RAISE EXCEPTION 'Cannot downgrade: "
+        "material_usages contains zero quantities';"
+        """
             END IF;
         END $$
         """
     )
     op.drop_constraint(
-        op.f("ck_material_usages_quantity_non_negative"), "material_usages", type_="check"
+        op.f("ck_material_usages_quantity_non_negative"),
+        "material_usages",
+        type_="check",
     )
     op.create_check_constraint(
         op.f("ck_material_usages_quantity_positive"), "material_usages", "quantity > 0"

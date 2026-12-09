@@ -13,7 +13,6 @@ from pydantic import ValidationError
 from tomori.vision import baseline, config, image_io, mapping, metrics, whitelist
 from tomori.vision.client import (
     VisionClient,
-    _validate_metrics_names,
     validate_onnx_session,
 )
 from tomori.vision.contract import FaultCandidateResult, ImageQualityOut
@@ -23,6 +22,7 @@ from tomori.vision.errors import (
     VisionError,
     make_degraded_error,
 )
+from tomori.vision.onnx_contract import _validate_metrics_names
 
 
 def settings_data(tmp_path: Path) -> dict[str, Any]:
@@ -50,10 +50,15 @@ def settings_data(tmp_path: Path) -> dict[str, Any]:
             for name in ("yolo_conf_threshold", "yolo_iou_threshold")
             for value in (-0.1, 1.1, float("nan"), float("inf"))
         ),
-        *({"vision_timeout_seconds": value} for value in (0, -1, float("nan"), float("inf"))),
+        *(
+            {"vision_timeout_seconds": value}
+            for value in (0, -1, float("nan"), float("inf"))
+        ),
     ],
 )
-def test_settings_reject_invalid_runtime_limits(tmp_path: Path, changes: dict[str, Any]) -> None:
+def test_settings_reject_invalid_runtime_limits(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
     with pytest.raises(ValueError):
         config.Settings(**(settings_data(tmp_path) | changes))
 
@@ -75,8 +80,12 @@ def test_settings_accept_valid_boundaries(tmp_path: Path) -> None:
         assert settings.output_dir == tmp_path / "vision"
 
 
-@pytest.mark.parametrize("box", [(8, 8, 2, 2), (2, 2, 2, 3), (-5, 1, -1, 3), (10, 1, 12, 3)])
-def test_public_mapping_rejects_invalid_or_outside_boxes(box: tuple[int, int, int, int]) -> None:
+@pytest.mark.parametrize(
+    "box", [(8, 8, 2, 2), (2, 2, 2, 3), (-5, 1, -1, 3), (10, 1, 12, 3)]
+)
+def test_public_mapping_rejects_invalid_or_outside_boxes(
+    box: tuple[int, int, int, int],
+) -> None:
     detection = baseline.RawDetection(
         box, "streetlight_off", 0.5, metrics.RoiMetrics(1, 1, 1, 0, 0, 0, 0)
     )

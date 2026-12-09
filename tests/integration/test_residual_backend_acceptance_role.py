@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from httpx import AsyncClient
 from sqlalchemy import func, select
@@ -82,6 +82,41 @@ async def _business_snapshot(engine: AsyncEngine) -> dict[str, list[dict[str, ob
         }
 
 
+async def _acceptance_audits(
+    session: AsyncSession,
+    request_id: str,
+    ticket_id: int,
+    action: str,
+    to_status: str,
+    acceptance_id: int,
+    idem_key: str,
+    rework_id: int | None = None,
+) -> dict[str, AuditLog]:
+    rows = (
+        await session.scalars(
+            select(AuditLog).where(AuditLog.request_id == UUID(request_id))
+        )
+    ).all()
+    expected = {
+        ("ACCEPTANCE", acceptance_id, action, idem_key),
+        ("FAULT_TICKET", ticket_id, action, None),
+    }
+    if rework_id is not None:
+        expected.add(("REWORK", rework_id, "REWORK_CREATED", None))
+    assert len(rows) == len(expected)
+    assert {
+        (r.resource_type, r.resource_id, r.action, r.idempotency_key) for r in rows
+    } == expected
+    assert all(r.ticket_id == ticket_id for r in rows)
+    by_entity = {r.resource_type: r for r in rows}
+    assert by_entity["FAULT_TICKET"].business_snapshot_json == {
+        "from_status": "PENDING_ACCEPTANCE",
+        "to_status": to_status,
+        "raw_request_id": request_id,
+    }
+    return by_entity
+
+
 async def _latest_audit_id(engine: AsyncEngine) -> int:
     async with AsyncSession(engine, expire_on_commit=False) as session:
         latest = await session.scalar(select(func.max(AuditLog.id)))
@@ -111,7 +146,9 @@ async def _prepare_pending_acceptance_ticket(
 ) -> dict[str, int]:
     points_resp = await client.get("/api/v1/lighting-points", headers=admin_headers)
     assert points_resp.status_code == 200, points_resp.text
-    point = next(row for row in points_resp.json()["items"] if row["point_code"] == point_code)
+    point = next(
+        row for row in points_resp.json()["items"] if row["point_code"] == point_code
+    )
 
     ticket_resp = await client.post(
         "/api/v1/tickets",
@@ -130,7 +167,11 @@ async def _prepare_pending_acceptance_ticket(
         f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin_headers
     )
     assert cands_resp.status_code == 200, cands_resp.text
-    cand = next(row for row in cands_resp.json()["candidates"] if row["username"] == tech_username)
+    cand = next(
+        row
+        for row in cands_resp.json()["candidates"]
+        if row["username"] == tech_username
+    )
 
     dispatch_resp = await client.post(
         f"/api/v1/tickets/{ticket_id}/dispatch",
@@ -138,7 +179,9 @@ async def _prepare_pending_acceptance_ticket(
             "technician_account_id": cand["account_id"],
             "scope_authorization_id": cand["scope_authorization_id"],
         },
-        headers=await ticket_operation_headers(client, admin_headers, ticket_id, "dispatch"),
+        headers=await ticket_operation_headers(
+            client, admin_headers, ticket_id, "dispatch"
+        ),
     )
     assert dispatch_resp.status_code == 201, dispatch_resp.text
     dispatch_id = int(dispatch_resp.json()["id"])
@@ -174,11 +217,14 @@ async def _prepare_pending_acceptance_ticket(
     }
 
 
-async def test_acceptance_admin_and_cross_region_inspector_403_no_side_effects_with_audit(
+async def test_acceptance_admin_and_cross_region_inspector_403_no_writes_with_audit(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """ADMIN and cross-region INSPECTOR get 403 without business writes; in-region succeeds."""
+    (
+        """ADMIN and cross-region INSPECTOR get 403 without business writes; """
+        """in-region succeeds."""
+    )
     admin_login = await login_user(api_client, "admin")
     inspector_login = await login_user(api_client, "inspector1")
     admin_id = int(admin_login["account"]["id"])
@@ -368,7 +414,9 @@ async def test_acceptance_admin_and_cross_region_inspector_403_no_side_effects_w
 
     # In-region INSPECTOR succeeds normally on the ZZ-JS-01 ticket afterward.
     req_ok = str(uuid4())
-    ok_headers = await ticket_operation_headers(api_client, insp_hdr, js_ticket_id, "acceptance")
+    ok_headers = await ticket_operation_headers(
+        api_client, insp_hdr, js_ticket_id, "acceptance"
+    )
     ok_headers["X-Request-Id"] = req_ok
     idem_ok = ok_headers["Idempotency-Key"]
     r_ok = await api_client.post(
@@ -400,8 +448,16 @@ async def test_acceptance_admin_and_cross_region_inspector_403_no_side_effects_w
         assert js_ticket is not None and js_ticket.status == "CLOSED"
         assert zd_ticket is not None and zd_ticket.status == "PENDING_ACCEPTANCE"
 
-        ok_audit = await session.scalar(select(AuditLog).where(AuditLog.idempotency_key == idem_ok))
-        assert ok_audit is not None
+        rows = await _acceptance_audits(
+            session,
+            req_ok,
+            js_ticket_id,
+            "ACCEPTANCE_APPROVED",
+            "CLOSED",
+            acceptance_id,
+            idem_ok,
+        )
+        ok_audit = rows["ACCEPTANCE"]
         assert str(ok_audit.request_id) == req_ok
         assert ok_audit.action == "ACCEPTANCE_APPROVED"
         assert ok_audit.resource_type == "ACCEPTANCE"
@@ -413,8 +469,6 @@ async def test_acceptance_admin_and_cross_region_inspector_403_no_side_effects_w
         assert ok_audit.response_status == 200
         assert ok_audit.error_code is None
         assert ok_audit.business_snapshot_json == {
-            "from_status": "PENDING_ACCEPTANCE",
-            "to_status": "CLOSED",
             "acceptance_id": acceptance_id,
             "repair_process_id": js_ctx["repair_process_id"],
             "decision": "APPROVED",
@@ -426,7 +480,10 @@ async def test_acceptance_in_region_inspector_reject_and_scoped_inspector_isolat
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Scoped INSPECTOR gets 403 cross-region and succeeds in-region (REJECTED/APPROVED)."""
+    (
+        """Scoped INSPECTOR gets 403 cross-region and succeeds in-region """
+        """(REJECTED/APPROVED)."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp1_login = await login_user(api_client, "inspector1")
     insp1_id = int(insp1_login["account"]["id"])
@@ -436,7 +493,9 @@ async def test_acceptance_in_region_inspector_reject_and_scoped_inspector_isolat
 
     regions_resp = await api_client.get("/api/v1/regions", headers=admin_hdr)
     assert regions_resp.status_code == 200, regions_resp.text
-    zd_region_id = int(next(r["id"] for r in regions_resp.json() if r["region_code"] == "ZZ-ZD-01"))
+    zd_region_id = int(
+        next(r["id"] for r in regions_resp.json() if r["region_code"] == "ZZ-ZD-01")
+    )
 
     zd_username = f"insp_zd_{uuid4().hex[:8]}"
     zd_secret = "InspectorZd!2026"
@@ -599,24 +658,34 @@ async def test_acceptance_in_region_inspector_reject_and_scoped_inspector_isolat
         assert zd_acc.inspector_account_id == insp_zd_id
         assert zd_acc.decision == "APPROVED"
 
-        rej_audit = await session.scalar(
-            select(AuditLog).where(AuditLog.idempotency_key == idem_js_rej)
+        rejected = await _acceptance_audits(
+            session,
+            req_js_rej,
+            js_ticket_id,
+            "ACCEPTANCE_REJECTED",
+            "REWORK_PENDING_DISPATCH",
+            js_acc_id,
+            idem_js_rej,
+            rework_id,
         )
-        rework_audit = await session.scalar(
-            select(AuditLog).where(
-                AuditLog.ticket_id == js_ticket_id,
-                AuditLog.action == "REWORK_CREATED",
-                AuditLog.resource_id == rework_id,
-            )
+        rej_audit = rejected["ACCEPTANCE"]
+        rework_audit = rejected["REWORK"]
+        approved = await _acceptance_audits(
+            session,
+            req_zd_ok,
+            zd_ticket_id,
+            "ACCEPTANCE_APPROVED",
+            "CLOSED",
+            zd_acc_id,
+            idem_zd_ok,
         )
-        zd_audit = await session.scalar(
-            select(AuditLog).where(AuditLog.idempotency_key == idem_zd_ok)
-        )
+        zd_audit = approved["ACCEPTANCE"]
         assert rej_audit is not None and rej_audit.action == "ACCEPTANCE_REJECTED"
         assert str(rej_audit.request_id) == req_js_rej
         assert rej_audit.business_snapshot_json is not None
         assert rej_audit.business_snapshot_json["raw_request_id"] == req_js_rej
-        assert rej_audit.business_snapshot_json["to_status"] == "REWORK_PENDING_DISPATCH"
+        assert "from_status" not in rej_audit.business_snapshot_json
+        assert "to_status" not in rej_audit.business_snapshot_json
         assert rework_audit is not None and rework_audit.idempotency_key is None
         assert str(rework_audit.request_id) == req_js_rej
         assert rework_audit.business_snapshot_json == {
@@ -630,8 +699,6 @@ async def test_acceptance_in_region_inspector_reject_and_scoped_inspector_isolat
         assert zd_audit is not None and zd_audit.action == "ACCEPTANCE_APPROVED"
         assert str(zd_audit.request_id) == req_zd_ok
         assert zd_audit.business_snapshot_json == {
-            "from_status": "PENDING_ACCEPTANCE",
-            "to_status": "CLOSED",
             "acceptance_id": zd_acc_id,
             "repair_process_id": zd_ctx["repair_process_id"],
             "decision": "APPROVED",
@@ -639,7 +706,7 @@ async def test_acceptance_in_region_inspector_reject_and_scoped_inspector_isolat
         }
 
 
-async def test_acceptance_revoked_inspector_scope_returns_403_without_side_effects_and_audits(
+async def test_acceptance_revoked_inspector_scope_403_without_writes_and_audits(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
@@ -668,7 +735,11 @@ async def test_acceptance_revoked_inspector_scope_returns_403_without_side_effec
     )
     assert scopes_resp.status_code == 200, scopes_resp.text
     scope_id = int(
-        next(s["id"] for s in scopes_resp.json()["items"] if s["region_id"] == js_region_id)
+        next(
+            s["id"]
+            for s in scopes_resp.json()["items"]
+            if s["region_id"] == js_region_id
+        )
     )
     revoked_headers = await ticket_operation_headers(
         api_client, insp_hdr, js_ticket_id, "acceptance"

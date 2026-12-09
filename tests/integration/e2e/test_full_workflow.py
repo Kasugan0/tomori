@@ -1,14 +1,22 @@
-"""Full lifecycle E2E: inspector reports -> admin dispatches -> tech repairs -> inspector accepts.
-
-Every UI anchor is a frozen `data-testid` (`docs/API.md` §8, implemented in `src/frontend/src/**`).
-`ElMessageBox.confirm` cannot carry a testid (`src/frontend/src` uses it directly, not wrapped), so
-only confirmation buttons are located by `role=button`; see `conftest.MESSAGE_BOX_NOTE`.
-The two native `<input type=file>` controls for repair/acceptance photos also carry no
-testid, so they are addressed by `input[type=file]` inside the already-scoped page.
-
-Real HTTP status codes come from `page.expect_response` against the real `uvicorn` on
-`18142`; the database is the real `tomori_test` on PostgreSQL 17.12.
-"""
+(
+    """Full lifecycle E2E: inspector reports -> admin dispatches -> tech repairs -> """
+    """inspector accepts.\n"""
+    """\n"""
+    """Every UI anchor is a frozen `data-testid` (`docs/API.md` §8, implemented in """
+    """`src/frontend/src/**`).\n"""
+    """`ElMessageBox.confirm` cannot carry a testid (`src/frontend/src` uses it """
+    """directly, not wrapped), so\n"""
+    """only confirmation buttons are located by `role=button`; see """
+    """`conftest.MESSAGE_BOX_NOTE`.\n"""
+    """The two native `<input type=file>` controls for repair/acceptance photos also """
+    """carry no\n"""
+    """testid, so they are addressed by `input[type=file]` inside the already-scoped """
+    """page.\n"""
+    """\n"""
+    """Real HTTP status codes come from `page.expect_response` against the real """
+    """`uvicorn` on\n"""
+    """`18142`; the database is the real `tomori_test` on PostgreSQL 17.12.\n"""
+)
 
 from __future__ import annotations
 
@@ -22,7 +30,10 @@ from integration.e2e.conftest import confirm_message_box, login, select_option
 
 
 def _file_input(page: Page) -> Locator:
-    """First native file input on the page (repair / acceptance photo uploads have no testid)."""
+    (
+        """First native file input on the page (repair / acceptance photo uploads """
+        """have no testid)."""
+    )
     return page.locator('input[type="file"]').first
 
 
@@ -71,12 +82,15 @@ def test_full_workflow_report_dispatch_repair_accept_close(
     page.get_by_test_id(f"dispatch-queue-row-{ticket_no}").click()
     page.get_by_test_id("dispatch-open-btn").click()
     page.get_by_test_id("dispatch-assignee-select").click()
-    page.get_by_test_id("dispatch-assignee-option-tech1").wait_for(state="visible", timeout=15_000)
+    page.get_by_test_id("dispatch-assignee-option-tech1").wait_for(
+        state="visible", timeout=15_000
+    )
     page.get_by_test_id("dispatch-assignee-option-tech1").click()
 
     with page.expect_response(
         lambda r: (
-            r.url.endswith(f"/api/v1/tickets/{ticket_id}/dispatch") and r.request.method == "POST"
+            r.url.endswith(f"/api/v1/tickets/{ticket_id}/dispatch")
+            and r.request.method == "POST"
         )
     ) as dispatch_info:
         page.get_by_test_id("dispatch-confirm-btn").click()
@@ -135,7 +149,8 @@ def test_full_workflow_report_dispatch_repair_accept_close(
     _file_input(page).set_input_files(str(e2e_upload_files["repair_photo"]))
     with page.expect_response(
         lambda r: (
-            r.url.endswith(f"/api/v1/tickets/{ticket_id}/evidences") and r.request.method == "POST"
+            r.url.endswith(f"/api/v1/tickets/{ticket_id}/evidences")
+            and r.request.method == "POST"
         )
     ) as repair_upload_info:
         page.get_by_role("button", name=re.compile(r"^上传维修照片")).click()
@@ -165,25 +180,33 @@ def test_full_workflow_report_dispatch_repair_accept_close(
     login(page, frontend_url, "inspector1")
     page.wait_for_url("**/inspection/new", timeout=20_000)
     page.goto(ticket_url, wait_until="networkidle")
-    page.get_by_test_id("accept-evidence-compare").wait_for(state="visible", timeout=20_000)
+    page.get_by_test_id("accept-evidence-compare").wait_for(
+        state="visible", timeout=20_000
+    )
 
     _file_input(page).set_input_files(str(e2e_upload_files["acceptance_photo"]))
     with page.expect_response(
         lambda r: (
-            r.url.endswith(f"/api/v1/tickets/{ticket_id}/evidences") and r.request.method == "POST"
+            r.url.endswith(f"/api/v1/tickets/{ticket_id}/evidences")
+            and r.request.method == "POST"
         )
     ) as accept_upload_info:
         page.get_by_role("button", name=re.compile(r"^立即上传")).click()
     accept_evidences = accept_upload_info.value
     assert accept_evidences.status in {200, 201}, accept_evidences.text()
-    assert {ev["evidence_type"] for ev in accept_evidences.json()} == {"ACCEPTANCE_PHOTO"}
+    assert {ev["evidence_type"] for ev in accept_evidences.json()} == {
+        "ACCEPTANCE_PHOTO"
+    }
 
     page.get_by_test_id("accept-pass-btn").click()
-    page.get_by_test_id("accept-comment-input").fill("现场复测照度达标，遮挡已清除，验收通过")
+    page.get_by_test_id("accept-comment-input").fill(
+        "现场复测照度达标，遮挡已清除，验收通过"
+    )
 
     with page.expect_response(
         lambda r: (
-            r.url.endswith(f"/api/v1/tickets/{ticket_id}/acceptance") and r.request.method == "POST"
+            r.url.endswith(f"/api/v1/tickets/{ticket_id}/acceptance")
+            and r.request.method == "POST"
         )
     ) as acceptance_info:
         page.get_by_test_id("accept-submit-btn").click()
@@ -195,5 +218,7 @@ def test_full_workflow_report_dispatch_repair_accept_close(
     assert acceptance_body["ticket"]["status"] == "CLOSED"
     assert acceptance_body["ticket"]["closed_at"] is not None
 
-    page.wait_for_function("() => document.body.innerText.includes('已关闭')", timeout=30_000)
+    page.wait_for_function(
+        "() => document.body.innerText.includes('已关闭')", timeout=30_000
+    )
     assert page.get_by_test_id("workorder-detail-no").inner_text().strip() == ticket_no

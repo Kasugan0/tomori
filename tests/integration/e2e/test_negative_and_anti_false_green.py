@@ -25,7 +25,9 @@ def test_inspection_rejects_bad_image_and_recovers_without_request(
     page.set_viewport_size({"width": 1280, "height": 800})
     login(page, frontend_url, "inspector1")
     page.wait_for_url("**/inspection/new", timeout=20_000)
-    select_option(page, "inspection-pole-select", "inspection-pole-option-SL-ZZ-JS-0001")
+    select_option(
+        page, "inspection-pole-select", "inspection-pole-option-SL-ZZ-JS-0001"
+    )
     valid = e2e_upload_files["night_normal_lit"].read_bytes()
     image: UploadFile = {
         "name": "inspection.png",
@@ -37,13 +39,16 @@ def test_inspection_rejects_bad_image_and_recovers_without_request(
         "request",
         lambda request: (
             requests.append(request.url)
-            if request.method == "POST" and request.url.endswith("/api/v1/tickets/ai-candidates")
+            if request.method == "POST"
+            and request.url.endswith("/api/v1/tickets/ai-candidates")
             else None
         ),
     )
     page.get_by_test_id("inspection-photo-input").set_input_files(image)
     error = page.get_by_test_id("inspection-photo-error")
-    expect(error).to_have_attribute("data-code", "UNSUPPORTED_IMAGE_FORMAT", timeout=15_000)
+    expect(error).to_have_attribute(
+        "data-code", "UNSUPPORTED_IMAGE_FORMAT", timeout=15_000
+    )
     expect(page.get_by_test_id("inspection-ai-analyze-btn")).to_be_disabled()
     assert requests == []
 
@@ -62,4 +67,6 @@ def test_inspection_rejects_bad_image_and_recovers_without_request(
         page.get_by_test_id("inspection-ai-analyze-btn").click()
     assert analyzed.value.status in {200, 201}, analyzed.value.text()
     assert len(requests) == 1
-    expect(page.get_by_test_id("inspection-candidates-list")).to_be_visible(timeout=20_000)
+    expect(page.get_by_test_id("inspection-candidates-list")).to_be_visible(
+        timeout=20_000
+    )

@@ -1,3 +1,14 @@
+"""定义故障影像证据的持久化模型。
+
+证据记录文件路径、证据类型、MIME 类型、大小、尺寸、SHA-256 与上传账号，并在
+同一工单内按 SHA-256 去重。未关联工单的证据必须是带有 `analysis_id` 的巡查照片。
+数据库限制四种证据类型并将 MIME 类型限定为 JPEG、PNG 或 WebP，文件大小须大于零且
+不超过 15 MiB，宽高各为 1 至 20000 像素，SHA-256 须为 64 位小写十六进制字符。
+
+当 `ai_result_json` 非 SQL NULL 时，须标记需要巡查员确认，并将替代电气安全检查的
+标志设为假；基线模式下，最大融合置信度缺省按零计算且上限为 0.65。
+"""
+
 from __future__ import annotations
 
 import uuid
@@ -34,7 +45,9 @@ class FaultEvidence(Base):
         ForeignKey("fault_tickets.id", ondelete="CASCADE"),
         nullable=True,
     )
-    analysis_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    analysis_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
     evidence_type: Mapped[str] = mapped_column(String(24), nullable=False)
     media_mime: Mapped[str] = mapped_column(String(32), nullable=False)
     storage_path: Mapped[str] = mapped_column(String(512), nullable=False)
@@ -62,10 +75,13 @@ class FaultEvidence(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("ticket_id", "sha256", name="uq_fault_evidences_sha256_per_ticket"),
+        UniqueConstraint(
+            "ticket_id", "sha256", name="uq_fault_evidences_sha256_per_ticket"
+        ),
         CheckConstraint(
             "evidence_type IN "
-            "('INSPECTION_PHOTO', 'ANNOTATED_PHOTO', 'REPAIR_PHOTO', 'ACCEPTANCE_PHOTO')",
+            "('INSPECTION_PHOTO', 'ANNOTATED_PHOTO', "
+            "'REPAIR_PHOTO', 'ACCEPTANCE_PHOTO')",
             name="evidence_type_enum",
         ),
         CheckConstraint(
@@ -93,13 +109,15 @@ class FaultEvidence(Base):
         CheckConstraint(
             "ai_is_baseline_mode = false "
             "OR ai_result_json IS NULL "
-            "OR coalesce((ai_result_json->>'max_fused_confidence')::numeric, 0) <= 0.65",
+            "OR coalesce((ai_result_json->>'max_fused_confidence')::numeric, 0) "
+            "<= 0.65",
             name="baseline_confidence_cap",
         ),
         CheckConstraint(
             "ai_result_json IS NULL OR ("
             "(ai_result_json->>'requires_inspector_confirmation')::boolean IS TRUE "
-            "AND (ai_result_json->>'replaces_electrical_safety_check')::boolean IS FALSE"
+            "AND (ai_result_json->>'replaces_electrical_safety_check')::boolean "
+            "IS FALSE"
             ")",
             name="ai_safety_flags_required",
         ),

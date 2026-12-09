@@ -117,7 +117,9 @@ async def test_value_error_during_resolve_is_silently_skipped(
     assert deleted == 1
     assert skipped.read_bytes() == b"skipped"
     assert not cleaned.exists()
-    assert not [record for record in caplog.records if record.name == sla_scanner.__name__]
+    assert not [
+        record for record in caplog.records if record.name == sla_scanner.__name__
+    ]
 
 
 @pytest.mark.asyncio
@@ -151,7 +153,9 @@ async def test_demo_temporary_cleanup_respects_age_name_and_location(
     session.scalar = AsyncMock(side_effect=["read committed", True])
     session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
 
-    deleted = await sla_scanner.cleanup_orphan_uploads_once(session, upload_dir=root, now=now)
+    deleted = await sla_scanner.cleanup_orphan_uploads_once(
+        session, upload_dir=root, now=now
+    )
 
     assert deleted == 1
     assert not old.exists()
@@ -171,7 +175,9 @@ async def test_demo_temporary_cleanup_requires_lock(tmp_path: Path) -> None:
     session.scalar = AsyncMock(side_effect=["read committed", False])
     session.execute = AsyncMock()
 
-    deleted = await sla_scanner.cleanup_orphan_uploads_once(session, upload_dir=tmp_path, now=now)
+    deleted = await sla_scanner.cleanup_orphan_uploads_once(
+        session, upload_dir=tmp_path, now=now
+    )
 
     assert deleted == 0
     assert old.read_bytes() == b"data"

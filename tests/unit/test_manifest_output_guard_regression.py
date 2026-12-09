@@ -32,7 +32,11 @@ def _cfg(src: Path, out: Path) -> DatasetPrepConfig:
 
 
 def _split_dirs(out: Path) -> list[Path]:
-    return [out / sub / split for split in ("train", "val", "test") for sub in ("images", "labels")]
+    return [
+        out / sub / split
+        for split in ("train", "val", "test")
+        for sub in ("images", "labels")
+    ]
 
 
 def _prepare(src: Path, out: Path) -> Path:
@@ -46,7 +50,7 @@ def _prepare(src: Path, out: Path) -> Path:
     assert result.total_kept_images == len(_SPECS)
     parsed_yaml = yaml.safe_load(result.data_yaml_path.read_text(encoding="utf-8"))
     assert parsed_yaml["names"] == {**_NAMES, 3: "streetlight_occluded"}
-    assert parsed_yaml["path"] == str(dataset)
+    assert "path" not in parsed_yaml
     manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
     assert manifest["output_dir"] == str(dataset)
     assert sum(split["images"] for split in manifest["splits"].values()) == len(_SPECS)
@@ -56,14 +60,22 @@ def _prepare(src: Path, out: Path) -> Path:
         assert len(images) == result.split_image_counts[split] > 0
         assert {p.stem for p in images} == {p.stem for p in labels}
         assert all(
-            manifest["splits"][split]["class_box_counts"][name] > 0 for name in _NAMES.values()
+            manifest["splits"][split]["class_box_counts"][name] > 0
+            for name in _NAMES.values()
         )
     return dataset
 
 
 @pytest.mark.parametrize(
     "nested_sub",
-    ["images/train", "labels/train", "images/val", "labels/val", "images/test", "labels/test"],
+    [
+        "images/train",
+        "labels/train",
+        "images/val",
+        "labels/val",
+        "images/test",
+        "labels/test",
+    ],
 )
 @pytest.mark.parametrize("nested_kind", ["empty_dir", "dir_symlink"])
 def test_nested_dir_in_split_is_preserved(
@@ -109,7 +121,9 @@ def test_flat_stale_files_and_previous_generation_are_preserved(tmp_path: Path) 
     first = _prepare(src, out)
     first_manifest = (first / "prep_manifest.json").read_bytes()
     first_yaml = (first / "data.yaml").read_bytes()
-    first_files = {p.relative_to(first): p.read_bytes() for p in first.rglob("*") if p.is_file()}
+    first_files = {
+        p.relative_to(first): p.read_bytes() for p in first.rglob("*") if p.is_file()
+    }
     second = _prepare(src, out)
 
     assert first != second
@@ -122,7 +136,9 @@ def test_flat_stale_files_and_previous_generation_are_preserved(tmp_path: Path) 
         assert p.read_text(encoding="utf-8") == "old"
 
 
-@pytest.mark.parametrize("link_target", ["images", "labels", "images/train", "labels/test"])
+@pytest.mark.parametrize(
+    "link_target", ["images", "labels", "images/train", "labels/test"]
+)
 def test_split_root_symlink_and_external_target_are_preserved(
     tmp_path: Path, link_target: str
 ) -> None:
@@ -140,12 +156,16 @@ def test_split_root_symlink_and_external_target_are_preserved(
     _prepare(src, out)
 
     assert link.is_symlink() and link.resolve() == external
-    assert (external / "sentinel" / "inner.txt").read_text(encoding="utf-8") == "sentinel"
+    assert (external / "sentinel" / "inner.txt").read_text(
+        encoding="utf-8"
+    ) == "sentinel"
     assert (external / "loose.txt").read_text(encoding="utf-8") == "sentinel2"
 
 
 @pytest.mark.parametrize("entry", ["data.yaml", "prep_manifest.json"])
-def test_output_file_symlink_and_external_file_are_preserved(tmp_path: Path, entry: str) -> None:
+def test_output_file_symlink_and_external_file_are_preserved(
+    tmp_path: Path, entry: str
+) -> None:
     src = tmp_path / "src"
     _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
     out = tmp_path / "out"
@@ -162,7 +182,9 @@ def test_output_file_symlink_and_external_file_are_preserved(tmp_path: Path, ent
     assert external_file.read_text(encoding="utf-8") == "do-not-touch"
 
 
-def test_regular_file_in_later_split_and_stale_files_are_preserved(tmp_path: Path) -> None:
+def test_regular_file_in_later_split_and_stale_files_are_preserved(
+    tmp_path: Path,
+) -> None:
     src = tmp_path / "src"
     _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
     out = tmp_path / "out"
@@ -181,7 +203,9 @@ def test_regular_file_in_later_split_and_stale_files_are_preserved(tmp_path: Pat
 
 
 @pytest.mark.parametrize("entry", ["data.yaml", "prep_manifest.json"])
-def test_output_file_hardlink_and_external_file_are_preserved(tmp_path: Path, entry: str) -> None:
+def test_output_file_hardlink_and_external_file_are_preserved(
+    tmp_path: Path, entry: str
+) -> None:
     src = tmp_path / "src"
     _seed_minimal_source(src, specs=_SPECS, yaml_names=_NAMES)
     out = tmp_path / "out"
@@ -228,7 +252,9 @@ def test_failure_preserves_existing_assets(
     out = tmp_path / "out"
     previous = _prepare(src, out)
     previous_files = {
-        p.relative_to(previous): p.read_bytes() for p in previous.rglob("*") if p.is_file()
+        p.relative_to(previous): p.read_bytes()
+        for p in previous.rglob("*")
+        if p.is_file()
     }
     sentinel = out / "data.yaml"
     sentinel.write_text("original", encoding="utf-8")
@@ -251,5 +277,7 @@ def test_failure_preserves_existing_assets(
     assert link.is_symlink() and link.resolve() == external
     assert external.read_text(encoding="utf-8") == "external"
     assert {
-        p.relative_to(previous): p.read_bytes() for p in previous.rglob("*") if p.is_file()
+        p.relative_to(previous): p.read_bytes()
+        for p in previous.rglob("*")
+        if p.is_file()
     } == previous_files

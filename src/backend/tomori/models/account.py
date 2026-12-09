@@ -1,3 +1,10 @@
+"""映射统一的登录账号和派工配置。
+
+用户名唯一且受格式约束，工号可为空，填写时须唯一。账号状态限于
+ACTIVE、DISABLED 和 LOCKED。令牌版本从 1 起，最大同时派单数为 1 至 20，
+默认值为 3。可选的直属管理者引用其他账号，管理者删除后清空该引用。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime

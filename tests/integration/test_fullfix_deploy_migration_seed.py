@@ -110,21 +110,28 @@ def _migrate(raw: str, kind: str, direction: str, revision: str) -> None:
     getattr(command, direction)(config, revision)
 
 
-async def _publish_with_pending_downgrade(raw: str, kind: str) -> list[tuple[object, ...]]:
+async def _publish_with_pending_downgrade(
+    raw: str, kind: str
+) -> list[tuple[object, ...]]:
     engine = create_async_engine(raw, connect_args={"connect_timeout": 5})
     try:
         with ThreadPoolExecutor(max_workers=1) as worker:
             async with (
                 engine.begin() as publisher,
-                # Hold the publication's writes until PostgreSQL reports the downgrade waiting.
-                AsyncSession(bind=publisher, join_transaction_mode="rollback_only") as session,
+                # Hold the publication's writes until PostgreSQL reports the downgrade
+                # waiting.
+                AsyncSession(
+                    bind=publisher, join_transaction_mode="rollback_only"
+                ) as session,
             ):
                 actor = Account(
                     username="rule-publisher", password_hash="unused", full_name="Admin"
                 )
                 session.add(actor)
                 await session.flush()
-                role_id = await session.scalar(select(Role.id).where(Role.code == "ADMIN"))
+                role_id = await session.scalar(
+                    select(Role.id).where(Role.code == "ADMIN")
+                )
                 assert role_id is not None
                 session.add(AccountRole(account_id=actor.id, role_id=role_id))
                 await session.flush()
@@ -140,30 +147,43 @@ async def _publish_with_pending_downgrade(raw: str, kind: str) -> list[tuple[obj
                     ),
                 )
                 assert published.version == 2 and published.is_active
-                before = [tuple(row) for row in await publisher.execute(text(RULE_ROWS))]
+                before = [
+                    tuple(row) for row in await publisher.execute(text(RULE_ROWS))
+                ]
                 assert len(before) == 6
                 publisher_pid = await publisher.scalar(text("SELECT pg_backend_pid()"))
                 assert isinstance(publisher_pid, int)
                 downgrade = worker.submit(_migrate, raw, kind, "downgrade", REV3)
                 async with engine.connect() as observer, asyncio.timeout(15):
-                    waiter_query = text("""
+                    waiter_query = text(
+                        """
                         SELECT locks.pid FROM pg_locks AS locks
-                        WHERE locks.locktype = 'relation' AND locks.mode = 'ExclusiveLock'
-                          AND NOT locks.granted AND locks.relation = 'business_rules'::regclass
+                        WHERE locks.locktype = 'relation' """
+                        """AND locks.mode = 'ExclusiveLock'
+                          AND NOT locks.granted AND """
+                        """locks.relation = 'business_rules'::regclass
                           AND locks.database = (SELECT oid FROM pg_database
                                                 WHERE datname = current_database())
                           AND :publisher_pid = ANY(pg_blocking_pids(locks.pid))
-                    """)
+                    """
+                    )
                     while True:
                         waiter_pid = await observer.scalar(
                             waiter_query, {"publisher_pid": publisher_pid}
                         )
                         if waiter_pid is not None:
                             break
-                        assert not downgrade.done(), "downgrade finished without the expected wait"
+                        assert not downgrade.done(), (
+                            "downgrade finished without the expected wait"
+                        )
                         await asyncio.sleep(0.02)
                     assert waiter_pid != publisher_pid
-                    assert await observer.scalar(text("SELECT count(*) FROM business_rules")) == 5
+                    assert (
+                        await observer.scalar(
+                            text("SELECT count(*) FROM business_rules")
+                        )
+                        == 5
+                    )
             with pytest.raises(DBAPIError, match=REFUSAL):
                 await asyncio.wait_for(asyncio.wrap_future(downgrade), timeout=15)
     finally:
@@ -184,7 +204,8 @@ def test_0004_rejects_later_rule_versions(kind: str, active: bool) -> None:
         rule_code = "grading_rules"
         with _connect(raw, kind) as connection:
             connection.execute(
-                "INSERT INTO business_rules (rule_code, version, rule_value, is_active) "
+                "INSERT INTO business_rules (rule_code, version, rule_value, "
+                "is_active) "
                 "VALUES (%s, 2, '{\"test\": true}'::jsonb, false)",
                 (rule_code,),
             )
@@ -193,10 +214,15 @@ def test_0004_rejects_later_rule_versions(kind: str, active: bool) -> None:
         with pytest.raises(DBAPIError, match=REFUSAL):
             _migrate(raw, kind, "downgrade", REV3)
     with _connect(raw, kind) as connection:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (REV4,)
+        assert connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone() == (REV4,)
         assert connection.execute(RULE_ROWS).fetchall() == before
         assert connection.execute(
-            "SELECT version, is_active FROM business_rules WHERE rule_code=%s ORDER BY version",
+            (
+                "SELECT version, is_active FROM business_rules WHERE rule_code=%s "
+                "ORDER BY version"
+            ),
             (rule_code,),
         ).fetchall() == [(1, not active), (2, active)]
         connection.execute(
@@ -204,39 +230,71 @@ def test_0004_rejects_later_rule_versions(kind: str, active: bool) -> None:
         )
     _migrate(raw, kind, "downgrade", REV3)
     with _connect(raw, kind) as connection:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (REV3,)
-        assert connection.execute("SELECT count(*) FROM business_rules").fetchone() == (0,)
+        assert connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone() == (REV3,)
+        assert connection.execute("SELECT count(*) FROM business_rules").fetchone() == (
+            0,
+        )
     _migrate(raw, kind, "upgrade", REV4)
     with _connect(raw, kind) as connection:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (REV4,)
         assert connection.execute(
-            "SELECT count(*), count(*) FILTER (WHERE version=1 AND is_active) FROM business_rules"
+            "SELECT version_num FROM alembic_version"
+        ).fetchone() == (REV4,)
+        assert connection.execute(
+            "SELECT count(*), count(*) FILTER (WHERE version=1 AND is_active) FROM "
+            "business_rules"
         ).fetchone() == (5, 5)
 
 
 def test_schema_then_seed_in_same_session() -> None:
     raw = _url("seed")
     schema = (ROOT / "src/database/schema.sql").read_text(encoding="utf-8")
-    schema = "\n".join(line for line in schema.splitlines() if not line.startswith("\\"))
+    schema = "\n".join(
+        line for line in schema.splitlines() if not line.startswith("\\")
+    )
     seed = (ROOT / "src/database/seed.sql").read_text(encoding="utf-8")
+    tickets_query = "SELECT id, ticket_no FROM public.fault_tickets ORDER BY ticket_no"
+    scopes_query = (
+        "SELECT s.id, a.username, s.scope_type, r.region_code FROM "
+        "public.scope_authorizations s "
+        "JOIN public.accounts a ON a.id=s.account_id "
+        "JOIN public.maintenance_regions r ON r.id=s.region_id "
+        "WHERE s.is_active ORDER BY a.username, s.scope_type, r.region_code"
+    )
     with _connect(raw, "seed") as connection:
         _ensure_empty(connection)
         connection.execute(schema)
         assert connection.execute("SHOW search_path").fetchone() == ("",)
-        connection.execute(seed)
+        with connection.transaction():
+            connection.execute("SET LOCAL tomori.seed_profile = 'basic'")
+            connection.execute(seed, prepare=False)
         assert connection.execute("SHOW search_path").fetchone() == ("",)
-        assert connection.execute("SELECT count(*) FROM public.roles").fetchone() == (3,)
-        assert connection.execute("SELECT count(*) FROM public.business_rules").fetchone() == (5,)
+        assert connection.execute("SELECT count(*) FROM public.roles").fetchone() == (
+            3,
+        )
         assert connection.execute(
-            "SELECT a.username, s.scope_type, r.region_code FROM public.scope_authorizations s "
-            "JOIN public.accounts a ON a.id=s.account_id "
-            "JOIN public.maintenance_regions r ON r.id=s.region_id "
-            "WHERE s.is_active ORDER BY a.username, s.scope_type, r.region_code"
-        ).fetchall() == [
+            "SELECT count(*) FROM public.business_rules"
+        ).fetchone() == (5,)
+        scopes = connection.execute(scopes_query).fetchall()
+        assert [row[1:] for row in scopes] == [
             ("admin", "MANAGE", "ZZ-JS-01"),
             ("admin", "MANAGE", "ZZ-ZD-01"),
             ("inspector1", "INSPECT", "ZZ-JS-01"),
+            ("inspector2", "INSPECT", "ZZ-ZD-01"),
             ("tech1", "REPAIR", "ZZ-JS-01"),
             ("tech2", "REPAIR", "ZZ-JS-01"),
             ("tech2", "REPAIR", "ZZ-ZD-01"),
         ]
+        tickets = connection.execute(tickets_query).fetchall()
+        assert [row[1] for row in tickets] == [
+            "FT-2026-0001",
+            "FT-2026-0002",
+            *(f"FT-DEMO-{number:04d}" for number in range(1, 6)),
+        ]
+        with connection.transaction():
+            connection.execute("SET LOCAL tomori.seed_profile = 'basic'")
+            connection.execute(seed, prepare=False)
+        assert connection.execute("SHOW search_path").fetchone() == ("",)
+        assert connection.execute(scopes_query).fetchall() == scopes
+        assert connection.execute(tickets_query).fetchall() == tickets

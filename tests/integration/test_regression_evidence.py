@@ -1,4 +1,6 @@
-"""Regression evidence tests (task-23 / task-27): audit & deployment fixes must stay green.
+(
+    """Regression evidence tests (task-23 / task-27): audit & deployment fixes must"""
+    """ stay green.
 
 Exact-code assertions (never just `status_code`), real `tomori_test` + ASGI / CLI only:
 
@@ -7,23 +9,22 @@ Exact-code assertions (never just `status_code`), real `tomori_test` + ASGI / CL
   the evidence stays `ticket_id IS NULL`; binding one's own orphan still works `201`.
 - Pure Web `lifespan` (`main.py`): `create_app()` lifespan performs zero account writes
   under any `APP_ENV` / `SEED_DEMO` combination.
-- One-off initialization CLI (`tomori.cli`: `init-db` / `seed-demo`):
-  non-production + `SEED_DEMO=true` with the basic profile idempotently creates 5 demo
-  accounts, 5 role bindings and 7 scope authorizations. Production with `SEED_DEMO=true`
-  (or `seed-demo`) returns non-zero with 0 accounts. DB failure returns non-zero.
+- One-off initialization CLI (`tomori init-db`): the base, basic and rich seeds
+  preserve existing rows on replay. Production refuses `SEED_DEMO=true` and permits
+  migration with seeding disabled. A real database connection error exits non-zero.
 - Upload `Content-Length` precheck (`tickets.py:_reject_oversized_body`): declared body
   > `15 MiB * 10 + 1 MiB` overhead -> `413 IMAGE_SIZE_EXCEEDED` before form parsing;
   lying `Content-Length` (under-declared) does not bypass the per-file cap -> `413`.
 """
+)
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import sys
-from ast import literal_eval
-from io import StringIO
 from pathlib import Path
+from secrets import token_urlsafe
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -43,10 +44,13 @@ from integration.conftest import (
 )
 from tomori import cli as tomori_cli
 from tomori.db import session as db_session_mod
+from tomori.models.acceptance_record import AcceptanceRecord
 from tomori.models.account import Account
 from tomori.models.account_role import AccountRole
+from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
+from tomori.models.repair_process import RepairProcess
 from tomori.models.rework_order import ReworkOrder
 from tomori.models.scope_authorization import ScopeAuthorization
 from tomori.settings import MAX_FILES_PER_REQUEST, get_settings
@@ -79,7 +83,9 @@ async def test_orphan_evidence_cross_uploader_bind_rejected_and_own_bind_ok(
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     point = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     form = {"lighting_point_id": str(point["id"]), "scene_lighting_hint": "night"}
 
@@ -133,7 +139,9 @@ async def test_orphan_evidence_cross_uploader_bind_rejected_and_own_bind_ok(
 
     # 3) 边界断言：ADMIN 不受上传者过滤（修复代码显式保留 admin bypass），
     #    admin 可绑定 inspector1 刚上传的另一条孤儿证据 -> 201
-    admin_bound_evidence_id = await _zero_candidate_evidence(insp_hdr, "reg-or-adm-bind")
+    admin_bound_evidence_id = await _zero_candidate_evidence(
+        insp_hdr, "reg-or-adm-bind"
+    )
     create_admin = await api_client.post(
         "/api/v1/tickets",
         json={
@@ -152,7 +160,9 @@ async def test_orphan_evidence_cross_uploader_bind_rejected_and_own_bind_ok(
         stolen = await session.scalar(
             select(FaultEvidence).where(FaultEvidence.id == admin_evidence_id)
         )
-        own = await session.scalar(select(FaultEvidence).where(FaultEvidence.id == own_evidence_id))
+        own = await session.scalar(
+            select(FaultEvidence).where(FaultEvidence.id == own_evidence_id)
+        )
         admin_bound = await session.scalar(
             select(FaultEvidence).where(FaultEvidence.id == admin_bound_evidence_id)
         )
@@ -166,14 +176,21 @@ async def test_lifespan_never_seeds_accounts_across_envs_and_flags(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """`main.create_app()` `lifespan` 解耦灌库，任意 `APP_ENV`/`SEED_DEMO` 下零账号写入。"""
+    (
+        """`main.create_app()` `lifespan` 解耦灌库，任意 `APP_ENV`/`SEED_DEMO`"""
+        """ 下零账号写入。"""
+    )
     from tomori.main import create_app
 
     async def _run_lifespan(*, app_env: str, seed_demo: bool) -> tuple[int, int]:
         monkeypatch.setenv("APP_ENV", app_env)
         monkeypatch.setenv("SEED_DEMO", "true" if seed_demo else "false")
-        monkeypatch.setenv("JWT_SECRET_KEY", "prod-random-key-7d8f9a0b1c2e3f4a5b6c7d8e9f0a1b2c")
-        monkeypatch.setenv("UPLOAD_DIR", str(tmp_path / f"uploads-{app_env}-{seed_demo}"))
+        monkeypatch.setenv(
+            "JWT_SECRET_KEY", "prod-random-key-7d8f9a0b1c2e3f4a5b6c7d8e9f0a1b2c"
+        )
+        monkeypatch.setenv(
+            "UPLOAD_DIR", str(tmp_path / f"uploads-{app_env}-{seed_demo}")
+        )
         get_settings.cache_clear()
         db_session_mod.get_engine.cache_clear()
         db_session_mod.get_async_sessionmaker.cache_clear()
@@ -188,7 +205,9 @@ async def test_lifespan_never_seeds_accounts_across_envs_and_flags(
             db_session_mod.get_async_sessionmaker.cache_clear()
             get_settings.cache_clear()
         async with AsyncSession(async_engine) as session:
-            accounts = int(await session.scalar(select(func.count()).select_from(Account)) or 0)
+            accounts = int(
+                await session.scalar(select(func.count()).select_from(Account)) or 0
+            )
             account_roles = int(
                 await session.scalar(select(func.count()).select_from(AccountRole)) or 0
             )
@@ -201,161 +220,139 @@ async def test_lifespan_never_seeds_accounts_across_envs_and_flags(
             ("development", True),
             ("test", True),
         ):
-            accounts, account_roles = await _run_lifespan(app_env=env_name, seed_demo=seed_flag)
-            assert (accounts, account_roles) == (0, 0), f"env={env_name}, seed_demo={seed_flag}"
+            accounts, account_roles = await _run_lifespan(
+                app_env=env_name, seed_demo=seed_flag
+            )
+            assert (accounts, account_roles) == (0, 0), (
+                f"env={env_name}, seed_demo={seed_flag}"
+            )
     finally:
         await reset_to_post_migration_baseline(async_engine)
 
 
-async def test_cli_init_db_and_seed_demo_idempotency_production_guard_and_db_failure(
+async def test_cli_init_db_idempotency_production_guard_and_db_failure(
     migrated_test_db: str,
     async_engine: AsyncEngine,
     isolated_upload_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """`tomori.cli`（`init-db` / `seed-demo`）幂等灌库、生产防呆与 DB 异常非零退出验证。"""
+    """`tomori init-db` 幂等灌库、生产防呆与 DB 异常非零退出验证。"""
     _ = isolated_upload_dir
+    id_columns = {
+        "accounts": Account.id,
+        "roles": AccountRole.id,
+        "scopes": ScopeAuthorization.id,
+        "tickets": FaultTicket.id,
+        "evidences": FaultEvidence.id,
+        "dispatches": DispatchRecord.id,
+        "repairs": RepairProcess.id,
+        "acceptances": AcceptanceRecord.id,
+        "reworks": ReworkOrder.id,
+    }
 
-    def _clear_caches() -> None:
+    async def _row_ids() -> dict[str, set[int]]:
+        async with AsyncSession(async_engine) as session:
+            return {
+                table: set(await session.scalars(select(id_column)))
+                for table, id_column in id_columns.items()
+            }
+
+    async def _run(*options: str) -> int:
+        caplog.clear()
         get_settings.cache_clear()
-        db_session_mod.get_engine.cache_clear()
-        db_session_mod.get_async_sessionmaker.cache_clear()
+        return await asyncio.to_thread(tomori_cli.main, ["init-db", *options])
 
-    async def _identity_row_ids() -> tuple[tuple[int, ...], ...]:
-        async with AsyncSession(async_engine) as session:
-            rows = [
-                tuple(await session.scalars(select(model.id).order_by(model.id)))
-                for model in (Account, AccountRole, ScopeAuthorization)
-            ]
-        return tuple(rows)
-
-    async def _demo_rework_ids() -> set[int]:
-        async with AsyncSession(async_engine) as session:
-            return set(
-                await session.scalars(
-                    select(ReworkOrder.id)
-                    .join(FaultTicket, FaultTicket.id == ReworkOrder.ticket_id)
-                    .where(FaultTicket.ticket_no.startswith("FT-DEMO-"))
-                )
-            )
-
+    logger = tomori_cli.logger
+    # Alembic reconfigures the root handlers on every migration.
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(logger, "propagate", False)
+    caplog.set_level(logging.INFO, logger=logger.name)
     try:
         await reset_to_post_migration_baseline(async_engine)
         monkeypatch.setenv("DATABASE_URL", migrated_test_db)
         monkeypatch.setenv("TEST_DATABASE_URL", migrated_test_db)
-        monkeypatch.setenv("JWT_SECRET_KEY", "prod-random-key-7d8f9a0b1c2e3f4a5b6c7d8e9f0a1b2c")
-        # Alembic `fileConfig` sets `disabled=True` on loggers imported before migration
-        monkeypatch.setattr(tomori_cli.logger, "disabled", False)
+        monkeypatch.setenv("JWT_SECRET_KEY", token_urlsafe(32))
+        empty = await _row_ids()
+        assert not any(empty.values())
 
-        # 1) 生产 + SEED_DEMO=true -> init-db 返回非 0，且 accounts 为 0 行
         monkeypatch.setenv("APP_ENV", "production")
         monkeypatch.setenv("SEED_DEMO", "true")
-        _clear_caches()
-        with caplog.at_level(logging.ERROR, logger="tomori.cli"):
-            rc_prod_init = await asyncio.to_thread(tomori_cli.main, ["init-db"])
-        assert rc_prod_init == 1
-        assert any(
-            "Refusing to seed demo accounts in production" in r.message for r in caplog.records
-        )
-        assert await _identity_row_ids() == ((), (), ())
+        assert await _run() == 1
+        assert "Refusing to seed demo accounts in production" in caplog.text
+        assert await _row_ids() == empty
 
-        # 2) 生产 + seed-demo（即便 SEED_DEMO=false）-> 返回非 0，且 accounts 为 0 行
-        caplog.clear()
         monkeypatch.setenv("SEED_DEMO", "false")
-        _clear_caches()
-        with caplog.at_level(logging.ERROR, logger="tomori.cli"):
-            rc_prod_seed = await asyncio.to_thread(tomori_cli.main, ["seed-demo"])
-        assert rc_prod_seed == 1
-        assert any("Refusing to run seed-demo in production" in r.message for r in caplog.records)
-        assert await _identity_row_ids() == ((), (), ())
+        assert await _run() == 0
+        assert "Database schema upgraded to Alembic head" in caplog.text
+        assert "SEED_DEMO is false; skipping demo data seeding" in caplog.text
+        assert await _row_ids() == empty
 
-        # 3) 生产 + SEED_DEMO=false + init-db -> 仅迁移成功（返回 0），零演示账号写入
-        rc_prod_migrate_only = await asyncio.to_thread(tomori_cli.main, ["init-db"])
-        assert rc_prod_migrate_only == 0
-        assert await _identity_row_ids() == ((), (), ())
-
-        # basic 场景还需要 inspector2 的郑东新区巡查授权，用于验收演示。
-        monkeypatch.setenv("APP_ENV", "development")
-        monkeypatch.setenv("SEED_DEMO", "true")
-        monkeypatch.setenv("SEED_DEMO_PROFILE", "basic")
-        _clear_caches()
-        assert await asyncio.to_thread(tomori_cli.main, ["init-db"]) == 0
-        basic_ids = await _identity_row_ids()
-        assert tuple(map(len, basic_ids)) == (5, 5, 7)
-
-        for command in ("seed-demo", "init-db"):
-            assert await asyncio.to_thread(tomori_cli.main, [command]) == 0
-            assert await _identity_row_ids() == basic_ids
-
-        # 默认 rich 补齐额外身份与授权，重复执行保留同一批记录。
-        monkeypatch.delenv("SEED_DEMO_PROFILE")
-        _clear_caches()
-
-        async def _seed_rich_reported_reworks() -> int:
-            logger = tomori_cli.logger
-            previous_level = logger.level
-            with StringIO() as output:
-                # init-db reconfigures the root handlers via Alembic's fileConfig.
-                handler = logging.StreamHandler(output)
-                handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
-                logger.addHandler(handler)
-                logger.setLevel(logging.INFO)
-                try:
-                    assert await asyncio.to_thread(tomori_cli.main, ["seed-demo"]) == 0
-                finally:
-                    logger.removeHandler(handler)
-                    logger.setLevel(previous_level)
-                    handler.close()
-                captured = output.getvalue()
-            prefix = "INFO Demo data seeded successfully: "
-            messages = [line for line in captured.splitlines() if line.startswith(prefix)]
-            assert len(messages) == 1, captured
-            counts: object = literal_eval(messages[0].removeprefix(prefix))
-            assert isinstance(counts, dict)
-            reworks = counts["reworks"]
-            assert type(reworks) is int
-            return reworks
-
-        before = await _demo_rework_ids()
-        assert before == set()
-        first_reported_reworks = await _seed_rich_reported_reworks()
-        rich_ids = await _identity_row_ids()
-        assert tuple(map(len, rich_ids)) == (7, 7, 16)
-        first_rework_ids = await _demo_rework_ids()
-        assert len(first_rework_ids - before) == first_reported_reworks == 5
-        replay_reported_reworks = await _seed_rich_reported_reworks()
-        assert await _identity_row_ids() == rich_ids
-        replay_rework_ids = await _demo_rework_ids()
-        assert len(replay_rework_ids - first_rework_ids) == replay_reported_reworks == 0
-        assert replay_rework_ids == first_rework_ids
-
-        # 5) 数据库连接异常 -> init-db 与 seed-demo 均返回非 0，控制台入口抛 SystemExit(1)
-        unreachable_dsn = (
-            "postgresql+psycopg://tomori:invalid@127.0.0.1:1/tomori_test?connect_timeout=1"
-        )
-        monkeypatch.setenv("APP_ENV", "development")
-        monkeypatch.setenv("SEED_DEMO", "true")
-        monkeypatch.setenv("DATABASE_URL", unreachable_dsn)
-        monkeypatch.setenv("TEST_DATABASE_URL", unreachable_dsn)
-        _clear_caches()
-
-        rc_db_err_init = await asyncio.to_thread(tomori_cli.main, ["init-db"])
-        _clear_caches()
-        rc_db_err_seed = await asyncio.to_thread(tomori_cli.main, ["seed-demo"])
-        assert rc_db_err_init != 0
-        assert rc_db_err_seed != 0
-
-        _clear_caches()
-        monkeypatch.setattr(sys, "argv", ["tomori", "seed-demo"])
-        with pytest.raises(SystemExit) as exc_exit:
-            await asyncio.to_thread(tomori_cli.main, None)
-        assert exc_exit.value.code == 1
-    finally:
         monkeypatch.setenv("APP_ENV", "test")
-        monkeypatch.setenv("DATABASE_URL", migrated_test_db)
-        monkeypatch.setenv("TEST_DATABASE_URL", migrated_test_db)
-        _clear_caches()
+        monkeypatch.setenv("SEED_DEMO", "true")
+        assert await _run() == 0
+        base = await _row_ids()
+        assert {table: len(ids) for table, ids in base.items()} == dict.fromkeys(
+            id_columns, 0
+        ) | {"accounts": 4, "roles": 4, "scopes": 6}
+        assert await _run() == 0
+        assert await _row_ids() == base
+
+        monkeypatch.setenv("APP_ENV", "development")
+        monkeypatch.setenv("SEED_DEMO_PROFILE", "basic")
+        assert await _run() == 0
+        basic = await _row_ids()
+        assert len(basic["accounts"]) == len(basic["roles"]) == 5
+        assert len(basic["scopes"]) == len(basic["tickets"]) == 7
+        assert not basic["reworks"]
+        assert all(base[table] <= ids for table, ids in basic.items())
+        assert await _run() == 0
+        assert await _row_ids() == basic
+
+        previous = basic
+        for expected_reworks in (5, 0):
+            assert await _run("--profile", "rich") == 0
+            seeded = [
+                record.args
+                for record in caplog.records
+                if record.msg == "Demo data seeded successfully: %s"
+            ]
+            assert len(seeded) == 1
+            counts = seeded[0]
+            assert isinstance(counts, dict)
+            rich = await _row_ids()
+            assert {table: len(ids) for table, ids in rich.items()} == {
+                "accounts": 7,
+                "roles": 7,
+                "scopes": 16,
+                "tickets": 14,
+                "evidences": 15,
+                "dispatches": 12,
+                "repairs": 8,
+                "acceptances": 7,
+                "reworks": 5,
+            }
+            assert all(previous[table] <= ids for table, ids in rich.items())
+            assert counts["reworks"] == len(rich["reworks"] - previous["reworks"])
+            assert counts["reworks"] == expected_reworks
+            previous = rich
+
+        monkeypatch.setenv(
+            "DATABASE_URL",
+            "postgresql+psycopg://tomori@127.0.0.1:1/tomori_test?connect_timeout=1",
+        )
+        assert await _run() == 1
+        assert "Command 'init-db' failed (OperationalError)" in caplog.text
+        monkeypatch.setattr(sys, "argv", ["tomori", "init-db"])
+        with pytest.raises(SystemExit) as exc_exit:
+            await asyncio.to_thread(tomori_cli.main)
+        assert exc_exit.value.code == 1
+        assert await _row_ids() == rich
+    finally:
+        logger.removeHandler(caplog.handler)
+        get_settings.cache_clear()
+        db_session_mod.get_engine.cache_clear()
+        db_session_mod.get_async_sessionmaker.cache_clear()
         await reset_to_post_migration_baseline(async_engine)
 
 
@@ -374,11 +371,15 @@ async def test_content_length_precheck_rejects_oversized_declared_body(
     _ = demo_seed_lifespan
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     admin_hdr = await auth_headers_for(api_client, "admin")
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     point = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
 
     settings = get_settings()
-    declared_limit = settings.max_upload_size_bytes * MAX_FILES_PER_REQUEST + 1024 * 1024
+    declared_limit = (
+        settings.max_upload_size_bytes * MAX_FILES_PER_REQUEST + 1024 * 1024
+    )
     declared = declared_limit + 1
     body = b'--b\r\nContent-Disposition: form-data; name="x"\r\n\r\n1\r\n--b--\r\n'
 
@@ -398,16 +399,22 @@ async def test_content_length_precheck_rejects_oversized_declared_body(
         "raw_path": b"/api/v1/tickets/ai-candidates",
         "query_string": b"",
         "root_path": "",
-        "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+        "headers": [
+            (name.lower().encode(), value.encode()) for name, value in headers.items()
+        ],
         "client": ("127.0.0.1", 12345),
         "server": ("test", 80),
     }
-    receive = AsyncMock(side_effect=AssertionError("oversized Content-Length must not read body"))
+    receive = AsyncMock(
+        side_effect=AssertionError("oversized Content-Length must not read body")
+    )
     send = AsyncMock()
     await asgi_app(scope, receive, send)
     receive.assert_not_awaited()
     messages = [call.args[0] for call in send.await_args_list]
-    starts = [message for message in messages if message["type"] == "http.response.start"]
+    starts = [
+        message for message in messages if message["type"] == "http.response.start"
+    ]
     assert len(starts) == 1
     r_big = Response(
         starts[0]["status"],
@@ -446,7 +453,11 @@ async def test_content_length_precheck_rejects_oversized_declared_body(
             "scene_lighting_hint": "night",
         },
         files=[("files", ("big.bin", over_file, "application/octet-stream"))],
-        headers={**insp_hdr, "Content-Length": "1", "Idempotency-Key": new_idem_key("reg-cl-lie")},
+        headers={
+            **insp_hdr,
+            "Content-Length": "1",
+            "Idempotency-Key": new_idem_key("reg-cl-lie"),
+        },
     )
     assert r_lie.status_code == 413, r_lie.text
     assert _err(r_lie)["code"] == "IMAGE_SIZE_EXCEEDED"

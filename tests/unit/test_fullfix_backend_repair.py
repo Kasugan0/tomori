@@ -1,10 +1,13 @@
 import asyncio
+from collections.abc import Callable
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine import Dialect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
 
@@ -12,12 +15,16 @@ from tomori.api.deps import CurrentPrincipal, RequestContext
 from tomori.api.v1 import dispatches as routes
 from tomori.models import Account, AuditLog, RepairProcess
 from tomori.schemas.dispatch import RepairProcessPatchIn
-from tomori.services.dispatch import patch_repair_process
+from tomori.services.dispatching.repair import patch_repair_process
 from tomori.services.exceptions import AppError
+
+POSTGRESQL_DIALECT = cast(Callable[[], Dialect], postgresql.dialect)()
 
 
 class Session:
-    def __init__(self, accepted: bool = False, active_dispatch_id: int | None = 2) -> None:
+    def __init__(
+        self, accepted: bool = False, active_dispatch_id: int | None = 2
+    ) -> None:
         self.repair = SimpleNamespace(
             id=3,
             ticket_id=1,
@@ -43,11 +50,16 @@ class Session:
         self.flush = AsyncMock()
         self.commit = AsyncMock()
         self.refresh = AsyncMock()
-        self.execute = AsyncMock(return_value=SimpleNamespace(one_or_none=lambda: (1, 2)))
+        self.execute = AsyncMock(
+            return_value=SimpleNamespace(one_or_none=lambda: (1, 2))
+        )
 
     async def scalar(self, statement: Select[Any]) -> Any:
         table: str = cast(Any, statement.get_final_froms()[0]).name
-        if statement._for_update_arg is not None:
+        query = str(statement.compile(dialect=POSTGRESQL_DIALECT))
+        _, lock_keyword, lock_mode = query.rpartition(" FOR ")
+        if lock_keyword:
+            assert lock_mode == "UPDATE", query
             self.locks.append(table)
         if table == "accounts":
             return self.account
@@ -56,9 +68,7 @@ class Session:
         if table == "fault_tickets":
             return self.ticket
         if table == "dispatch_records":
-            return (
-                self.dispatch if statement._for_update_arg is not None else self.active_dispatch_id
-            )
+            return self.dispatch if lock_keyword else self.active_dispatch_id
         if table == "acceptance_records":
             return 9 if self.accepted else None
         raise AssertionError(f"unexpected query: {statement}")
@@ -77,7 +87,9 @@ def patch(session: Session) -> RepairProcess:
         patch_repair_process(
             cast(AsyncSession, session),
             repair_process_id=3,
-            payload=RepairProcessPatchIn(repair_summary="new summary", root_cause="new cause"),
+            payload=RepairProcessPatchIn(
+                repair_summary="new summary", root_cause="new cause"
+            ),
             actor=cast(Account, SimpleNamespace(id=4)),
             actor_role_code="TECHNICIAN",
         )
@@ -124,7 +136,9 @@ def test_unaccepted_repair_is_editable_and_locks_in_order() -> None:
     assert session.locks == ["fault_tickets", "dispatch_records", "repair_processes"]
 
 
-def test_route_audit_contains_before_and_after_snapshots(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_route_audit_contains_before_and_after_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     session = Session()
     principal = SimpleNamespace(
         account=session.account, role_code="TECHNICIAN", authenticated_token_version=1
@@ -137,11 +151,16 @@ def test_route_audit_contains_before_and_after_snapshots(monkeypatch: pytest.Mon
         user_agent=None,
     )
 
-    async def snapshot(_session: AsyncSession, repair: RepairProcess) -> SimpleNamespace:
-        data = {"repair_summary": repair.repair_summary, "materials": [{"material_code": "M1"}]}
+    async def snapshot(
+        _session: AsyncSession, repair: RepairProcess
+    ) -> SimpleNamespace:
+        data = {
+            "repair_summary": repair.repair_summary,
+            "materials": [{"material_code": "M1"}],
+        }
         return SimpleNamespace(model_dump=lambda **kwargs: deepcopy(data))
 
-    monkeypatch.setattr(routes, "_build_repair_process_out", snapshot)
+    monkeypatch.setattr(routes, "build_repair_process_out", snapshot)
     asyncio.run(
         routes.patch_repair_process_route(
             3,
@@ -169,7 +188,11 @@ def test_route_audit_contains_before_and_after_snapshots(monkeypatch: pytest.Mon
     assert audit.business_snapshot_json["raw_request_id"] == "invalid"
     assert audit.business_snapshot_json["before"]["repair_summary"] == "old summary"
     assert audit.business_snapshot_json["after"]["repair_summary"] == "new summary"
-    assert audit.business_snapshot_json["before"]["materials"] == [{"material_code": "M1"}]
-    assert audit.business_snapshot_json["after"]["materials"] == [{"material_code": "M1"}]
+    assert audit.business_snapshot_json["before"]["materials"] == [
+        {"material_code": "M1"}
+    ]
+    assert audit.business_snapshot_json["after"]["materials"] == [
+        {"material_code": "M1"}
+    ]
     assert session.locks == ["fault_tickets", "dispatch_records", "repair_processes"]
     session.commit.assert_awaited_once()

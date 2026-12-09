@@ -1,3 +1,10 @@
+"""映射带版本的业务规则参数。
+
+规则代码与版本号组合唯一，版本号从 1 起，规则值须为 JSONB 对象。
+同一规则代码最多有一条启用记录。每条记录保存生效起点，可记录说明
+和创建人。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime

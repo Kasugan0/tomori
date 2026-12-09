@@ -50,28 +50,41 @@ async def request(
 
     async def receive() -> Message:
         index, chunk = next(messages)
-        return {"type": "http.request", "body": chunk, "more_body": index < len(chunks) - 1}
+        return {
+            "type": "http.request",
+            "body": chunk,
+            "more_body": index < len(chunks) - 1,
+        }
 
     async def send(message: Message) -> None:
         sent.append(message)
 
     await app(scope, receive, send)
-    start = next(message for message in sent if message["type"] == "http.response.start")
+    start = next(
+        message for message in sent if message["type"] == "http.response.start"
+    )
     body = b"".join(
-        message.get("body", b"") for message in sent if message["type"] == "http.response.body"
+        message.get("body", b"")
+        for message in sent
+        if message["type"] == "http.response.body"
     )
     result: dict[str, Any] = json.loads(body)
     return int(start["status"]), result
 
 
 def multipart(size: int) -> bytes:
-    prefix = b'--boundary\r\nContent-Disposition: form-data; name="file"; filename="x.jpg"\r\n\r\n'
+    prefix = (
+        b"--boundary\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="x.jpg"\r\n\r\n'
+    )
     suffix = b"\r\n--boundary--\r\n"
     return prefix + b"x" * (size - len(prefix) - len(suffix)) + suffix
 
 
 @pytest.mark.parametrize("content_length", [None, 1])
-async def test_multipart_stream_exceeding_limit(app: FastAPI, content_length: int | None) -> None:
+async def test_multipart_stream_exceeding_limit(
+    app: FastAPI, content_length: int | None
+) -> None:
     limit = 10 * 1024 + 1024 * 1024
     body = multipart(limit + 1)
     chunks = [body[:400_000], body[400_000:limit], body[limit:]]

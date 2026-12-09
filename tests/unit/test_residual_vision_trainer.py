@@ -20,7 +20,9 @@ def preserve_yolo_autoinstall(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def export_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> trainer.TrainConfig:
+def export_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> trainer.TrainConfig:
     weight = tmp_path / "original.pt"
     weight.write_bytes(b"original")
 
@@ -37,7 +39,9 @@ def export_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> trainer.Tra
             return str(path)
 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=Model))
-    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1))
+    monkeypatch.setattr(
+        trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1)
+    )
     monkeypatch.setattr(trainer, "_verify_exported_onnx", lambda *args, **kwargs: {})
     return trainer.TrainConfig(
         data_yaml=tmp_path / "data.yaml",
@@ -48,9 +52,13 @@ def export_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> trainer.Tra
     )
 
 
-def test_publication_is_resolved_and_input_preserved(export_setup: trainer.TrainConfig) -> None:
+def test_publication_is_resolved_and_input_preserved(
+    export_setup: trainer.TrainConfig,
+) -> None:
     result = trainer.run_training_pipeline(export_setup)
-    resolved = trainer.resolve_published_artifacts(export_setup.project_dir / "test.json")
+    resolved = trainer.resolve_published_artifacts(
+        export_setup.project_dir / "test.json"
+    )
     assert result.best_pt == resolved.best_pt
     assert resolved.best_pt.read_bytes() == b"original"
     assert resolved.best_e2e_onnx.read_bytes() == b"onnx"
@@ -128,7 +136,9 @@ def test_nc_rejects_non_integer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: object
 ) -> None:
     monkeypatch.setattr(
-        trainer, "_load_yaml_dict", lambda _: {"names": [config.RAW_CLASSES[0]], "nc": value}
+        trainer,
+        "_load_yaml_dict",
+        lambda _: {"names": [config.RAW_CLASSES[0]], "nc": value},
     )
     with pytest.raises(ValueError, match="整数"):
         trainer.validate_data_yaml(tmp_path / "data.yaml")
@@ -136,9 +146,13 @@ def test_nc_rejects_non_integer(
 
 def test_nc_accepts_integer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        trainer, "_load_yaml_dict", lambda _: {"names": [config.RAW_CLASSES[0]], "nc": 1}
+        trainer,
+        "_load_yaml_dict",
+        lambda _: {"names": [config.RAW_CLASSES[0]], "nc": 1},
     )
-    assert trainer.validate_data_yaml(tmp_path / "data.yaml")[1] == [config.RAW_CLASSES[0]]
+    assert trainer.validate_data_yaml(tmp_path / "data.yaml")[1] == [
+        config.RAW_CLASSES[0]
+    ]
 
 
 def test_cleanup_failure_preserves_original_error(
@@ -220,7 +234,9 @@ def test_link_side_effect_then_interruption_retains_bundle(
 def test_replaced_bundle_is_not_removed(
     export_setup: trainer.TrainConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def replace_bundle(cfg: trainer.TrainConfig, **kwargs: object) -> trainer.TrainArtifacts:
+    def replace_bundle(
+        cfg: trainer.TrainConfig, **kwargs: object
+    ) -> trainer.TrainArtifacts:
         bundle = cfg.project_dir
         bundle.rename(bundle.with_name("saved-original"))
         bundle.mkdir()
@@ -248,13 +264,17 @@ def test_export_only_accepts_existing_legacy_run(
     assert original.read_bytes() == b"original"
     assert result.best_pt != original
     assert (
-        trainer.resolve_published_artifacts(export_setup.project_dir / "test.json").best_pt
+        trainer.resolve_published_artifacts(
+            export_setup.project_dir / "test.json"
+        ).best_pt
         == result.best_pt
     )
 
 
 @pytest.mark.parametrize("kind", ["file", "directory", "dangling_symlink"])
-def test_existing_entry_is_never_overwritten(export_setup: trainer.TrainConfig, kind: str) -> None:
+def test_existing_entry_is_never_overwritten(
+    export_setup: trainer.TrainConfig, kind: str
+) -> None:
     export_setup.project_dir.mkdir()
     pointer = export_setup.project_dir / "test.json"
     if kind == "file":
@@ -309,7 +329,9 @@ def test_training_records_actual_input_snapshot(
             return str(onnx)
 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=Model))
-    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1))
+    monkeypatch.setattr(
+        trainer, "validate_data_yaml", lambda _: ({}, [config.RAW_CLASSES[0]], 1)
+    )
     monkeypatch.setattr(trainer, "_verify_exported_onnx", lambda *args, **kwargs: {})
     result = trainer.run_training_pipeline(
         trainer.TrainConfig(

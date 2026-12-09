@@ -40,14 +40,22 @@ def _padded_png(color: int, size: int) -> tuple[bytes, int, bytes]:
     return prefix, padding_size, suffix
 
 
-def _multipart(size: int, file_size: int) -> tuple[list[bytes | tuple[bytes, int, bytes]], int]:
+def _multipart(
+    size: int, file_size: int
+) -> tuple[list[bytes | tuple[bytes, int, bytes]], int]:
     parts: list[bytes | tuple[bytes, int, bytes]] = [
-        b"--" + _BOUNDARY + b'\r\nContent-Disposition: form-data; name="evidence_type"\r\n'
+        b"--"
+        + _BOUNDARY
+        + b'\r\nContent-Disposition: form-data; name="evidence_type"\r\n'
         b"\r\nINSPECTION_PHOTO\r\n",
-        b"--" + _BOUNDARY + b'\r\nContent-Disposition: form-data; name="padding"\r\n\r\n',
+        b"--"
+        + _BOUNDARY
+        + b'\r\nContent-Disposition: form-data; name="padding"\r\n\r\n',
         b"x" * (1024 * 1024 - 2048),
         b"\r\n",
-        b"--" + _BOUNDARY + b'\r\nContent-Disposition: form-data; name="padding_extra"\r\n\r\n',
+        b"--"
+        + _BOUNDARY
+        + b'\r\nContent-Disposition: form-data; name="padding_extra"\r\n\r\n',
         b"x" * 2048,
         b"\r\n",
     ]
@@ -60,18 +68,24 @@ def _multipart(size: int, file_size: int) -> tuple[list[bytes | tuple[bytes, int
         for index in range(MAX_FILES_PER_REQUEST)
     ]
     closing = b"--" + _BOUNDARY + b"--\r\n"
-    framing_size = sum(map(len, parts)) + sum(map(len, headers)) + 2 * len(headers) + len(closing)
+    framing_size = (
+        sum(map(len, parts)) + sum(map(len, headers)) + 2 * len(headers) + len(closing)
+    )
     file_sizes = [file_size - 1] * (MAX_FILES_PER_REQUEST - 1)
     file_sizes.append(size - framing_size - sum(file_sizes))
     assert all(0 < length < file_size for length in file_sizes)
     for index, (header, length) in enumerate(zip(headers, file_sizes, strict=True)):
         parts.extend([header, _padded_png(index + 1, length), b"\r\n"])
     parts.append(closing)
-    actual = sum(len(p) if isinstance(p, bytes) else len(p[0]) + p[1] + len(p[2]) for p in parts)
+    actual = sum(
+        len(p) if isinstance(p, bytes) else len(p[0]) + p[1] + len(p[2]) for p in parts
+    )
     return parts, actual
 
 
-async def _stream(parts: list[bytes | tuple[bytes, int, bytes]]) -> AsyncIterator[bytes]:
+async def _stream(
+    parts: list[bytes | tuple[bytes, int, bytes]],
+) -> AsyncIterator[bytes]:
     for part in parts:
         if isinstance(part, bytes):
             for offset in range(0, len(part), len(_BLOCK)):
@@ -99,13 +113,22 @@ def _stored_bytes(directory: Path, storage_path: str) -> bytes:
 
 @pytest.mark.parametrize("over", [False, True])
 async def test_multipart_body_limit_with_real_evidence(
-    api_client: AsyncClient, async_engine: AsyncEngine, isolated_upload_dir: Path, over: bool
+    api_client: AsyncClient,
+    async_engine: AsyncEngine,
+    isolated_upload_dir: Path,
+    over: bool,
 ) -> None:
     headers = await auth_headers_for(api_client, "admin")
-    points = (await api_client.get("/api/v1/lighting-points", headers=headers)).json()["items"]
+    points = (await api_client.get("/api/v1/lighting-points", headers=headers)).json()[
+        "items"
+    ]
     created = await api_client.post(
         "/api/v1/tickets",
-        json={"lighting_point_id": points[0]["id"], "fault_type": "LAMP_OUT", "title": "limit"},
+        json={
+            "lighting_point_id": points[0]["id"],
+            "fault_type": "LAMP_OUT",
+            "title": "limit",
+        },
         headers={**headers, "Idempotency-Key": new_idem_key("task184")},
     )
     assert created.status_code == 201, created.text
@@ -118,7 +141,10 @@ async def test_multipart_body_limit_with_real_evidence(
     response = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/evidences",
         content=_stream(parts),
-        headers={**headers, "Content-Type": f"multipart/form-data; boundary={_BOUNDARY.decode()}"},
+        headers={
+            **headers,
+            "Content-Type": f"multipart/form-data; boundary={_BOUNDARY.decode()}",
+        },
     )
     async with AsyncSession(async_engine) as session:
         rows = list(
@@ -139,7 +165,9 @@ async def test_multipart_body_limit_with_real_evidence(
     for row in rows:
         assert row.evidence_type == "INSPECTION_PHOTO"
         assert row.media_mime == "image/png"
-        data = await asyncio.to_thread(_stored_bytes, isolated_upload_dir, row.storage_path)
+        data = await asyncio.to_thread(
+            _stored_bytes, isolated_upload_dir, row.storage_path
+        )
         assert len(data) == row.file_size_bytes
         assert hashlib.sha256(data).hexdigest() == row.sha256
         with Image.open(io.BytesIO(data)) as image:

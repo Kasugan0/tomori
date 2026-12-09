@@ -1,18 +1,20 @@
 import asyncio
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
-from psycopg.errors import UniqueViolation
+from psycopg.errors import RaiseException
 from sqlalchemy import delete, select, text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from integration.conftest import reset_to_post_migration_baseline
 from tomori.models.account import Account
 from tomori.models.audit_log import AuditLog
 from tomori.models.maintenance_region import MaintenanceRegion
-from tomori.services import demo_seed
-from tomori.services.auth import _DEMO_SEED_ADVISORY_LOCK_KEY
+from tomori.services.seeding import _DEMO_SEED_ADVISORY_LOCK_KEY, seed_demo_data
+
+_USERNAME = "inspector2"
+_ROOT_CODE = "ZZ-HQ-01"
+_REGION_CODE = "ZZ-ZD-01"
 
 
 async def _backend_pid(session: AsyncSession) -> int:
@@ -33,62 +35,39 @@ async def _source_markers(
             natural_key.in_((username, region_code)),
         )
     )
-    return [(resource_type, resource_id) for resource_type, resource_id in rows.tuples()]
+    return [
+        (resource_type, resource_id) for resource_type, resource_id in rows.tuples()
+    ]
 
 
-async def _run_scenario(
-    session: AsyncSession, username: str, region_code: str, root_code: str, assets_dir: Path
-) -> None:
-    operator_name = f"{username}-operator"
-    async with asyncio.timeout(15):
-        try:
-            await session.execute(text("SET LOCAL lock_timeout = '5s'"))
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(:key)"),
-                {"key": _DEMO_SEED_ADVISORY_LOCK_KEY},
+async def _run_scenario(session: AsyncSession, upload_dir: Path) -> None:
+    session.add(
+        Account(username="seed-operator", full_name="Caller", password_hash="unused")
+    )
+    await session.flush()
+    counts = await seed_demo_data(session, profile="basic", upload_dir=upload_dir)
+    assert counts["accounts"] == 5 and counts["regions"] == 3
+    assert counts["tickets"] == 7 and counts["files_written"] == 3
+    account = (
+        await session.scalars(select(Account).where(Account.username == _USERNAME))
+    ).one()
+    child = (
+        await session.scalars(
+            select(MaintenanceRegion).where(
+                MaintenanceRegion.region_code == _REGION_CODE
             )
-            session.add_all(
-                [
-                    Account(
-                        username=operator_name,
-                        full_name="Synthetic scenario operator",
-                        password_hash="unused-by-this-test",
-                    ),
-                    MaintenanceRegion(region_code=root_code, name="Synthetic root", level=1),
-                ]
-            )
-            await session.flush()
-            accounts, regions, scope_locks = await demo_seed._lock_demo_manifest(
-                session,
-                usernames={operator_name},
-                region_codes={root_code},
-                scope_specs=(),
-                profile="basic",
-            )
-            # The scenario's logical admin refers to the synthetic operator in this transaction.
-            accounts["admin"] = accounts[operator_name]
-            counts = await demo_seed.seed_demo_scenarios(
-                session,
-                regions=regions,
-                accounts=accounts,
-                scopes={},
-                points={},
-                assets={},
-                scope_locks=scope_locks,
-                profile="basic",
-                upload_dir=assets_dir,
-                demo_assets_dir=assets_dir,
-            )
-            assert counts["regions"] == counts["accounts"] == 1
-            assert counts["files_written"] == 0
-            assert regions[region_code].parent_region_id == regions[root_code].id
-            assert accounts[username].full_name == "Synthetic seed account"
-            assert sorted(await _source_markers(session, username, region_code)) == [
-                ("ACCOUNT", accounts[username].id),
-                ("MAINTENANCE_REGION", regions[region_code].id),
-            ]
-        finally:
-            await session.rollback()
+        )
+    ).one()
+    root_id = await session.scalar(
+        select(MaintenanceRegion.id).where(MaintenanceRegion.region_code == _ROOT_CODE)
+    )
+    assert root_id is not None and child.parent_region_id == root_id
+    assert account.full_name == "巡查员赵敏"
+    assert sorted(await _source_markers(session, _USERNAME, _REGION_CODE)) == [
+        ("ACCOUNT", account.id),
+        ("MAINTENANCE_REGION", child.id),
+    ]
+    await session.rollback()
 
 
 async def _wait_for_unique_insert(
@@ -98,13 +77,16 @@ async def _wait_for_unique_insert(
         while True:
             if seed.done():
                 seed.result()
-                pytest.fail("Scenario completed without waiting on the uncommitted username")
+                pytest.fail(
+                    "Scenario completed without waiting on the uncommitted username"
+                )
             await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
             blocked = await observer.scalar(
                 text(
                     "SELECT :holder = ANY(pg_blocking_pids(:seed)) AND EXISTS ("
                     "SELECT 1 FROM pg_stat_activity "
-                    "WHERE pid = :seed AND query LIKE 'INSERT INTO accounts (%') AND EXISTS ("
+                    "WHERE pid = :seed AND wait_event = 'transactionid') "
+                    "AND EXISTS ("
                     "SELECT 1 FROM pg_locks waiter JOIN pg_locks holder "
                     "ON holder.transactionid = waiter.transactionid "
                     "WHERE waiter.pid = :seed AND waiter.locktype = 'transactionid' "
@@ -119,30 +101,17 @@ async def _wait_for_unique_insert(
             await asyncio.sleep(0.02)
 
 
-@pytest.mark.parametrize("commit_user", [True, False], ids=["user-commits", "user-rolls-back"])
+@pytest.mark.parametrize(
+    "commit_user", [True, False], ids=["user-commits", "user-rolls-back"]
+)
 async def test_seed_waits_for_uncommitted_username(
     async_engine: AsyncEngine,
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     commit_user: bool,
 ) -> None:
-    suffix = uuid4().hex[:20]
-    username = f"task184-{suffix}"
-    region_code = f"T184-{suffix}"
-    root_code = f"ROOT-{suffix}"
-    monkeypatch.setattr(
-        demo_seed,
-        "_get_scenario_identity_specs",
-        lambda _: (
-            (demo_seed._DemoRegionSpec(region_code, "Synthetic region", root_code, 2, "test"),),
-            (demo_seed._DemoAccountSpec(username, "Synthetic seed account", "INSPECTOR"),),
-            (),
-        ),
-    )
-    monkeypatch.setattr(demo_seed, "_BASIC_EXTRA_POINTS", ())
-    monkeypatch.setattr(demo_seed, "_BASIC_EXTRA_ASSETS", ())
-    monkeypatch.setattr(demo_seed, "get_demo_ticket_specs", lambda _: ())
-
+    await reset_to_post_migration_baseline(async_engine)
+    username = _USERNAME
+    region_code, root_code = _REGION_CODE, _ROOT_CODE
     async with (
         AsyncSession(async_engine, expire_on_commit=False) as user,
         AsyncSession(async_engine) as scenario,
@@ -155,14 +124,14 @@ async def test_seed_waits_for_uncommitted_username(
         assert len({observer_pid, user_pid, seed_pid}) == 3
 
         blocker = Account(
-            username=username, full_name="Synthetic concurrent account", password_hash="unused"
+            username=username,
+            full_name="Synthetic concurrent account",
+            password_hash="unused",
         )
         user.add(blocker)
         await user.flush()
         blocker_id = blocker.id
-        seed = asyncio.create_task(
-            _run_scenario(scenario, username, region_code, root_code, tmp_path)
-        )
+        seed = asyncio.create_task(_run_scenario(scenario, tmp_path))
         try:
             await _wait_for_unique_insert(observer, user_pid, seed_pid, seed)
             assert await observer.scalar(
@@ -179,12 +148,12 @@ async def test_seed_waits_for_uncommitted_username(
             )
             if commit_user:
                 await user.commit()
-                with pytest.raises(IntegrityError) as error:
+                with pytest.raises(
+                    RuntimeError, match="演示实体来源无法确认.*inspector2"
+                ) as error:
                     await seed
-                origin = error.value.orig
-                assert isinstance(origin, UniqueViolation)
-                assert origin.sqlstate == "23505"
-                assert origin.diag.constraint_name == "uq_accounts_username"
+                origin = error.value.__cause__
+                assert isinstance(origin, RaiseException) and origin.sqlstate == "P0001"
             else:
                 await user.rollback()
                 await seed
@@ -196,7 +165,7 @@ async def test_seed_waits_for_uncommitted_username(
             assert account_ids.all() == ([blocker_id] if commit_user else [])
             assert not (
                 await observer.scalars(
-                    select(Account.id).where(Account.username == f"{username}-operator")
+                    select(Account.id).where(Account.username == "seed-operator")
                 )
             ).all()
             assert not (
@@ -217,7 +186,10 @@ async def test_seed_waits_for_uncommitted_username(
         finally:
             await user.rollback()
             await asyncio.gather(seed, return_exceptions=True)
+            await scenario.rollback()
             await user.execute(
-                delete(Account).where(Account.id == blocker_id, Account.username == username)
+                delete(Account).where(
+                    Account.id == blocker_id, Account.username == username
+                )
             )
             await user.commit()

@@ -1,4 +1,8 @@
-"""tomori Pydantic v2 请求与响应 Schema 统一导出。"""
+"""统一导出 tomori 的 Pydantic v2 接口模式。
+
+包级 __all__ 汇集各子模块的请求与响应模型、共享类型及业务规则载荷校验工具。
+包初始化时重建 FaultTicketDetailOut，解析派工、维修、验收与返修模型的前向引用。
+"""
 
 from __future__ import annotations
 
@@ -74,28 +78,18 @@ from tomori.schemas.dispatch import (
     TicketReassignIn,
 )
 from tomori.schemas.master_data import (
-    RULE_VALUE_MODELS,
-    AiCandidateTtlValue,
     BusinessRuleCreateIn,
     BusinessRuleOut,
     BusinessRulePatchIn,
-    DispatchScoringWeights,
-    DispatchScoringWeightsValue,
     FacilityAssetCreateIn,
     FacilityAssetOut,
     FacilityAssetUpdateIn,
-    GradingCondition,
-    GradingRuleBranch,
-    GradingRulesValue,
     LightingPointCreateIn,
     LightingPointOut,
     LightingPointUpdateIn,
     MaintenanceRegionOut,
     RegionCreateIn,
     RegionUpdateIn,
-    ReworkPolicyValue,
-    SlaPolicyValue,
-    validate_rule_value,
 )
 from tomori.schemas.operations import (
     AcceptanceRecordOut,
@@ -188,28 +182,18 @@ __all__ = [
     "ScopeAuthorizationCreateIn",
     "ScopeAuthorizationOut",
     # master_data
-    "RULE_VALUE_MODELS",
-    "AiCandidateTtlValue",
     "BusinessRuleCreateIn",
     "BusinessRuleOut",
     "BusinessRulePatchIn",
-    "DispatchScoringWeights",
-    "DispatchScoringWeightsValue",
     "FacilityAssetCreateIn",
     "FacilityAssetOut",
     "FacilityAssetUpdateIn",
-    "GradingCondition",
-    "GradingRuleBranch",
-    "GradingRulesValue",
     "LightingPointCreateIn",
     "LightingPointOut",
     "LightingPointUpdateIn",
     "MaintenanceRegionOut",
     "RegionCreateIn",
     "RegionUpdateIn",
-    "ReworkPolicyValue",
-    "SlaPolicyValue",
-    "validate_rule_value",
     # ticket
     "AiCandidateEvidenceOut",
     "AiCandidatesResponseOut",

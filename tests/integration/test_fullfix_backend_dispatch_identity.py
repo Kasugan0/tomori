@@ -14,10 +14,8 @@ from tomori.models.account import Account
 from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.fault_ticket import FaultTicket
 from tomori.schemas.dispatch import DispatchRejectIn
-from tomori.services.dispatch import (
-    _resolve_locked_dispatch_and_ticket,
-    reject_dispatch,
-)
+from tomori.services.dispatching.locks import _resolve_locked_dispatch_and_ticket
+from tomori.services.dispatching.service import reject_dispatch
 from tomori.services.exceptions import AppError
 from tomori.services.state_machine import transition_dispatch, transition_ticket
 
@@ -56,7 +54,11 @@ async def test_locked_dispatch_refreshes_preloaded_identities(
         stale_dispatch = await waiting.get(DispatchRecord, dispatch_id)
         stale_ticket = await waiting.get(FaultTicket, ticket_id)
         actor = await waiting.scalar(select(Account).where(Account.username == "tech1"))
-        assert stale_dispatch is not None and stale_ticket is not None and actor is not None
+        assert (
+            stale_dispatch is not None
+            and stale_ticket is not None
+            and actor is not None
+        )
         assert stale_dispatch.status == "PENDING_ACCEPT"
         assert stale_ticket.status == "DISPATCHED"
         reject_count = stale_ticket.dispatch_reject_count
@@ -68,12 +70,20 @@ async def test_locked_dispatch_refreshes_preloaded_identities(
                 select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
             )
             dispatch = await holder.scalar(
-                select(DispatchRecord).where(DispatchRecord.id == dispatch_id).with_for_update()
+                select(DispatchRecord)
+                .where(DispatchRecord.id == dispatch_id)
+                .with_for_update()
             )
             assert ticket is not None and dispatch is not None
-            await transition_dispatch(holder, dispatch, dispatch_status, actor_account_id=actor.id)
+            await transition_dispatch(
+                holder, dispatch, dispatch_status, actor_account_id=actor.id
+            )
             await transition_ticket(
-                holder, ticket, "PENDING_DISPATCH", actor_account_id=actor.id, persist_audit=False
+                holder,
+                ticket,
+                "PENDING_DISPATCH",
+                actor_account_id=actor.id,
+                persist_audit=False,
             )
             if ticket_status == "CANCELLED":
                 await transition_ticket(
@@ -93,9 +103,10 @@ async def test_locked_dispatch_refreshes_preloaded_identities(
                     "ticket": stale_ticket if use_dispatch_object else None,
                 }
                 if operation == "resolve":
-                    resolved_dispatch, resolved_ticket = await _resolve_locked_dispatch_and_ticket(
-                        waiting, **kwargs
-                    )
+                    (
+                        resolved_dispatch,
+                        resolved_ticket,
+                    ) = await _resolve_locked_dispatch_and_ticket(waiting, **kwargs)
                     assert resolved_dispatch is stale_dispatch
                     assert resolved_ticket is stale_ticket
                     assert resolved_dispatch.status == dispatch_status
@@ -125,7 +136,9 @@ async def test_locked_dispatch_refreshes_preloaded_identities(
                         )
                         if blocked:
                             break
-                        assert not task.done(), "waiter completed before reaching the ticket lock"
+                        assert not task.done(), (
+                            "waiter completed before reaching the ticket lock"
+                        )
                         await asyncio.sleep(0.02)
                 await holder.commit()
                 await asyncio.wait_for(task, timeout=10)

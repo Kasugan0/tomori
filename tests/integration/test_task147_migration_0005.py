@@ -39,7 +39,9 @@ FKS = (
 
 def _url() -> str:
     if os.environ.get("TASK147_MIGRATION_OPT_IN") != "1":
-        pytest.skip("set TASK147_MIGRATION_OPT_IN=1 for the disposable migration database")
+        pytest.skip(
+            "set TASK147_MIGRATION_OPT_IN=1 for the disposable migration database"
+        )
     raw = os.environ.get("TASK147_MIGRATION_DATABASE_URL")
     if not raw:
         raise RuntimeError("TASK147_MIGRATION_DATABASE_URL is required")
@@ -79,10 +81,14 @@ async def _run[T](url: str, operation: Callable[[AsyncConnection], Awaitable[T]]
 
 async def _ensure_empty(connection: AsyncConnection, expected_db: str | None) -> None:
     row = (
-        await connection.execute(text("SELECT current_database(), inet_server_addr()::text"))
+        await connection.execute(
+            text("SELECT current_database(), inet_server_addr()::text")
+        )
     ).one()
     if row[0] != expected_db or not row[1]:
-        raise RuntimeError("connected database or server address does not match the safety guard")
+        raise RuntimeError(
+            "connected database or server address does not match the safety guard"
+        )
     objects = (
         await connection.execute(
             text("""
@@ -239,7 +245,10 @@ async def _verify_constraints(connection: AsyncConnection) -> None:
         "status = 'PENDING_DISPATCH'",
         "confirmed_by_inspector = true, confirmed_at = now()",
         "confirmed_by_inspector = true, confirmed_by_inspector_id = 1",
-        "confirmed_by_inspector = true, confirmed_by_inspector_id = 1, confirmed_at = now()",
+        (
+            "confirmed_by_inspector = true, confirmed_by_inspector_id = 1, "
+            "confirmed_at = now()"
+        ),
     )
     for assignment in statements:
         with pytest.raises(IntegrityError) as error:
@@ -290,19 +299,24 @@ async def _verify_constraints(connection: AsyncConnection) -> None:
         """)
     )
     await connection.execute(
-        text("""
+        text(
+            """
         INSERT INTO rework_orders
             (id, rework_no, ticket_id, source_acceptance_id, round_no, region_id,
-             status, reject_reason, requires_manual_review, manual_review_decided_by_account_id,
+             status, reject_reason, requires_manual_review, """
+            """manual_review_decided_by_account_id,
              manual_review_decided_at, manual_review_decision)
         VALUES (1, 'task147-rework', 2, 1, 1, 1, 'CLOSED_BY_REVIEW', 'test',
                 true, 3, now(), 'SPECIAL_CLOSE')
-        """)
+        """
+        )
     )
     for actor, constraint in ((2, FKS[0]), (3, FKS[1])):
         with pytest.raises(IntegrityError) as error:
             async with connection.begin_nested():
-                await connection.execute(text("DELETE FROM accounts WHERE id = :id"), {"id": actor})
+                await connection.execute(
+                    text("DELETE FROM accounts WHERE id = :id"), {"id": actor}
+                )
         assert isinstance(error.value.orig, psycopg.Error)
         assert error.value.orig.diag.constraint_name == constraint
         result = await connection.execute(
@@ -328,7 +342,9 @@ async def _make_downgrade_acceptable(connection: AsyncConnection) -> None:
 def test_migration_0005_confirmation_repair_and_round_trip() -> None:
     url = _url()
     verify_disposable_database(url, "TASK147_MIGRATION")
-    asyncio.run(_run(url, lambda connection: _ensure_empty(connection, make_url(url).database)))
+    asyncio.run(
+        _run(url, lambda connection: _ensure_empty(connection, make_url(url).database))
+    )
     _migrate(url, "upgrade", "0001_initial_schema")
     _migrate(url, "upgrade", REV4)
     old_revision, old_constraints = asyncio.run(_run(url, _state))
@@ -344,7 +360,9 @@ def test_migration_0005_confirmation_repair_and_round_trip() -> None:
     assert revision == REV5
     assert all("ON DELETE RESTRICT" in upgraded_constraints[fk] for fk in FKS)
     assert upgraded_constraints[CHECK] != old_constraints[CHECK]
-    with pytest.raises(Exception, match="Cannot downgrade: cancelled unconfirmed tickets exist"):
+    with pytest.raises(
+        Exception, match="Cannot downgrade: cancelled unconfirmed tickets exist"
+    ):
         _migrate(url, "downgrade", REV4)
     assert asyncio.run(_run(url, _state)) == (revision, upgraded_constraints)
     asyncio.run(_run(url, _make_downgrade_acceptable))

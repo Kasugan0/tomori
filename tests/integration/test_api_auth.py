@@ -1,4 +1,7 @@
-"""L2 API auth, RBAC, token revocation, account status, and scope authorization tests."""
+(
+    """L2 API auth, RBAC, token revocation, """
+    """account status, and scope authorization tests."""
+)
 
 from __future__ import annotations
 
@@ -65,7 +68,10 @@ async def test_health_endpoint_ok_without_auth(api_client: AsyncClient) -> None:
 
 
 async def test_login_all_three_roles_and_get_auth_me(api_client: AsyncClient) -> None:
-    """Valid login for ADMIN, INSPECTOR, TECHNICIAN returns JWT and `/auth/me` profile."""
+    (
+        """Valid login for ADMIN, INSPECTOR, TECHNICIAN """
+        """returns JWT and `/auth/me` profile."""
+    )
     expected_roles = {
         "admin": "ADMIN",
         "inspector1": "INSPECTOR",
@@ -93,7 +99,10 @@ async def test_login_failure_nonexistent_and_wrong_secret_indistinguishable(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Wrong username and wrong password both return 401 INVALID_CREDENTIALS and audit."""
+    (
+        """Wrong username and wrong password both """
+        """return 401 INVALID_CREDENTIALS and audit."""
+    )
     r_missing = await api_client.post(
         "/api/v1/auth/login",
         json={"username": "no_such_user", "password": "WrongPass123"},
@@ -118,9 +127,14 @@ async def test_login_failure_nonexistent_and_wrong_secret_indistinguishable(
             )
         ).all()
         assert len(failed_audits) >= 2
-        for response, username in ((r_missing, "no_such_user"), (r_wrong, "inspector1")):
+        for response, username in (
+            (r_missing, "no_such_user"),
+            (r_wrong, "inspector1"),
+        ):
             request_id = UUID(response.headers["x-request-id"])
-            matching = [audit for audit in failed_audits if audit.request_id == request_id]
+            matching = [
+                audit for audit in failed_audits if audit.request_id == request_id
+            ]
             assert len(matching) == 1
             audit = matching[0]
             assert audit.actor_username == username
@@ -186,13 +200,17 @@ async def test_disabled_account_returns_403_account_disabled_and_revokes_token(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Disabled account is blocked at login and on API access with 403 ACCOUNT_DISABLED."""
+    (
+        """Disabled account is blocked at login and on API access """
+        """with 403 ACCOUNT_DISABLED."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_login = await login_user(api_client, "inspector1")
     insp_id = insp_login["account"]["id"]
     insp_hdr = {"Authorization": f"Bearer {insp_login['access_token']}"}
 
-    # Admin disables inspector1 via PATCH -> bumps token_version AND sets status=DISABLED
+    # Admin disables inspector1 via PATCH -> bumps token_version AND sets
+    # status=DISABLED
     r_disable = await api_client.patch(
         f"/api/v1/accounts/{insp_id}",
         json={"status": "DISABLED"},
@@ -214,7 +232,8 @@ async def test_disabled_account_returns_403_account_disabled_and_revokes_token(
     assert r_login_disabled.status_code == 403
     assert r_login_disabled.json()["error"]["code"] == "ACCOUNT_DISABLED"
 
-    # Also verify Layer 2 check inside get_current_principal for matching tv + non-ACTIVE status
+    # Also verify Layer 2 check inside get_current_principal for matching tv +
+    # non-ACTIVE status
     tech_login = await login_user(api_client, "tech1")
     tech_hdr = {"Authorization": f"Bearer {tech_login['access_token']}"}
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
@@ -233,13 +252,19 @@ async def test_three_role_rbac_403_forbidden_role_zero_dirty_write_and_audit(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Each role crossing RBAC boundaries returns 403 FORBIDDEN_ROLE with 0 DB dirty writes."""
+    (
+        """Each role crossing RBAC boundaries returns 403 FORBIDDEN_ROLE """
+        """with 0 DB dirty writes."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     tech_hdr = await auth_headers_for(api_client, "tech1")
 
-    # Prepare one real ticket + dispatch so dispatch/acceptance RBAC probes hit real resources
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    # Prepare one real ticket + dispatch so dispatch/acceptance RBAC probes hit real
+    # resources
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     js_point = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     r_ticket = await api_client.post(
         "/api/v1/tickets",
@@ -255,7 +280,9 @@ async def test_three_role_rbac_403_forbidden_role_zero_dirty_write_and_audit(
     ticket_id = r_ticket.json()["id"]
 
     cands = (
-        await api_client.get(f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     tech1_cand = next(c for c in cands if c["username"] == "tech1")
     dispatch_path = f"/api/v1/tickets/{ticket_id}/dispatch"
@@ -266,7 +293,9 @@ async def test_three_role_rbac_403_forbidden_role_zero_dirty_write_and_audit(
     r_disp = await api_client.post(
         dispatch_path,
         json=dispatch_payload,
-        headers=await ticket_operation_headers(api_client, admin_hdr, ticket_id, "dispatch"),
+        headers=await ticket_operation_headers(
+            api_client, admin_hdr, ticket_id, "dispatch"
+        ),
     )
     assert r_disp.status_code == 201
     dispatch_id = r_disp.json()["id"]
@@ -287,7 +316,9 @@ async def test_three_role_rbac_403_forbidden_role_zero_dirty_write_and_audit(
             "POST",
             dispatch_path,
             json=dispatch_payload,
-            headers=await ticket_operation_headers(api_client, insp_hdr, ticket_id, "dispatch"),
+            headers=await ticket_operation_headers(
+                api_client, insp_hdr, ticket_id, "dispatch"
+            ),
         ),
         api_client.build_request(
             "POST",
@@ -304,7 +335,9 @@ async def test_three_role_rbac_403_forbidden_role_zero_dirty_write_and_audit(
             "POST",
             f"/api/v1/tickets/{ticket_id}/acceptance",
             json={"decision": "APPROVED"},
-            headers=await ticket_operation_headers(api_client, tech_hdr, ticket_id, "acceptance"),
+            headers=await ticket_operation_headers(
+                api_client, tech_hdr, ticket_id, "acceptance"
+            ),
         ),
         api_client.build_request(
             "POST",
@@ -332,11 +365,17 @@ async def test_three_role_rbac_403_forbidden_role_zero_dirty_write_and_audit(
         assert response.status_code == 403, response.text
         error = response.json()["error"]
         assert error["code"] == "FORBIDDEN_ROLE"
-        assert error["request_id"] == response.headers["X-Request-Id"] == str(request_id)
-        assert await _business_snapshot(async_engine) == before_snapshot, request.url.path
+        assert (
+            error["request_id"] == response.headers["X-Request-Id"] == str(request_id)
+        )
+        assert await _business_snapshot(async_engine) == before_snapshot, (
+            request.url.path
+        )
         async with AsyncSession(async_engine) as session:
             audit = (
-                await session.scalars(select(AuditLog).where(AuditLog.request_id == request_id))
+                await session.scalars(
+                    select(AuditLog).where(AuditLog.request_id == request_id)
+                )
             ).one()
             assert (audit.action, audit.error_code, audit.response_status) == (
                 "FORBIDDEN_ACCESS_DENIED",
@@ -365,7 +404,10 @@ async def test_admin_cannot_self_disable_and_scope_soft_delete_retained(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Admin cannot self-disable; DELETE /scope-authorizations/{id} soft-deactivates only."""
+    (
+        """Admin cannot self-disable; DELETE /scope-authorizations/{id} """
+        """soft-deactivates only."""
+    )
     admin_login = await login_user(api_client, "admin")
     admin_id = admin_login["account"]["id"]
     admin_hdr = {"Authorization": f"Bearer {admin_login['access_token']}"}
@@ -395,7 +437,9 @@ async def test_admin_cannot_self_disable_and_scope_soft_delete_retained(
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         db_row = await s.scalar(
-            select(ScopeAuthorization).where(ScopeAuthorization.id == target_scope["id"])
+            select(ScopeAuthorization).where(
+                ScopeAuthorization.id == target_scope["id"]
+            )
         )
         assert db_row is not None
         assert db_row.is_active is False

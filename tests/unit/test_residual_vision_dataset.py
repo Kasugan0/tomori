@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -15,11 +16,14 @@ import yaml
 from tomori.vision.dataset_prep import (
     DatasetPrepConfig,
     DatasetSourceSpec,
+    PrepResult,
     manifest_cli,
     prepare_dataset,
 )
-from tomori.vision.dataset_prep.core import _clean_samples, _ImageSample
+from tomori.vision.dataset_prep.cleaning import _clean_samples
+from tomori.vision.dataset_prep.models import _ImageSample
 from tomori.vision.dataset_prep.splits import _assign_group_splits
+from tomori.vision.trainer import validate_data_yaml
 from unit.test_vision_etl_and_eda import _seed_minimal_source
 
 
@@ -40,7 +44,9 @@ def dataset_config(tmp_path: Path) -> DatasetPrepConfig:
     )
 
 
-def test_copy_failure_preserves_existing_assets(dataset_config: DatasetPrepConfig) -> None:
+def test_copy_failure_preserves_existing_assets(
+    dataset_config: DatasetPrepConfig,
+) -> None:
     output = dataset_config.output_dir
     old = output / "images" / "train" / "old.jpg"
     old.parent.mkdir(parents=True)
@@ -48,7 +54,9 @@ def test_copy_failure_preserves_existing_assets(dataset_config: DatasetPrepConfi
     metadata = output / "data.yaml"
     metadata.write_bytes(b"old metadata")
     with (
-        patch.object(manifest_cli, "_materialize_file", side_effect=OSError("copy failed")),
+        patch.object(
+            manifest_cli, "_materialize_file", side_effect=OSError("copy failed")
+        ),
         pytest.raises(OSError, match="copy failed"),
     ):
         prepare_dataset(dataset_config)
@@ -57,7 +65,9 @@ def test_copy_failure_preserves_existing_assets(dataset_config: DatasetPrepConfi
     assert not list(output.glob(".dataset-*"))
 
 
-def test_concurrent_publications_and_yaml_paths(dataset_config: DatasetPrepConfig) -> None:
+def test_concurrent_publications_and_yaml_paths(
+    dataset_config: DatasetPrepConfig,
+) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(prepare_dataset, (dataset_config, dataset_config)))
     assert results[0].output_dir != results[1].output_dir
@@ -65,8 +75,10 @@ def test_concurrent_publications_and_yaml_paths(dataset_config: DatasetPrepConfi
         assert result.output_dir.name == "dataset"
         assert result.data_yaml_path.parent == result.output_dir
         assert result.manifest_path.parent == result.output_dir
-        assert yaml.safe_load(result.data_yaml_path.read_text())["path"] == str(result.output_dir)
-        assert json.loads(result.manifest_path.read_text())["output_dir"] == str(result.output_dir)
+        assert "path" not in yaml.safe_load(result.data_yaml_path.read_text())
+        assert json.loads(result.manifest_path.read_text())["output_dir"] == str(
+            result.output_dir
+        )
         assert sum(result.split_image_counts.values()) == result.total_kept_images > 0
 
 
@@ -102,8 +114,65 @@ def test_clean_read_failure_is_explicit(dataset_config: DatasetPrepConfig) -> No
     "name", ["dataset #1", "dataset: special", 'dataset "quoted"', "dataset\u0085name"]
 )
 def test_yaml_path_roundtrip(dataset_config: DatasetPrepConfig, name: str) -> None:
-    result = prepare_dataset(replace(dataset_config, output_dir=dataset_config.output_dir / name))
-    assert yaml.safe_load(result.data_yaml_path.read_text())["path"] == str(result.output_dir)
+    result = prepare_dataset(
+        replace(dataset_config, output_dir=dataset_config.output_dir / name)
+    )
+    _, _, train_count = validate_data_yaml(result.data_yaml_path)
+    assert train_count == result.split_image_counts["train"] > 0
+
+
+@pytest.fixture(params=[True, False], ids=["original-present", "original-missing"])
+def copied_dataset(
+    dataset_config: DatasetPrepConfig, tmp_path: Path, request: pytest.FixtureRequest
+) -> tuple[Path, PrepResult]:
+    original_exists = request.param
+    result = prepare_dataset(dataset_config)
+    copied = shutil.copytree(result.output_dir, tmp_path / "copied dataset")
+    if original_exists:
+        original_train = result.output_dir / "images" / "train"
+        image = next(original_train.iterdir())
+        shutil.copyfile(image, original_train / f"old-only{image.suffix}")
+    else:
+        result.output_dir.rename(tmp_path / "displaced original")
+    assert result.output_dir.exists() is original_exists
+    return copied, result
+
+
+def test_copy_dataset_yaml_resolves_from_new_location(
+    copied_dataset: tuple[Path, PrepResult],
+) -> None:
+    copied, result = copied_dataset
+
+    parsed, _, train_count = validate_data_yaml(copied / "data.yaml")
+
+    assert train_count == result.split_image_counts["train"] > 0
+    assert "path" not in parsed
+    for split in ("train", "val", "test"):
+        assert parsed[split] == f"images/{split}"
+        assert (
+            len(list((copied / parsed[split]).iterdir()))
+            == result.split_image_counts[split]
+        )
+
+
+def test_ultralytics_resolves_copied_dataset_from_new_location(
+    copied_dataset: tuple[Path, PrepResult],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("YOLO_CONFIG_DIR", str(tmp_path / "yolo-config"))
+    monkeypatch.setenv("YOLO_OFFLINE", "true")
+    monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "mpl-config"))
+    dataset_utils = pytest.importorskip("ultralytics.data.utils")
+    monkeypatch.setattr(dataset_utils, "check_font", lambda *_: None)
+    copied, _ = copied_dataset
+
+    resolved = dataset_utils.check_det_dataset(copied / "data.yaml", autodownload=False)
+
+    assert resolved["path"] == copied
+    for split in ("train", "val", "test"):
+        assert Path(resolved[split]) == copied / "images" / split
 
 
 @pytest.mark.parametrize("failure", ["yaml", "manifest"])
@@ -111,7 +180,9 @@ def test_metadata_failure_removes_owned_stage(
     dataset_config: DatasetPrepConfig, failure: str
 ) -> None:
     write_text = Path.write_text
-    source_bytes = {p: p.read_bytes() for p in dataset_config.sources[0].root_dir.rglob("*.jpg")}
+    source_bytes = {
+        p: p.read_bytes() for p in dataset_config.sources[0].root_dir.rglob("*.jpg")
+    }
 
     def fail_write(path: Path, data: str, **kwargs: object) -> int:
         target = "data.yaml" if failure == "yaml" else "prep_manifest.json"
@@ -153,15 +224,20 @@ def test_replaced_directory_is_not_cleaned(
         raise OSError("injected failure")
 
     with (
-        patch.object(manifest_cli, "_prepare_dataset_staged", side_effect=replace_directory),
+        patch.object(
+            manifest_cli, "_prepare_dataset_staged", side_effect=replace_directory
+        ),
         pytest.raises(OSError, match="injected failure") as exc,
     ):
         prepare_dataset(dataset_config)
     assert sentinel.read_bytes() == b"untouched"
-    assert any("清理失败" in note and ".dataset-" in note for note in exc.value.__notes__)
+    assert any(
+        "清理失败" in note and ".dataset-" in note for note in exc.value.__notes__
+    )
     if replacement == "directory":
         assert (
-            next(dataset_config.output_dir.glob(".dataset-*/keep")).read_bytes() == b"replacement"
+            next(dataset_config.output_dir.glob(".dataset-*/keep")).read_bytes()
+            == b"replacement"
         )
 
 
@@ -187,10 +263,18 @@ def test_rename_success_then_exception_preserves_published_version(
     assert "发布结果未确认" in exc.value.__notes__[0]
 
 
-def test_cleanup_failure_preserves_original_error(dataset_config: DatasetPrepConfig) -> None:
+def test_cleanup_failure_preserves_original_error(
+    dataset_config: DatasetPrepConfig,
+) -> None:
     with (
-        patch.object(manifest_cli, "_materialize_file", side_effect=OSError("copy failed")),
-        patch.object(manifest_cli, "_discard_stage", side_effect=PermissionError("cleanup denied")),
+        patch.object(
+            manifest_cli, "_materialize_file", side_effect=OSError("copy failed")
+        ),
+        patch.object(
+            manifest_cli,
+            "_discard_stage",
+            side_effect=PermissionError("cleanup denied"),
+        ),
         pytest.raises(OSError, match="copy failed") as exc,
     ):
         prepare_dataset(dataset_config)
@@ -199,7 +283,9 @@ def test_cleanup_failure_preserves_original_error(dataset_config: DatasetPrepCon
     assert list(dataset_config.output_dir.glob(".dataset-*/stage"))
 
 
-@pytest.mark.parametrize("budget", [0.0, -1.0, float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize(
+    "budget", [0.0, -1.0, float("nan"), float("inf"), -float("inf")]
+)
 def test_search_budget_requires_finite_positive(
     dataset_config: DatasetPrepConfig, budget: float
 ) -> None:
@@ -211,7 +297,9 @@ def test_search_budget_requires_finite_positive(
 def test_cli_search_budget_reaches_solver_and_manifest(
     dataset_config: DatasetPrepConfig, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with patch.object(manifest_cli, "_assign_group_splits", wraps=_assign_group_splits) as assign:
+    with patch.object(
+        manifest_cli, "_assign_group_splits", wraps=_assign_group_splits
+    ) as assign:
         assert (
             manifest_cli.main(
                 [
@@ -327,7 +415,9 @@ def test_clean_weight_change_fails_before_publication(
     cfg = replace(dataset_config, clean_damaged_lamp_model=weights)
     for label in cfg.sources[0].root_dir.rglob("*.txt"):
         label.write_text("2 0.5 0.5 0.2 0.3\n")
-    (cfg.sources[0].root_dir / "data.yaml").write_text("names: {2: streetlight_damaged}\n")
+    (cfg.sources[0].root_dir / "data.yaml").write_text(
+        "names: {2: streetlight_damaged}\n"
+    )
     predictions: list[str] = []
 
     def yolo(path: str) -> SimpleNamespace:
@@ -362,20 +452,30 @@ def test_clean_weight_digest_change_alone_prevents_publication(
     cfg = replace(dataset_config, clean_damaged_lamp_model=weights)
     for label in cfg.sources[0].root_dir.rglob("*.txt"):
         label.write_text("2 0.5 0.5 0.2 0.3\n")
-    (cfg.sources[0].root_dir / "data.yaml").write_text("names: {2: streetlight_damaged}\n")
+    (cfg.sources[0].root_dir / "data.yaml").write_text(
+        "names: {2: streetlight_damaged}\n"
+    )
     predictions: list[str] = []
-    model = SimpleNamespace(predict=lambda image, **kwargs: predictions.append(image))
-    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=lambda path: model))
-    from tomori.vision.dataset_prep import core
+    box = SimpleNamespace(xywhn=[SimpleNamespace(tolist=lambda: [0.5, 0.5, 0.2, 0.3])])
 
-    real_hash = core._sha256_file
+    def predict(image: str, **kwargs: object) -> list[SimpleNamespace]:
+        predictions.append(image)
+        return [SimpleNamespace(boxes=[box])]
+
+    model = SimpleNamespace(predict=predict)
+    monkeypatch.setitem(
+        sys.modules, "ultralytics", SimpleNamespace(YOLO=lambda path: model)
+    )
+    from tomori.vision.dataset_prep import cleaning
+    from tomori.vision.dataset_prep.images import _sha256_file
+
     weight_hashes = iter(["a" * 64, "b" * 64])
 
     def synthetic_hash(path: Path) -> str:
-        return next(weight_hashes) if path == weights else real_hash(path)
+        return next(weight_hashes) if path == weights else _sha256_file(path)
 
     with (
-        patch.object(core, "_sha256_file", side_effect=synthetic_hash),
+        patch.object(cleaning, "_sha256_file", side_effect=synthetic_hash),
         pytest.raises(RuntimeError, match="清洗模型加载前后文件身份变化"),
     ):
         prepare_dataset(cfg)
@@ -394,10 +494,16 @@ def test_used_clean_weight_identity_is_written_to_manifest(
     cfg = replace(dataset_config, clean_damaged_lamp_model=weights)
     for label in cfg.sources[0].root_dir.rglob("*.txt"):
         label.write_text("2 0.5 0.5 0.2 0.3\n")
-    (cfg.sources[0].root_dir / "data.yaml").write_text("names: {2: streetlight_damaged}\n")
+    (cfg.sources[0].root_dir / "data.yaml").write_text(
+        "names: {2: streetlight_damaged}\n"
+    )
     box = SimpleNamespace(xywhn=[SimpleNamespace(tolist=lambda: [0.5, 0.5, 0.2, 0.3])])
-    model = SimpleNamespace(predict=lambda *args, **kwargs: [SimpleNamespace(boxes=[box])])
-    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=lambda path: model))
+    model = SimpleNamespace(
+        predict=lambda *args, **kwargs: [SimpleNamespace(boxes=[box])]
+    )
+    monkeypatch.setitem(
+        sys.modules, "ultralytics", SimpleNamespace(YOLO=lambda path: model)
+    )
     result = prepare_dataset(cfg)
     manifest = json.loads(result.manifest_path.read_text())
     assert manifest["clean_stats"]["weight_inputs"] == [

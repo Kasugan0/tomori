@@ -34,7 +34,9 @@ def _builtin_settings() -> Settings:
     )
 
 
-@pytest.mark.parametrize("field", ["tomori_pg_user", "tomori_pg_db", "tomori_pg_test_db"])
+@pytest.mark.parametrize(
+    "field", ["tomori_pg_user", "tomori_pg_db", "tomori_pg_test_db"]
+)
 def test_builtin_identifier_limit_counts_utf8_bytes(
     field: str, builtin_db_env: pytest.MonkeyPatch
 ) -> None:
@@ -46,7 +48,9 @@ def test_builtin_identifier_limit_counts_utf8_bytes(
     assert getattr(_builtin_settings(), field) == _IDENTIFIER_63_BYTES
 
     builtin_db_env.setenv(field.upper(), _IDENTIFIER_64_BYTES)
-    with pytest.raises(ValidationError, match=rf"{field} must not exceed 63 UTF-8 bytes"):
+    with pytest.raises(
+        ValidationError, match=rf"{field} must not exceed 63 UTF-8 bytes"
+    ):
         _builtin_settings()
 
 
@@ -58,11 +62,16 @@ def test_builtin_database_names_cannot_collide_after_truncation(
     short_field: str, long_field: str, builtin_db_env: pytest.MonkeyPatch
 ) -> None:
     assert _IDENTIFIER_63_BYTES != _IDENTIFIER_64_BYTES
-    assert _IDENTIFIER_63_BYTES.encode("utf-8") == _IDENTIFIER_64_BYTES.encode("utf-8")[:63]
+    assert (
+        _IDENTIFIER_63_BYTES.encode("utf-8")
+        == _IDENTIFIER_64_BYTES.encode("utf-8")[:63]
+    )
 
     builtin_db_env.setenv(short_field.upper(), _IDENTIFIER_63_BYTES)
     assert getattr(_builtin_settings(), short_field) == _IDENTIFIER_63_BYTES
 
     builtin_db_env.setenv(long_field.upper(), _IDENTIFIER_64_BYTES)
-    with pytest.raises(ValidationError, match=rf"{long_field} must not exceed 63 UTF-8 bytes"):
+    with pytest.raises(
+        ValidationError, match=rf"{long_field} must not exceed 63 UTF-8 bytes"
+    ):
         _builtin_settings()

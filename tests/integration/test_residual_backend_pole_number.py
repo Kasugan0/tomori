@@ -11,7 +11,11 @@ from integration.conftest import auth_headers_for
 async def _region(api_client: AsyncClient, headers: dict[str, str]) -> int:
     response = await api_client.post(
         "/api/v1/regions",
-        json={"region_code": f"POLE-{uuid4().hex[:27]}", "name": "Pole test", "level": 3},
+        json={
+            "region_code": f"POLE-{uuid4().hex[:27]}",
+            "name": "Pole test",
+            "level": 3,
+        },
         headers=headers,
     )
     assert response.status_code == 201, response.text
@@ -61,7 +65,9 @@ async def test_pole_number_create_update_and_query(api_client: AsyncClient) -> N
     assert unchanged.status_code == 200, unchanged.text
     assert unchanged.json()["pole_number"] == "杆号-ABC"
 
-    updated = await api_client.patch(url, json={"pole_number": "  新杆号  "}, headers=headers)
+    updated = await api_client.patch(
+        url, json={"pole_number": "  新杆号  "}, headers=headers
+    )
     assert updated.status_code == 200, updated.text
     assert updated.json()["pole_number"] == "新杆号"
 
@@ -101,7 +107,9 @@ async def test_pole_number_create_update_and_query(api_client: AsyncClient) -> N
     )
     assert after_clear.status_code == 200, after_clear.text
     assert (
-        next(item for item in after_clear.json()["items"] if item["id"] == point_id)["pole_number"]
+        next(item for item in after_clear.json()["items"] if item["id"] == point_id)[
+            "pole_number"
+        ]
         is None
     )
 
@@ -130,7 +138,9 @@ async def test_pole_number_nullable_create_and_length_boundary(
 
 
 @pytest.mark.parametrize("value", ["", "   ", "杆" * 65])
-async def test_pole_number_invalid_create_and_update(api_client: AsyncClient, value: str) -> None:
+async def test_pole_number_invalid_create_and_update(
+    api_client: AsyncClient, value: str
+) -> None:
     headers = await auth_headers_for(api_client, "admin")
     region_id = await _region(api_client, headers)
     rejected = await api_client.post(

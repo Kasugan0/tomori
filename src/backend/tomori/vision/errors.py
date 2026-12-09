@@ -50,7 +50,10 @@ HTTP_STATUS_BY_CODE: Final[dict[str, int]] = {
 AnalysisStage = Literal["CONFIG_CHECK", "DECODE", "INFERENCE", "POSTPROCESS"]
 
 # 人工兜底引导：`503` 本身信息量为零，前端靠它立即切「人工报障」表单（D3）
-MANUAL_FALLBACK: Final[dict[str, Any]] = {"action": "MANUAL_REPORT", "resubmit_required": True}
+MANUAL_FALLBACK: Final[dict[str, Any]] = {
+    "action": "MANUAL_REPORT",
+    "resubmit_required": True,
+}
 
 _DEGRADED_MESSAGE_KEY: Final[dict[str, str]] = {
     VISION_DISABLED: "vision.disabled.manual_fallback",
@@ -62,7 +65,8 @@ _DEGRADED_MESSAGE_KEY: Final[dict[str, str]] = {
 class VisionError(Exception):
     """视觉域可预期的拒绝：携带稳定 `code`、唯一 HTTP 状态码与可审计 `details`。
 
-    `503` 一律自动补齐 `details.fallback`，`message_key` 按码兜底，调用方无法漏带兜底引导。
+    `503` 一律自动补齐 `details.fallback`，`message_key` 按码兜底，
+    调用方无法漏带兜底引导。
     """
 
     def __init__(
@@ -77,13 +81,17 @@ class VisionError(Exception):
         if resolved is None:
             raise KeyError(f"未登记的错误码: {code}")
         if http_status is not None and http_status != resolved:
-            raise ValueError(f"错误码 {code} 的 HTTP 状态必须为 {resolved}，实际为 {http_status}")
+            raise ValueError(
+                f"错误码 {code} 的 HTTP 状态必须为 {resolved}，实际为 {http_status}"
+            )
         super().__init__(message)
         self.code = code
         self.http_status = resolved
         self.message = message
         degraded_message_key = _DEGRADED_MESSAGE_KEY.get(code)
-        self.message_key = message_key if message_key is not None else degraded_message_key
+        self.message_key = (
+            message_key if message_key is not None else degraded_message_key
+        )
         self.details = dict(details or {})
         if resolved == 503:
             self.details["fallback"] = dict(MANUAL_FALLBACK)
@@ -109,10 +117,13 @@ def make_degraded_error(
     analysis_stage: AnalysisStage,
     details: dict[str, Any] | None = None,
 ) -> VisionError:
-    """构造视觉降级错误：强制携带 `details.fallback`、`details.analysis_stage` 与 `message_key`。
+    """构造视觉降级错误：强制携带 `details.fallback`、`details.analysis_stage`
+    与 `message_key`。
 
     只接受三条互斥降级码；其他码直接 `VisionError(...)` 构造，不走本构造函数。
     """
     if code not in _DEGRADED_MESSAGE_KEY:
         raise KeyError(f"非视觉降级错误码: {code}")
-    return VisionError(code, message, {**(details or {}), "analysis_stage": analysis_stage})
+    return VisionError(
+        code, message, {**(details or {}), "analysis_stage": analysis_stage}
+    )

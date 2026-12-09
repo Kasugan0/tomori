@@ -27,7 +27,9 @@ def _replace_actor_fks(ondelete: str) -> None:
     for table, column in _ACTOR_FKS:
         name = f"fk_{table}_{column}_accounts"
         op.drop_constraint(name, table, type_="foreignkey")
-        op.create_foreign_key(name, table, "accounts", [column], ["id"], ondelete=ondelete)
+        op.create_foreign_key(
+            name, table, "accounts", [column], ["id"], ondelete=ondelete
+        )
 
 
 def upgrade() -> None:
@@ -40,8 +42,9 @@ def upgrade() -> None:
         "OR (confirmed_by_inspector = true AND confirmed_by_inspector_id IS NOT NULL "
         "AND confirmed_at IS NOT NULL AND status <> 'AI_CANDIDATE_PENDING')",
     )
-    # Only an explicit successful transition can establish that cancellation skipped confirmation.
-    # Keep ambiguous rows unchanged and preserve the original fields in an append-only repair audit.
+    # Only an explicit successful transition can establish that cancellation
+    # skipped confirmation. Keep ambiguous rows unchanged and preserve the
+    # original fields in an append-only repair audit.
     op.execute(
         """
         WITH proven AS (
@@ -54,14 +57,20 @@ def upgrade() -> None:
                   SELECT 1 FROM audit_logs a
                   WHERE a.ticket_id = t.id AND a.resource_type = 'FAULT_TICKET'
                     AND a.response_status >= 200 AND a.response_status < 300
-                    AND a.business_snapshot_json->>'from_status' = 'AI_CANDIDATE_PENDING'
+        """
+        "            AND a.business_snapshot_json->>'from_status' "
+        "= 'AI_CANDIDATE_PENDING'"
+        """
                     AND a.business_snapshot_json->>'to_status' = 'CANCELLED'
               )
               AND NOT EXISTS (
                   SELECT 1 FROM audit_logs a
                   WHERE a.ticket_id = t.id AND a.resource_type = 'FAULT_TICKET'
                     AND a.response_status >= 200 AND a.response_status < 300
-                    AND a.business_snapshot_json->>'from_status' = 'AI_CANDIDATE_PENDING'
+        """
+        "            AND a.business_snapshot_json->>'from_status' "
+        "= 'AI_CANDIDATE_PENDING'"
+        """
                     AND a.business_snapshot_json->>'to_status' <> 'CANCELLED'
               )
         ), corrected AS (

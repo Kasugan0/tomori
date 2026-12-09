@@ -43,7 +43,10 @@ def upgrade() -> None:
             )
             ORDER BY r.id LIMIT 1;
             IF FOUND THEN
-                RAISE EXCEPTION 'Cannot upgrade FR24: unsafe checked repair %', invalid_id;
+        """
+        "        RAISE EXCEPTION 'Cannot upgrade FR24: unsafe checked repair %', "
+        "invalid_id;"
+        """
             END IF;
 
             SELECT d.id, count(r.id) INTO invalid_id, candidate_count
@@ -58,7 +61,10 @@ def upgrade() -> None:
             ORDER BY d.id LIMIT 1;
             IF FOUND THEN
                 RAISE EXCEPTION
-                    'Cannot upgrade FR24: completed dispatch % has % matching safe repairs',
+        """
+        "            'Cannot upgrade FR24: completed dispatch % "
+        "has % matching safe repairs',"
+        """
                     invalid_id, candidate_count;
             END IF;
         END $$
@@ -67,7 +73,9 @@ def upgrade() -> None:
     op.add_column("dispatch_records", sa.Column("completed_repair_id", sa.BigInteger()))
     op.add_column(
         "dispatch_records",
-        sa.Column("completion_marker", sa.Boolean(), nullable=False, server_default=sa.true()),
+        sa.Column(
+            "completion_marker", sa.Boolean(), nullable=False, server_default=sa.true()
+        ),
     )
     op.create_unique_constraint(
         "uq_repair_processes_completion_identity",
@@ -105,7 +113,13 @@ def upgrade() -> None:
         "fk_dispatch_records_completed_repair_identity",
         "dispatch_records",
         "repair_processes",
-        ["completed_repair_id", "id", "ticket_id", "technician_account_id", "completion_marker"],
+        [
+            "completed_repair_id",
+            "id",
+            "ticket_id",
+            "technician_account_id",
+            "completion_marker",
+        ],
         [
             "id",
             "dispatch_record_id",
@@ -148,22 +162,33 @@ def downgrade() -> None:
                 ))
             ORDER BY d.id LIMIT 1;
             IF FOUND THEN
-                RAISE EXCEPTION 'Cannot downgrade FR24: inconsistent completion reference %',
+        """
+        "        RAISE EXCEPTION 'Cannot downgrade FR24: "
+        "inconsistent completion reference %',"
+        """
                     invalid_id;
             END IF;
         END $$
         """
     )
     op.drop_constraint(
-        "fk_dispatch_records_completed_repair_identity", "dispatch_records", type_="foreignkey"
+        "fk_dispatch_records_completed_repair_identity",
+        "dispatch_records",
+        type_="foreignkey",
     )
     op.drop_constraint(
-        op.f("ck_dispatch_records_completed_repair_required"), "dispatch_records", type_="check"
+        op.f("ck_dispatch_records_completed_repair_required"),
+        "dispatch_records",
+        type_="check",
     )
     op.drop_constraint(
-        op.f("ck_dispatch_records_completion_marker_true"), "dispatch_records", type_="check"
+        op.f("ck_dispatch_records_completion_marker_true"),
+        "dispatch_records",
+        type_="check",
     )
-    op.drop_index("ix_dispatch_records_completed_repair_id", table_name="dispatch_records")
+    op.drop_index(
+        "ix_dispatch_records_completed_repair_id", table_name="dispatch_records"
+    )
     op.drop_column("dispatch_records", "completed_repair_id")
     op.drop_column("dispatch_records", "completion_marker")
     op.drop_constraint(

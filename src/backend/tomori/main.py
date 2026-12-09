@@ -1,4 +1,4 @@
-"""FastAPI 装配：中间件、异常处理、CORS、生命周期与 60 个业务端点挂载。"""
+"""装配 HTTP 中间件和业务路由，并管理工作协程与数据库连接池的生命周期。"""
 
 from __future__ import annotations
 
@@ -6,24 +6,23 @@ import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import cast
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException
 
-from tomori.api.errors import register_exception_handlers
+from tomori.api.errors import register_exception_handlers, register_openapi
 from tomori.api.v1 import api_router
+from tomori.db import session as db_session
 from tomori.services.exceptions import IMAGE_SIZE_EXCEEDED, AppError
 from tomori.settings import MAX_FILES_PER_REQUEST, get_settings
 from tomori.workers.notifier import notifier_loop
 from tomori.workers.sla_scanner import sla_scanner_loop
 
 logger = logging.getLogger(__name__)
-
-_next_call = Callable[[Request], Awaitable[Response]]
 
 
 class RequestIdMiddleware:
@@ -60,9 +59,11 @@ class RequestIdMiddleware:
 
         async def _send(message: dict[str, object]) -> None:
             if message.get("type") == "http.response.start":
-                # 响应头 `X-Request-Id` 必须恰好 1 条：错误信封（api/errors.py）会自行写入同值
-                # 头，此处先剥离既有条目再追加，避免同一响应出现重复头。
-                raw_headers = cast(Sequence[tuple[bytes, bytes]], message.get("headers") or ())
+                # 响应头 `X-Request-Id` 必须恰好 1 条：错误信封（api/errors.py）
+                # 会自行写入同值头，此处先剥离既有条目再追加，避免同一响应出现重复头。
+                raw_headers = cast(
+                    Sequence[tuple[bytes, bytes]], message.get("headers") or ()
+                )
                 headers = [
                     (raw_name, raw_value)
                     for raw_name, raw_value in raw_headers
@@ -114,28 +115,33 @@ class RequestBodyLimitMiddleware:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    settings = get_settings()
-    stop_event = asyncio.Event()
-    tasks: list[asyncio.Task[None]] = []
-
-    if settings.app_env != "test":
-        tasks.append(
-            asyncio.create_task(
-                sla_scanner_loop(stop_event, include_orphan_cleanup=True), name="sla-scanner"
-            )
-        )
-        tasks.append(asyncio.create_task(notifier_loop(stop_event), name="notifier"))
-        logger.info("Background workers started: %s", [t.get_name() for t in tasks])
-
+    """在对外就绪前构造工作会话工厂，并在工作协程退出后释放连接池。"""
     try:
-        yield
+        if get_settings().app_env == "test":
+            yield
+            return
+
+        factory = db_session.get_async_sessionmaker()
+        stop_event = asyncio.Event()
+        async with asyncio.TaskGroup() as group:
+            scanner = group.create_task(
+                sla_scanner_loop(
+                    stop_event, session_factory=factory, include_orphan_cleanup=True
+                ),
+                name="sla-scanner",
+            )
+            notifier = group.create_task(
+                notifier_loop(stop_event, session_factory=factory), name="notifier"
+            )
+            logger.info("Background workers started: sla-scanner, notifier")
+            try:
+                yield
+            finally:
+                stop_event.set()
+            scanner.cancel()
+            notifier.cancel()
     finally:
-        stop_event.set()
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with suppress(asyncio.CancelledError):
-                await task
+        await db_session.dispose_engine()
 
 
 def create_app() -> FastAPI:
@@ -165,6 +171,7 @@ def create_app() -> FastAPI:
     )
     register_exception_handlers(app)
     app.include_router(api_router, prefix="/api/v1")
+    register_openapi(app)
     return app
 
 

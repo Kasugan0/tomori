@@ -20,11 +20,15 @@ from tomori.vision.errors import IMAGE_SIZE_EXCEEDED, VisionError
 from tomori.vision.trainer import PublishedArtifacts
 
 
-@pytest.mark.parametrize("name", ["max_upload_bytes", "max_upload_size_bytes", "yolo_img_size"])
+@pytest.mark.parametrize(
+    "name", ["max_upload_bytes", "max_upload_size_bytes", "yolo_img_size"]
+)
 @pytest.mark.parametrize("value", [True, False, 1.5, "123", 0, -1])
 def test_duck_integer_validation(name: str, value: object) -> None:
     with pytest.raises(ValueError):
-        _coerce_settings(SimpleNamespace(**{name: value}), fallback=config.load_settings())
+        _coerce_settings(
+            SimpleNamespace(**{name: value}), fallback=config.load_settings()
+        )
 
 
 def test_duck_integer_alias_and_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -34,7 +38,9 @@ def test_duck_integer_alias_and_environment(monkeypatch: pytest.MonkeyPatch) -> 
     assert base.max_upload_bytes == 2 * 1024 * 1024
     assert base.yolo_img_size == 1280
     assert (
-        _coerce_settings(SimpleNamespace(max_upload_size_bytes=123), fallback=base).max_upload_bytes
+        _coerce_settings(
+            SimpleNamespace(max_upload_size_bytes=123), fallback=base
+        ).max_upload_bytes
         == 123
     )
 
@@ -45,8 +51,12 @@ def test_precomputed_gray_preserves_roi_metrics() -> None:
     hsv = metrics.to_hsv(bgr)
     gray = cast(NDArray[np.uint8], cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
     for box in [(0, 0, 23, 19), (0, 0, 1, 1), (-5, -2, 10, 11), (20, 16, 30, 40)]:
-        assert metrics.roi_metrics(bgr, hsv, box, gray=gray) == metrics.roi_metrics(bgr, hsv, box)
-    assert metrics.assess_quality(bgr, hsv, gray=gray) == metrics.assess_quality(bgr, hsv)
+        assert metrics.roi_metrics(bgr, hsv, box, gray=gray) == metrics.roi_metrics(
+            bgr, hsv, box
+        )
+    assert metrics.assess_quality(bgr, hsv, gray=gray) == metrics.assess_quality(
+        bgr, hsv
+    )
 
 
 def test_baseline_pipeline_converts_gray_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -77,7 +87,9 @@ def test_baseline_pipeline_converts_gray_once(monkeypatch: pytest.MonkeyPatch) -
     assert len(calls) == 1
 
 
-def test_file_decode_is_bounded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_file_decode_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(config, "MAX_UPLOAD_BYTES", 4)
     path = tmp_path / "image.png"
     path.write_bytes(b"12345")
@@ -94,18 +106,24 @@ def test_file_decode_is_bounded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
 def _postprocess(
     backend: str, rows: list[list[float]], *, threshold: float = 0.25
 ) -> list[RawDetection]:
-    client = VisionClient(replace(config.load_settings(), yolo_conf_threshold=threshold))
+    client = VisionClient(
+        replace(config.load_settings(), yolo_conf_threshold=threshold)
+    )
     bgr = np.zeros((80, 100, 3), dtype=np.uint8)
     hsv = metrics.to_hsv(bgr)
     if backend == "onnx":
         arr = np.asarray(rows, dtype=np.float32).reshape(-1, 6)
-        return client._postprocess_onnx(bgr, hsv, [arr], 1.0, 0.0, 0.0, Path("fake.onnx"))[0]
+        return client._postprocess_onnx(
+            bgr, hsv, [arr], 1.0, 0.0, 0.0, Path("fake.onnx")
+        )[0]
     boxes = SimpleNamespace(
         xyxy=[row[:4] for row in rows],
         conf=[row[4] for row in rows],
         cls=[row[5] for row in rows],
     )
-    return client._postprocess_pt(bgr, hsv, [SimpleNamespace(boxes=boxes)], Path("fake.pt"))[0]
+    return client._postprocess_pt(
+        bgr, hsv, [SimpleNamespace(boxes=boxes)], Path("fake.pt")
+    )[0]
 
 
 @pytest.mark.parametrize("backend", ["onnx", "pt"])
@@ -206,7 +224,9 @@ def test_pointer_is_resolved_once_per_analysis(
         return (None, "images", "output"), len(config.RAW_CLASSES)
 
     monkeypatch.setattr(client, "_get_validated_onnx_session", session)
-    monkeypatch.setattr(client, "_run_onnx_infer", lambda *args: ([np.zeros((1, 0, 6))], 1, 0, 0))
+    monkeypatch.setattr(
+        client, "_run_onnx_infer", lambda *args: ([np.zeros((1, 0, 6))], 1, 0, 0)
+    )
     _, encoded = cv2.imencode(".png", np.zeros((8, 8, 3), dtype=np.uint8))
     result = client.analyze_bytes(encoded.tobytes(), "image.png", save_annotated=False)
     assert result.candidates == []
@@ -219,10 +239,14 @@ def test_invalid_output_surfaces_as_postprocess_failure(
 ) -> None:
     client = VisionClient(config.load_settings())
     mode = "yolo26_onnx_e2e" if backend == "onnx" else "yolo26_pt"
-    monkeypatch.setattr(client, "_resolve_backend", lambda **kwargs: (mode, Path("fake")))
+    monkeypatch.setattr(
+        client, "_resolve_backend", lambda **kwargs: (mode, Path("fake"))
+    )
     if backend == "onnx":
         monkeypatch.setattr(
-            client, "_get_validated_onnx_session", lambda *args: ((None, "in", "out"), 4)
+            client,
+            "_get_validated_onnx_session",
+            lambda *args: ((None, "in", "out"), 4),
         )
         monkeypatch.setattr(
             client,
@@ -230,7 +254,11 @@ def test_invalid_output_surfaces_as_postprocess_failure(
             lambda *args: ([np.array([[1, 1, 5, 5, 0.9, 0.5]])], 1, 0, 0),
         )
     else:
-        raw = [SimpleNamespace(boxes=SimpleNamespace(xyxy=[[1, 1, 5, 5]], conf=[0.9], cls=[0.5]))]
+        raw = [
+            SimpleNamespace(
+                boxes=SimpleNamespace(xyxy=[[1, 1, 5, 5]], conf=[0.9], cls=[0.5])
+            )
+        ]
         monkeypatch.setattr(client, "_run_pt_infer", lambda *args: raw)
     with pytest.raises(VisionError) as caught:
         client._run_pipeline_on_bgr(
@@ -251,7 +279,9 @@ def test_worker_timeout_error_is_inference_failure_and_releases_slot(
 
     client = VisionClient(config.load_settings())
     monkeypatch.setattr(
-        client, "_resolve_backend", lambda **kwargs: ("baseline_pretrained_opencv", None)
+        client,
+        "_resolve_backend",
+        lambda **kwargs: ("baseline_pretrained_opencv", None),
     )
     image = np.zeros((8, 8, 3), dtype=np.uint8)
     _, encoded = cv2.imencode(".png", image)
@@ -273,7 +303,10 @@ def test_worker_timeout_error_is_inference_failure_and_releases_slot(
             client.analyze_bytes(raw, "image.png", save_annotated=False)
         assert caught.value.code == "VISION_INFERENCE_FAILED"
         assert caught.value.details["analysis_stage"] == "INFERENCE"
-        assert client.analyze_bytes(raw, "image.png", save_annotated=False).candidates == []
+        assert (
+            client.analyze_bytes(raw, "image.png", save_annotated=False).candidates
+            == []
+        )
     assert calls == 2
 
 
@@ -293,7 +326,9 @@ def test_fixed_generation_metrics_are_passed_to_validation(
         "onnxruntime",
         SimpleNamespace(InferenceSession=lambda *args, **kwargs: object()),
     )
-    monkeypatch.setattr(client, "_select_onnx_providers", lambda ort: ["CPUExecutionProvider"])
+    monkeypatch.setattr(
+        client, "_select_onnx_providers", lambda ort: ["CPUExecutionProvider"]
+    )
     observed = []
 
     def validate(session: Any, **kwargs: Any) -> tuple[str, str, int]:
@@ -342,7 +377,9 @@ def test_real_publication_to_client_same_generation(
             return str(result)
 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=Model))
-    monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, list(config.RAW_CLASSES), 1))
+    monkeypatch.setattr(
+        trainer, "validate_data_yaml", lambda _: ({}, list(config.RAW_CLASSES), 1)
+    )
     monkeypatch.setattr(trainer, "_verify_exported_onnx", lambda *args, **kwargs: {})
     cfg = trainer.TrainConfig(
         data_yaml=tmp_path / "synthetic.yaml",
@@ -377,12 +414,18 @@ def test_real_publication_to_client_same_generation(
         def get_outputs(self) -> list[SimpleNamespace]:
             return [SimpleNamespace(name="output", shape=[1, config.ONNX_MAX_DET, 6])]
 
-        def run(self, output_names: list[str], feed: dict[str, Any]) -> list[NDArray[np.float32]]:
+        def run(
+            self, output_names: list[str], feed: dict[str, Any]
+        ) -> list[NDArray[np.float32]]:
             assert output_names == ["output"] and set(feed) == {"images"}
             return [output]
 
-    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=Session))
-    monkeypatch.setattr(client, "_select_onnx_providers", lambda ort: ["CPUExecutionProvider"])
+    monkeypatch.setitem(
+        sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=Session)
+    )
+    monkeypatch.setattr(
+        client, "_select_onnx_providers", lambda ort: ["CPUExecutionProvider"]
+    )
     _, encoded = cv2.imencode(".png", np.zeros((8, 8, 3), dtype=np.uint8))
     resolver = trainer.resolve_published_artifacts
     resolved = []
@@ -394,7 +437,14 @@ def test_real_publication_to_client_same_generation(
     monkeypatch.setattr(trainer, "resolve_published_artifacts", tracked)
     result = client.analyze_bytes(encoded.tobytes(), "image.png", save_annotated=False)
     assert result.candidates == []
-    output[0, 0] = [0, 0, config.EXPECTED_YOLO_IMG_SIZE, config.EXPECTED_YOLO_IMG_SIZE, 0.9, 3]
+    output[0, 0] = [
+        0,
+        0,
+        config.EXPECTED_YOLO_IMG_SIZE,
+        config.EXPECTED_YOLO_IMG_SIZE,
+        0.9,
+        3,
+    ]
     result = client.analyze_bytes(encoded.tobytes(), "image.png", save_annotated=False)
     assert [item.raw_class for item in result.candidates] == ["streetlight_occluded"]
     assert loaded == [artifacts.best_e2e_onnx]
@@ -412,7 +462,10 @@ def test_real_publication_to_client_same_generation(
         before = len(resolved)
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = [pool.submit(client._resolve_backend) for _ in range(4)]
-            assert all(future.result(timeout=3)[1] == second.best_e2e_onnx for future in results)
+            assert all(
+                future.result(timeout=3)[1] == second.best_e2e_onnx
+                for future in results
+            )
         assert len(resolved) == before + 1
 
     _bounded_concurrency_check(concurrent_rollover)
@@ -426,13 +479,20 @@ def test_real_publication_to_client_same_generation(
     assert loaded == [artifacts.best_e2e_onnx, second.best_e2e_onnx]
     assert len(client._onnx_cache) == 1
     assert client._published_metrics[second.best_e2e_onnx] == second.metrics_json
-    concurrent_client = VisionClient(replace(config.load_settings(), yolo_weights_path=pointer))
+    concurrent_client = VisionClient(
+        replace(config.load_settings(), yolo_weights_path=pointer)
+    )
 
     def concurrent_checks() -> None:
         before = len(resolved)
         with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(concurrent_client._resolve_backend) for _ in range(4)]
-            assert all(future.result(timeout=3)[1] == second.best_e2e_onnx for future in futures)
+            futures = [
+                pool.submit(concurrent_client._resolve_backend) for _ in range(4)
+            ]
+            assert all(
+                future.result(timeout=3)[1] == second.best_e2e_onnx
+                for future in futures
+            )
         assert len(resolved) == before + 1
         monkeypatch.setattr(
             concurrent_client,
@@ -442,7 +502,9 @@ def test_real_publication_to_client_same_generation(
         prior_loads = len(loaded)
         with ThreadPoolExecutor(max_workers=4) as pool:
             sessions = [
-                pool.submit(concurrent_client._get_validated_onnx_session, second.best_e2e_onnx)
+                pool.submit(
+                    concurrent_client._get_validated_onnx_session, second.best_e2e_onnx
+                )
                 for _ in range(4)
             ]
             entries = [future.result(timeout=3) for future in sessions]
@@ -467,7 +529,9 @@ def test_real_publication_to_client_same_generation(
 
     def concurrent_failures() -> None:
         with ThreadPoolExecutor(max_workers=4) as pool:
-            failures = [pool.submit(concurrent_client._resolve_backend) for _ in range(4)]
+            failures = [
+                pool.submit(concurrent_client._resolve_backend) for _ in range(4)
+            ]
             for future in failures:
                 with pytest.raises(VisionError):
                     future.result(timeout=3)
@@ -478,12 +542,16 @@ def test_real_publication_to_client_same_generation(
     legacy.parent.mkdir()
     legacy.write_bytes(b"synthetic-legacy-onnx")
     (legacy.parent / "metrics.json").write_text("{}", encoding="utf-8")
-    legacy_client = VisionClient(replace(config.load_settings(), yolo_weights_path=legacy))
+    legacy_client = VisionClient(
+        replace(config.load_settings(), yolo_weights_path=legacy)
+    )
     monkeypatch.setattr(
         legacy_client, "_select_onnx_providers", lambda ort: ["CPUExecutionProvider"]
     )
     output[0, 0, 5] = 3
-    result = legacy_client.analyze_bytes(encoded.tobytes(), "image.png", save_annotated=False)
+    result = legacy_client.analyze_bytes(
+        encoded.tobytes(), "image.png", save_annotated=False
+    )
     assert [item.raw_class for item in result.candidates] == ["streetlight_occluded"]
 
 

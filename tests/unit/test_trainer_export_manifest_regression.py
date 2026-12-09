@@ -11,7 +11,9 @@ import pytest
 from tomori.vision import trainer
 
 
-@pytest.mark.parametrize("relative", ["weights/custom.pt", "weights/last.pt", "outside.pt"])
+@pytest.mark.parametrize(
+    "relative", ["weights/custom.pt", "weights/last.pt", "outside.pt"]
+)
 def test_export_manifest_describes_actual_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
 ) -> None:
@@ -41,8 +43,12 @@ def test_export_manifest_describes_actual_weights(
         sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeModel, __version__="test")
     )
     monkeypatch.setattr(trainer, "validate_data_yaml", lambda _: ({}, ["lamp"], 1))
-    monkeypatch.setattr(trainer, "extract_det_metrics", lambda *_: {"mAP50": 0.5, "mAP50_95": 0.4})
-    monkeypatch.setattr(trainer, "_verify_exported_onnx", lambda *_, **__: {"valid": True})
+    monkeypatch.setattr(
+        trainer, "extract_det_metrics", lambda *_: {"mAP50": 0.5, "mAP50_95": 0.4}
+    )
+    monkeypatch.setattr(
+        trainer, "_verify_exported_onnx", lambda *_, **__: {"valid": True}
+    )
     cfg = trainer.TrainConfig(
         data_yaml=tmp_path / "data.yaml",
         project_dir=tmp_path / "runs",
@@ -51,7 +57,9 @@ def test_export_manifest_describes_actual_weights(
     )
     result = trainer.run_training_pipeline(cfg)
     assert len(calls) == 2
-    published = trainer.resolve_published_artifacts(cfg.project_dir / f"{cfg.run_name}.json")
+    published = trainer.resolve_published_artifacts(
+        cfg.project_dir / f"{cfg.run_name}.json"
+    )
     assert calls[0] == published.best_pt == result.best_pt
     assert weight.read_bytes() == published.best_pt.read_bytes() == b"selected weight"
     staged_weight = calls[1]

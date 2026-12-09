@@ -1,4 +1,6 @@
-"""Unit tests for Wave 1/2 deployment guards and lightweight `vision-runtime` fallback.
+(
+    "Unit tests for Wave 1/2 deployment guards and lightweight "
+    """`vision-runtime` fallback.
 
 Covers:
 1. `Settings` production JWT secret guard (`src/backend/tomori/settings.py`):
@@ -12,9 +14,11 @@ Covers:
      `("baseline_pretrained_opencv", None)`.
    - Only `.pt` weights present + `strict_custom` (or `require_custom=True`) -> raises
      `503 VISION_DISABLED` with `missing_dependency="ultralytics"` diagnostics.
-   - Sibling `best_e2e.onnx` alongside `.pt` -> selects `("yolo26_onnx_e2e", sibling_onnx)`
+   - Sibling `best_e2e.onnx` alongside `.pt` -> """
+    """selects `("yolo26_onnx_e2e", sibling_onnx)`
      even without `ultralytics`.
 """
+)
 
 from __future__ import annotations
 
@@ -83,7 +87,10 @@ def test_settings_rejects_placeholder_and_weak_jwt_secrets_in_production(
 ) -> None:
     with pytest.raises(
         ValidationError,
-        match="jwt_secret_key must not use development placeholder or weak default in production",
+        match=(
+            "jwt_secret_key must not use development placeholder "
+            "or weak default in production"
+        ),
     ):
         Settings(
             _env_file=None,
@@ -92,7 +99,7 @@ def test_settings_rejects_placeholder_and_weak_jwt_secrets_in_production(
         )
 
 
-def test_settings_accepts_strong_secret_in_production_and_placeholder_outside_production(
+def test_settings_accepts_strong_production_secret_and_placeholder_outside_production(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for name in ("DATABASE_URL", "TEST_DATABASE_URL", "E2E_DATABASE_URL"):
@@ -118,7 +125,8 @@ def test_settings_accepts_strong_secret_in_production_and_placeholder_outside_pr
 
 
 def _simulate_missing_ultralytics(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Simulate the `vision-runtime` environment where `ultralytics` is not installed."""
+    """Simulate the `vision-runtime` environment where \
+`ultralytics` is not installed."""
     monkeypatch.delitem(sys.modules, "ultralytics", raising=False)
     real_find_spec = importlib.util.find_spec
 
@@ -178,7 +186,9 @@ def test_vision_client_pt_only_without_ultralytics_strict_and_require_custom_rai
     pt_weights.write_bytes(b"fake-pt-weights")
 
     # 1) strict_custom mode -> 503 VISION_DISABLED with missing_dependency="ultralytics"
-    strict_cfg = _make_vision_settings(tmp_path, weights_path=pt_weights, mode="strict_custom")
+    strict_cfg = _make_vision_settings(
+        tmp_path, weights_path=pt_weights, mode="strict_custom"
+    )
     strict_client = VisionClient(strict_cfg)
     with pytest.raises(VisionError) as exc_strict:
         strict_client._resolve_backend()
@@ -211,7 +221,7 @@ def test_vision_client_pt_only_without_ultralytics_strict_and_require_custom_rai
     assert exc_req.value.details["missing_dependency"] == "ultralytics"
 
 
-def test_vision_client_prefers_sibling_onnx_without_ultralytics_and_uses_pt_when_present(
+def test_vision_client_prefers_sibling_onnx_without_ultralytics_and_uses_pt_if_present(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -240,7 +250,9 @@ def _load_isolated_settings_module(module_file: Path, module_name: str) -> Any:
 
 
 @pytest.fixture
-def isolated_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def isolated_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
     import os
 
     conflict_dir = tmp_path / "conflicting-config"
@@ -260,7 +272,8 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
     monkeypatch: pytest.MonkeyPatch,
     isolated_config_dir: None,
 ) -> None:
-    """`Settings` reads `<backend>/.env` regardless of cwd, and process env wins (task-72)."""
+    """`Settings` reads `<backend>/.env` regardless of cwd, \
+and process env wins (task-72)."""
     import tomori.settings as real_settings_mod
 
     source_file = Path(real_settings_mod.__file__).resolve()
@@ -273,7 +286,9 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
     fake_pkg = fake_backend / "tomori"
     fake_pkg.mkdir(parents=True)
     copied_settings = fake_pkg / "settings.py"
-    copied_settings.write_text(source_file.read_text(encoding="utf-8"), encoding="utf-8")
+    copied_settings.write_text(
+        source_file.read_text(encoding="utf-8"), encoding="utf-8"
+    )
     (fake_backend / ".env").write_text(
         "APP_ENV=development\nJWT_SECRET_KEY={{SECRET_89340929}}\nBACKEND_PORT=19141\n",
         encoding="utf-8",
@@ -285,16 +300,26 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
         encoding="utf-8",
     )
 
-    isolated_mod = _load_isolated_settings_module(copied_settings, "_test_settings_source_copy")
+    isolated_mod = _load_isolated_settings_module(
+        copied_settings, "_test_settings_source_copy"
+    )
     monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
     monkeypatch.delenv("BACKEND_PORT", raising=False)
     monkeypatch.delenv("APP_ENV", raising=False)
     with monkeypatch.context() as probe_env:
         probe_env.setenv("JWT_SECRET_KEY", "synthetic-config-isolation-secret")
         with monkeypatch.context() as conflict_env:
-            conflict_env.setenv("TOMORI_CONFIG_DIR", str(tmp_path / "conflicting-config"))
-            assert isolated_mod.Settings(_env_file=tmp_path / "missing.env").backend_port == 17777
-        assert isolated_mod.Settings(_env_file=tmp_path / "missing.env").backend_port != 17777
+            conflict_env.setenv(
+                "TOMORI_CONFIG_DIR", str(tmp_path / "conflicting-config")
+            )
+            assert (
+                isolated_mod.Settings(_env_file=tmp_path / "missing.env").backend_port
+                == 17777
+            )
+        assert (
+            isolated_mod.Settings(_env_file=tmp_path / "missing.env").backend_port
+            != 17777
+        )
 
     for cwd in (tmp_path, fake_backend, other_cwd):
         monkeypatch.chdir(cwd)
@@ -310,18 +335,22 @@ def test_settings_env_file_resolves_backend_dir_across_cwds_and_env_precedence(
     assert cfg_override.jwt_secret_key == "{{SECRET_04523836}}"
     assert cfg_override.backend_port == 19222
 
-    # 3) Non-editable site-packages-style layout (no adjacent `.env`): process env still works
+    # 3) Non-editable site-packages-style layout (no adjacent `.env`):
+    # Ignore the CWD dotenv and use YAML for the port.
     site_pkg = tmp_path / "site-packages" / "tomori"
     site_pkg.mkdir(parents=True)
     wheel_settings = site_pkg / "settings.py"
     wheel_settings.write_text(source_file.read_text(encoding="utf-8"), encoding="utf-8")
-    wheel_mod = _load_isolated_settings_module(wheel_settings, "_test_settings_wheel_copy")
+    wheel_mod = _load_isolated_settings_module(
+        wheel_settings, "_test_settings_wheel_copy"
+    )
     monkeypatch.chdir(other_cwd)
     monkeypatch.setenv("JWT_SECRET_KEY", "{{SECRET_19118011}}")
-    monkeypatch.setenv("BACKEND_PORT", "18141")
+    monkeypatch.delenv("BACKEND_PORT", raising=False)
+    monkeypatch.setenv("TOMORI_CONFIG_DIR", str(tmp_path / "conflicting-config"))
     cfg_wheel = wheel_mod.Settings()
     assert cfg_wheel.jwt_secret_key == "{{SECRET_19118011}}"
-    assert cfg_wheel.backend_port == 18141
+    assert cfg_wheel.backend_port == 17777
 
 
 def test_disposable_database_guard_fails_closed(

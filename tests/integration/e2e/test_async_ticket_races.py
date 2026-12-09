@@ -39,8 +39,8 @@ from integration.e2e.test_deep_business_flows import (
 
 @pytest.fixture(autouse=True)
 def _artifact_capture() -> None:
-    """Async tests write screenshots directly via `e2e_artifacts` instead of sync `page`."""
-    return None
+    """Async tests write screenshots directly via\
+ `e2e_artifacts` instead of sync `page`."""
 
 
 def _save_name(nodeid: str) -> str:
@@ -102,7 +102,8 @@ async def _click_and_capture_action(button: Locator) -> JSHandle:
                     props.onClick = original;
                     const result = original(...args);
                     if (!(result instanceof Promise)) {
-                        action.error = 'Expected the click handler to return its action promise';
+                        action.error = 'Expected the click\
+ handler to return its action promise';
                         return result;
                     }
                     action.finished = result;
@@ -115,7 +116,8 @@ async def _click_and_capture_action(button: Locator) -> JSHandle:
     )
     await button.click()
     started = await action.evaluate(
-        "action => action.error ?? (action.finished ? 'started' : 'Click did not start the action')"
+        "action => action.error ?? (action.finished ? 'started' : 'Click did not "
+        "start the action')"
     )
     assert started == "started"
     return action
@@ -124,7 +126,9 @@ async def _click_and_capture_action(button: Locator) -> JSHandle:
 async def _wait_for_action(action: JSHandle) -> None:
     try:
         await asyncio.wait_for(
-            action.evaluate("async action => { await action.finished; await action.nextTick(); }"),
+            action.evaluate(
+                "async action => { await action.finished; await action.nextTick(); }"
+            ),
             timeout=10,
         )
     finally:
@@ -183,7 +187,9 @@ async def test_old_detail_cannot_unlock_after_write(
     hits: list[str] = []
     failures: list[str] = []
     async with async_playwright() as pw:
-        browser, page = await _authed_page(pw, frontend_url, token=inspector, role="INSPECTOR")
+        browser, page = await _authed_page(
+            pw, frontend_url, token=inspector, role="INSPECTOR"
+        )
         try:
             await page.goto(f"{frontend_url}/tickets/{tid}", wait_until="networkidle")
             await page.get_by_test_id("workorder-cancel-btn").wait_for(state="visible")
@@ -195,7 +201,9 @@ async def test_old_detail_cannot_unlock_after_write(
                     hits.append(route.request.url)
                     held.set()
                     await release.wait()
-                    await route.fulfill(status=200, content_type="application/json", body=old.text)
+                    await route.fulfill(
+                        status=200, content_type="application/json", body=old.text
+                    )
                     delivered.set()
                 else:
                     failures.append(route.request.url)
@@ -212,7 +220,10 @@ async def test_old_detail_cannot_unlock_after_write(
             await page.get_by_test_id("workorder-cancel-btn").click()
             await page.get_by_test_id("workorder-cancel-reason-input").fill("竞态验证")
             async with page.expect_response(
-                lambda r: r.url.endswith(f"/tickets/{tid}/cancel") and r.request.method == "POST"
+                lambda r: (
+                    r.url.endswith(f"/tickets/{tid}/cancel")
+                    and r.request.method == "POST"
+                )
             ) as info:
                 await page.get_by_test_id("workorder-cancel-confirm-btn").click()
                 await (
@@ -251,14 +262,23 @@ async def test_regrade_post_fail_does_not_fake_and_refresh_failure_unlocks(
     e2e_artifacts: Path,
     request: pytest.FixtureRequest,
 ) -> None:
-    """POST 500 不假成功且换 payload 重置幂等键；再成功+GET 500 禁写，刷新解锁状态不变动作。"""
+    """POST 500 不假成功且换 payload 重置幂等键；再成功+GET 500\
+ 禁写，刷新解锁状态不变动作。"""
     admin = api_login(backend_server, "admin")
     inspector = api_login(backend_server, "inspector1")
-    point = create_lighting_point(backend_server, admin, point_code="SL-E2E-REGRADE-LOCK")
-    tid = _create_ticket(
-        backend_server, inspector, fault_type="OTHER", title="调级锁解锁", point_id=point
+    point = create_lighting_point(
+        backend_server, admin, point_code="SL-E2E-REGRADE-LOCK"
     )
-    initial_priority = api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["priority"]
+    tid = _create_ticket(
+        backend_server,
+        inspector,
+        fault_type="OTHER",
+        title="调级锁解锁",
+        point_id=point,
+    )
+    initial_priority = api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()[
+        "priority"
+    ]
     async with async_playwright() as pw:
         browser, page = await _authed_page(pw, frontend_url, token=admin, role="ADMIN")
         try:
@@ -286,7 +306,9 @@ async def test_regrade_post_fail_does_not_fake_and_refresh_failure_unlocks(
                         )
                         return
                 elif (
-                    req.method == "GET" and req.url.endswith(f"/api/v1/tickets/{tid}") and fail_get
+                    req.method == "GET"
+                    and req.url.endswith(f"/api/v1/tickets/{tid}")
+                    and fail_get
                 ):
                     get_failures.append(req.url)
                     await route.fulfill(
@@ -299,35 +321,54 @@ async def test_regrade_post_fail_does_not_fake_and_refresh_failure_unlocks(
 
             await page.route(f"**/api/v1/tickets/{tid}**", control)
             async with page.expect_response(
-                lambda r: r.url.endswith(f"/tickets/{tid}/regrade") and r.request.method == "POST"
+                lambda r: (
+                    r.url.endswith(f"/tickets/{tid}/regrade")
+                    and r.request.method == "POST"
+                )
             ) as first_resp:
                 await dialog.get_by_role("button", name="确认调级").click()
             assert (await first_resp.value).status == 500
             await page.get_by_test_id("error-banner-message").wait_for(state="visible")
-            assert "调级接口故障" in await page.get_by_test_id("error-banner-message").inner_text()
             assert (
-                await page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).count() == 0
+                "调级接口故障"
+                in await page.get_by_test_id("error-banner-message").inner_text()
             )
             assert (
-                api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["priority"]
+                await page.get_by_text(
+                    "操作已成功，但工单详情刷新失败", exact=False
+                ).count()
+                == 0
+            )
+            assert (
+                api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()[
+                    "priority"
+                ]
                 == initial_priority
             )
 
             fail_post = False
             fail_get = True
-            await dialog.get_by_placeholder("请填写优先级调整理由").fill("变更理由后重提")
+            await dialog.get_by_placeholder("请填写优先级调整理由").fill(
+                "变更理由后重提"
+            )
             async with page.expect_response(
-                lambda r: r.url.endswith(f"/tickets/{tid}/regrade") and r.request.method == "POST"
+                lambda r: (
+                    r.url.endswith(f"/tickets/{tid}/regrade")
+                    and r.request.method == "POST"
+                )
             ) as second_resp:
                 await dialog.get_by_role("button", name="确认调级").click()
             assert (await second_resp.value).status == 200
             assert len(keys) == 2 and keys[0] and keys[1] and keys[0] != keys[1]
 
-            await page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).wait_for(
-                state="visible"
-            )
+            await page.get_by_text(
+                "操作已成功，但工单详情刷新失败", exact=False
+            ).wait_for(state="visible")
             assert get_failures
-            assert "P1" in await page.get_by_test_id("workorder-detail-priority").inner_text()
+            assert (
+                "P1"
+                in await page.get_by_test_id("workorder-detail-priority").inner_text()
+            )
             assert await page.get_by_role("button", name="手工调级").count() == 0
             assert await page.get_by_role("button", name="立即派工").count() == 0
             assert await page.get_by_test_id("workorder-cancel-btn").is_disabled()
@@ -337,9 +378,9 @@ async def test_regrade_post_fail_does_not_fake_and_refresh_failure_unlocks(
                 lambda r: r.url.endswith(f"/tickets/{tid}") and r.status == 200
             ):
                 await page.get_by_role("button", name="重新加载详情").click()
-            await page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).wait_for(
-                state="hidden"
-            )
+            await page.get_by_text(
+                "操作已成功，但工单详情刷新失败", exact=False
+            ).wait_for(state="hidden")
             assert await page.get_by_role("button", name="手工调级").is_enabled()
             assert await page.get_by_role("button", name="立即派工").is_enabled()
             assert await page.get_by_test_id("workorder-cancel-btn").is_enabled()
@@ -363,7 +404,9 @@ async def test_draft_save_locks_on_refresh_failure_and_unlocks_to_resave(
     tid = _create_draft_ticket(backend_server, inspector, point)
 
     async with async_playwright() as pw:
-        browser, page = await _authed_page(pw, frontend_url, token=inspector, role="INSPECTOR")
+        browser, page = await _authed_page(
+            pw, frontend_url, token=inspector, role="INSPECTOR"
+        )
         try:
             await page.goto(f"{frontend_url}/tickets/{tid}", wait_until="networkidle")
             fail_get = True
@@ -387,13 +430,15 @@ async def test_draft_save_locks_on_refresh_failure_and_unlocks_to_resave(
             await page.route(f"**/api/v1/tickets/{tid}", control)
             await page.get_by_placeholder("请输入工单标题").fill("草稿标题一")
             async with page.expect_response(
-                lambda r: r.url.endswith(f"/tickets/{tid}") and r.request.method == "PATCH"
+                lambda r: (
+                    r.url.endswith(f"/tickets/{tid}") and r.request.method == "PATCH"
+                )
             ) as patch1:
                 await page.get_by_role("button", name="保存草稿修改").click()
             assert (await patch1.value).status == 200
-            await page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).wait_for(
-                state="visible"
-            )
+            await page.get_by_text(
+                "操作已成功，但工单详情刷新失败", exact=False
+            ).wait_for(state="visible")
             assert get_failures
             assert await page.get_by_role("button", name="保存草稿修改").count() == 0
             assert await page.get_by_test_id("workorder-cancel-btn").is_disabled()
@@ -403,14 +448,16 @@ async def test_draft_save_locks_on_refresh_failure_and_unlocks_to_resave(
                 lambda r: r.url.endswith(f"/tickets/{tid}") and r.status == 200
             ):
                 await page.get_by_role("button", name="重新加载详情").click()
-            await page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).wait_for(
-                state="hidden"
-            )
+            await page.get_by_text(
+                "操作已成功，但工单详情刷新失败", exact=False
+            ).wait_for(state="hidden")
             assert await page.get_by_role("button", name="保存草稿修改").is_enabled()
 
             await page.get_by_placeholder("请输入工单标题").fill("草稿标题二")
             async with page.expect_response(
-                lambda r: r.url.endswith(f"/tickets/{tid}") and r.request.method == "PATCH"
+                lambda r: (
+                    r.url.endswith(f"/tickets/{tid}") and r.request.method == "PATCH"
+                )
             ) as patch2:
                 await page.get_by_role("button", name="保存草稿修改").click()
             assert (await patch2.value).status == 200
@@ -419,7 +466,8 @@ async def test_draft_save_locks_on_refresh_failure_and_unlocks_to_resave(
             await _close_browser(browser)
 
     assert (
-        api_get(backend_server, inspector, f"/api/v1/tickets/{tid}").json()["title"] == "草稿标题二"
+        api_get(backend_server, inspector, f"/api/v1/tickets/{tid}").json()["title"]
+        == "草稿标题二"
     )
 
 
@@ -449,7 +497,9 @@ async def test_ticket_switch_late_old_detail_get_cannot_overwrite_new_ticket(
     delivered = asyncio.Event()
     hits: list[str] = []
     async with async_playwright() as pw:
-        browser, page = await _authed_page(pw, frontend_url, token=inspector, role="INSPECTOR")
+        browser, page = await _authed_page(
+            pw, frontend_url, token=inspector, role="INSPECTOR"
+        )
         try:
             await page.goto(f"{frontend_url}/tickets/{tid_a}", wait_until="networkidle")
 
@@ -468,7 +518,9 @@ async def test_ticket_switch_late_old_detail_get_cannot_overwrite_new_ticket(
                     await route.continue_()
 
             await page.route(f"**/api/v1/tickets/{tid_a}", control)
-            refresh_a = await _click_and_capture_action(page.get_by_role("button", name="刷新详情"))
+            refresh_a = await _click_and_capture_action(
+                page.get_by_role("button", name="刷新详情")
+            )
             await asyncio.wait_for(held.wait(), timeout=10)
             assert len(hits) == 1 and not delivered.is_set()
 
@@ -492,7 +544,7 @@ async def test_ticket_switch_late_old_detail_get_cannot_overwrite_new_ticket(
             await _close_browser(browser)
 
 
-async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket_isolated(
+async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_isolates_tickets(
     backend_server: str,
     frontend_url: str,
     e2e_upload_files: dict[str, Path],
@@ -505,10 +557,18 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
     point_a = create_lighting_point(backend_server, admin, point_code="SL-E2E-UACC-A")
     point_b = create_lighting_point(backend_server, admin, point_code="SL-E2E-UACC-B")
     tid_a = _create_ticket(
-        backend_server, inspector, fault_type="OTHER", title="验收互斥A", point_id=point_a
+        backend_server,
+        inspector,
+        fault_type="OTHER",
+        title="验收互斥A",
+        point_id=point_a,
     )
     tid_b = _create_ticket(
-        backend_server, inspector, fault_type="OTHER", title="验收互斥B", point_id=point_b
+        backend_server,
+        inspector,
+        fault_type="OTHER",
+        title="验收互斥B",
+        point_id=point_b,
     )
     for tid in (tid_a, tid_b):
         did = _dispatch(backend_server, admin, tid)
@@ -523,11 +583,15 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
     get_failures_a: list[str] = []
 
     async with async_playwright() as pw:
-        browser, page = await _authed_page(pw, frontend_url, token=inspector, role="INSPECTOR")
+        browser, page = await _authed_page(
+            pw, frontend_url, token=inspector, role="INSPECTOR"
+        )
         try:
             page.on(
                 "request",
-                lambda r: posts.append(f"{r.method}:{r.url}") if r.method == "POST" else None,
+                lambda r: (
+                    posts.append(f"{r.method}:{r.url}") if r.method == "POST" else None
+                ),
             )
 
             def is_upload_a(response: Response) -> bool:
@@ -537,7 +601,9 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
 
             async def route_a(route: Route) -> None:
                 req = route.request
-                if req.method == "POST" and req.url.endswith(f"/tickets/{tid_a}/evidences"):
+                if req.method == "POST" and req.url.endswith(
+                    f"/tickets/{tid_a}/evidences"
+                ):
                     upload_hits_a.append(req.url)
                     if len(upload_hits_a) == 1:
                         upload_held.set()
@@ -592,7 +658,12 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
             await _wait_for_action(upload_a)
             assert (await detail_no.inner_text()).strip() == no_b
             await expect(page.get_by_test_id("accept-reject-btn")).to_be_visible()
-            assert await page.get_by_text("本会话已上传待绑定验收照片", exact=False).count() == 0
+            assert (
+                await page.get_by_text(
+                    "本会话已上传待绑定验收照片", exact=False
+                ).count()
+                == 0
+            )
             assert not any(f"/tickets/{tid_b}/" in item for item in posts)
 
             async with page.expect_response(
@@ -603,9 +674,9 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
                     ".router.push(`/tickets/${id}`)",
                     tid_a,
                 )
-            await page.get_by_text("本会话已上传待绑定验收照片 1 张", exact=False).wait_for(
-                state="visible"
-            )
+            await page.get_by_text(
+                "本会话已上传待绑定验收照片 1 张", exact=False
+            ).wait_for(state="visible")
 
             fail_get_a = True
             await page.locator("input[type=file][multiple]").set_input_files(
@@ -615,8 +686,12 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
                 await page.get_by_role("button", name=re.compile(r"^立即上传")).click()
             second_response = await second_upload.value
             assert second_response.status in {200, 201}
-            uploaded_ids.extend(int(item["id"]) for item in await second_response.json())
-            await expect(page.get_by_text("工单详情需要刷新", exact=False)).to_be_visible()
+            uploaded_ids.extend(
+                int(item["id"]) for item in await second_response.json()
+            )
+            await expect(
+                page.get_by_text("工单详情需要刷新", exact=False)
+            ).to_be_visible()
             assert get_failures_a
             assert await page.get_by_test_id("accept-submit-btn").count() == 0
 
@@ -625,9 +700,9 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
                 lambda r: r.url.endswith(f"/tickets/{tid_a}") and r.status == 200
             ):
                 await page.get_by_role("button", name="重新加载详情").click()
-            await page.get_by_text("本会话已上传待绑定验收照片 2 张", exact=False).wait_for(
-                state="visible"
-            )
+            await page.get_by_text(
+                "本会话已上传待绑定验收照片 2 张", exact=False
+            ).wait_for(state="visible")
             purposes = await page.evaluate(
                 """async id => {
                 const {useTicketsStore} = await import('/src/stores/tickets.ts');
@@ -643,7 +718,8 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
             await page.get_by_test_id("accept-comment-input").fill("复核带双照片不重传")
             async with page.expect_response(
                 lambda r: (
-                    r.url.endswith(f"/tickets/{tid_a}/acceptance") and r.request.method == "POST"
+                    r.url.endswith(f"/tickets/{tid_a}/acceptance")
+                    and r.request.method == "POST"
                 )
             ) as acc_resp:
                 await page.get_by_test_id("accept-submit-btn").click()
@@ -659,7 +735,16 @@ async def test_acceptance_upload_mutex_refresh_failure_keeps_id_and_cross_ticket
 
     final = api_get(backend_server, inspector, f"/api/v1/tickets/{tid_a}").json()
     assert final["status"] == "REWORK_PENDING_DISPATCH"
-    assert len([ev for ev in final["evidences"] if ev["evidence_type"] == "ACCEPTANCE_PHOTO"]) == 2
+    assert (
+        len(
+            [
+                ev
+                for ev in final["evidences"]
+                if ev["evidence_type"] == "ACCEPTANCE_PHOTO"
+            ]
+        )
+        == 2
+    )
 
 
 async def test_special_close_upload_success_refresh_failure_resumes_without_reupload(
@@ -683,7 +768,11 @@ async def test_special_close_upload_success_refresh_failure_resumes_without_reup
 
             async def control(route: Route) -> None:
                 req = route.request
-                if req.method == "GET" and req.url.endswith(f"/api/v1/tickets/{tid}") and fail_get:
+                if (
+                    req.method == "GET"
+                    and req.url.endswith(f"/api/v1/tickets/{tid}")
+                    and fail_get
+                ):
                     get_failures.append(req.url)
                     await route.fulfill(
                         status=500,
@@ -694,7 +783,9 @@ async def test_special_close_upload_success_refresh_failure_resumes_without_reup
                     await route.continue_()
 
             def watch_req(req: Any) -> None:
-                if req.method == "POST" and req.url.endswith(f"/tickets/{tid}/review-resolve"):
+                if req.method == "POST" and req.url.endswith(
+                    f"/tickets/{tid}/review-resolve"
+                ):
                     resolves.append(req.url)
 
             async def watch_resp(resp: Any) -> None:
@@ -711,18 +802,27 @@ async def test_special_close_upload_success_refresh_failure_resumes_without_reup
             await page.route(f"**/api/v1/tickets/{tid}**", control)
 
             await page.get_by_test_id("escalation-manual-review-btn").click()
-            await page.locator('input[name="review-resolution"][value="SPECIAL_CLOSE"]').check()
+            await page.locator(
+                'input[name="review-resolution"][value="SPECIAL_CLOSE"]'
+            ).check()
             await page.get_by_test_id("escalation-resolve-reason-input").fill(
                 "上传凭证后详情刷新失败并进行恢复重提"
             )
-            await page.get_by_test_id("escalation-urged-unit-input").fill("市政运维中心")
-            await page.get_by_test_id("escalation-urged-at-input").fill("2026-11-26T19:30")
+            await page.get_by_test_id("escalation-urged-unit-input").fill(
+                "市政运维中心"
+            )
+            await page.get_by_test_id("escalation-urged-at-input").fill(
+                "2026-11-26T19:30"
+            )
             await page.get_by_test_id("escalation-urge-evidence-input").set_input_files(
                 str(e2e_upload_files["acceptance_photo"])
             )
 
             async with page.expect_response(
-                lambda r: r.url.endswith(f"/tickets/{tid}/evidences") and r.request.method == "POST"
+                lambda r: (
+                    r.url.endswith(f"/tickets/{tid}/evidences")
+                    and r.request.method == "POST"
+                )
             ):
                 await page.get_by_test_id("escalation-resolve-btn").click()
                 await (
@@ -730,9 +830,9 @@ async def test_special_close_upload_success_refresh_failure_resumes_without_reup
                     .get_by_role("button", name="确认裁决", exact=True)
                     .click()
                 )
-            await page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).wait_for(
-                state="visible"
-            )
+            await page.get_by_text(
+                "操作已成功，但工单详情刷新失败", exact=False
+            ).wait_for(state="visible")
             assert len(uploads) == 1 and get_failures and not resolves
             assert await page.get_by_test_id("escalation-resolve-btn").is_disabled()
 
@@ -757,7 +857,8 @@ async def test_special_close_upload_success_refresh_failure_resumes_without_reup
             assert purposes == {"urge": uploads, "acceptance": []}
             async with page.expect_response(
                 lambda r: (
-                    r.url.endswith(f"/tickets/{tid}/review-resolve") and r.request.method == "POST"
+                    r.url.endswith(f"/tickets/{tid}/review-resolve")
+                    and r.request.method == "POST"
                 )
             ) as resolve_info:
                 await page.get_by_test_id("escalation-resolve-btn").click()
@@ -775,7 +876,10 @@ async def test_special_close_upload_success_refresh_failure_resumes_without_reup
         finally:
             await _close_browser(browser)
 
-    assert api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["status"] == "CLOSED"
+    assert (
+        api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["status"]
+        == "CLOSED"
+    )
 
 
 async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loading(
@@ -788,11 +892,19 @@ async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loadi
     inspector = api_login(backend_server, "inspector1")
     point = create_lighting_point(backend_server, admin, point_code="SL-E2E-BOARD-RACE")
     tid = _create_ticket(
-        backend_server, inspector, fault_type="OTHER", title="看板队列竞态", point_id=point
+        backend_server,
+        inspector,
+        fault_type="OTHER",
+        title="看板队列竞态",
+        point_id=point,
     )
-    ticket_no = str(api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["ticket_no"])
+    ticket_no = str(
+        api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["ticket_no"]
+    )
     old_queue = api_get(
-        backend_server, admin, "/api/v1/tickets?status=PENDING_DISPATCH&page=1&page_size=100"
+        backend_server,
+        admin,
+        "/api/v1/tickets?status=PENDING_DISPATCH&page=1&page_size=100",
     )
     assert old_queue.status_code == 200
 
@@ -819,7 +931,9 @@ async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loadi
                         held.set()
                         await release.wait()
                         await route.fulfill(
-                            status=200, content_type="application/json", body=old_queue.text
+                            status=200,
+                            content_type="application/json",
+                            body=old_queue.text,
                         )
                         delivered.set()
                         return
@@ -850,7 +964,8 @@ async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loadi
             async with (
                 page.expect_response(
                     lambda r: (
-                        r.url.endswith(f"/tickets/{tid}/dispatch") and r.request.method == "POST"
+                        r.url.endswith(f"/tickets/{tid}/dispatch")
+                        and r.request.method == "POST"
                     )
                 ) as disp_resp,
                 page.expect_response(
@@ -897,4 +1012,7 @@ async def test_dispatch_board_late_old_queue_get_cannot_overwrite_or_clear_loadi
         finally:
             await _close_browser(browser)
 
-    assert api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["status"] == "DISPATCHED"
+    assert (
+        api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()["status"]
+        == "DISPATCHED"
+    )

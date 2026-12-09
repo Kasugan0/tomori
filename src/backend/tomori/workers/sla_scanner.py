@@ -1,13 +1,6 @@
-"""SLA 定时扫描、AI 候选过期回收与孤儿上传文件清理后台循环。
+"""定期扫描 SLA、取消过期 AI 候选，并按配置清理失去证据引用的上传文件。
 
-严格遵循 `docs/DESIGN.md` §2.1 / §3.3 / §4.5 与 `docs/API.md` §2.5：
-- `run_sla_scan_once`: 在独立事务内委托 `tomori.services.sla.run_sla_scan` 执行三段 SLA 扫描。
-- `expire_stale_ai_candidates_once`: 从 `business_rules['ai_candidate_ttl_hours']` 读取 TTL
-  （默认 72h），将超期未确认的 `AI_CANDIDATE_PENDING` 工单通过
-  `state_machine.transition_ticket` 置为 `CANCELLED` 并向报障人发送 `AI_CANDIDATE_EXPIRED` 通知。
-- `cleanup_orphan_uploads_once`: 扫描 `UPLOAD_DIR` 中无对应 `fault_evidences` 记录且
-  `mtime` 超过 24 小时的孤儿文件并按批（默认 500）删除（`D-25`）。
-- `sla_scanner_loop`: 响应 `stop_event` 与 `asyncio.CancelledError` 的异步后台循环。
+各阶段独立提交，清理文件前在 READ COMMITTED 事务中竞争上传锁并重新读取证据引用。
 """
 
 from __future__ import annotations
@@ -78,7 +71,7 @@ async def expire_stale_ai_candidates_once(
     *,
     now: datetime | None = None,
 ) -> int:
-    """清理超期未确认的 `AI_CANDIDATE_PENDING` 工单并发送 `AI_CANDIDATE_EXPIRED` 通知。"""
+    "清理超期未确认的 `AI_CANDIDATE_PENDING` 工单并发送 `AI_CANDIDATE_EXPIRED` 通知。"
 
     async def _run() -> int:
         current_time = ensure_utc(now)
@@ -94,7 +87,7 @@ async def expire_stale_ai_candidates_once(
             .order_by(FaultTicket.created_at.asc(), FaultTicket.id.asc())
             .with_for_update(skip_locked=True)
         )
-        stale_tickets = list((await session.scalars(stmt)).all())
+        stale_tickets = (await session.scalars(stmt)).all()
         if not stale_tickets:
             return 0
 
@@ -131,7 +124,7 @@ async def cleanup_orphan_uploads_once(
     batch_size: int = DEFAULT_ORPHAN_CLEANUP_BATCH_SIZE,
     now: datetime | None = None,
 ) -> int:
-    """删除 `upload_dir` 中无 `fault_evidences` 记录且 mtime 早于 24h 的孤儿文件（`D-25`）。"""
+    """按批删除超过最小保留时间、无证据引用的托管上传文件。"""
     if min_age_hours < 0:
         raise ValueError("min_age_hours must be >= 0")
     if batch_size < 1:
@@ -146,7 +139,10 @@ async def cleanup_orphan_uploads_once(
     if isolation != "read committed":
         raise RuntimeError("Orphan cleanup requires READ COMMITTED isolation")
     acquired = await session.scalar(
-        text("SELECT pg_try_advisory_xact_lock(hashtextextended('tomori:upload-files', 0))")
+        text(
+            "SELECT pg_try_advisory_xact_lock("
+            "hashtextextended('tomori:upload-files', 0))"
+        )
     )
     if not acquired:
         return 0
@@ -198,12 +194,16 @@ async def cleanup_orphan_uploads_once(
         except ValueError:
             continue
         except OSError:
-            logger.warning("Failed to resolve orphan upload file %s", path, exc_info=True)
+            logger.warning(
+                "Failed to resolve orphan upload file %s", path, exc_info=True
+            )
             continue
 
         uuid_pattern = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
         if not (
-            re.fullmatch(rf"\d{{4}}/\d{{2}}/{uuid_pattern}\.(?:jpg|jpeg|png|webp)", rel_posix)
+            re.fullmatch(
+                rf"\d{{4}}/\d{{2}}/{uuid_pattern}\.(?:jpg|jpeg|png|webp)", rel_posix
+            )
             or re.fullmatch(rf"vision/{uuid_pattern}_annotated\.jpg", rel_posix)
             or re.fullmatch(r"demo/[0-9a-f]{64}\.(?:jpg|jpeg|png|webp)", rel_posix)
             or re.fullmatch(r"demo/\.demo-tmp-[0-9a-f]{32}\.tmp", rel_posix)
@@ -229,7 +229,9 @@ async def cleanup_orphan_uploads_once(
             path.unlink(missing_ok=True)
             deleted += 1
         except OSError:
-            logger.warning("Failed to remove orphan upload file %s", resolved, exc_info=True)
+            logger.warning(
+                "Failed to remove orphan upload file %s", resolved, exc_info=True
+            )
 
     return deleted
 
@@ -242,7 +244,10 @@ async def sla_scanner_loop(
     include_orphan_cleanup: bool = False,
     orphan_cleanup_interval_seconds: float = 86_400.0,
 ) -> None:
-    """周期性 SLA 扫描与 AI 候选 TTL 清理后台循环，响应 `stop_event` / `CancelledError` 退出。"""
+    (
+        "周期性 SLA 扫描与 AI 候选 TTL 清理后台循环，响应 `stop_event` "
+        r"/ `CancelledError` 退出。"
+    )
     if interval_seconds <= 0:
         raise ValueError("interval_seconds must be > 0")
 
@@ -258,7 +263,8 @@ async def sla_scanner_loop(
             cleaned_count = 0
             if (
                 include_orphan_cleanup
-                and (time.monotonic() - last_cleanup_monotonic) >= orphan_cleanup_interval_seconds
+                and (time.monotonic() - last_cleanup_monotonic)
+                >= orphan_cleanup_interval_seconds
             ):
                 async with factory() as session, session.begin():
                     cleaned_count = await cleanup_orphan_uploads_once(session)
@@ -282,5 +288,7 @@ async def sla_scanner_loop(
         except TimeoutError:
             continue
         except asyncio.CancelledError:
-            logger.info("SLA scanner loop cancelled while waiting; shutting down cleanly")
+            logger.info(
+                "SLA scanner loop cancelled while waiting; shutting down cleanly"
+            )
             raise

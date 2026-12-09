@@ -37,10 +37,13 @@ def test_sla_rule_preserves_explicit_values() -> None:
 
 
 @pytest.mark.parametrize("priorities", [["P1", "P2", "P3"], ["P1", "P2", "P3", "P5"]])
-def test_sla_rule_rejects_incomplete_or_invalid_priorities(priorities: list[str]) -> None:
+def test_sla_rule_rejects_incomplete_or_invalid_priorities(
+    priorities: list[str],
+) -> None:
     with pytest.raises(AppError) as caught:
         validate_rule_payload(
-            "sla_policy", {"statutory_deadline_hours": 48, "applies_to_priorities": priorities}
+            "sla_policy",
+            {"statutory_deadline_hours": 48, "applies_to_priorities": priorities},
         )
 
     assert caught.value.code == INVALID_RULE_PAYLOAD

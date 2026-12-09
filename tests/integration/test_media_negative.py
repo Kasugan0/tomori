@@ -1,20 +1,25 @@
-"""P0-4 media negative path gap tests: real malformed files, exact boundaries, evidence guards.
+(
+    """P0-4 media negative path gap tests: real malformed files, exact boundaries,"""
+    """ evidence guards.
 
 Exact-code assertions (never just `status_code`):
 - `0` bytes -> `422 VALIDATION_ERROR`
 - corrupt JPEG bytes -> `415 UNSUPPORTED_IMAGE_FORMAT`
 - SVG text as `.png` -> `415 UNSUPPORTED_IMAGE_FORMAT`
-- real MP4 magic disguised as `.jpg` + `image/jpeg` MIME -> `415 MEDIA_VIDEO_STREAM_FORBIDDEN`
+- real MP4 magic disguised as `.jpg` + `image/jpeg` MIME -> `415"""
+    """ MEDIA_VIDEO_STREAM_FORBIDDEN`
 - exactly `15 MiB` PNG -> `201` with committed evidence and a normalized PNG on disk
 - exactly `15 MiB` invalid bytes -> `415 UNSUPPORTED_IMAGE_FORMAT`
 - `15 MiB + 1` -> `413 IMAGE_SIZE_EXCEEDED` without new rows or files
-- injected pre-commit evidence failure -> flushed row and file rolled back, retry succeeds
+- injected pre-commit evidence failure -> flushed row and file rolled back,"""
+    """ retry succeeds
 - `>40MP` IHDR-crafted PNG -> `422 IMAGE_PIXEL_LIMIT_EXCEEDED`
 - duplicate evidence sha256 -> `422 VALIDATION_ERROR` (`reason: DUPLICATE_EVIDENCE`)
 - bad `evidence_type` -> `422 VALIDATION_ERROR`
 - cross-region inspector on `evidences` -> `403 FORBIDDEN_REGION_SCOPE`
 - inspector uploading a repair photo to a `CLOSED` ticket -> `403 FORBIDDEN_ROLE`
 """
+)
 
 from __future__ import annotations
 
@@ -61,7 +66,9 @@ async def test_zero_byte_and_corrupt_jpeg_and_svg_and_mp4_disguise_return_exact_
     """All media negatives carry exact `error.code`, not just an HTTP status."""
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     pt = pts[0]
     data = {"lighting_point_id": str(pt["id"]), "scene_lighting_hint": "night"}
 
@@ -75,7 +82,8 @@ async def test_zero_byte_and_corrupt_jpeg_and_svg_and_mp4_disguise_return_exact_
     assert r_zero.status_code == 422
     assert _err(r_zero)["code"] == "VALIDATION_ERROR"
 
-    # 2) corrupt JPEG bytes (valid ext + MIME but garbage payload) -> 415 UNSUPPORTED_IMAGE_FORMAT
+    # 2) corrupt JPEG bytes (valid ext + MIME but garbage payload) -> 415
+    # UNSUPPORTED_IMAGE_FORMAT
     r_corrupt = await api_client.post(
         "/api/v1/tickets/ai-candidates",
         data=data,
@@ -104,7 +112,8 @@ async def test_zero_byte_and_corrupt_jpeg_and_svg_and_mp4_disguise_return_exact_
     assert r_svg.status_code == 415
     assert _err(r_svg)["code"] == "UNSUPPORTED_IMAGE_FORMAT"
 
-    # 4) real MP4 magic with .jpg filename + image/jpeg MIME -> 415 MEDIA_VIDEO_STREAM_FORBIDDEN
+    # 4) real MP4 magic with .jpg filename + image/jpeg MIME -> 415
+    # MEDIA_VIDEO_STREAM_FORBIDDEN
     r_mp4 = await api_client.post(
         "/api/v1/tickets/ai-candidates",
         data=data,
@@ -129,7 +138,11 @@ def _pad_png(png: bytes, size: int) -> bytes:
 
 
 def _file_snapshot(root: Path) -> dict[Path, str]:
-    return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()}
+    return {
+        p: hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in root.rglob("*")
+        if p.is_file()
+    }
 
 
 async def test_single_png_at_15mib_persists_normalized_evidence(
@@ -138,7 +151,9 @@ async def test_single_png_at_15mib_persists_normalized_evidence(
     inspector = await auth_headers_for(api_client, "inspector1")
     points = await api_client.get("/api/v1/lighting-points", headers=inspector)
     assert points.status_code == 200, points.text
-    point = next(p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001")
+    point = next(
+        p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001"
+    )
     source = make_occluded_fault_png()
     limit = 15 * 1024 * 1024
 
@@ -175,7 +190,9 @@ async def test_single_png_at_15mib_persists_normalized_evidence(
         assert row.media_mime == evidence["media_mime"] == "image/png"
         assert row.storage_path == evidence["storage_path"]
         assert row.ai_result_json is not None and row.ai_result_json["candidates"]
-        stored = await asyncio.to_thread((isolated_upload_dir / row.storage_path).read_bytes)
+        stored = await asyncio.to_thread(
+            (isolated_upload_dir / row.storage_path).read_bytes
+        )
         assert row.file_size_bytes == evidence["file_size_bytes"] == len(stored) < limit
         assert row.sha256 == evidence["sha256"] == hashlib.sha256(stored).hexdigest()
         with (
@@ -204,7 +221,9 @@ async def test_exact_15mib_boundary_and_over_15mib_and_over_40mp_boundaries(
     """Boundary precision: exactly 15MiB -> NOT 413 (falls through to format check)."""
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     pt = pts[0]
     data = {"lighting_point_id": str(pt["id"]), "scene_lighting_hint": "night"}
 
@@ -238,7 +257,9 @@ async def test_exact_15mib_boundary_and_over_15mib_and_over_40mp_boundaries(
 
         def _chunk(tag: bytes, payload: bytes) -> bytes:
             crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
-            return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+            return (
+                struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+            )
 
         sig = b"\x89PNG\r\n\x1a\n"
         ihdr = _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
@@ -284,10 +305,15 @@ async def test_evidence_upload_rolls_back_flushed_row_and_file_before_retry(
 
     async def fail_before_commit(journal: FileJournal, session: AsyncSession) -> None:
         with session.no_autoflush:
-            row = (await session.scalars(rows.where(FaultEvidence.id != baseline_id))).one()
+            row = (
+                await session.scalars(rows.where(FaultEvidence.id != baseline_id))
+            ).one()
         written = isolated_upload_dir / row.storage_path
         assert written not in files_before
-        assert hashlib.sha256(await asyncio.to_thread(written.read_bytes)).hexdigest() == row.sha256
+        assert (
+            hashlib.sha256(await asyncio.to_thread(written.read_bytes)).hexdigest()
+            == row.sha256
+        )
         raise RuntimeError("injected before evidence commit")
 
     with monkeypatch.context() as patch:
@@ -305,22 +331,30 @@ async def test_evidence_upload_rolls_back_flushed_row_and_file_before_retry(
         assert {row.id for row in persisted} == {baseline_id, retry.json()[0]["id"]}
         assert len(persisted) == 2
         for row in persisted:
-            written = await asyncio.to_thread((isolated_upload_dir / row.storage_path).read_bytes)
+            written = await asyncio.to_thread(
+                (isolated_upload_dir / row.storage_path).read_bytes
+            )
             assert hashlib.sha256(written).hexdigest() == row.sha256
 
 
 async def test_evidence_upload_duplicate_and_invalid_type_and_cross_region_guard(
     api_client: AsyncClient, isolated_upload_dir: Path
 ) -> None:
-    """evidences upload: duplicate sha256 422, bad evidence_type 422, cross-region 403."""
+    (
+        """evidences upload: duplicate sha256 422, bad evidence_type 422,"""
+        """ cross-region 403."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     js_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     zd_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-ZD-0001")
 
-    # Admin creates a ticket on ZD point, inspector1 lacks INSPECT there -> upload must 403
+    # Admin creates a ticket on ZD point, inspector1 lacks INSPECT there -> upload must
+    # 403
     r_zd = await api_client.post(
         "/api/v1/tickets",
         json={
@@ -337,7 +371,9 @@ async def test_evidence_upload_duplicate_and_invalid_type_and_cross_region_guard
     assert before.status_code == 200, before.text
     assert before.json()["status"] in {"AI_CANDIDATE_PENDING", "PENDING_DISPATCH"}
     files_before = await asyncio.to_thread(
-        lambda: {p: p.read_bytes() for p in isolated_upload_dir.rglob("*") if p.is_file()}
+        lambda: {
+            p: p.read_bytes() for p in isolated_upload_dir.rglob("*") if p.is_file()
+        }
     )
     jpg = make_static_image("JPEG", bg_color=(12, 88, 144))
     r_cross = await api_client.post(
@@ -352,7 +388,9 @@ async def test_evidence_upload_duplicate_and_invalid_type_and_cross_region_guard
     assert after.status_code == 200, after.text
     assert after.json()["evidences"] == before.json()["evidences"]
     files_after = await asyncio.to_thread(
-        lambda: {p: p.read_bytes() for p in isolated_upload_dir.rglob("*") if p.is_file()}
+        lambda: {
+            p: p.read_bytes() for p in isolated_upload_dir.rglob("*") if p.is_file()
+        }
     )
     assert files_after == files_before
 
@@ -410,7 +448,9 @@ async def test_closed_ticket_rejects_inspector_and_admin_evidence_uploads(
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     tech1_hdr = await auth_headers_for(api_client, "tech1")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     js_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
 
     # Build the full workflow to CLOSED via real API calls
@@ -426,7 +466,9 @@ async def test_closed_ticket_rejects_inspector_and_admin_evidence_uploads(
     )
     tid = r_t.json()["id"]
     cands = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     cand = next(c for c in cands if c["username"] == "tech1")
     r_d = await api_client.post(
@@ -455,7 +497,9 @@ async def test_closed_ticket_rejects_inspector_and_admin_evidence_uploads(
                 "ppe_worn": True,
             },
             "safety_note": "六件套齐全",
-            "arrived_at": (now - __import__("datetime").timedelta(minutes=10)).isoformat(),
+            "arrived_at": (
+                now - __import__("datetime").timedelta(minutes=10)
+            ).isoformat(),
             "repair_summary": "修复完成",
             "materials": [],
         },
@@ -469,7 +513,8 @@ async def test_closed_ticket_rejects_inspector_and_admin_evidence_uploads(
     assert r_close.status_code == 200
     assert r_close.json()["ticket"]["status"] == "CLOSED"
 
-    # The role check rejects an inspector's repair photo before the terminal-state guard.
+    # The role check rejects an inspector's repair photo before the terminal-state
+    # guard.
     jpg = make_static_image("JPEG", bg_color=(12, 88, 144))
     r_upload = await api_client.post(
         f"/api/v1/tickets/{tid}/evidences",
@@ -522,7 +567,9 @@ async def test_admin_evidence_upload_on_cancelled_ticket_is_rejected(
 ) -> None:
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
-    points = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    points = (
+        await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+    ).json()["items"]
     point = next(p for p in points if p["point_code"] == "SL-ZZ-JS-0001")
     created = await api_client.post(
         "/api/v1/tickets",
@@ -539,7 +586,9 @@ async def test_admin_evidence_upload_on_cancelled_ticket_is_rejected(
     cancelled = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/cancel",
         json={"cancel_reason": "现场复核撤销"},
-        headers=await ticket_operation_headers(api_client, insp_hdr, ticket_id, "cancel"),
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, ticket_id, "cancel"
+        ),
     )
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["status"] == "CANCELLED"

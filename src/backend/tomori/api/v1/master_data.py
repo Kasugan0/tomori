@@ -1,31 +1,33 @@
-"""基础档案（运维区域 / 照明点位 / 设施资产）与版本化业务规则路由（12 个端点，docs/API.md §2.2）。
+"""基础档案与版本化业务规则路由。
 
-注意：业务规则仅提供 GET / POST / PATCH，严禁注册 PUT；
-PATCH /business-rules/{id} 携带 rule_value 即抛 422 RULE_VALUE_IMMUTABLE。
+业务规则仅提供 GET / POST / PATCH；PATCH 携带 rule_value 时抛出 422。
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 from fastapi import APIRouter, Depends, Query, Response, status
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.api.deps import (
     CurrentPrincipal,
     RequestContext,
+    add_request_audit,
     ensure_region_scope,
     get_current_principal,
     get_request_context,
     require_roles,
 )
+from tomori.api.v1._master_data_points import (
+    apply_lighting_point_metadata,
+    lighting_point_out,
+    query_lighting_points,
+    validate_lighting_point_destination,
+)
 from tomori.db.session import get_session
-from tomori.models.audit_log import AuditLog
 from tomori.models.business_rule import BusinessRule
 from tomori.models.facility_asset import FacilityAsset
-from tomori.models.fault_ticket import FaultTicket
 from tomori.models.lighting_point import LightingPoint
 from tomori.models.maintenance_region import MaintenanceRegion
 from tomori.schemas.common import (
@@ -51,60 +53,39 @@ from tomori.schemas.master_data import (
 )
 from tomori.services.auth import get_authorized_region_ids
 from tomori.services.authorization import guard_actor_write
+from tomori.services.business_rule_admin import (
+    insert_business_rule,
+    lock_business_rule_version,
+    require_business_rule_code,
+    set_business_rule_active,
+)
 from tomori.services.exceptions import (
-    POINT_HAS_ACTIVE_TICKET,
     RESOURCE_NOT_FOUND,
     RULE_VALUE_IMMUTABLE,
     VALIDATION_ERROR,
     AppError,
 )
 from tomori.services.grading import validate_rule_payload
-from tomori.services.request_identity import (
-    audit_snapshot_with_raw_request_id,
-    canonical_audit_request_id,
-)
 
 router = APIRouter(tags=["master-data"])
 
 
-def _add_audit(
-    session: AsyncSession,
-    ctx: RequestContext,
-    *,
-    principal: CurrentPrincipal,
-    action: str,
-    resource_type: str,
-    resource_id: int,
-    response_status: int,
-    snapshot: dict[str, object] | None = None,
+async def _flush_unique_code(
+    session: AsyncSession, *, field: str, value: str, message: str
 ) -> None:
-    session.add(
-        AuditLog(
-            request_id=canonical_audit_request_id(ctx.request_id),
-            actor_account_id=principal.account.id,
-            actor_username=principal.account.username,
-            actor_role_code=principal.role_code,
-            action=action,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            ticket_id=None,
-            method=ctx.method,
-            path=ctx.path[:256],
-            request_payload=None,
-            request_payload_hash=None,
-            idempotency_key=None,
-            response_status=response_status,
-            error_code=None,
-            business_snapshot_json=audit_snapshot_with_raw_request_id(snapshot, ctx.request_id),
-            response_body_json=None,
-            client_ip=ctx.client_ip,
-            user_agent=ctx.user_agent[:256] if ctx.user_agent else None,
-        )
-    )
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise AppError(
+            VALIDATION_ERROR, message, {"field": field, field: value}
+        ) from exc
 
 
 # 1. GET /regions
-@router.get("/regions", response_model=list[MaintenanceRegionOut], summary="运维区域列表")
+@router.get(
+    "/regions", response_model=list[MaintenanceRegionOut], summary="运维区域列表"
+)
 async def list_regions(
     flat: bool = Query(default=True),
     principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
@@ -172,30 +153,20 @@ async def create_region(
     await guard_actor_write(session, principal)
     await _validate_region_parent(session, payload.parent_region_id)
 
-    region = MaintenanceRegion(
-        region_code=payload.region_code,
-        name=payload.name,
-        parent_region_id=payload.parent_region_id,
-        level=payload.level,
-        boundary_geojson=payload.boundary_geojson,
-        description=payload.description,
-        is_active=True,
-    )
+    region = MaintenanceRegion(**payload.model_dump(), is_active=True)
     session.add(region)
-    try:
-        await session.flush()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise AppError(
-            VALIDATION_ERROR,
-            "区域编码已存在",
-            {"field": "region_code", "region_code": payload.region_code},
-        ) from exc
+    await _flush_unique_code(
+        session,
+        field="region_code",
+        value=payload.region_code,
+        message="区域编码已存在",
+    )
 
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
-        principal=principal,
+        actor=principal.account,
+        role_code=principal.role_code,
         action="REGION_CREATED",
         resource_type="REGION",
         resource_id=region.id,
@@ -223,7 +194,9 @@ async def update_region(
 ) -> MaintenanceRegionOut:
     await guard_actor_write(session, principal)
     if "parent_region_id" in payload.model_fields_set:
-        await _validate_region_parent(session, payload.parent_region_id, region_id=region_id)
+        await _validate_region_parent(
+            session, payload.parent_region_id, region_id=region_id
+        )
     region = await session.scalar(
         select(MaintenanceRegion)
         .where(MaintenanceRegion.id == region_id)
@@ -248,10 +221,11 @@ async def update_region(
     if payload.is_active is not None:
         region.is_active = payload.is_active
 
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
-        principal=principal,
+        actor=principal.account,
+        role_code=principal.role_code,
         action="REGION_UPDATED",
         resource_type="REGION",
         resource_id=region.id,
@@ -280,9 +254,6 @@ async def list_lighting_points(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> PaginatedResponse[LightingPointOut]:
-    stmt = select(LightingPoint, MaintenanceRegion.name).join(
-        MaintenanceRegion, MaintenanceRegion.id == LightingPoint.region_id
-    )
     scope_type = {"ADMIN": "MANAGE", "INSPECTOR": "INSPECT", "TECHNICIAN": "REPAIR"}[
         principal.role_code
     ]
@@ -295,41 +266,18 @@ async def list_lighting_points(
             scope_type=scope_type,
             resource_type="LIGHTING_POINT",
         )
-        stmt = stmt.where(LightingPoint.region_id == region_id)
+        region_scope = LightingPoint.region_id == region_id
     else:
         allowed_ids = await get_authorized_region_ids(
             session, principal.account.id, scope_type=scope_type
         )
-        stmt = stmt.where(LightingPoint.region_id.in_(allowed_ids))
-    if road_name and road_name.strip():
-        stmt = stmt.where(LightingPoint.road_name.ilike(f"%{road_name.strip()}%"))
-    if point_status is not None:
-        stmt = stmt.where(LightingPoint.status == point_status)
-    if keyword and keyword.strip():
-        kw = f"%{keyword.strip()}%"
-        stmt = stmt.where(
-            or_(
-                LightingPoint.point_code.ilike(kw),
-                LightingPoint.pole_number.ilike(kw),
-                LightingPoint.name.ilike(kw),
-                LightingPoint.road_name.ilike(kw),
-            )
-        )
-
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
-    rows = (
-        await session.execute(
-            stmt.order_by(LightingPoint.id.desc()).offset((page - 1) * page_size).limit(page_size)
-        )
-    ).all()
-    items: list[LightingPointOut] = []
-    for pt, rname in rows:
-        out = LightingPointOut.model_validate(pt)
-        out.region_name = rname
-        items.append(out)
-    return PaginatedResponse[LightingPointOut](
-        items=items,
-        total=int(total),
+        region_scope = LightingPoint.region_id.in_(allowed_ids)
+    return await query_lighting_points(
+        session,
+        region_scope=region_scope,
+        road_name=road_name,
+        point_status=point_status,
+        keyword=keyword,
         page=page,
         page_size=page_size,
     )
@@ -367,36 +315,17 @@ async def create_lighting_point(
             "所属运维区域不存在",
             {"resource_type": "REGION", "resource_id": payload.region_id},
         )
-    pt = LightingPoint(
-        point_code=payload.point_code,
-        pole_number=payload.pole_number,
-        region_id=payload.region_id,
-        name=payload.name,
-        road_name=payload.road_name,
-        road_level=payload.road_level,
-        longitude=payload.longitude,
-        latitude=payload.latitude,
-        install_height_m=payload.install_height_m,
-        lamp_count=payload.lamp_count,
-        power_supply_type=payload.power_supply_type,
-        status="IN_SERVICE",
-        description=payload.description,
-    )
+    pt = LightingPoint(**payload.model_dump(), status="IN_SERVICE")
     session.add(pt)
-    try:
-        await session.flush()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise AppError(
-            VALIDATION_ERROR,
-            "点位编码已存在",
-            {"field": "point_code", "point_code": payload.point_code},
-        ) from exc
+    await _flush_unique_code(
+        session, field="point_code", value=payload.point_code, message="点位编码已存在"
+    )
 
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
-        principal=principal,
+        actor=principal.account,
+        role_code=principal.role_code,
         action="LIGHTING_POINT_CREATED",
         resource_type="LIGHTING_POINT",
         resource_id=pt.id,
@@ -407,9 +336,7 @@ async def create_lighting_point(
     await session.commit()
     await session.refresh(pt)
     response.headers["Location"] = f"/api/v1/lighting-points/{pt.id}"
-    out = LightingPointOut.model_validate(pt)
-    out.region_name = region_name
-    return out
+    return lighting_point_out(pt, region_name)
 
 
 # 6. PATCH /lighting-points/{id}
@@ -445,9 +372,8 @@ async def update_lighting_point(
         resource_type="LIGHTING_POINT",
         resource_id=pt.id,
     )
-    region_changed = payload.region_id is not None and payload.region_id != pt.region_id
-    if region_changed:
-        assert payload.region_id is not None
+    region_changed = False
+    if payload.region_id is not None and payload.region_id != pt.region_id:
         await ensure_region_scope(
             session,
             ctx=ctx,
@@ -457,56 +383,17 @@ async def update_lighting_point(
             resource_type="LIGHTING_POINT",
             resource_id=pt.id,
         )
-        active_ticket_id = await session.scalar(
-            select(FaultTicket.id).where(
-                FaultTicket.lighting_point_id == pt.id,
-                FaultTicket.status.notin_(("CLOSED", "CANCELLED")),
-            )
-        )
-        if active_ticket_id is not None:
-            raise AppError(
-                POINT_HAS_ACTIVE_TICKET,
-                "该点位尚有未关闭活跃故障单，禁止迁移所属运维区域",
-                {"lighting_point_id": pt.id, "active_ticket_id": active_ticket_id},
-            )
-        new_region = await session.scalar(
-            select(MaintenanceRegion).where(MaintenanceRegion.id == payload.region_id)
-        )
-        if new_region is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "目标运维区域不存在",
-                {"resource_type": "REGION", "resource_id": payload.region_id},
-            )
+        await validate_lighting_point_destination(session, pt.id, payload.region_id)
         pt.region_id = payload.region_id
+        region_changed = True
 
-    if "pole_number" in payload.model_fields_set:
-        pt.pole_number = payload.pole_number
-    if payload.name is not None:
-        pt.name = payload.name
-    if payload.road_name is not None:
-        pt.road_name = payload.road_name
-    if payload.road_level is not None:
-        pt.road_level = payload.road_level
-    if payload.longitude is not None:
-        pt.longitude = payload.longitude
-    if payload.latitude is not None:
-        pt.latitude = payload.latitude
-    if "install_height_m" in payload.model_fields_set:
-        pt.install_height_m = payload.install_height_m
-    if payload.lamp_count is not None:
-        pt.lamp_count = payload.lamp_count
-    if payload.power_supply_type is not None:
-        pt.power_supply_type = payload.power_supply_type
-    if payload.status is not None:
-        pt.status = payload.status
-    if "description" in payload.model_fields_set:
-        pt.description = payload.description
+    apply_lighting_point_metadata(pt, payload)
 
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
-        principal=principal,
+        actor=principal.account,
+        role_code=principal.role_code,
         action="POINT_REGION_CHANGED" if region_changed else "LIGHTING_POINT_UPDATED",
         resource_type="LIGHTING_POINT",
         resource_id=pt.id,
@@ -518,9 +405,7 @@ async def update_lighting_point(
     rname = await session.scalar(
         select(MaintenanceRegion.name).where(MaintenanceRegion.id == pt.region_id)
     )
-    out = LightingPointOut.model_validate(pt)
-    out.region_name = rname
-    return out
+    return lighting_point_out(pt, rname)
 
 
 # 7. GET /facility-assets
@@ -555,10 +440,14 @@ async def list_facility_assets(
     if importance is not None:
         stmt = stmt.where(FacilityAsset.importance == importance)
 
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
+    total = (
+        await session.scalar(select(func.count()).select_from(stmt.subquery()))
+    ) or 0
     rows = (
         await session.execute(
-            stmt.order_by(FacilityAsset.id.desc()).offset((page - 1) * page_size).limit(page_size)
+            stmt.order_by(FacilityAsset.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
         )
     ).all()
     items: list[FacilityAssetOut] = []
@@ -596,35 +485,22 @@ async def create_facility_asset(
         raise AppError(
             RESOURCE_NOT_FOUND,
             "所属照明点位不存在",
-            {"resource_type": "LIGHTING_POINT", "resource_id": payload.lighting_point_id},
+            {
+                "resource_type": "LIGHTING_POINT",
+                "resource_id": payload.lighting_point_id,
+            },
         )
-    asset = FacilityAsset(
-        asset_code=payload.asset_code,
-        lighting_point_id=payload.lighting_point_id,
-        asset_type=payload.asset_type,
-        name=payload.name,
-        model_spec=payload.model_spec,
-        rated_power_w=payload.rated_power_w,
-        importance=payload.importance,
-        installed_at=payload.installed_at,
-        status="IN_SERVICE",
-        description=payload.description,
-    )
+    asset = FacilityAsset(**payload.model_dump(), status="IN_SERVICE")
     session.add(asset)
-    try:
-        await session.flush()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise AppError(
-            VALIDATION_ERROR,
-            "资产编码已存在",
-            {"field": "asset_code", "asset_code": payload.asset_code},
-        ) from exc
+    await _flush_unique_code(
+        session, field="asset_code", value=payload.asset_code, message="资产编码已存在"
+    )
 
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
-        principal=principal,
+        actor=principal.account,
+        role_code=principal.role_code,
         action="FACILITY_ASSET_CREATED",
         resource_type="FACILITY_ASSET",
         resource_id=asset.id,
@@ -654,7 +530,9 @@ async def update_facility_asset(
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> FacilityAssetOut:
     await guard_actor_write(session, principal)
-    asset = await session.scalar(select(FacilityAsset).where(FacilityAsset.id == asset_id))
+    asset = await session.scalar(
+        select(FacilityAsset).where(FacilityAsset.id == asset_id)
+    )
     if asset is None:
         raise AppError(
             RESOURCE_NOT_FOUND,
@@ -676,10 +554,11 @@ async def update_facility_asset(
     if "description" in payload.model_fields_set:
         asset.description = payload.description
 
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
-        principal=principal,
+        actor=principal.account,
+        role_code=principal.role_code,
         action="FACILITY_ASSET_UPDATED",
         resource_type="FACILITY_ASSET",
         resource_id=asset.id,
@@ -689,7 +568,9 @@ async def update_facility_asset(
     await session.commit()
     await session.refresh(asset)
     pcode = await session.scalar(
-        select(LightingPoint.point_code).where(LightingPoint.id == asset.lighting_point_id)
+        select(LightingPoint.point_code).where(
+            LightingPoint.id == asset.lighting_point_id
+        )
     )
     out = FacilityAssetOut.model_validate(asset)
     out.point_code = pcode
@@ -715,7 +596,9 @@ async def list_business_rules(
         stmt = stmt.where(BusinessRule.rule_code == rule_code)
     if is_active is not None:
         stmt = stmt.where(BusinessRule.is_active.is_(is_active))
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
+    total = (
+        await session.scalar(select(func.count()).select_from(stmt.subquery()))
+    ) or 0
     rows = (
         await session.scalars(
             stmt.order_by(BusinessRule.rule_code.asc(), BusinessRule.version.desc())
@@ -733,6 +616,7 @@ async def list_business_rules(
 
 # 11. POST /business-rules
 async def _lock_business_rule_code(session: AsyncSession, rule_code: str) -> None:
+    # 规则代码级锁覆盖尚无历史行的首次发布。
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"),
         {"lock_name": f"tomori:business-rule:{rule_code}"},
@@ -756,35 +640,18 @@ async def create_business_rule(
     rule_value = validate_rule_payload(payload.rule_code, payload.rule_value)
     await _lock_business_rule_code(session, payload.rule_code)
 
-    # 规则代码级锁覆盖尚无历史行的首次发布。
-    existing_rows = (
-        await session.scalars(
-            select(BusinessRule)
-            .where(BusinessRule.rule_code == payload.rule_code)
-            .with_for_update()
-        )
-    ).all()
-    max_version = max((r.version for r in existing_rows), default=0)
-    for row in existing_rows:
-        if row.is_active:
-            row.is_active = False
-    await session.flush()
-
-    new_rule = BusinessRule(
+    new_rule = await insert_business_rule(
+        session,
         rule_code=payload.rule_code,
-        version=max_version + 1,
         rule_value=rule_value,
         description=payload.description,
-        is_active=True,
-        effective_from=datetime.now(UTC),
-        created_by_account_id=principal.account.id,
+        account_id=principal.account.id,
     )
-    session.add(new_rule)
-    await session.flush()
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
-        principal=principal,
+        actor=principal.account,
+        role_code=principal.role_code,
         action="BUSINESS_RULE_CREATED",
         resource_type="BUSINESS_RULE",
         resource_id=new_rule.id,
@@ -814,59 +681,28 @@ async def patch_business_rule(
     if "rule_value" in payload.model_fields_set:
         raise AppError(
             RULE_VALUE_IMMUTABLE,
-            "禁止原地修改历史版本规则载荷 (rule_value)，请调用 POST /business-rules 发布新版本",
+            (
+                "禁止原地修改历史版本规则载荷 (rule_value)，"
+                r"请调用 POST /business-rules 发布新版本"
+            ),
             {"rule_id": rule_id},
         )
 
-    rule_code = await session.scalar(
-        select(BusinessRule.rule_code).where(BusinessRule.id == rule_id)
-    )
-    if rule_code is None:
-        raise AppError(
-            RESOURCE_NOT_FOUND,
-            "业务规则版本不存在",
-            {"resource_type": "BUSINESS_RULE", "resource_id": rule_id},
-        )
+    rule_code = await require_business_rule_code(session, rule_id)
     await _lock_business_rule_code(session, rule_code)
-    rule = await session.scalar(
-        select(BusinessRule).where(BusinessRule.id == rule_id).with_for_update()
-    )
-    if rule is None:
-        raise AppError(
-            RESOURCE_NOT_FOUND,
-            "业务规则版本不存在",
-            {"resource_type": "BUSINESS_RULE", "resource_id": rule_id},
-        )
-
-    if payload.is_active is True:
-        validate_rule_payload(rule.rule_code, rule.rule_value)
-
-    if payload.is_active is True and not rule.is_active:
-        others = (
-            await session.scalars(
-                select(BusinessRule)
-                .where(
-                    BusinessRule.rule_code == rule.rule_code,
-                    BusinessRule.id != rule.id,
-                    BusinessRule.is_active.is_(True),
-                )
-                .with_for_update()
-            )
-        ).all()
-        for other in others:
-            other.is_active = False
-        await session.flush()
-        rule.is_active = True
-    elif payload.is_active is False:
-        rule.is_active = False
-
+    rule = await lock_business_rule_version(session, rule_id)
+    if payload.is_active is not None:
+        if payload.is_active:
+            validate_rule_payload(rule.rule_code, rule.rule_value)
+        await set_business_rule_active(session, rule, is_active=payload.is_active)
     if "description" in payload.model_fields_set:
         rule.description = payload.description
 
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
-        principal=principal,
+        actor=principal.account,
+        role_code=principal.role_code,
         action="BUSINESS_RULE_UPDATED",
         resource_type="BUSINESS_RULE",
         resource_id=rule.id,

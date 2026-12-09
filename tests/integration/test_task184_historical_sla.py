@@ -1,4 +1,7 @@
-"""Historical SLA policies must reject new use until a valid replacement is published."""
+(
+    """Historical SLA policies must reject new use until a valid replacement """
+    """is published."""
+)
 
 from datetime import timedelta
 
@@ -36,7 +39,9 @@ async def _persisted_effects(engine: AsyncEngine, rule_id: int) -> tuple[object,
                 select(
                     select(func.count()).select_from(FaultTicket).scalar_subquery(),
                     select(func.count()).select_from(FaultEvidence).scalar_subquery(),
-                    select(func.count()).select_from(NotificationTask).scalar_subquery(),
+                    select(func.count())
+                    .select_from(NotificationTask)
+                    .scalar_subquery(),
                     select(func.count())
                     .select_from(AuditLog)
                     .where(
@@ -57,7 +62,9 @@ def _assert_activation_rejected(response: Response) -> None:
     error = response.json()["error"]
     assert error["code"] == "INVALID_RULE_PAYLOAD"
     assert error["details"]["rule_code"] == "sla_policy"
-    assert [item["loc"] for item in error["details"]["errors"]] == [["statutory_deadline_hours"]]
+    assert [item["loc"] for item in error["details"]["errors"]] == [
+        ["statutory_deadline_hours"]
+    ]
 
 
 async def test_historical_active_sla_rejects_new_use_until_replaced(
@@ -98,7 +105,8 @@ async def test_historical_active_sla_rejects_new_use_until_replaced(
                 ScopeAuthorization.is_active.is_(True),
                 ScopeAuthorization.valid_from <= func.now(),
                 or_(
-                    ScopeAuthorization.valid_to.is_(None), ScopeAuthorization.valid_to > func.now()
+                    ScopeAuthorization.valid_to.is_(None),
+                    ScopeAuthorization.valid_to > func.now(),
                 ),
             )
         )
@@ -149,7 +157,9 @@ async def test_historical_active_sla_rejects_new_use_until_replaced(
 
     historical_path = f"{_RULES_PATH}/{historical_id}"
     activation_payload = {"is_active": True, "description": "Must roll back"}
-    activation = await api_client.patch(historical_path, headers=admin, json=activation_payload)
+    activation = await api_client.patch(
+        historical_path, headers=admin, json=activation_payload
+    )
     _assert_activation_rejected(activation)
     assert await _persisted_effects(async_engine, historical_id) == before
 
@@ -192,17 +202,23 @@ async def test_historical_active_sla_rejects_new_use_until_replaced(
         assert (await conn.execute(old_ticket_sla)).one() == old_snapshot
 
     replacement_path = f"{_RULES_PATH}/{new_rule['id']}"
-    still_active = await api_client.patch(replacement_path, headers=admin, json={"is_active": True})
+    still_active = await api_client.patch(
+        replacement_path, headers=admin, json={"is_active": True}
+    )
     assert still_active.status_code == 200, still_active.text
     assert still_active.json()["id"] == new_rule["id"]
     assert still_active.json()["is_active"] is True
 
     before = await _persisted_effects(async_engine, historical_id)
-    reactivation = await api_client.patch(historical_path, headers=admin, json=activation_payload)
+    reactivation = await api_client.patch(
+        historical_path, headers=admin, json=activation_payload
+    )
     _assert_activation_rejected(reactivation)
     assert await _persisted_effects(async_engine, historical_id) == before
 
-    deactivated = await api_client.patch(replacement_path, headers=admin, json={"is_active": False})
+    deactivated = await api_client.patch(
+        replacement_path, headers=admin, json={"is_active": False}
+    )
     assert deactivated.status_code == 200, deactivated.text
     assert deactivated.json()["id"] == new_rule["id"]
     assert deactivated.json()["is_active"] is False

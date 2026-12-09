@@ -42,7 +42,7 @@ from integration.test_api_state_machine import (
 from integration.test_task147_migration_0005 import _ensure_empty
 from integration.test_task184_pole_migration import PREFIX, _migrate, _run, _url
 from tomori.models.repair_process import RepairProcess
-from tomori.services.auth import seed_demo_data
+from tomori.services.seeding import seed_demo_data
 
 OLD = "0007_material_nonnegative"
 NEW = "0010_dispatch_completion_safety"
@@ -67,7 +67,8 @@ def _snapshot(url: str) -> dict[str, Any]:
     with _connect(url) as conn:
         columns = conn.execute(
             "SELECT table_name, column_name, data_type, udt_name, is_nullable, "
-            "column_default, character_maximum_length, numeric_precision, numeric_scale "
+            "column_default, character_maximum_length, numeric_precision, "
+            "numeric_scale "
             "FROM information_schema.columns WHERE table_schema='public' "
             "ORDER BY table_name, ordinal_position"
         ).fetchall()
@@ -83,13 +84,14 @@ def _snapshot(url: str) -> dict[str, Any]:
             "WHERE schemaname='public' ORDER BY tablename,indexname"
         ).fetchall()
         tables = conn.execute(
-            "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename"
+            "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY "
+            "tablename"
         ).fetchall()
         data = {
             name: conn.execute(
-                sql.SQL("SELECT to_jsonb(t) FROM {} t ORDER BY to_jsonb(t)::text").format(
-                    sql.Identifier(name)
-                )
+                sql.SQL(
+                    "SELECT to_jsonb(t) FROM {} t ORDER BY to_jsonb(t)::text"
+                ).format(sql.Identifier(name))
             ).fetchall()
             for (name,) in tables
         }
@@ -163,7 +165,8 @@ def _insert_repair(conn: psycopg.Connection[Any], identifier: int) -> None:
         "(id,dispatch_record_id,ticket_id,technician_account_id,arrived_at,"
         "electrical_safety_checked,safety_checklist_json,safety_note,repair_summary,"
         "repair_started_at,repair_finished_at) "
-        "VALUES (%s,%s,%s,1,'2026-01-01T01:10:00Z',true,%s::jsonb,'Isolated and tested',"
+        "VALUES (%s,%s,%s,1,'2026-01-01T01:10:00Z',true,%s::jsonb,'Isolated and "
+        "tested',"
         "'Historical safe repair','2026-01-01T01:20:00Z','2026-01-01T02:00:00Z')",
         (identifier, identifier, identifier, SAFE_JSON),
     )
@@ -174,7 +177,8 @@ def _assert_single_bad_history(url: str, fault: str) -> None:
         row = conn.execute(
             "SELECT d.status,d.accepted_at IS NOT NULL,d.completed_at IS NOT NULL,"
             "r.id,r.dispatch_record_id=d.id,r.ticket_id=d.ticket_id,"
-            "r.technician_account_id=d.technician_account_id,r.electrical_safety_checked "
+            "r.technician_account_id=d.technician_account_id,"
+            "r.electrical_safety_checked "
             "FROM dispatch_records d LEFT JOIN repair_processes r "
             "ON r.dispatch_record_id=d.id WHERE d.id=1"
         ).fetchone()
@@ -256,7 +260,9 @@ def _assert_completion_commit_blocks_and_rolls_back(url: str) -> None:
         holder_pid_row = holder.execute("SELECT pg_backend_pid()").fetchone()
         assert holder_pid_row is not None
         holder_pid = holder_pid_row[0]
-        holder.execute("UPDATE repair_processes SET electrical_safety_checked=false WHERE id=3")
+        holder.execute(
+            "UPDATE repair_processes SET electrical_safety_checked=false WHERE id=3"
+        )
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(_complete_waiter, url, pids)
             try:
@@ -275,7 +281,9 @@ def _assert_committed_unsafe_repair_rejects_completion(url: str) -> None:
     with _connect(url) as holder, _connect(url, autocommit=True) as observer:
         holder_pid_row = holder.execute("SELECT pg_backend_pid()").fetchone()
         assert holder_pid_row is not None
-        holder.execute("UPDATE repair_processes SET electrical_safety_checked=false WHERE id=3")
+        holder.execute(
+            "UPDATE repair_processes SET electrical_safety_checked=false WHERE id=3"
+        )
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(_complete_waiter, url, pids)
             try:
@@ -301,7 +309,9 @@ def _assert_committed_unsafe_repair_rejects_completion(url: str) -> None:
     )
     assert _snapshot(url) == committed
     with _connect(url) as conn:
-        conn.execute("UPDATE repair_processes SET electrical_safety_checked=true WHERE id=3")
+        conn.execute(
+            "UPDATE repair_processes SET electrical_safety_checked=true WHERE id=3"
+        )
     assert _snapshot(url) == before
 
 
@@ -322,7 +332,9 @@ def _migration_worker(url: str, direction: str, revision: str, messages: Any) ->
             cparams["connect_timeout"] = 5
             cparams["options"] = "-c lock_timeout=3000 -c statement_timeout=8000"
 
-    def observe(dbapi_connection: Any, connection_record: Any, connection_proxy: Any) -> None:
+    def observe(
+        dbapi_connection: Any, connection_record: Any, connection_proxy: Any
+    ) -> None:
         del connection_record, connection_proxy
         if threading.get_ident() != owner_thread:
             return
@@ -352,17 +364,23 @@ def _migration_worker(url: str, direction: str, revision: str, messages: Any) ->
         event.remove(Engine, "do_connect", configure)
 
 
-def _assert_migration_lock_timeout(url: str, table: str, direction: str, revision: str) -> None:
+def _assert_migration_lock_timeout(
+    url: str, table: str, direction: str, revision: str
+) -> None:
     before = _snapshot(url)
     context = multiprocessing.get_context("spawn")
     messages = context.Queue()
-    process = context.Process(target=_migration_worker, args=(url, direction, revision, messages))
+    process = context.Process(
+        target=_migration_worker, args=(url, direction, revision, messages)
+    )
     try:
         with _connect(url) as holder, _connect(url, autocommit=True) as observer:
             holder_pid_row = holder.execute("SELECT pg_backend_pid()").fetchone()
             assert holder_pid_row is not None
             holder_pid = holder_pid_row[0]
-            holder.execute(sql.SQL("SELECT 1 FROM {} LIMIT 0").format(sql.Identifier(table)))
+            holder.execute(
+                sql.SQL("SELECT 1 FROM {} LIMIT 0").format(sql.Identifier(table))
+            )
             process.start()
             try:
                 start = messages.get(timeout=15)
@@ -384,7 +402,9 @@ def _assert_migration_lock_timeout(url: str, table: str, direction: str, revisio
                 if process.is_alive():
                     process.terminate()
                     process.join(timeout=5)
-                    assert not process.is_alive(), "migration subprocess did not terminate"
+                    assert not process.is_alive(), (
+                        "migration subprocess did not terminate"
+                    )
                 holder.rollback()
         assert _snapshot(url) == before
     finally:
@@ -410,14 +430,18 @@ def test_production_0010_history_roundtrip_constraints_and_lock_rollback() -> No
         "missing": "DELETE FROM repair_processes WHERE id=1",
         "ticket": "UPDATE repair_processes SET ticket_id=2 WHERE id=1",
         "technician": "UPDATE repair_processes SET technician_account_id=2 WHERE id=1",
-        "false": "UPDATE repair_processes SET electrical_safety_checked=false WHERE id=1",
+        "false": (
+            "UPDATE repair_processes SET electrical_safety_checked=false WHERE id=1"
+        ),
     }
     for fault, statement in faults.items():
         with _connect(url) as conn:
             conn.execute(statement)
         _assert_single_bad_history(url, fault)
         bad_old = _snapshot(url)
-        with pytest.raises(DBAPIError, match="completed dispatch 1 has 0 matching safe repairs"):
+        with pytest.raises(
+            DBAPIError, match="completed dispatch 1 has 0 matching safe repairs"
+        ):
             _migrate(url, "upgrade", NEW)
         assert _snapshot(url) == bad_old
         assert _revision(bad_old) == OLD
@@ -445,7 +469,8 @@ def test_production_0010_history_roundtrip_constraints_and_lock_rollback() -> No
     )
     with _connect(url) as conn:
         assert conn.execute(
-            "SELECT id,completed_repair_id,completion_marker FROM dispatch_records ORDER BY id"
+            "SELECT id,completed_repair_id,completion_marker FROM dispatch_records "
+            "ORDER BY id"
         ).fetchall() == [(1, 1, True), (2, None, True), (3, None, True)]
     _migrate(url, "downgrade", OLD)
     assert _snapshot(url) == legal_old
@@ -496,10 +521,16 @@ async def _ticket_state(engine: AsyncEngine, ticket_id: int) -> list[Any]:
         "SELECT to_jsonb(t) FROM acceptance_records t WHERE ticket_id=:id ORDER BY id",
         "SELECT to_jsonb(t) FROM rework_orders t WHERE ticket_id=:id ORDER BY id",
         "SELECT to_jsonb(t) FROM audit_logs t WHERE ticket_id=:id ORDER BY id",
-        "SELECT to_jsonb(t) FROM notification_tasks t WHERE related_ticket_id=:id ORDER BY id",
+        (
+            "SELECT to_jsonb(t) FROM notification_tasks t WHERE related_ticket_id=:id "
+            "ORDER BY id"
+        ),
     )
     async with engine.connect() as conn:
-        return [(await conn.execute(text(query), {"id": ticket_id})).all() for query in queries]
+        return [
+            (await conn.execute(text(query), {"id": ticket_id})).all()
+            for query in queries
+        ]
 
 
 async def _assert_completion_links(
@@ -509,7 +540,8 @@ async def _assert_completion_links(
         result = (
             await conn.execute(
                 text(
-                    "SELECT d.id,d.completed_repair_id,d.ticket_id,d.technician_account_id,"
+                    "SELECT d.id,d.completed_repair_id,d.ticket_id,"
+                    "d.technician_account_id,"
                     "d.completion_marker,r.id,r.dispatch_record_id,r.ticket_id,"
                     "r.technician_account_id,r.electrical_safety_checked,"
                     "d.dispatched_at,d.accepted_at,d.completed_at,r.arrived_at,"
@@ -557,13 +589,19 @@ async def _assert_completion_links(
                     assert (reviewed or completed) <= next_dispatch
 
 
-async def _prepare_patchable_draft(engine: AsyncEngine, dispatch: dict[str, Any]) -> int:
-    """Supply the draft row absent from the public API, without changing lifecycle state."""
+async def _prepare_patchable_draft(
+    engine: AsyncEngine, dispatch: dict[str, Any]
+) -> int:
+    (
+        """Supply the draft row absent from the public API, without changing """
+        """lifecycle state."""
+    )
     async with AsyncSession(engine) as session, session.begin():
         state = (
             await session.execute(
                 text(
-                    "SELECT d.status,t.status,d.completed_repair_id FROM dispatch_records d "
+                    "SELECT d.status,t.status,d.completed_repair_id FROM "
+                    "dispatch_records d "
                     "JOIN fault_tickets t ON t.id=d.ticket_id WHERE d.id=:id"
                 ),
                 {"id": int(dispatch["id"])},
@@ -610,7 +648,9 @@ async def test_real_api_completion_patch_rework_seed_and_existing_time_contract(
     admin = await auth_headers_for(api_client, "admin")
     inspector = await auth_headers_for(api_client, "inspector1")
     technician = await auth_headers_for(api_client, "tech1")
-    ticket = await _create_manual_ticket(api_client, inspector, fault_type="FIXTURE_DAMAGED")
+    ticket = await _create_manual_ticket(
+        api_client, inspector, fault_type="FIXTURE_DAMAGED"
+    )
     ticket_id = int(ticket["id"])
     previous_repair_id: int | None = None
     first_completed_state: list[Any] | None = None
@@ -630,7 +670,9 @@ async def test_real_api_completion_patch_rework_seed_and_existing_time_contract(
             )
             assert old_patch.status_code == 422, old_patch.text
             assert old_patch.json()["error"]["code"] == "INVALID_STATE_TRANSITION"
-            assert old_patch.json()["error"]["message"] == "已有验收记录的维修过程不可修改"
+            assert (
+                old_patch.json()["error"]["message"] == "已有验收记录的维修过程不可修改"
+            )
         draft_id: int | None = None
         if cycle == 0:
             draft_id = await _prepare_patchable_draft(async_engine, dispatch)
@@ -655,7 +697,9 @@ async def test_real_api_completion_patch_rework_seed_and_existing_time_contract(
             assert updated.json()["id"] == draft_id
             assert updated.json()["electrical_safety_checked"] is True
             assert updated.json()["repair_summary"] == "PATCH 已提交的维修诊断"
-            assert [item["material_code"] for item in updated.json()["materials"]] == ["PATCH-MAT"]
+            assert [item["material_code"] for item in updated.json()["materials"]] == [
+                "PATCH-MAT"
+            ]
             async with async_engine.connect() as conn:
                 stored_draft = (
                     await conn.execute(
@@ -689,14 +733,19 @@ async def test_real_api_completion_patch_rework_seed_and_existing_time_contract(
             )
             assert invalid_patch.status_code == 422, invalid_patch.text
             assert await _ticket_state(async_engine, ticket_id) == invalid_before
-            cleared = await api_client.patch(patch_url, json={"materials": []}, headers=technician)
+            cleared = await api_client.patch(
+                patch_url, json={"materials": []}, headers=technician
+            )
             assert cleared.status_code == 200, cleared.text
             assert cleared.json()["materials"] == []
             assert cleared.json()["repair_summary"] == "PATCH 已提交的维修诊断"
             async with async_engine.connect() as conn:
                 assert (
                     await conn.execute(
-                        text("SELECT count(*) FROM material_usages WHERE repair_process_id=:id"),
+                        text(
+                            "SELECT count(*) FROM material_usages WHERE "
+                            "repair_process_id=:id"
+                        ),
                         {"id": draft_id},
                     )
                 ).scalar_one() == 0
@@ -704,11 +753,15 @@ async def test_real_api_completion_patch_rework_seed_and_existing_time_contract(
             async with async_engine.connect() as conn:
                 assert (
                     await conn.execute(
-                        text("SELECT count(*) FROM repair_processes WHERE dispatch_record_id=:id"),
+                        text(
+                            "SELECT count(*) FROM repair_processes WHERE "
+                            "dispatch_record_id=:id"
+                        ),
                         {"id": dispatch_id},
                     )
                 ).scalar_one() == 0
-        # Preserve the existing API contract: arrived_at is not compared with accepted_at.
+        # Preserve the existing API contract: arrived_at is not compared with
+        # accepted_at.
         payload = {
             **SAFETY_OK,
             "arrived_at": "2026-01-01T00:00:00Z",
@@ -768,14 +821,18 @@ async def test_real_api_completion_patch_rework_seed_and_existing_time_contract(
         assert patch.json()["error"]["message"] == "历史派工的维修过程不可修改"
         assert await _ticket_state(async_engine, ticket_id) == saved
         await _assert_completion_links(async_engine, ticket_id)
-        repair = await api_client.get(f"/api/v1/repair-processes/{repair_id}", headers=technician)
+        repair = await api_client.get(
+            f"/api/v1/repair-processes/{repair_id}", headers=technician
+        )
         assert repair.status_code == 200, repair.text
         assert repair.json()["arrived_at"].startswith("2026-01-01T00:00:00")
         decision = "REJECTED" if cycle == 0 else "APPROVED"
         acceptance = await api_client.post(
             f"/api/v1/tickets/{ticket_id}/acceptance",
             json={"decision": decision, "comment": "Production acceptance round"},
-            headers=await ticket_operation_headers(api_client, inspector, ticket_id, "acceptance"),
+            headers=await ticket_operation_headers(
+                api_client, inspector, ticket_id, "acceptance"
+            ),
         )
         assert acceptance.status_code == 200, acceptance.text
         if cycle == 0:
@@ -787,7 +844,9 @@ async def test_real_api_completion_patch_rework_seed_and_existing_time_contract(
             final = await _ticket_state(async_engine, ticket_id)
             assert len(final[1]) == len(final[2]) == len(final[3]) == len(final[4]) == 2
             assert first_completed_state is not None
-            assert [rows[0] for rows in final[1:4]] == [rows[0] for rows in first_completed_state]
+            assert [rows[0] for rows in final[1:4]] == [
+                rows[0] for rows in first_completed_state
+            ]
             assert final[5][0][0]["status"] == "PASSED"
         previous_repair_id = repair_id
     async with async_engine.connect() as conn:
@@ -795,7 +854,8 @@ async def test_real_api_completion_patch_rework_seed_and_existing_time_contract(
             await conn.execute(
                 text(
                     "SELECT d.completed_at,a.accepted_at FROM dispatch_records d "
-                    "JOIN acceptance_records a ON a.repair_process_id=d.completed_repair_id "
+                    "JOIN acceptance_records a ON "
+                    "a.repair_process_id=d.completed_repair_id "
                     "WHERE d.ticket_id=:id ORDER BY d.dispatched_at"
                 ),
                 {"id": ticket_id},

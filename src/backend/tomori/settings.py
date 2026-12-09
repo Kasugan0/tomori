@@ -1,3 +1,5 @@
+"""应用和 Compose 数据库的配置来源、校验及连接参数。"""
+
 from __future__ import annotations
 
 import hashlib
@@ -167,9 +169,7 @@ def _build_postgres_dsn(
     encoded_user = quote(user, safe="")
     encoded_password = quote(password, safe="")
     encoded_database = quote(db_name, safe="")
-    return (
-        f"postgresql+psycopg://{encoded_user}:{encoded_password}@{host}:{port}/{encoded_database}"
-    )
+    return f"postgresql+psycopg://{encoded_user}:{encoded_password}@{host}:{port}/{encoded_database}"
 
 
 class YamlConfigSettingsSource(PydanticBaseSettingsSource):
@@ -199,7 +199,8 @@ class YamlConfigSettingsSource(PydanticBaseSettingsSource):
             raw_explicit = str(self._explicit_config_dir).strip()
             return Path(raw_explicit) if raw_explicit else None
 
-        # 隔离单元测试契约：Settings(_env_file=None, ...) 且未显式指定 tomori_config_dir 时跳过 YAML
+        # 隔离单元测试契约：Settings(_env_file=None, ...)
+        # 且未显式指定 tomori_config_dir 时跳过 YAML
         if self._env_file_disabled:
             return None
 
@@ -213,7 +214,9 @@ class YamlConfigSettingsSource(PydanticBaseSettingsSource):
 
         return _resolve_default_config_dir()
 
-    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+    def get_field_value(
+        self, field: FieldInfo, field_name: str
+    ) -> tuple[Any, str, bool]:
         data = self._load_filtered_data()
         return data.get(field_name), field_name, False
 
@@ -236,12 +239,16 @@ class YamlConfigSettingsSource(PydanticBaseSettingsSource):
                 mapped[field_name] = raw_val
 
         if self._is_example:
-            effective_env = self.current_state.get("app_env", mapped.get("app_env", "development"))
+            effective_env = self.current_state.get(
+                "app_env", mapped.get("app_env", "development")
+            )
             if str(effective_env or "").strip().lower() == "production":
                 public_values = _configured_credential_values(mapped)
                 supplied_values = _configured_credential_values(self.current_state)
                 if public_values & supplied_values:
-                    raise ValueError("Public example credentials must not be used in production")
+                    raise ValueError(
+                        "Public example credentials must not be used in production"
+                    )
                 for secret_field in _PRODUCTION_EXAMPLE_FORBIDDEN_FIELDS:
                     mapped.pop(secret_field, None)
 
@@ -257,6 +264,9 @@ class Settings(BaseSettings):
     配置加载优先级（由高到低）：
     `init_settings > env_settings > src/backend/.env > config/application.local.yml
     > config/application.yml > file secrets > config/application.example.yml`。
+
+    显式数据库 DSN 按原值保存。应用和 Alembic 在线迁移在创建异步引擎时，
+    为未指定驱动的 `postgresql://` DSN 选用 psycopg。
     """
 
     model_config = SettingsConfigDict(
@@ -276,7 +286,8 @@ class Settings(BaseSettings):
     seed_demo_profile: Literal["basic", "rich"] = "rich"
     tz: str = "Asia/Shanghai"
 
-    # ── Non-production Demo Seed Passwords（源码零默认口令，由顶层 YAML 或环境变量注入） ──
+    # ── Non-production Demo Seed Passwords（源码零默认口令，
+    # 由顶层 YAML 或环境变量注入） ──
     demo_admin_password: str = ""
     demo_inspector_password: str = ""
     demo_technician_password: str = ""
@@ -331,11 +342,10 @@ class Settings(BaseSettings):
         raw_init_kwargs = getattr(init_settings, "init_kwargs", {})
         init_kwargs = raw_init_kwargs if isinstance(raw_init_kwargs, Mapping) else {}
         has_explicit_config_dir = "tomori_config_dir" in init_kwargs
-        explicit_config_dir = (
-            init_kwargs.get("tomori_config_dir") if has_explicit_config_dir else None
-        )
+        explicit_config_dir = init_kwargs.get("tomori_config_dir")
         env_file_disabled = (
-            isinstance(dotenv_settings, DotEnvSettingsSource) and dotenv_settings.env_file is None
+            isinstance(dotenv_settings, DotEnvSettingsSource)
+            and dotenv_settings.env_file is None
         )
         return (
             init_settings,
@@ -368,11 +378,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_jwt_secret(self) -> Self:
-        if self.app_env.strip().lower() == "production" and _is_weak_or_default_jwt_secret(
-            self.jwt_secret_key
+        if (
+            self.app_env.strip().lower() == "production"
+            and _is_weak_or_default_jwt_secret(self.jwt_secret_key)
         ):
             raise ValueError(
-                "jwt_secret_key must not use development placeholder or weak default in production"
+                "jwt_secret_key must not use development placeholder "
+                "or weak default in production"
             )
         return self
 
@@ -388,7 +400,9 @@ class Settings(BaseSettings):
                     "or weak password in production"
                 )
             if not self.database_url.strip() and not self.tomori_pg_password.strip():
-                raise ValueError("database_url or tomori_pg_password is required in production")
+                raise ValueError(
+                    "database_url or tomori_pg_password is required in production"
+                )
             for field in ("database_url", "test_database_url", "e2e_database_url"):
                 raw_url = getattr(self, field).strip()
                 if not raw_url:
@@ -400,7 +414,9 @@ class Settings(BaseSettings):
                     or not parsed.username
                     or not parsed.path.strip("/")
                 ):
-                    raise ValueError(f"{field} must be a valid PostgreSQL URL in production")
+                    raise ValueError(
+                        f"{field} must be a valid PostgreSQL URL in production"
+                    )
                 url_pw = unquote(parsed.password) if parsed.password is not None else ""
                 if _is_weak_or_default_db_password(url_pw):
                     raise ValueError(
@@ -412,33 +428,25 @@ class Settings(BaseSettings):
                 or not self.tomori_pg_user.strip()
                 or not self.tomori_pg_db.strip()
             ):
-                raise ValueError("PostgreSQL host, user and database are required in production")
+                raise ValueError(
+                    "PostgreSQL host, user and database are required in production"
+                )
 
         if self.tomori_pg_password.strip():
-            if not self.database_url.strip():
-                self.database_url = _build_postgres_dsn(
-                    user=self.tomori_pg_user,
-                    password=self.tomori_pg_password,
-                    host=self.tomori_pg_host,
-                    port=self.tomori_pg_port,
-                    db_name=self.tomori_pg_db,
-                )
-            if not self.test_database_url.strip():
-                self.test_database_url = _build_postgres_dsn(
-                    user=self.tomori_pg_user,
-                    password=self.tomori_pg_password,
-                    host=self.tomori_pg_host,
-                    port=self.tomori_pg_port,
-                    db_name=self.tomori_pg_test_db,
-                )
-            if not self.e2e_database_url.strip():
-                self.e2e_database_url = _build_postgres_dsn(
-                    user=self.tomori_pg_user,
-                    password=self.tomori_pg_password,
-                    host=self.tomori_pg_host,
-                    port=self.tomori_pg_port,
-                    db_name=self.tomori_pg_test_db,
-                )
+            for field, db_name in (
+                ("database_url", self.tomori_pg_db),
+                ("test_database_url", self.tomori_pg_test_db),
+                ("e2e_database_url", self.tomori_pg_test_db),
+            ):
+                if not getattr(self, field).strip():
+                    dsn = _build_postgres_dsn(
+                        user=self.tomori_pg_user,
+                        password=self.tomori_pg_password,
+                        host=self.tomori_pg_host,
+                        port=self.tomori_pg_port,
+                        db_name=db_name,
+                    )
+                    setattr(self, field, dsn)
 
         if self.tomori_compose_builtin_db:
             validate_compose_builtin_db(self)
@@ -452,7 +460,6 @@ class Settings(BaseSettings):
 
     # ── Ultralytics YOLO26 Vision Inference ──
     yolo_weights_path: str = "./vision/weights/best.pt"
-    yolo_fallback_model: str = "yolo26s.pt"
     yolo_device: str = "cpu"
     yolo_conf_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
     yolo_iou_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
@@ -466,17 +473,15 @@ class Settings(BaseSettings):
         return self.max_upload_size_mb * 1024 * 1024
 
     @property
-    def access_token_expire_minutes(self) -> int:
-        return self.jwt_access_token_expire_minutes
-
-    @property
     def cors_origin_list(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
 
     @property
     def allowed_image_extension_set(self) -> set[str]:
         return {
-            ext.strip().lower() for ext in self.allowed_image_extensions.split(",") if ext.strip()
+            ext.strip().lower()
+            for ext in self.allowed_image_extensions.split(",")
+            if ext.strip()
         }
 
 
@@ -492,7 +497,9 @@ class PostgresSettings(Settings):
     @model_validator(mode="after")
     def _require_postgres_credentials(self) -> Self:
         if not self.tomori_pg_password.strip():
-            raise ValueError("tomori_pg_password is required for the built-in PostgreSQL service")
+            raise ValueError(
+                "tomori_pg_password is required for the built-in PostgreSQL service"
+            )
         return self
 
 
@@ -506,14 +513,18 @@ def validate_compose_builtin_db(settings: Settings) -> None:
         or not settings.tomori_pg_db.strip()
         or not settings.tomori_pg_test_db.strip()
     ):
-        raise ValueError("Built-in PostgreSQL configuration is incomplete or has invalid host/port")
+        raise ValueError(
+            "Built-in PostgreSQL configuration is incomplete or has invalid host/port"
+        )
 
     for field in ("tomori_pg_user", "tomori_pg_db", "tomori_pg_test_db"):
         if len(getattr(settings, field).encode("utf-8")) > 63:
             raise ValueError(f"{field} must not exceed 63 UTF-8 bytes")
 
     if settings.tomori_pg_db == settings.tomori_pg_test_db:
-        raise ValueError("Built-in production and test database names must be different")
+        raise ValueError(
+            "Built-in production and test database names must be different"
+        )
 
     urls = (
         (settings.database_url, settings.tomori_pg_db),
@@ -536,7 +547,9 @@ def validate_compose_builtin_db(settings: Settings) -> None:
         except ValueError:
             matches = False
         if not matches:
-            raise ValueError("Database URL does not match the built-in PostgreSQL configuration")
+            raise ValueError(
+                "Database URL does not match the built-in PostgreSQL configuration"
+            )
 
 
 @lru_cache(maxsize=1)

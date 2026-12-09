@@ -111,7 +111,9 @@ async def test_mixed_decisions_final_type_from_retained_and_audit_persisted(
                 },
             ],
         },
-        headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, draft["id"], "confirm"
+        ),
     )
     assert r_conf.status_code == 200, r_conf.text
     confirmed = r_conf.json()
@@ -133,7 +135,9 @@ async def test_mixed_decisions_final_type_from_retained_and_audit_persisted(
         keyed = {(d["evidence_id"], d["candidate_id"]): d for d in decisions}
         assert keyed[(ev_a["id"], cand_a["candidate_id"])]["decision"] == "rejected"
         modified = keyed[(ev_b["id"], cand_b["candidate_id"])]
-        assert modified["decision"] == "modified" and modified["fault_type"] == "LAMP_OUT"
+        assert (
+            modified["decision"] == "modified" and modified["fault_type"] == "LAMP_OUT"
+        )
 
 
 async def test_decision_validation_guards_and_no_dirty_write(
@@ -157,7 +161,9 @@ async def test_decision_validation_guards_and_no_dirty_write(
     }
     top_type = cand_b["candidate_fault_type"]
 
-    async def _attempt(decisions: list[dict[str, Any]], fault_type: str = top_type) -> Any:
+    async def _attempt(
+        decisions: list[dict[str, Any]], fault_type: str = top_type
+    ) -> Any:
         return await api_client.post(
             f"/api/v1/tickets/{draft['id']}/confirm",
             json={
@@ -165,7 +171,9 @@ async def test_decision_validation_guards_and_no_dirty_write(
                 "safety_flag": False,
                 "candidate_decisions": decisions,
             },
-            headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
+            headers=await ticket_operation_headers(
+                api_client, insp_hdr, draft["id"], "confirm"
+            ),
         )
 
     base_dec = {
@@ -179,7 +187,9 @@ async def test_decision_validation_guards_and_no_dirty_write(
 
     # 遗漏一个故障候选 -> 422
     r_missing = await _attempt([keep_dec])
-    assert r_missing.status_code == 422 and _err(r_missing)["code"] == "VALIDATION_ERROR"
+    assert (
+        r_missing.status_code == 422 and _err(r_missing)["code"] == "VALIDATION_ERROR"
+    )
 
     # 跨票证据：另一草稿的候选 -> 422
     body2 = await _two_evidence_draft(api_client, insp_hdr, pid2)
@@ -302,7 +312,9 @@ async def test_confirm_idempotency_replay_and_mismatch(
         "safety_flag": False,
         "candidate_decisions": decisions,
     }
-    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    confirm_headers = await ticket_operation_headers(
+        api_client, insp_hdr, draft["id"], "confirm"
+    )
     r1 = await api_client.post(
         f"/api/v1/tickets/{draft['id']}/confirm",
         json=payload,
@@ -332,7 +344,10 @@ async def test_confirm_idempotency_replay_and_mismatch(
         f"/api/v1/tickets/{draft['id']}/confirm",
         json={
             **payload,
-            "candidate_decisions": [{**decisions[0], "decision": "rejected"}, *decisions[1:]],
+            "candidate_decisions": [
+                {**decisions[0], "decision": "rejected"},
+                *decisions[1:],
+            ],
         },
         headers=confirm_headers,
     )
@@ -385,7 +400,9 @@ async def test_sensitive_modified_type_requires_manual_note(
                 },
             ],
         },
-        headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, draft["id"], "confirm"
+        ),
     )
     assert r_sensitive.status_code == 422
     assert _err(r_sensitive)["code"] == "VALIDATION_ERROR"
@@ -412,7 +429,9 @@ async def test_sensitive_modified_type_requires_manual_note(
                 },
             ],
         },
-        headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, draft["id"], "confirm"
+        ),
     )
     assert r_ok.status_code == 200, r_ok.text
     assert r_ok.json()["fault_type"] == "FLICKERING"

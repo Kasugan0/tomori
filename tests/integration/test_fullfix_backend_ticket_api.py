@@ -31,7 +31,9 @@ async def _upload(
     return await client.post(
         f"/api/v1/tickets/{ticket_id}/evidences",
         data={"evidence_type": evidence_type},
-        files={"files": ("evidence.jpg", make_static_image(bg_color=color), "image/jpeg")},
+        files={
+            "files": ("evidence.jpg", make_static_image(bg_color=color), "image/jpeg")
+        },
         headers=headers,
     )
 
@@ -113,7 +115,9 @@ async def test_evidence_write_permissions_through_rework(
     rejected = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/acceptance",
         json={"decision": "REJECTED", "comment": "返修"},
-        headers=await ticket_operation_headers(api_client, inspector, ticket_id, "acceptance"),
+        headers=await ticket_operation_headers(
+            api_client, inspector, ticket_id, "acceptance"
+        ),
     )
     assert rejected.status_code == 200, rejected.text
     assert rejected.json()["ticket"]["status"] == "REWORK_PENDING_DISPATCH"
@@ -131,7 +135,9 @@ async def test_evidence_write_permissions_through_rework(
     approved = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/acceptance",
         json={"decision": "APPROVED"},
-        headers=await ticket_operation_headers(api_client, inspector, ticket_id, "acceptance"),
+        headers=await ticket_operation_headers(
+            api_client, inspector, ticket_id, "acceptance"
+        ),
     )
     assert approved.status_code == 200, approved.text
     assert approved.json()["ticket"]["status"] == "CLOSED"
@@ -148,7 +154,9 @@ async def test_inspector_cannot_upload_evidence_in_other_region(
     ticket = await _create_manual_ticket(api_client, admin, point_code="SL-ZZ-ZD-0001")
     ticket_id = int(ticket["id"])
     before = await _count(async_engine, ticket_id)
-    response = await _upload(api_client, inspector, ticket_id, "INSPECTION_PHOTO", (55, 70, 90))
+    response = await _upload(
+        api_client, inspector, ticket_id, "INSPECTION_PHOTO", (55, 70, 90)
+    )
     assert response.status_code == 403, response.text
     assert response.json()["error"]["code"] == "FORBIDDEN_REGION_SCOPE"
     assert await _count(async_engine, ticket_id) == before

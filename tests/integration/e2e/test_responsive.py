@@ -1,10 +1,14 @@
-"""Responsive E2E: `390x844` (mobile) vs `1280x800` (desktop) layout switching.
-
-`src/frontend/src/shared/breakpoints.ts` defines `BP_DESKTOP_MIN = 992`, and `AppShell.vue` mounts
-the desktop sidebar and the mobile tab bar with mutually exclusive `v-if`/`v-else`, so the
-two nav families must never coexist. Horizontal overflow is measured from real
-`document.documentElement.scrollWidth` against `clientWidth`.
-"""
+(
+    """Responsive E2E: `390x844` (mobile) vs `1280x800` (desktop) layout switching.\n"""
+    """\n"""
+    """`src/frontend/src/shared/breakpoints.ts` defines `BP_DESKTOP_MIN = 992`, and """
+    """`AppShell.vue` mounts\n"""
+    """the desktop sidebar and the mobile tab bar with mutually exclusive """
+    """`v-if`/`v-else`, so the\n"""
+    """two nav families must never coexist. Horizontal overflow is measured from real"""
+    """\n"""
+    """`document.documentElement.scrollWidth` against `clientWidth`.\n"""
+)
 
 from __future__ import annotations
 
@@ -75,11 +79,15 @@ def test_nav_switches_between_mobile_and_desktop_for_inspector(
 
     # 移动端「更多」抽屉可打开并列出角色可见菜单
     page.get_by_test_id("nav-mobile-more").click()
-    page.wait_for_function("() => document.body.innerText.includes('工作台菜单')", timeout=10_000)
+    page.wait_for_function(
+        "() => document.body.innerText.includes('工作台菜单')", timeout=10_000
+    )
 
     # 切到桌面视口：移动端导航消失、侧栏导航出现
     page.set_viewport_size(DESKTOP)
-    page.get_by_test_id("nav-desktop-inspection").wait_for(state="visible", timeout=10_000)
+    page.get_by_test_id("nav-desktop-inspection").wait_for(
+        state="visible", timeout=10_000
+    )
     assert page.get_by_test_id("nav-mobile-inspection").count() == 0
     assert page.get_by_test_id("nav-mobile-more").count() == 0
     assert page.get_by_test_id("nav-desktop-workorders").is_visible()
@@ -90,7 +98,10 @@ def test_nav_switches_between_mobile_and_desktop_for_admin(
     page: Page,
     frontend_url: str,
 ) -> None:
-    """admin 在移动端只有 4 个基础 tab（无 dashboard/dispatch 专属 tab），桌面端完整侧栏."""
+    (
+        """admin 在移动端只有 4 个基础 tab（无 dashboard/dispatch 专属 tab），"""
+        """桌面端完整侧栏."""
+    )
     page.set_viewport_size(MOBILE)
     login(page, frontend_url, "admin")
     page.wait_for_url("**/dashboard", timeout=20_000)
@@ -104,7 +115,9 @@ def test_nav_switches_between_mobile_and_desktop_for_admin(
     _assert_no_overflow(page, page.url)
 
     page.set_viewport_size(DESKTOP)
-    page.get_by_test_id("nav-desktop-dispatch").wait_for(state="visible", timeout=10_000)
+    page.get_by_test_id("nav-desktop-dispatch").wait_for(
+        state="visible", timeout=10_000
+    )
     for testid in (
         "nav-desktop-rules",
         "nav-desktop-regions",
@@ -120,7 +133,10 @@ def test_nav_switches_between_mobile_and_desktop_for_admin(
 
 
 def _seed_ticket(backend_url: str, *, point_code: str) -> str:
-    """Create one real ticket through `POST /tickets` so the list has a row to render."""
+    (
+        """Create one real ticket through `POST /tickets` so the list has a row to """
+        """render."""
+    )
     admin_token = api_login(backend_url, "admin")
     point_id = create_lighting_point(backend_url, admin_token, point_code=point_code)
     inspector_token = api_login(backend_url, "inspector1")
@@ -139,7 +155,9 @@ def _seed_ticket(backend_url: str, *, point_code: str) -> str:
             },
         )
     if created.status_code != 201:
-        raise RuntimeError(f"创建响应式测试工单失败（{created.status_code}）：{created.text}")
+        raise RuntimeError(
+            f"创建响应式测试工单失败（{created.status_code}）：{created.text}"
+        )
     body: dict[str, object] = created.json()
     return str(body["ticket_no"])
 
@@ -156,7 +174,9 @@ def test_ticket_list_renders_table_on_desktop_and_cards_on_mobile(
     page.wait_for_url("**/inspection/new", timeout=20_000)
     page.get_by_test_id("nav-desktop-workorders").click()
     page.wait_for_url("**/tickets", timeout=20_000)
-    page.get_by_test_id(f"workorder-row-{ticket_no}").wait_for(state="visible", timeout=20_000)
+    page.get_by_test_id(f"workorder-row-{ticket_no}").wait_for(
+        state="visible", timeout=20_000
+    )
     assert page.locator("table.workorder-table").count() == 1
     assert page.locator(".mobile-card-list").count() == 0
     _assert_no_overflow(page, page.url)
@@ -165,7 +185,9 @@ def test_ticket_list_renders_table_on_desktop_and_cards_on_mobile(
     page.wait_for_function(
         "() => document.querySelector('.mobile-card-list') !== null", timeout=15_000
     )
-    page.get_by_test_id(f"workorder-row-{ticket_no}").wait_for(state="visible", timeout=20_000)
+    page.get_by_test_id(f"workorder-row-{ticket_no}").wait_for(
+        state="visible", timeout=20_000
+    )
     assert page.locator("table.workorder-table").count() == 0
     _assert_no_overflow(page, page.url)
 
@@ -246,7 +268,9 @@ def test_mobile_tabbar_navigation_works_with_touch_viewport(
         option = page.get_by_test_id("inspection-pole-option-SL-ZZ-JS-0001")
         option.wait_for(state="visible", timeout=10_000)
         open_scroll_w = int(page.evaluate("() => document.documentElement.scrollWidth"))
-        assert open_scroll_w <= 390, f"el-select 展开态 scrollWidth={open_scroll_w} > 390"
+        assert open_scroll_w <= 390, (
+            f"el-select 展开态 scrollWidth={open_scroll_w} > 390"
+        )
         _assert_no_overflow(page, f"{page.url} [popper-open]")
 
         option.tap()

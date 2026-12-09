@@ -1,6 +1,6 @@
 # `src/` 源码目录说明
 
-本目录为 Tomori 应用源码根目录，按后端、前端与独立数据库脚本三层组织；详细架构、接口、数据模型与部署步骤分别由对应设计文档唯一维护，本文件仅提供目录索引与基础开发入口。
+本目录为 Tomori 应用源码根目录，按后端、前端与数据库 SQL 三部分组织；详细架构、接口、数据模型与部署步骤分别由对应设计文档唯一维护，本文件仅提供目录索引与基础开发入口。
 
 ## 目录结构
 
@@ -17,11 +17,11 @@ src/
 │   ├── .env.example          # 本地开发环境变量覆盖示例（注释模板，默认项由 config/application.example.yml 提供）
 │   └── tomori/               # 唯一 Python 包根（tomori.*）
 │       ├── main.py           # FastAPI 应用装配入口（create_app、app、lifespan 后台循环启停）
-│       ├── cli.py            # 数据库迁移与可选演示数据初始化 CLI（tomori init-db / seed-demo）
+│       ├── cli.py            # 数据库迁移与演示数据初始化 CLI（tomori init-db / seed-demo）
 │       ├── settings.py       # 运行时配置模型（Settings、get_settings，按 env > .env > config/*.yml 加载）
 │       ├── api/              # HTTP 路由薄壳、鉴权依赖、统一错误响应与幂等控制
 │       │   └── v1/           # auth / dispatches / health / master_data / operations / tickets
-│       ├── services/         # 核心业务领域服务、集中状态机引擎、分级、SLA、媒体校验、演示播种与异常定义
+│       ├── services/         # 核心业务领域服务、按实体组织的状态机（state_machine/）、分级、SLA、媒体校验、演示播种与异常定义
 │       ├── models/           # SQLAlchemy 2.0 ORM 数据模型定义
 │       ├── schemas/          # Pydantic 请求与响应契约（auth / common / dispatch / master_data / operations / ticket）
 │       ├── workers/          # 异步后台循环（notifier 通知投递、sla_scanner SLA 扫描、AI 候选超期回收与孤儿文件对账）
@@ -37,9 +37,9 @@ src/
 │   ├── eslint.config.mjs     # ESLint 规则配置
 │   ├── .env.development      # 开发模式前端 Vite 变量默认值
 │   └── .env.e2e              # 端到端测试模式前端 Vite 变量默认值
-└── database/                 # 独立 PostgreSQL 直建与演示种子脚本（独立于 backend/migrations/）
-    ├── schema.sql            # 业务表、约束与索引直建 DDL
-    └── seed.sql              # 本地演示种子 SQL
+└── database/                 # PostgreSQL 结构导出及统一演示种子
+    ├── schema.sql            # 供空库直建参考的 Alembic head DDL 导出
+    └── seed.sql              # tomori init-db、seed-demo 和独立 psql 路径共用的演示数据 SQL
 ```
 
 仓内与源码配合的其他顶层目录：
@@ -65,7 +65,10 @@ uv sync --project src/backend --extra vision
 
 # 数据库迁移与可选演示数据初始化（受 SEED_DEMO 与 APP_ENV 控制）
 uv run --project src/backend tomori init-db
-# 可选档位：--profile basic 或 --profile rich；默认读取 SEED_DEMO_PROFILE（rich）
+# 只迁移可设置 SEED_DEMO=false；开启播种时可用 --profile basic 或 --profile rich 覆盖 SEED_DEMO_PROFILE
+
+# 对已迁移至 Alembic head 的非生产演示库单独播种，不依赖 SEED_DEMO
+uv run --project src/backend tomori seed-demo --profile basic
 
 # 前端依赖安装（pnpm）
 pnpm --dir src/frontend install
@@ -88,7 +91,7 @@ pnpm --dir src/frontend lint
 ## 目录约束与边界
 
 - **单一 Python 导入路径**：后端源码统一从 `tomori.*` 导入，包根位于 `src/backend/tomori/`。
-- **启动无隐式写入**：Web 应用 `lifespan` 仅管理后台异步扫描与通知循环，不在服务进程启动时隐式执行迁移或演示种子；数据库迁移与演示初始化统一由 `tomori init-db` / `tomori seed-demo` 显式执行。已有同名实体缺少来源标记时拒绝复用，参见[数据设计](../docs/05-数据设计.md#演示图片与模拟工单)。
+- **数据库初始化**。`tomori init-db` 先执行 Alembic 迁移，开启 `SEED_DEMO` 后使用 [seed.sql](database/seed.sql) 写入演示数据，并在场景档位发布图片。`tomori seed-demo` 单独播种，不执行迁移，也不依赖 `SEED_DEMO`；使用前须将目标库迁移至 head，生产环境拒绝运行。直接通过 `psql` 执行种子 SQL 只写数据库。Web 应用 `lifespan` 负责后台协程与连接池。源码与 Compose 部署步骤以及裸 wheel 的限制见[初始化说明](../docs/08-部署与使用说明.md#51-初始化迁移与演示种子机制)。
 - **视觉依赖按需隔离**：`tomori.vision` 通过包级 `__getattr__` 与函数内按需导入隔离视觉可选依赖，未安装视觉依赖组时仍可导入核心后端模块；模型权重可放在 `src/backend/deploy/weights/`，训练报告与宿主机上传文件路径由配置决定（路径与配置见[部署与使用说明](../docs/08-部署与使用说明.md)）。
 - **唯一事实来源**：端点数量、表与约束计数、状态机转移表、测试规模等可变或细粒度统计不在此目录说明中重复维护，均以对应文档为准。
 

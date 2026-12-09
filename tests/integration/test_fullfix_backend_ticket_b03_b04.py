@@ -11,6 +11,7 @@ from tomori.api.v1 import tickets
 from tomori.models.fault_ticket import FaultTicket
 from tomori.schemas.ticket import TicketUpdateDraftIn
 from tomori.services.exceptions import FORBIDDEN_ROLE, AppError
+from tomori.services.request_identity import canonical_audit_request_id
 
 
 class EvidenceAccessArgs(TypedDict):
@@ -36,7 +37,9 @@ def _context() -> RequestContext:
 def _principal(role: str) -> CurrentPrincipal:
     return cast(
         CurrentPrincipal,
-        SimpleNamespace(role_code=role, account=SimpleNamespace(id=9, username="actor")),
+        SimpleNamespace(
+            role_code=role, account=SimpleNamespace(id=9, username="actor")
+        ),
     )
 
 
@@ -69,7 +72,8 @@ async def test_draft_updates_record_submitted_fields_in_audit(
     monkeypatch.setattr(tickets, "ensure_region_scope", AsyncMock())
     monkeypatch.setattr(tickets, "_enrich_ticket_out", AsyncMock(return_value=ticket))
     monkeypatch.setattr(
-        "tomori.services.ticket_service._find_active_duplicate_ticket", AsyncMock(return_value=None)
+        "tomori.services.tickets.service._find_active_duplicate_ticket",
+        AsyncMock(return_value=None),
     )
     ticket.lighting_point_id = 11
     ticket.report_source = "AI_CANDIDATE"
@@ -85,7 +89,9 @@ async def test_draft_updates_record_submitted_fields_in_audit(
     assert audit.action == "TICKET_DRAFT_UPDATED"
     assert audit.ticket_id == 7
     assert audit.actor_account_id == 9
+    assert audit.request_id == canonical_audit_request_id("request-1")
     assert audit.business_snapshot_json == {
+        "raw_request_id": "request-1",
         "previous_fault_type": "OCCLUDED",
         "fault_type": final_type,
         "changes": changes,
@@ -143,7 +149,11 @@ async def test_evidence_write_access_matrix(
         assert region_check.await_args.kwargs["region_id"] == 3
     else:
         region_check.assert_not_awaited()
-    if role == "TECHNICIAN" and status == "IN_REPAIR" and evidence_type == "REPAIR_PHOTO":
+    if (
+        role == "TECHNICIAN"
+        and status == "IN_REPAIR"
+        and evidence_type == "REPAIR_PHOTO"
+    ):
         statement = session.scalar.await_args.args[0]
         compiled = statement.compile()
         assert "dispatch_records.status" in str(compiled)
@@ -153,7 +163,9 @@ async def test_evidence_write_access_matrix(
 
 
 @pytest.mark.asyncio
-async def test_inspector_region_denial_is_not_bypassed(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_inspector_region_denial_is_not_bypassed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     session = MagicMock()
     denied = AppError(FORBIDDEN_ROLE, "out of region")
     region_check = AsyncMock(side_effect=denied)

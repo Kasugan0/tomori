@@ -19,7 +19,7 @@ from tomori.db.types import ensure_utc
 from tomori.models.audit_log import AuditLog
 from tomori.models.business_rule import BusinessRule
 from tomori.models.fault_ticket import FaultTicket
-from tomori.services import ticket_service
+from tomori.services.tickets import service as ticket_service
 
 
 async def _wait_for_advisory_waiters(
@@ -43,7 +43,9 @@ async def _wait_for_advisory_waiters(
     )
     async with asyncio.timeout(15):
         while True:
-            waiting_pids = set((await session.scalars(statement, {"pid": holder_pid})).all())
+            waiting_pids = set(
+                (await session.scalars(statement, {"pid": holder_pid})).all()
+            )
             if waiting_pids == expected_pids:
                 return
             await asyncio.sleep(0.02)
@@ -60,7 +62,9 @@ async def _concurrent_posts_behind_lock(
     captured = asyncio.Event()
     tasks: list[asyncio.Task[Response]] = []
 
-    async def capture_pid(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def capture_pid(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         task = asyncio.current_task()
         if (
             task in tasks
@@ -107,7 +111,9 @@ async def test_same_rule_code_concurrent_publish(
     async with AsyncSession(async_engine) as session:
         before = list(
             (
-                await session.scalars(select(BusinessRule).where(BusinessRule.rule_code == code))
+                await session.scalars(
+                    select(BusinessRule).where(BusinessRule.rule_code == code)
+                )
             ).all()
         )
         previous_max = max((row.version for row in before), default=0)
@@ -134,7 +140,9 @@ async def test_same_rule_code_concurrent_publish(
     async with AsyncSession(async_engine) as session:
         rows = list(
             (
-                await session.scalars(select(BusinessRule).where(BusinessRule.rule_code == code))
+                await session.scalars(
+                    select(BusinessRule).where(BusinessRule.rule_code == code)
+                )
             ).all()
         )
         assert len(rows) == len(before) + 2
@@ -233,11 +241,15 @@ async def test_distinct_points_concurrent_ticket_numbers(
         previous_numbers = list(
             (
                 await session.scalars(
-                    select(FaultTicket.ticket_no).where(FaultTicket.ticket_no.like(f"{prefix}%"))
+                    select(FaultTicket.ticket_no).where(
+                        FaultTicket.ticket_no.like(f"{prefix}%")
+                    )
                 )
             ).all()
         )
-    previous_max = max((int(number.rsplit("-", 1)[-1]) for number in previous_numbers), default=0)
+    previous_max = max(
+        (int(number.rsplit("-", 1)[-1]) for number in previous_numbers), default=0
+    )
     responses = await _concurrent_posts_behind_lock(
         async_engine,
         f"tomori:ticket-number:{day}",
@@ -256,7 +268,9 @@ async def test_distinct_points_concurrent_ticket_numbers(
                     "safety_flag": False,
                 },
             )
-            for point_id, key, request_id in zip(point_ids, keys, request_ids, strict=True)
+            for point_id, key, request_id in zip(
+                point_ids, keys, request_ids, strict=True
+            )
         ],
         monkeypatch,
     )
@@ -274,20 +288,31 @@ async def test_distinct_points_concurrent_ticket_numbers(
         tickets = list(
             (
                 await session.scalars(
-                    select(FaultTicket).where(FaultTicket.id.in_([b["id"] for b in bodies]))
+                    select(FaultTicket).where(
+                        FaultTicket.id.in_([b["id"] for b in bodies])
+                    )
                 )
             ).all()
         )
-        assert {(ticket.id, ticket.ticket_no, ticket.lighting_point_id) for ticket in tickets} == {
-            (body["id"], body["ticket_no"], body["lighting_point_id"]) for body in bodies
+        assert {
+            (ticket.id, ticket.ticket_no, ticket.lighting_point_id)
+            for ticket in tickets
+        } == {
+            (body["id"], body["ticket_no"], body["lighting_point_id"])
+            for body in bodies
         }
         audits = list(
             (
-                await session.scalars(select(AuditLog).where(AuditLog.idempotency_key.in_(keys)))
+                await session.scalars(
+                    select(AuditLog).where(AuditLog.idempotency_key.in_(keys))
+                )
             ).all()
         )
-        assert {(audit.idempotency_key, audit.ticket_id, audit.action) for audit in audits} == {
-            (key, body["id"], "TICKET_CREATED") for key, body in zip(keys, bodies, strict=True)
+        assert {
+            (audit.idempotency_key, audit.ticket_id, audit.action) for audit in audits
+        } == {
+            (key, body["id"], "TICKET_CREATED")
+            for key, body in zip(keys, bodies, strict=True)
         }
         assert len(audits) == 2
         by_key = {audit.idempotency_key: audit for audit in audits}

@@ -6,8 +6,8 @@ from tempfile import TemporaryDirectory
 import pytest
 from PIL import Image
 
-from tomori.vision.dataset_prep.core import DatasetPrepConfig, DatasetSourceSpec
 from tomori.vision.dataset_prep.manifest_cli import prepare_dataset
+from tomori.vision.dataset_prep.models import DatasetPrepConfig, DatasetSourceSpec
 
 
 def _source(root: Path) -> tuple[Path, Path]:
@@ -44,7 +44,9 @@ def test_overlapping_roots_preserve_source(relation: str) -> None:
             output = base / "alias"
             output.symlink_to(source, target_is_directory=True)
         with pytest.raises(ValueError, match="重叠"):
-            prepare_dataset(DatasetPrepConfig((DatasetSourceSpec("source", source),), output))
+            prepare_dataset(
+                DatasetPrepConfig((DatasetSourceSpec("source", source),), output)
+            )
         assert (image.read_bytes(), label.read_bytes()) == before
 
 
@@ -58,7 +60,9 @@ def test_invalid_source_name_preserves_files(name: str) -> None:
         before = (image.read_bytes(), label.read_bytes())
         output = base / "output"
         with pytest.raises(ValueError, match="来源名"):
-            prepare_dataset(DatasetPrepConfig((DatasetSourceSpec(name, base / "source"),), output))
+            prepare_dataset(
+                DatasetPrepConfig((DatasetSourceSpec(name, base / "source"),), output)
+            )
         assert (image.read_bytes(), label.read_bytes()) == before
         assert not output.exists()
 
@@ -86,16 +90,18 @@ def test_manifest_records_cleaning_configuration_and_source_counts() -> None:
         image, label = _source(source)
         for index in range(3):
             name = "sample" if index == 0 else f"sample{index}"
-            Image.frombytes("RGB", (32, 32), random.Random(index).randbytes(32 * 32 * 3)).save(
-                image.with_name(f"{name}.png")
-            )
+            Image.frombytes(
+                "RGB", (32, 32), random.Random(index).randbytes(32 * 32 * 3)
+            ).save(image.with_name(f"{name}.png"))
             label.with_name(f"{name}.txt").write_text(
-                "".join(f"{cid} 0.5 0.5 0.5 0.5\n" for cid in range(4)), encoding="utf-8"
+                "".join(f"{cid} 0.5 0.5 0.5 0.5\n" for cid in range(4)),
+                encoding="utf-8",
             )
         image.with_name("duplicate.png").write_bytes(image.read_bytes())
         label.with_name("duplicate.txt").write_bytes(label.read_bytes())
         (source / "metadata.csv").write_text(
-            "file_name,video_id\nsample.png,videoA\nduplicate.png,videoB\n", encoding="utf-8"
+            "file_name,video_id\nsample.png,videoA\nduplicate.png,videoB\n",
+            encoding="utf-8",
         )
         before = (image.read_bytes(), label.read_bytes())
         result = prepare_dataset(
@@ -114,7 +120,9 @@ def test_manifest_records_cleaning_configuration_and_source_counts() -> None:
         assert manifest["config"]["allow_small_groups"] is True
         assert manifest["etl_stages"]["after_cleaning"] == 3
         assert manifest["sources"][0]["raw_images_found"] == 4
-        assert sum(split["unique_video_ids"] for split in manifest["splits"].values()) == 2
+        assert (
+            sum(split["unique_video_ids"] for split in manifest["splits"].values()) == 2
+        )
         assert manifest["sources"][0]["kept_images"] == result.total_kept_images == 3
         assert (image.read_bytes(), label.read_bytes()) == before
 
@@ -144,6 +152,8 @@ def test_source_symlink_into_output_preserves_all_bytes(kind: str) -> None:
         tracked = [path for path in base.rglob("*") if path.is_file()]
         before = {path: path.read_bytes() for path in tracked}
         with pytest.raises(ValueError, match="来源路径指向输出目录"):
-            prepare_dataset(DatasetPrepConfig((DatasetSourceSpec("source", source),), output))
+            prepare_dataset(
+                DatasetPrepConfig((DatasetSourceSpec("source", source),), output)
+            )
         assert {path: path.read_bytes() for path in tracked} == before
         assert link.is_symlink()

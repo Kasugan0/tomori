@@ -21,12 +21,25 @@ def main() -> None:
             raise ValueError("PostgreSQL configuration is incomplete")
     except Exception as exc:
         # Pydantic validation errors can include supplied secrets.
-        print(f"PostgreSQL configuration invalid ({type(exc).__name__})", file=sys.stderr)
+        print(
+            f"PostgreSQL configuration invalid ({type(exc).__name__})", file=sys.stderr
+        )
         raise SystemExit(1) from None
 
     if sys.argv[1:] == ["--healthcheck"]:
         os.execvp(
-            "pg_isready", ["pg_isready", "-U", settings.tomori_pg_user, "-d", settings.tomori_pg_db]
+            "pg_isready",
+            [
+                "pg_isready",
+                "-U",
+                settings.tomori_pg_user,
+                "-d",
+                settings.tomori_pg_db,
+                "-h",
+                "127.0.0.1",
+                "-p",
+                str(settings.tomori_pg_port),
+            ],
         )
 
     env = os.environ.copy()

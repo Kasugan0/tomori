@@ -1,6 +1,8 @@
-"""Unit tests for `tomori.vision` ETL (`dataset_prep.py`), EDA (`eda.py`), and PEP 562 lazy exports.
+"""Unit tests for `tomori.vision` ETL (`dataset_prep.py`), EDA (`eda.py`), and PEP \
+562 lazy exports.
 
-All inputs are built purely in memory / `tmp_path` — no remote SSH, no real dataset downloads,
+All inputs are built purely in memory / `tmp_path` — no remote SSH, no real dataset \
+downloads,
 and no training pipeline execution.
 """
 
@@ -22,13 +24,15 @@ from tomori.vision.dataset_prep import (
     DatasetPrepConfig,
     DatasetSourceSpec,
     SourceStats,
-    _clip_and_validate_xyxy,
-    _parse_yolo_labels,
-    _transform_norm_xyxy_for_exif,
     compute_phash64,
     hamming_distance64,
     prepare_dataset,
 )
+from tomori.vision.dataset_prep.images import (
+    _clip_and_validate_xyxy,
+    _transform_norm_xyxy_for_exif,
+)
+from tomori.vision.dataset_prep.labels import _parse_yolo_labels
 from tomori.vision.eda import _imgsz_small_object_retention, run_eda
 
 
@@ -40,7 +44,8 @@ def _write_solid_pattern_img(
     pattern: str = "bars",
     exif_orientation: int | None = None,
 ) -> None:
-    """Create distinct deterministic textures whose pHash distance is large across patterns."""
+    """Create distinct deterministic textures whose pHash distance is large across \
+patterns."""
     path.parent.mkdir(parents=True, exist_ok=True)
     img = Image.new("RGB", (width, height), (20, 25, 30))
     draw = ImageDraw.Draw(img)
@@ -52,16 +57,23 @@ def _write_solid_pattern_img(
         for y in range(0, height, step):
             for x in range(0, width, step):
                 if ((x // step) + (y // step)) % 2 == 0:
-                    draw.rectangle((x, y, x + step - 1, y + step - 1), fill=(20, 210, 240))
+                    draw.rectangle(
+                        (x, y, x + step - 1, y + step - 1), fill=(20, 210, 240)
+                    )
     elif pattern == "diag":
         for off in range(-height, width, 24):
             draw.line((off, 0, off + height, height), fill=(250, 90, 60), width=6)
     elif pattern == "cross":
-        draw.rectangle((width // 2 - 12, 0, width // 2 + 12, height - 1), fill=(255, 255, 255))
-        draw.rectangle((0, height // 2 - 12, width - 1, height // 2 + 12), fill=(255, 255, 255))
+        draw.rectangle(
+            (width // 2 - 12, 0, width // 2 + 12, height - 1), fill=(255, 255, 255)
+        )
+        draw.rectangle(
+            (0, height // 2 - 12, width - 1, height // 2 + 12), fill=(255, 255, 255)
+        )
     elif pattern == "circle":
         draw.ellipse(
-            (width // 4, height // 4, width * 3 // 4, height * 3 // 4), fill=(90, 240, 110)
+            (width // 4, height // 4, width * 3 // 4, height * 3 // 4),
+            fill=(90, 240, 110),
         )
 
     if exif_orientation is not None:
@@ -87,7 +99,8 @@ def _seed_minimal_source(
     specs: list[tuple[str, str, str]],
     yaml_names: dict[int, str],
 ) -> None:
-    """Create a small YOLO dataset where each entry is `(split_sub, stem, yolo_lines)`."""
+    """Create a small YOLO dataset where each entry is `(split_sub, stem, \
+yolo_lines)`."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "data.yaml").write_text(
         "names:\n" + "\n".join(f"  {k}: {v}" for k, v in yaml_names.items()) + "\n",
@@ -102,13 +115,15 @@ def _seed_minimal_source(
 
 
 def test_polygon_to_bbox_5col_vs_polygon_precision(tmp_path: Path) -> None:
-    """YOLO 5-col box and >5-col polygon both convert accurately to `[xc, yc, bw, bh]`."""
+    """YOLO 5-col box and >5-col polygon both convert accurately to \
+`[xc, yc, bw, bh]`."""
     src = tmp_path / "poly_src"
     specs = [
         (
             "train",
             "sample_0",
-            "0 0.500000 0.500000 0.200000 0.300000\n3 0.10 0.20 0.40 0.25 0.35 0.70 0.12 0.65\n",
+            "0 0.500000 0.500000 0.200000 0.300000\n"
+            "3 0.10 0.20 0.40 0.25 0.35 0.70 0.12 0.65\n",
         ),
         ("val", "sample_1", "0 0.25 0.25 0.20 0.20\n3 0.70 0.70 0.20 0.20\n"),
         ("test", "sample_2", "0 0.25 0.25 0.20 0.20\n3 0.70 0.70 0.20 0.20\n"),
@@ -147,15 +162,23 @@ def test_polygon_to_bbox_5col_vs_polygon_precision(tmp_path: Path) -> None:
     for stem, expected_rows in expected.items():
         hits = list((res.output_dir / "labels").rglob(f"*_{stem}.txt"))
         assert len(hits) == 1
-        rows = [[float(x) for x in line.split()] for line in hits[0].read_text().splitlines()]
+        rows = [
+            [float(x) for x in line.split()]
+            for line in hits[0].read_text().splitlines()
+        ]
         assert len(rows) == len(expected_rows)
         for row, expected_row in zip(rows, expected_rows, strict=True):
             assert row == pytest.approx(expected_row, abs=1e-6)
 
 
-def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_path: Path) -> None:
-    """EXIF Orientation=6 rotates raw 200x100 -> upright 100x200; transformed bbox hits marker."""
-    x1, y1, x2, y2 = _transform_norm_xyxy_for_exif(150 / 200, 10 / 100, 190 / 200, 30 / 100, 6)
+def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(
+    tmp_path: Path,
+) -> None:
+    """EXIF Orientation=6 rotates raw 200x100 -> upright 100x200; transformed bbox \
+hits marker."""
+    x1, y1, x2, y2 = _transform_norm_xyxy_for_exif(
+        150 / 200, 10 / 100, 190 / 200, 30 / 100, 6
+    )
     assert abs(x1 - 0.70) < 1e-6 and abs(x2 - 0.90) < 1e-6
     assert abs(y1 - 0.75) < 1e-6 and abs(y2 - 0.95) < 1e-6
 
@@ -184,9 +207,24 @@ def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_pa
                     {"id": 3, "file_name": "plain_b.jpg", "width": 160, "height": 160},
                 ],
                 "annotations": [
-                    {"id": 1, "image_id": 1, "category_id": 1, "bbox": [150, 10, 40, 20]},
-                    {"id": 2, "image_id": 2, "category_id": 1, "bbox": [20, 20, 40, 40]},
-                    {"id": 3, "image_id": 3, "category_id": 1, "bbox": [40, 40, 40, 40]},
+                    {
+                        "id": 1,
+                        "image_id": 1,
+                        "category_id": 1,
+                        "bbox": [150, 10, 40, 20],
+                    },
+                    {
+                        "id": 2,
+                        "image_id": 2,
+                        "category_id": 1,
+                        "bbox": [20, 20, 40, 40],
+                    },
+                    {
+                        "id": 3,
+                        "image_id": 3,
+                        "category_id": 1,
+                        "bbox": [40, 40, 40, 40],
+                    },
                 ],
             }
         ),
@@ -210,14 +248,20 @@ def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_pa
 
     voc_xml = (voc_root / "Annotations" / "rot_voc.xml").read_text(encoding="utf-8")
     for idx in range(2):
-        _write_noise_img(voc_root / "images" / f"extra_voc_{idx}.jpg", f"extra_voc_{idx}")
-        (voc_root / "Annotations" / f"extra_voc_{idx}.xml").write_text(voc_xml, encoding="utf-8")
+        _write_noise_img(
+            voc_root / "images" / f"extra_voc_{idx}.jpg", f"extra_voc_{idx}"
+        )
+        (voc_root / "Annotations" / f"extra_voc_{idx}.xml").write_text(
+            voc_xml, encoding="utf-8"
+        )
 
     out = tmp_path / "out_exif"
     res = prepare_dataset(
         DatasetPrepConfig(
             sources=(
-                DatasetSourceSpec(name="coco_src", root_dir=coco_root, format_hint="coco"),
+                DatasetSourceSpec(
+                    name="coco_src", root_dir=coco_root, format_hint="coco"
+                ),
                 DatasetSourceSpec(name="voc_src", root_dir=voc_root, format_hint="voc"),
             ),
             output_dir=out,
@@ -257,8 +301,11 @@ def test_exif_orientation_6_coco_and_voc_transform_matches_decoded_pixels(tmp_pa
         assert inside_mean > 180.0 and outside_mean < 20.0
 
 
-def test_drop_unmapped_clip_01_degenerate_2px_and_video_n1_rejection(tmp_path: Path) -> None:
-    """Verify explicit DROP (never guessing utility_pole), [0,1] clip, <2px filter, video skip."""
+def test_drop_unmapped_clip_01_degenerate_2px_and_video_n1_rejection(
+    tmp_path: Path,
+) -> None:
+    """Verify explicit DROP (never guessing utility_pole), [0,1] clip, <2px filter, \
+video skip."""
     clipped_box, was_clipped, deg = _clip_and_validate_xyxy(
         -0.05, 0.10, 0.25, 1.08, img_w=200, img_h=200, min_box_px=2.0
     )
@@ -275,7 +322,9 @@ def test_drop_unmapped_clip_01_degenerate_2px_and_video_n1_rejection(tmp_path: P
     src = tmp_path / "etl_src"
     (src / "train" / "images").mkdir(parents=True, exist_ok=True)
     (src / "train" / "labels").mkdir(parents=True, exist_ok=True)
-    (src / "train" / "images" / "bad_stream.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    (src / "train" / "images" / "bad_stream.mp4").write_bytes(
+        b"\x00\x00\x00\x18ftypmp42"
+    )
     _write_noise_img(src / "train" / "images" / "clip_ok.jpg", "clip_ok")
     (src / "train" / "labels" / "clip_ok.txt").write_text(
         "0 -0.05 0.10 0.30 0.40\n0 0.50 0.50 0.005 0.20\n1 0.50 0.50 0.20 0.50\n",
@@ -321,12 +370,17 @@ def test_drop_unmapped_clip_01_degenerate_2px_and_video_n1_rejection(tmp_path: P
     assert st["dropped_classes_counts"] == {"utility_pole": 1}
 
 
-def test_rf_prefix_collision_stem_false_merge_vs_phash_and_sha256(tmp_path: Path) -> None:
-    """D7 anti-false-green: same stem `100` diff images vs different stems same image."""
+def test_rf_prefix_collision_stem_false_merge_vs_phash_and_sha256(
+    tmp_path: Path,
+) -> None:
+    """D7 anti-false-green: same stem `100` diff images vs different stems same \
+image."""
 
     def _build_d7_trap(root: Path) -> None:
         root.mkdir(parents=True, exist_ok=True)
-        (root / "data.yaml").write_text("names:\n  0: damaged\n  1: working\n", encoding="utf-8")
+        (root / "data.yaml").write_text(
+            "names:\n  0: damaged\n  1: working\n", encoding="utf-8"
+        )
         tr_img = root / "train" / "images"
         tr_lbl = root / "train" / "labels"
         te_img = root / "test" / "images"
@@ -345,7 +399,10 @@ def test_rf_prefix_collision_stem_false_merge_vs_phash_and_sha256(tmp_path: Path
 
         # Pair B: DIFFERENT stems (`105` vs `POSTEEEEEES-CAIDOS-50-`), IDENTICAL bytes!
         b1 = tr_img / "105_jpg.rf.cccccccccccccccccccccccccccccccc.jpg"
-        b2 = te_img / "POSTEEEEEES-CAIDOS-50-_jpg.rf.dddddddddddddddddddddddddddddddd.jpg"
+        b2 = (
+            te_img
+            / "POSTEEEEEES-CAIDOS-50-_jpg.rf.dddddddddddddddddddddddddddddddd.jpg"
+        )
         _write_solid_pattern_img(b1, width=256, height=256, pattern="diag")
         b2.parent.mkdir(parents=True, exist_ok=True)
         b2.write_bytes(b1.read_bytes())
@@ -370,7 +427,9 @@ def test_rf_prefix_collision_stem_false_merge_vs_phash_and_sha256(tmp_path: Path
     out_stem = tmp_path / "out_stem"
     res_stem = prepare_dataset(
         DatasetPrepConfig(
-            sources=(DatasetSourceSpec(name="d7", root_dir=trap_src, rf_cluster_mode="stem"),),
+            sources=(
+                DatasetSourceSpec(name="d7", root_dir=trap_src, rf_cluster_mode="stem"),
+            ),
             output_dir=out_stem,
             dedupe_rf_siblings=True,
             dedupe_phash=True,
@@ -383,11 +442,16 @@ def test_rf_prefix_collision_stem_false_merge_vs_phash_and_sha256(tmp_path: Path
     assert st_stem["deduped_sha256"] == 1
     assert res_stem.total_kept_images == 6
 
-    # Mode 2: `rf_cluster_mode="phash"` preserves BOTH `100` patterns while SHA256 catches Pair B
+    # Mode 2: `rf_cluster_mode="phash"` preserves BOTH `100` patterns
+    # while SHA256 catches Pair B
     out_phash = tmp_path / "out_phash"
     res_phash = prepare_dataset(
         DatasetPrepConfig(
-            sources=(DatasetSourceSpec(name="d7", root_dir=trap_src, rf_cluster_mode="phash"),),
+            sources=(
+                DatasetSourceSpec(
+                    name="d7", root_dir=trap_src, rf_cluster_mode="phash"
+                ),
+            ),
             output_dir=out_phash,
             dedupe_rf_siblings=True,
             dedupe_phash=True,
@@ -409,7 +473,11 @@ def _cross_split_leaks(images: dict[str, list[Path]]) -> tuple[set[str], set[str
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             hashes.setdefault(digest, set()).add(split)
             original = path.stem.rsplit("_", 2)
-            if len(original) == 3 and original[1].startswith("v") and original[2].startswith("f"):
+            if (
+                len(original) == 3
+                and original[1].startswith("v")
+                and original[2].startswith("f")
+            ):
                 groups.setdefault(original[1], set()).add(split)
     return (
         {group for group, splits in groups.items() if len(splits) > 1},
@@ -417,7 +485,9 @@ def _cross_split_leaks(images: dict[str, list[Path]]) -> tuple[set[str], set[str
     )
 
 
-def test_cross_split_leak_detection_has_positive_and_negative_examples(tmp_path: Path) -> None:
+def test_cross_split_leak_detection_has_positive_and_negative_examples(
+    tmp_path: Path,
+) -> None:
     train = tmp_path / "train" / "source_000001_v1_f0.jpg"
     val = tmp_path / "val" / "source_000002_v1_f1.jpg"
     other = tmp_path / "val" / "source_000003_v2_f0.jpg"
@@ -435,7 +505,8 @@ def test_cross_split_leak_detection_has_positive_and_negative_examples(tmp_path:
 def test_stratified_group_split_all_13_leakage_checks_zero_and_no_preaug_in_val_test(
     tmp_path: Path,
 ) -> None:
-    """Verify all 13 anti-leakage checks == 0 and preaugmented train copies stay out of val/test."""
+    """Verify all 13 anti-leakage checks == 0 and preaugmented train copies stay out \
+of val/test."""
     clean_src = tmp_path / "split_clean_src"
     clean_src.mkdir(parents=True, exist_ok=True)
     names_yaml = (
@@ -455,7 +526,9 @@ def test_stratified_group_split_all_13_leakage_checks_zero_and_no_preaug_in_val_
             _write_noise_img(img_p, fname)
             lbl_p.write_text(f"{cls_id} 0.5 0.5 0.2 0.2\n", encoding="utf-8")
             csv_rows.append(f"images/{fname},{fname},VID_{vid_idx}")
-    (clean_src / "metadata.csv").write_text("\n".join(csv_rows) + "\n", encoding="utf-8-sig")
+    (clean_src / "metadata.csv").write_text(
+        "\n".join(csv_rows) + "\n", encoding="utf-8-sig"
+    )
 
     # Separate preaugmented Roboflow source (`has_preaugmentation=True` -> train-only)
     preaug_src = tmp_path / "split_preaug_src"
@@ -475,7 +548,9 @@ def test_stratified_group_split_all_13_leakage_checks_zero_and_no_preaug_in_val_
     res = prepare_dataset(
         DatasetPrepConfig(
             sources=(
-                DatasetSourceSpec(name="d1_clean", root_dir=clean_src, has_preaugmentation=False),
+                DatasetSourceSpec(
+                    name="d1_clean", root_dir=clean_src, has_preaugmentation=False
+                ),
                 DatasetSourceSpec(
                     name="rf_preaug",
                     root_dir=preaug_src,
@@ -519,7 +594,8 @@ def test_stratified_group_split_all_13_leakage_checks_zero_and_no_preaug_in_val_
 def test_lexicographic_class_stratified_split_occluded_floor_and_proportion(
     tmp_path: Path,
 ) -> None:
-    """组+单图混合分层装箱：`occluded` 双集 ≥30、单图源类偏差 ≤3pp、泄漏 0、训练集非空."""
+    """组+单图混合分层装箱：`occluded` 双集 ≥30、单图源类偏差 ≤3pp、泄漏 \
+0、训练集非空."""
     src = tmp_path / "strat_src"
     src.mkdir(parents=True)
     names_yaml = (
@@ -531,7 +607,9 @@ def test_lexicographic_class_stratified_split_occluded_floor_and_proportion(
 
     def _img(stem: str, pattern_idx: int) -> None:
         # 每图按文件名 sha256 生成唯一内容（否则 SHA256 会因字节相同去重）
-        seed = int.from_bytes(__import__("hashlib").sha256(stem.encode()).digest()[:8], "big")
+        seed = int.from_bytes(
+            __import__("hashlib").sha256(stem.encode()).digest()[:8], "big"
+        )
         rng = np.random.default_rng(seed)
         arr = rng.integers(0, 256, (220, 220, 3), dtype=np.uint8)
         dst = src / "images" / stem
@@ -610,14 +688,18 @@ def test_lexicographic_class_stratified_split_occluded_floor_and_proportion(
 
     # 4) 单图源 `damaged`（全为单图）在三集占比偏差 ≤ 3pp
     for sp in ("train", "val", "test"):
-        assert m["class_proportion_deviation"]["streetlight_damaged"][sp]["deviation_pp"] <= 3.0
+        assert (
+            m["class_proportion_deviation"]["streetlight_damaged"][sp]["deviation_pp"]
+            <= 3.0
+        )
 
     # 5) manifest 新增三字段齐全
     assert "class_proportion_deviation" in m
     assert "split_assignment" in m
     assert "split_objective" in m
 
-    # 6) 变异杀灭：两个含 `occluded` 的 `video_id` 组必须落入不同 split（否则 ≥30 约束被击穿）
+    # 6) 变异杀灭：两个含 `occluded` 的 `video_id` 组必须落入不同 split
+    # （否则 ≥30 约束被击穿）
     sa = m["split_assignment"]
     assert sa["d1::video::vidB"] != sa["d1::video::vidC"], (
         "含 occluded 的两个组被分到同一集合，硬约束未生效"
@@ -637,7 +719,9 @@ def test_lexicographic_split_mutation_kills_broken_objective(tmp_path: Path) -> 
 
     def _img(stem: str) -> None:
         # 每图按文件名 sha256 生成唯一内容（否则 SHA256 会因字节相同去重）
-        seed = int.from_bytes(__import__("hashlib").sha256(stem.encode()).digest()[:8], "big")
+        seed = int.from_bytes(
+            __import__("hashlib").sha256(stem.encode()).digest()[:8], "big"
+        )
         rng = np.random.default_rng(seed)
         arr = rng.integers(0, 256, (220, 220, 3), dtype=np.uint8)
         dst = src / "images" / stem
@@ -695,8 +779,11 @@ def test_lexicographic_split_mutation_kills_broken_objective(tmp_path: Path) -> 
     assert not ({"d1::video::vidO", "d1::video::vidP"} <= test_vids)
 
 
-def test_eda_native_pixels_kept_capped_at_one_and_mixed_resolutions(tmp_path: Path) -> None:
-    """Mixed 640x640 + 1280x720: `native_pixels_kept <= 1.0` and all 3 scale metrics consistent."""
+def test_eda_native_pixels_kept_capped_at_one_and_mixed_resolutions(
+    tmp_path: Path,
+) -> None:
+    """Mixed 640x640 + 1280x720: `native_pixels_kept <= 1.0` and all 3 scale \
+metrics consistent."""
     dims = [(640, 640), (640, 640), (1280, 720), (1280, 720)]
     bw = [20.0, 24.0, 16.0, 18.0]
     bh = [20.0, 24.0, 16.0, 18.0]
@@ -725,12 +812,16 @@ def test_eda_native_pixels_kept_capped_at_one_and_mixed_resolutions(tmp_path: Pa
     ds_root = tmp_path / "eda_mix"
     (ds_root / "images").mkdir(parents=True, exist_ok=True)
     (ds_root / "labels").mkdir(parents=True, exist_ok=True)
-    (ds_root / "data.yaml").write_text("names:\n  0: streetlight_on\n", encoding="utf-8")
+    (ds_root / "data.yaml").write_text(
+        "names:\n  0: streetlight_on\n", encoding="utf-8"
+    )
     for idx, (w, h) in enumerate([(640, 640), (640, 640), (1280, 720)], start=1):
         _write_solid_pattern_img(
             ds_root / "images" / f"m_{idx}.jpg", width=w, height=h, pattern="bars"
         )
-        (ds_root / "labels" / f"m_{idx}.txt").write_text("0 0.5 0.5 0.02 0.02\n", encoding="utf-8")
+        (ds_root / "labels" / f"m_{idx}.txt").write_text(
+            "0 0.5 0.5 0.02 0.02\n", encoding="utf-8"
+        )
 
     eda_out = tmp_path / "eda_out"
     report: dict[str, Any] = run_eda(
@@ -746,7 +837,9 @@ def test_eda_native_pixels_kept_capped_at_one_and_mixed_resolutions(tmp_path: Pa
     assert (eda_out / "dataset-eda-report.md").is_file()
 
 
-def test_vision_init_pep562_lazy_export_does_not_import_ultralytics(tmp_path: Path) -> None:
+def test_vision_init_pep562_lazy_export_does_not_import_ultralytics(
+    tmp_path: Path,
+) -> None:
     """Subprocess importing `tomori.vision` + ETL/EDA never loads ultralytics/torch."""
     probe = """
 import sys
@@ -768,7 +861,9 @@ print("PEP562_LAZY_OK")
     proc = subprocess.run(
         [sys.executable, "-B", "-c", probe],
         cwd=tmp_path,
-        env={"PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src" / "backend")},
+        env={
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src" / "backend")
+        },
         timeout=30,
         capture_output=True,
         text=True,
@@ -778,7 +873,9 @@ print("PEP562_LAZY_OK")
     assert "PEP562_LAZY_OK" in proc.stdout
 
 
-def test_clean_drop_occluded_produces_nc3_names_and_drops_cid3_boxes(tmp_path: Path) -> None:
+def test_clean_drop_occluded_produces_nc3_names_and_drops_cid3_boxes(
+    tmp_path: Path,
+) -> None:
     """`clean_drop_occluded=True` -> `nc=3`/`names` 3 项（无 `streetlight_occluded`）；
     `cid==3` 框被删（`clean_stats.occluded_deleted`）；`False` 对照 `nc=4`."""
     src = tmp_path / "nc3_src"
@@ -791,10 +888,19 @@ def test_clean_drop_occluded_produces_nc3_names_and_drops_cid3_boxes(tmp_path: P
         (
             "train",
             "support_a",
-            "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n3 0.5 0.5 0.2 0.2\n",
+            "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n"
+            "2 0.5 0.5 0.2 0.2\n3 0.5 0.5 0.2 0.2\n",
         ),
-        ("val", "support_b", "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n"),
-        ("test", "support_c", "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n"),
+        (
+            "val",
+            "support_b",
+            "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n",
+        ),
+        (
+            "test",
+            "support_c",
+            "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n",
+        ),
     ]
     _seed_minimal_source(
         src,
@@ -901,10 +1007,14 @@ class _FakeLampModel:
         self, path: str, *, imgsz: int, conf: float, iou: float, verbose: bool
     ) -> list[_FakeLampResult]:
         stem = Path(path).stem
-        return [_FakeLampResult([_FakeLampBox(0, b) for b in self._by_stem.get(stem, [])])]
+        return [
+            _FakeLampResult([_FakeLampBox(0, b) for b in self._by_stem.get(stem, [])])
+        ]
 
 
-def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(tmp_path: Path, monkeypatch: Any) -> None:
+def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     """`clean_damaged_lamp_model`:`d3` `damaged` GT「与任一灯具检测框 `IoU>=0.1`
     或 `GT` 中心点落灯具框内」保留，否则剔除（`d3` 杆体/基座误标 `damaged` `~82%`）."""
     src = tmp_path / "d3_src"
@@ -916,14 +1026,22 @@ def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(tmp_path: Path, monkeypat
         # s2：damaged GT 在（0.1,0.1,0.1x0.1），灯具框 0.9,0.9,0.2x0.2 不重叠 → 剔除
         ("train", "s2", "2 0.1 0.1 0.1 0.1\n1 0.5 0.5 0.1 0.1\n"),
         *[
-            ("train", f"support_{i}", "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n")
+            (
+                "train",
+                f"support_{i}",
+                "0 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.2 0.2\n2 0.5 0.5 0.2 0.2\n",
+            )
             for i in range(3)
         ],
     ]
     _seed_minimal_source(
         src,
         specs=specs,
-        yaml_names={0: "streetlight_on", 1: "streetlight_off", 2: "streetlight_damaged"},
+        yaml_names={
+            0: "streetlight_on",
+            1: "streetlight_off",
+            2: "streetlight_damaged",
+        },
     )
 
     # 伪 ultralytics：s0 无检测框，s2 的检测框与 GT 不重叠
@@ -931,7 +1049,7 @@ def test_clean_damaged_lamp_filter_drops_nonlamp_boxes(tmp_path: Path, monkeypat
 
     fake_mod = types.ModuleType("ultralytics")
     # 动态 `types.ModuleType` 无类型化属性——赋值注入伪 `YOLO` 模型工厂
-    fake_mod.YOLO = lambda _p: _FakeLampModel(  # type: ignore[attr-defined]  # noqa: E731
+    fake_mod.YOLO = lambda _p: _FakeLampModel(  # type: ignore[attr-defined]
         {
             "s1": [[0.5, 0.5, 0.3, 0.3]],  # 中心灯具框覆盖 s1 damaged
             "s2": [[0.9, 0.9, 0.2, 0.2]],
@@ -994,7 +1112,7 @@ class _FakeOcclModel:
 
     `conf`/`iou` 过滤由生产代码委托给 `predict(conf=0.65, iou=0.7)` 参数
     （真实 `YOLO.predict` 内部按 `conf` 阈值过滤）——伪模型把实参存进 `self.calls`
-    供断言校验，不再二次判 `conf`（与 `core.py` 的委托语义一致）。
+    供断言校验，不再二次判 `conf`（与清洗逻辑的委托语义一致）。
     """
 
     def __init__(self, by_stem: dict[str, list[list[float]]]) -> None:
@@ -1006,20 +1124,27 @@ class _FakeOcclModel:
     ) -> list[_FakeLampResult]:
         self.calls.append({"path": path, "imgsz": imgsz, "conf": conf, "iou": iou})
         stem = Path(path).stem
-        return [_FakeLampResult([_FakeLampBox(0, b) for b in self._by_stem.get(stem, [])])]
+        return [
+            _FakeLampResult([_FakeLampBox(0, b) for b in self._by_stem.get(stem, [])])
+        ]
 
 
 def test_clean_occluded_model_relabels_on(tmp_path: Path, monkeypatch: Any) -> None:
     """`clean_occluded_model`：`occluded` GT `3→0` 自证重标——`cls==0` 检测框
-    `IoU>=0.1` 命中灯具则改判 `on`（`occluded_relabeled_on`），否则删（`occluded_deleted`）；
-    判据面：`predict` 按 `conf=0.65`/`iou=0.7` 实参调用（`conf` 过滤委托给推理阈值）。"""
+    `IoU>=0.1` 命中灯具则改判 \
+`on`（`occluded_relabeled_on`），否则删（`occluded_deleted`）；
+    判据面：`predict` 按 `conf=0.65`/`iou=0.7` 实参调用（`conf` \
+过滤委托给推理阈值）。"""
     src = tmp_path / "occl_src"
     specs = [
-        # s0：仅 `cid==3` 框 —— 伪模型无检测输出（等价于 `conf<0.65` 全部被滤）→ 删框、空帧丢
+        # s0：仅 `cid==3` 框 —— 伪模型无检测输出（等价于 `conf<0.65` 全部被滤）
+        # → 删框、空帧丢
         ("train", "s0", "3 0.9 0.9 0.1 0.1\n"),
-        # s1：仅 `cid==3` 框 —— `cls==0` 灯具框 (0.5,0.5,0.3,0.3) `IoU≈0.44` → `3→0` 改判
+        # s1：仅 `cid==3` 框 —— `cls==0` 灯具框 (0.5,0.5,0.3,0.3) `IoU≈0.44`
+        # → `3→0` 改判
         ("train", "s1", "3 0.5 0.5 0.2 0.2\n"),
-        # s2：仅 `cid==3` 框 —— `cls==0` 框 (0.95,0.95,0.05,0.05) `IoU<0.1` → 删框、空帧丢
+        # s2：仅 `cid==3` 框 —— `cls==0` 框 (0.95,0.95,0.05,0.05) `IoU<0.1`
+        # → 删框、空帧丢
         ("train", "s2", "3 0.1 0.1 0.1 0.1\n"),
         ("train", "support_a", "0 0.5 0.5 0.2 0.2\n"),
         ("train", "support_b", "0 0.5 0.5 0.2 0.2\n"),
@@ -1065,7 +1190,10 @@ def test_clean_occluded_model_relabels_on(tmp_path: Path, monkeypatch: Any) -> N
 
     # 1) 判据面：`predict` 按 `conf=0.65`/`iou=0.7`/`imgsz=1280` 实参调用
     assert len(model.calls) == 3  # s0/s1/s2 各推理一次
-    assert all(c["conf"] == 0.65 and c["iou"] == 0.7 and c["imgsz"] == 1280 for c in model.calls)
+    assert all(
+        c["conf"] == 0.65 and c["iou"] == 0.7 and c["imgsz"] == 1280
+        for c in model.calls
+    )
 
     # 2) 计数：s1 重标、 s0/s2 删除、 s0/s2 空帧丢
     assert cstats["occluded_relabeled_on"] == 1
@@ -1087,6 +1215,6 @@ def test_clean_occluded_model_relabels_on(tmp_path: Path, monkeypatch: Any) -> N
     assert any(ln.startswith("0 ") for ln in s1_labels), s1_labels
     assert not any(ln.startswith("3 ") for ln in s1_labels), s1_labels
     for lbl in out_labels.values():
-        assert not any(ln.startswith("3 ") for ln in lbl.read_text().splitlines() if ln.strip()), (
-            lbl
-        )
+        assert not any(
+            ln.startswith("3 ") for ln in lbl.read_text().splitlines() if ln.strip()
+        ), lbl

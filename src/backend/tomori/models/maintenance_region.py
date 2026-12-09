@@ -1,3 +1,10 @@
+"""定义区域派单与范围授权使用的运维区域模型。
+
+区域编码唯一，层级取值为 1 至 3，默认值为 3，区域边界可用 JSONB 记录。
+父区域可为空，自引用外键限制删除仍被引用的父区域；表级检查约束禁止将自身
+设为父区域，但不校验多级间接成环。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -43,7 +50,9 @@ class MaintenanceRegion(Base):
         default=3,
         server_default=text("3"),
     )
-    boundary_geojson: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    boundary_geojson: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
     description: Mapped[str | None] = mapped_column(String(512), nullable=True)
     is_active: Mapped[bool] = mapped_column(
         Boolean,

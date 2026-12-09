@@ -111,7 +111,11 @@ def _request(operation: str, data: dict[str, Any]) -> tuple[str, str, dict[str, 
                 "latitude": 34,
             },
         ),
-        "point_patch": ("PATCH", f"/api/v1/lighting-points/{data['point']}", {"name": "Changed"}),
+        "point_patch": (
+            "PATCH",
+            f"/api/v1/lighting-points/{data['point']}",
+            {"name": "Changed"},
+        ),
         "asset_create": (
             "POST",
             "/api/v1/facility-assets",
@@ -122,7 +126,11 @@ def _request(operation: str, data: dict[str, Any]) -> tuple[str, str, dict[str, 
                 "name": "New",
             },
         ),
-        "asset_patch": ("PATCH", f"/api/v1/facility-assets/{data['asset']}", {"name": "Changed"}),
+        "asset_patch": (
+            "PATCH",
+            f"/api/v1/facility-assets/{data['asset']}",
+            {"name": "Changed"},
+        ),
         "rule_create": (
             "POST",
             "/api/v1/business-rules",
@@ -140,9 +148,21 @@ def _request(operation: str, data: dict[str, Any]) -> tuple[str, str, dict[str, 
 async def _snapshot(engine: AsyncEngine) -> tuple[Any, ...]:
     rows: list[Any] = []
     async with AsyncSession(engine) as session:
-        for model in (MaintenanceRegion, LightingPoint, FacilityAsset, BusinessRule, AuditLog):
+        for model in (
+            MaintenanceRegion,
+            LightingPoint,
+            FacilityAsset,
+            BusinessRule,
+            AuditLog,
+        ):
             rows.append(
-                tuple((await session.execute(select(model.__table__).order_by(model.id))).all())
+                tuple(
+                    (
+                        await session.execute(
+                            select(model.__table__).order_by(model.id)
+                        )
+                    ).all()
+                )
             )
     return tuple(rows)
 
@@ -222,14 +242,18 @@ async def test_master_locks_serialize_with_logout(
     data = await _prepare(api_client, actor)
     method, path, payload = _request(operation, data)
     lock_name = (
-        "tomori:region-tree" if operation == "region_patch" else "tomori:business-rule:sla_policy"
+        "tomori:region-tree"
+        if operation == "region_patch"
+        else "tomori:business-rule:sla_policy"
     )
     entered, release, captured = asyncio.Event(), asyncio.Event(), asyncio.Event()
     requests: list[asyncio.Task[Response]] = []
     pids: dict[asyncio.Task[Response], int] = {}
     original_execute, original_commit = AsyncSession.execute, AsyncSession.commit
 
-    async def execute(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def execute(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         current = asyncio.current_task()
         if (
             current in requests
@@ -264,11 +288,15 @@ async def test_master_locks_serialize_with_logout(
         await asyncio.wait_for(entered.wait(), 15)
         requests.append(asyncio.create_task(request(second)))
         await asyncio.wait_for(captured.wait(), 15)
-        await _wait_for_advisory_waiter(async_engine, pids[requests[0]], pids[requests[1]])
+        await _wait_for_advisory_waiter(
+            async_engine, pids[requests[0]], pids[requests[1]]
+        )
         if first == "write":
             async with AsyncSession(async_engine) as observer:
                 available = await observer.scalar(
-                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name, 0))"),
+                    text(
+                        "SELECT pg_try_advisory_xact_lock(hashtextextended(:name, 0))"
+                    ),
                     {"name": lock_name},
                 )
                 assert available is False
@@ -283,7 +311,9 @@ async def test_master_locks_serialize_with_logout(
     assert responses[0].status_code == (
         201 if first == "write" and operation == "rule_create" else 200
     ), responses[0].text
-    assert responses[1].status_code == (200 if second == "logout" else 401), responses[1].text
+    assert responses[1].status_code == (200 if second == "logout" else 401), responses[
+        1
+    ].text
     if second == "write":
         assert responses[1].json()["error"]["code"] == "TOKEN_INVALID"
     async with AsyncSession(async_engine) as observer:
@@ -295,7 +325,10 @@ async def test_master_locks_serialize_with_logout(
             is True
         )
         remaining = await observer.scalar(
-            text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = ANY(:pids)"),
+            text(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid "
+                "= ANY(:pids)"
+            ),
             {"pids": list(pids.values())},
         )
         assert remaining == 0

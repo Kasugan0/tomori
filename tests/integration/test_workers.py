@@ -1,10 +1,14 @@
-"""Real PostgreSQL 17 integration tests for `tomori.workers` (`notifier` & `sla_scanner`).
+(
+    """Real PostgreSQL 17 integration tests for `tomori.workers` (`notifier` &"""
+    """ `sla_scanner`).
 
 Strict rules:
 - Connects to isolated `tomori_test` via `async_engine` (no mocked DB, no SQLite).
-- State transitions go exclusively through domain/worker functions (no raw SQL state forging).
+- State transitions go exclusively through domain/worker functions (no raw SQL"""
+    """ state forging).
 - Fresh `AsyncSession` verification reads back committed PG rows after each worker step.
 """
+)
 
 from __future__ import annotations
 
@@ -30,8 +34,12 @@ from tomori.models.fault_ticket import FaultTicket
 from tomori.models.lighting_point import LightingPoint
 from tomori.models.notification_task import NotificationTask
 from tomori.models.role import Role
-from tomori.services.auth import hash_password, seed_demo_data
-from tomori.services.state_machine import create_notification_task, transition_notification
+from tomori.services.auth import hash_password
+from tomori.services.seeding import seed_demo_data
+from tomori.services.state_machine import (
+    create_notification_task,
+    transition_notification,
+)
 from tomori.workers import notifier as notifier_mod
 from tomori.workers.notifier import (
     compute_backoff_seconds,
@@ -49,7 +57,10 @@ from tomori.workers.sla_scanner import (
 async def seeded_worker_db(async_engine: AsyncEngine) -> AsyncIterator[AsyncEngine]:
     """Reset `tomori_test` to baseline and run `seed_demo_data` via real transaction."""
     await reset_to_post_migration_baseline(async_engine)
-    async with AsyncSession(async_engine, expire_on_commit=False) as session, session.begin():
+    async with (
+        AsyncSession(async_engine, expire_on_commit=False) as session,
+        session.begin(),
+    ):
         await seed_demo_data(session)
     try:
         yield async_engine
@@ -67,7 +78,10 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
     seeded_worker_db: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify IN_APP SENT, D5->D2 retry after 1m/5m backoff, and DEAD_LETTER admin fanout."""
+    (
+        """Verify IN_APP SENT, D5->D2 retry after 1m/5m backoff, and DEAD_LETTER"""
+        """ admin fanout."""
+    )
     engine = seeded_worker_db
     t0 = datetime(2026, 11, 24, 10, 0, 0, tzinfo=UTC)
 
@@ -152,7 +166,9 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
         "dead_letter_alerts_created": 0,
     }
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        row_inapp = await s.scalar(select(NotificationTask).where(NotificationTask.id == inapp_id))
+        row_inapp = await s.scalar(
+            select(NotificationTask).where(NotificationTask.id == inapp_id)
+        )
         row_future = await s.scalar(
             select(NotificationTask).where(NotificationTask.id == future_id)
         )
@@ -163,10 +179,13 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
 
     # Deliver `future_task` cleanly at t0 + 2m so queue is empty for SMS retry test
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        summary_future = await process_due_notifications_once(s, now=t0 + timedelta(minutes=2))
+        summary_future = await process_due_notifications_once(
+            s, now=t0 + timedelta(minutes=2)
+        )
     assert summary_future["sent"] == 1
 
-    # 2) SMS backoff (1m -> 5m) + spy verifying D5 (FAILED->PENDING) -> D2 (PENDING->PROCESSING)
+    # 2) SMS backoff (1m -> 5m) + spy verifying D5 (FAILED->PENDING) -> D2
+    # (PENDING->PROCESSING)
     async with AsyncSession(engine, expire_on_commit=False) as s, s.begin():
         sms_task = create_notification_task(
             s,
@@ -192,7 +211,9 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
     }
     assert compute_backoff_seconds(1) == 60
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        row_sms = await s.scalar(select(NotificationTask).where(NotificationTask.id == sms_id))
+        row_sms = await s.scalar(
+            select(NotificationTask).where(NotificationTask.id == sms_id)
+        )
         assert row_sms is not None
         assert row_sms.status == "FAILED"
         assert row_sms.attempt_count == 1
@@ -201,7 +222,9 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
 
     # Not due at t0 + 59s -> claimed=0
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        sum_early1 = await process_due_notifications_once(s, now=t0 + timedelta(seconds=59))
+        sum_early1 = await process_due_notifications_once(
+            s, now=t0 + timedelta(seconds=59)
+        )
     assert sum_early1["claimed"] == 0
 
     # Fail #2 at t0 + 60s -> FAILED, attempt=2, backoff=300s (5m)
@@ -211,7 +234,9 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
     assert sum_f2["failed"] == 1
     assert compute_backoff_seconds(2) == 300
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        row_sms2 = await s.scalar(select(NotificationTask).where(NotificationTask.id == sms_id))
+        row_sms2 = await s.scalar(
+            select(NotificationTask).where(NotificationTask.id == sms_id)
+        )
         assert row_sms2 is not None
         assert row_sms2.status == "FAILED"
         assert row_sms2.attempt_count == 2
@@ -219,7 +244,9 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
 
     # Not due at t1 + 299s -> claimed=0
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        sum_early2 = await process_due_notifications_once(s, now=t1 + timedelta(seconds=299))
+        sum_early2 = await process_due_notifications_once(
+            s, now=t1 + timedelta(seconds=299)
+        )
     assert sum_early2["claimed"] == 0
 
     # Spy pass-through on transition_notification (real DB transitions, zero mocking)
@@ -237,7 +264,8 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
 
     monkeypatch.setattr(notifier_mod, "transition_notification", _spy_transition)
 
-    # Succeed at t1 + 300s -> MUST traverse D5 (FAILED->PENDING) -> D2 (PENDING->PROCESSING) -> SENT
+    # Succeed at t1 + 300s -> MUST traverse D5 (FAILED->PENDING) -> D2
+    # (PENDING->PROCESSING) -> SENT
     t2 = t1 + timedelta(seconds=300)
     async with AsyncSession(engine, expire_on_commit=False) as s:
         sum_ok = await process_due_notifications_once(
@@ -258,7 +286,9 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
         ("PROCESSING", "SENT"),
     ]
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        row_sms_sent = await s.scalar(select(NotificationTask).where(NotificationTask.id == sms_id))
+        row_sms_sent = await s.scalar(
+            select(NotificationTask).where(NotificationTask.id == sms_id)
+        )
         assert row_sms_sent is not None
         assert row_sms_sent.status == "SENT"
         assert row_sms_sent.sent_at == t2
@@ -275,7 +305,8 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
 
     monkeypatch.undo()
 
-    # 3) Exhaust max_attempts=3 on EMAIL -> DEAD_LETTER + alerts to BOTH active ADMINs + 1 audit
+    # 3) Exhaust max_attempts=3 on EMAIL -> DEAD_LETTER + alerts to BOTH active ADMINs +
+    # 1 audit
     async with AsyncSession(engine, expire_on_commit=False) as s, s.begin():
         email_task = create_notification_task(
             s,
@@ -305,7 +336,9 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
         "dead_letter_alerts_created": 2,
     }
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        row_dead = await s.scalar(select(NotificationTask).where(NotificationTask.id == email_id))
+        row_dead = await s.scalar(
+            select(NotificationTask).where(NotificationTask.id == email_id)
+        )
         assert row_dead is not None
         assert row_dead.status == "DEAD_LETTER"
         assert row_dead.attempt_count == 3
@@ -334,7 +367,8 @@ async def test_process_due_notifications_happy_backoff_d5_d2_and_dead_letter(
         assert recipients == {admin1_id, admin2_id}
         assert admin_off_id not in recipients
         assert all(
-            a.payload_json is not None and a.payload_json["dead_letter_task_id"] == email_id
+            a.payload_json is not None
+            and a.payload_json["dead_letter_task_id"] == email_id
             for a in alerts
         )
 
@@ -407,7 +441,9 @@ async def test_concurrent_notifiers_skip_locked_without_duplicate_delivery(
     assert set(delivered) == task_ids
     async with AsyncSession(engine, expire_on_commit=False) as session:
         rows = (
-            await session.scalars(select(NotificationTask).where(NotificationTask.id.in_(task_ids)))
+            await session.scalars(
+                select(NotificationTask).where(NotificationTask.id.in_(task_ids))
+            )
         ).all()
         assert len(rows) == 2
         assert all(row.status == "SENT" and row.sent_at == now for row in rows)
@@ -495,7 +531,10 @@ async def test_ai_candidate_ttl_inclusive_boundary(
 async def test_recover_stuck_processing_tasks_requeue_and_dead_letter(
     seeded_worker_db: AsyncEngine,
 ) -> None:
-    """Tasks stuck in PROCESSING >10m: <max_attempts -> PENDING; >=max_attempts -> DEAD_LETTER."""
+    (
+        """Tasks stuck in PROCESSING >10m: <max_attempts -> PENDING; >=max_attempts"""
+        """ -> DEAD_LETTER."""
+    )
     engine = seeded_worker_db
     t_now = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
 
@@ -553,11 +592,15 @@ async def test_recover_stuck_processing_tasks_requeue_and_dead_letter(
     assert recovered == 2
 
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        r_fresh = await s.scalar(select(NotificationTask).where(NotificationTask.id == fresh_id))
+        r_fresh = await s.scalar(
+            select(NotificationTask).where(NotificationTask.id == fresh_id)
+        )
         r_requeue = await s.scalar(
             select(NotificationTask).where(NotificationTask.id == requeue_id)
         )
-        r_ex = await s.scalar(select(NotificationTask).where(NotificationTask.id == exhausted_id))
+        r_ex = await s.scalar(
+            select(NotificationTask).where(NotificationTask.id == exhausted_id)
+        )
 
         assert r_fresh is not None and r_fresh.status == "PROCESSING"
         assert r_requeue is not None
@@ -597,13 +640,18 @@ async def test_recover_stuck_processing_tasks_requeue_and_dead_letter(
 async def test_expire_stale_ai_candidates_once_72h_ttl_and_notification(
     seeded_worker_db: AsyncEngine,
 ) -> None:
-    """AI_CANDIDATE_PENDING > 72h TTL -> CANCELLED + AI_CANDIDATE_EXPIRED notification."""
+    (
+        """AI_CANDIDATE_PENDING > 72h TTL -> CANCELLED + AI_CANDIDATE_EXPIRED"""
+        """ notification."""
+    )
     engine = seeded_worker_db
     t_now = datetime(2026, 11, 24, 14, 0, 0, tzinfo=UTC)
 
     async with AsyncSession(engine, expire_on_commit=False) as s, s.begin():
         inspector = await _get_account(s, "inspector1")
-        pts = list((await s.scalars(select(LightingPoint).order_by(LightingPoint.id))).all())
+        pts = list(
+            (await s.scalars(select(LightingPoint).order_by(LightingPoint.id))).all()
+        )
         assert len(pts) >= 3
 
         stale_ticket = FaultTicket(
@@ -650,7 +698,11 @@ async def test_expire_stale_ai_candidates_once_72h_ttl_and_notification(
         )
         s.add_all([stale_ticket, fresh_ticket, non_ai_ticket])
         await s.flush()
-        stale_id, fresh_id, non_ai_id = stale_ticket.id, fresh_ticket.id, non_ai_ticket.id
+        stale_id, fresh_id, non_ai_id = (
+            stale_ticket.id,
+            fresh_ticket.id,
+            non_ai_ticket.id,
+        )
         inspector_id = inspector.id
 
     async with AsyncSession(engine, expire_on_commit=False) as s:
@@ -665,7 +717,9 @@ async def test_expire_stale_ai_candidates_once_72h_ttl_and_notification(
     async with AsyncSession(engine, expire_on_commit=False) as s:
         r_stale = await s.scalar(select(FaultTicket).where(FaultTicket.id == stale_id))
         r_fresh = await s.scalar(select(FaultTicket).where(FaultTicket.id == fresh_id))
-        r_non_ai = await s.scalar(select(FaultTicket).where(FaultTicket.id == non_ai_id))
+        r_non_ai = await s.scalar(
+            select(FaultTicket).where(FaultTicket.id == non_ai_id)
+        )
         assert r_stale is not None and r_stale.status == "CANCELLED"
         assert r_stale.cancel_reason is not None and "72h TTL" in r_stale.cancel_reason
         assert r_stale.cancelled_at is not None
@@ -745,7 +799,9 @@ async def test_cleanup_orphan_uploads_once_preserves_db_and_recent_files(
         s.add(ev)
 
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        deleted = await cleanup_orphan_uploads_once(s, upload_dir=upload_root, now=t_now)
+        deleted = await cleanup_orphan_uploads_once(
+            s, upload_dir=upload_root, now=t_now
+        )
 
     assert deleted == 1
     assert not orphan_old.exists()
@@ -755,21 +811,28 @@ async def test_cleanup_orphan_uploads_once_preserves_db_and_recent_files(
     assert annotated_old.exists()
 
 
-# ── P0-5 side-effect assertions: notification payload + audit snapshot fields ────────────
+# ── P0-5 side-effect assertions: notification payload + audit snapshot fields
+# ────────────
 
 
 async def test_notification_payload_and_audit_business_snapshot_side_effects(
     seeded_worker_db: AsyncEngine,
 ) -> None:
-    """AI_CANDIDATE_EXPIRED + NOTIFICATION_DEAD_LETTER notifications carry full payload_json
-    (deep_link/title/body) and audit_logs carry `from_status`/`to_status`/`actor_account_id`."""
+    (
+        """AI_CANDIDATE_EXPIRED + NOTIFICATION_DEAD_LETTER notifications carry full"""
+        """ payload_json
+    (deep_link/title/body) and audit_logs carry `from_status`/`to_status`/"""
+        """`actor_account_id`."""
+    )
     engine = seeded_worker_db
     t_now = datetime(2026, 11, 24, 18, 0, 0, tzinfo=UTC)
 
     # ── 1) expire stale AI candidate -> AI_CANDIDATE_EXPIRED notification payload ──
     async with AsyncSession(engine, expire_on_commit=False) as s, s.begin():
         inspector = await _get_account(s, "inspector1")
-        pts = list((await s.scalars(select(LightingPoint).order_by(LightingPoint.id))).all())
+        pts = list(
+            (await s.scalars(select(LightingPoint).order_by(LightingPoint.id))).all()
+        )
         stale = FaultTicket(
             ticket_no="FT-20261124-9501",
             region_id=pts[0].region_id,
@@ -859,7 +922,8 @@ async def test_notification_payload_and_audit_business_snapshot_side_effects(
         ).all()
         assert len(alerts) >= 1
         for a in alerts:
-            # Side-effect: admin alert carries structured payload pointing back to dead task
+            # Side-effect: admin alert carries structured payload pointing back to dead
+            # task
             assert a.channel == "IN_APP"
             assert a.title is not None and len(a.title) > 0
             assert a.body is not None and len(a.body) > 0

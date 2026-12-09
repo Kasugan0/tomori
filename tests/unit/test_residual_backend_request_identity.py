@@ -29,7 +29,9 @@ def test_middleware_preserves_safe_raw_and_replaces_invalid() -> None:
         "bad\x00value",
         "bad\x85value",
     ):
-        response = client.get("/", headers={b"X-Request-ID": supplied.encode("latin-1")})
+        response = client.get(
+            "/", headers={b"X-Request-ID": supplied.encode("latin-1")}
+        )
         result = response.headers["X-Request-ID"]
         assert response.json()["request_id"] == result
         if supplied in (" trace-id ", "X" * 256):

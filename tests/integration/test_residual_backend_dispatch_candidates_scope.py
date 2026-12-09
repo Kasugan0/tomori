@@ -21,7 +21,9 @@ async def _ticket(client: AsyncClient) -> int:
     inspector = await auth_headers_for(client, "inspector1")
     points = await client.get("/api/v1/lighting-points", headers=admin)
     assert points.status_code == 200, points.text
-    point = next(p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001")
+    point = next(
+        p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001"
+    )
     response = await client.post(
         "/api/v1/tickets",
         json={
@@ -85,7 +87,9 @@ async def test_admin_candidates_require_current_manage_in_ticket_region(
             await session.execute(statement.values(is_active=False))
         elif scope == "other-region":
             await session.execute(
-                statement.where(ScopeAuthorization.region_id == region_id).values(is_active=False)
+                statement.where(ScopeAuthorization.region_id == region_id).values(
+                    is_active=False
+                )
             )
         elif scope == "expired":
             now = datetime.now(UTC)

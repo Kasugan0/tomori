@@ -13,7 +13,9 @@ def _me_url(url: str) -> bool:
 
 
 def _token(page: Page) -> str | None:
-    return cast(str | None, page.evaluate("() => sessionStorage.getItem('tomori_access_token')"))
+    return cast(
+        str | None, page.evaluate("() => sessionStorage.getItem('tomori_access_token')")
+    )
 
 
 def test_auth_me_503_keeps_session_and_retries(
@@ -49,8 +51,12 @@ def test_auth_me_503_keeps_session_and_retries(
     banner = page.get_by_test_id("error-banner")
     expect(banner).to_be_visible()
     expect(banner).to_have_attribute("data-http-status", "503")
-    expect(banner.get_by_test_id("error-banner-code")).to_have_text("UPSTREAM_UNAVAILABLE")
-    expect(banner.get_by_test_id("error-banner-message")).to_have_text("injected（请求编号：-）")
+    expect(banner.get_by_test_id("error-banner-code")).to_have_text(
+        "UPSTREAM_UNAVAILABLE"
+    )
+    expect(banner.get_by_test_id("error-banner-message")).to_have_text(
+        "injected（请求编号：-）"
+    )
 
     # 恢复后下一次导航成功重试 loadMe
     page.unroute(_me_url, handler=_fail)

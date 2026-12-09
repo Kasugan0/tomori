@@ -26,22 +26,30 @@ SEEDED_TABLES = (
     "lighting_points",
     "facility_assets",
     "fault_tickets",
+    "fault_evidences",
+    "dispatch_records",
+    "repair_processes",
+    "material_usages",
+    "acceptance_records",
+    "rework_orders",
+    "notification_tasks",
+    "audit_logs",
 )
 
 
 def _seeded_rows(connection: psycopg.Connection) -> dict[str, list[TupleRow]]:
     return {
         table: connection.execute(
-            sql.SQL("SELECT to_jsonb(seeded) FROM public.{} AS seeded ORDER BY id").format(
-                sql.Identifier(table)
-            )
+            sql.SQL(
+                "SELECT to_jsonb(seeded) FROM public.{} AS seeded ORDER BY id"
+            ).format(sql.Identifier(table))
         ).fetchall()
         for table in SEEDED_TABLES
     }
 
 
 def test_sql_seed_preserves_revocation_and_sequence() -> None:
-    raw = os.environ.get("TASK147_SEED_DSN")
+    raw = os.environ.get("TASK147_SEED_DSN", "")
     if not raw:
         pytest.skip("requires an explicitly provisioned throwaway seed database")
     if "?" in raw or "#" in raw:
@@ -56,7 +64,8 @@ def test_sql_seed_preserves_revocation_and_sequence() -> None:
     ):
         pytest.fail("seed test requires its own randomly named isolated database")
     verify_disposable_database(raw, "TASK147_SEED")
-    seed = (ROOT / "src/database/seed.sql").read_text(encoding="utf-8")
+    schema = str(ROOT / "src/database/schema.sql")
+    seed = str(ROOT / "src/database/seed.sql")
     dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)
     with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as connection:
         identity = connection.execute(
@@ -113,75 +122,169 @@ def test_sql_seed_preserves_revocation_and_sequence() -> None:
             .as_string(connection)
         )
 
-        def run_psql(script: str) -> subprocess.CompletedProcess[str]:
+        def run_psql(*options: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
-                ["psql", "-X", "-v", "ON_ERROR_STOP=1", "--dbname", dsn],
-                input=f"{guard}\n\\i '{ROOT / 'src/database' / script}'\n",
-                text=True,
+                [
+                    "psql",
+                    "-X",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-v",
+                    "VERBOSITY=verbose",
+                    "--single-transaction",
+                    "--dbname",
+                    dsn,
+                    "-c",
+                    guard,
+                    *options,
+                ],
+                encoding="utf-8",
                 capture_output=True,
-                env={"PATH": os.environ.get("PATH", "")},
+                env={"PATH": os.environ.get("PATH", ""), "PGCLIENTENCODING": "UTF8"},
                 timeout=60,
                 check=False,
             )
 
-        schema_result = run_psql("schema.sql")
-        assert schema_result.returncode == 0, schema_result.stderr
-        connection.execute("SET search_path TO public")
-        connection.execute("INSERT INTO roles(id,code,name) VALUES (1,'INSPECTOR','fixture')")
-        before = _seeded_rows(connection)
-        connection.execute(
-            "ALTER TABLE fault_tickets ADD CONSTRAINT task147_fail_first_seed_ticket "
-            "CHECK (ticket_no <> 'FT-2026-0001')"
+        base = run_psql(
+            "-f",
+            schema,
+            "-c",
+            """
+            DO $$ BEGIN
+                IF current_setting('search_path') <> '' THEN
+                    RAISE EXCEPTION 'schema import did not leave search_path empty';
+                END IF;
+            END $$;
+            INSERT INTO public.roles (id, code, name)
+            VALUES (1, 'INSPECTOR', 'fixture');
+            SET LOCAL tomori.seed_profile = 'base';
+            """,
+            "-f",
+            seed,
         )
-        failed_seed = run_psql("seed.sql")
+        assert base.returncode == 0, base.stderr
+        connection.execute("SET search_path TO public")
+        roles: dict[str, int] = dict(
+            connection.execute("SELECT code, id FROM roles").fetchall()
+        )
+        assert set(roles) == {"ADMIN", "INSPECTOR", "TECHNICIAN"}
+        assert roles["INSPECTOR"] == 1 and roles["ADMIN"] != 1
+        assert connection.execute("SELECT name FROM roles WHERE id = 1").fetchone() == (
+            "fixture",
+        )
+        before = _seeded_rows(connection)
+        assert len(before["accounts"]) == 4
+        assert before["fault_tickets"] == before["dispatch_records"] == []
+        connection.execute(
+            "ALTER TABLE notification_tasks ADD CONSTRAINT task147_fail_seed_notice "
+            "CHECK (event_type <> 'REWORK_MANUAL_REVIEW_REQUIRED')"
+        )
+        rich_options = (
+            "-c",
+            (
+                "SELECT pg_catalog.set_config('search_path', '', false); "
+                "SET LOCAL tomori.seed_profile = 'rich'"
+            ),
+            "-f",
+            seed,
+        )
+        failed_seed = run_psql(*rich_options)
         assert failed_seed.returncode == 3, failed_seed.stderr
-        assert 'violates check constraint "task147_fail_first_seed_ticket"' in failed_seed.stderr
+        assert "23514:" in failed_seed.stderr
+        assert "task147_fail_seed_notice" in failed_seed.stderr
         with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as observer:
             observer.execute(guard)
-            # Sequence state can advance even though all business rows roll back.
             assert _seeded_rows(observer) == before
+            # The failed import had already allocated dispatch IDs before the notice.
+            assert observer.execute(
+                "SELECT last_value > 1 AND is_called "
+                "FROM public.dispatch_records_id_seq"
+            ).fetchone() == (True,)
         connection.execute(
-            "ALTER TABLE fault_tickets DROP CONSTRAINT task147_fail_first_seed_ticket"
+            "ALTER TABLE notification_tasks DROP CONSTRAINT task147_fail_seed_notice"
         )
-        connection.execute(seed)
-        roles: dict[str, int] = dict(connection.execute("SELECT code,id FROM roles").fetchall())
-        assert len(roles) == 3 and roles["INSPECTOR"] == 1 and roles["ADMIN"] != 1
-        connection.execute(
-            "UPDATE scope_authorizations SET is_active=false WHERE id=("
-            "SELECT s.id FROM scope_authorizations s JOIN accounts a ON a.id=s.account_id "
-            "WHERE a.username='inspector1' LIMIT 1)"
-        )
-        query = (
-            "SELECT count(*) FILTER (WHERE is_active),count(*) FROM scope_authorizations s "
-            "JOIN accounts a ON a.id=s.account_id WHERE a.username='inspector1'"
-        )
-        assert connection.execute(query).fetchone() == (0, 1)
-        connection.execute(
-            "UPDATE scope_authorizations SET valid_from=now()-interval '3 days', "
-            "valid_to=now()-interval '1 day' WHERE id=("
-            "SELECT s.id FROM scope_authorizations s JOIN accounts a ON a.id=s.account_id "
-            "WHERE a.username='tech1' LIMIT 1)"
-        )
-        connection.execute("SELECT setval(pg_get_serial_sequence('roles','id'), 1000, true)")
+        rich = run_psql(*rich_options)
+        assert rich.returncode == 0, rich.stderr
+        assert connection.execute("""
+            SELECT t.status, t.rework_count, r.round_no, r.status,
+                   r.requires_manual_review, a.decision, a.rework_order_id = r.id
+            FROM fault_tickets t
+            JOIN rework_orders r ON r.ticket_id = t.id
+            JOIN acceptance_records a ON a.id = r.source_acceptance_id
+            WHERE t.ticket_no = 'FT-DEMO-0008'
+            ORDER BY r.round_no
+        """).fetchall() == [
+            ("MANUAL_REVIEW", 3, 1, "CANCELLED", False, "REJECTED", True),
+            ("MANUAL_REVIEW", 3, 2, "CANCELLED", False, "REJECTED", True),
+            ("MANUAL_REVIEW", 3, 3, "IN_MANUAL_REVIEW", True, "REJECTED", True),
+        ]
+        assert connection.execute(
+            "UPDATE fault_tickets SET title = 'Edited after import' "
+            "WHERE ticket_no = 'FT-2026-0001' RETURNING title"
+        ).fetchone() == ("Edited after import",)
+        connection.execute("SELECT setval('roles_id_seq', 1000, true)")
         connection.execute(
             "INSERT INTO maintenance_regions(id, region_code, name) "
             "VALUES (1000, 'TASK147-EXPLICIT', 'Explicit ID')"
         )
-        replay = run_psql("seed.sql")
+        before_replay = _seeded_rows(connection)
+        replay = run_psql(*rich_options)
         assert replay.returncode == 0, replay.stderr
-        max_id = connection.execute("SELECT max(id) FROM maintenance_regions").fetchone()
+        assert _seeded_rows(connection) == before_replay
+        max_id = connection.execute(
+            "SELECT max(id) FROM maintenance_regions"
+        ).fetchone()
+        assert max_id == (1000,)
         inserted = connection.execute(
             "INSERT INTO maintenance_regions(region_code, name) "
             "VALUES ('TASK147-NEXT', 'Next ID') RETURNING id"
         ).fetchone()
-        assert max_id is not None and inserted is not None
-        assert inserted[0] > 1000 and inserted[0] > max_id[0]
-        assert connection.execute(query).fetchone() == (0, 1)
-        expired = connection.execute(
-            "SELECT count(*), count(*) FILTER (WHERE valid_to < now()) "
-            "FROM scope_authorizations s JOIN accounts a ON a.id=s.account_id "
-            "WHERE a.username='tech1'"
-        ).fetchone()
-        assert expired == (1, 1)
-        sequence = connection.execute("SELECT last_value FROM roles_id_seq").fetchone()
-        assert sequence is not None and sequence[0] >= 1000
+        assert inserted is not None and inserted[0] > max_id[0]
+        assert connection.execute(
+            "SELECT last_value >= 1000 FROM roles_id_seq"
+        ).fetchone() == (True,)
+
+        scope_id = """
+            SELECT s.id FROM scope_authorizations s
+            JOIN accounts a ON a.id = s.account_id
+            JOIN maintenance_regions r ON r.id = s.region_id
+            WHERE a.username = %s AND r.region_code = 'ZZ-JS-01' AND s.scope_type = %s
+        """
+        (inspector_scope,) = connection.execute(
+            scope_id, ("inspector1", "INSPECT")
+        ).fetchall()
+        assert connection.execute(
+            "UPDATE scope_authorizations SET is_active = false WHERE id = %s "
+            "RETURNING is_active",
+            inspector_scope,
+        ).fetchone() == (False,)
+        before_revoked = _seeded_rows(connection)
+        revoked = run_psql(*rich_options)
+        assert revoked.returncode == 3, revoked.stderr
+        assert (
+            "演示授权缺失、已撤销或不在有效期: inspector1/ZZ-JS-01/INSPECT"
+            in revoked.stderr
+        )
+        assert _seeded_rows(connection) == before_revoked
+        connection.execute(
+            "UPDATE scope_authorizations SET is_active = true WHERE id = %s",
+            inspector_scope,
+        )
+
+        (technician_scope,) = connection.execute(
+            scope_id, ("tech1", "REPAIR")
+        ).fetchall()
+        assert connection.execute(
+            "UPDATE scope_authorizations "
+            "SET valid_from = now() - interval '3 days', "
+            "valid_to = now() - interval '1 day' WHERE id = %s "
+            "RETURNING is_active, valid_to < now()",
+            technician_scope,
+        ).fetchone() == (True, True)
+        before_expired = _seeded_rows(connection)
+        expired = run_psql(*rich_options)
+        assert expired.returncode == 3, expired.stderr
+        assert (
+            "演示授权缺失、已撤销或不在有效期: tech1/ZZ-JS-01/REPAIR" in expired.stderr
+        )
+        assert _seeded_rows(connection) == before_expired

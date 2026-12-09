@@ -1,4 +1,7 @@
-"""L2 API dispatch ranking, 5 excluded reasons, safety 6-piece, and 48h SLA scan tests."""
+(
+    """L2 API dispatch ranking, 5 excluded reasons, safety 6-piece, and 48h """
+    """SLA scan tests."""
+)
 
 from __future__ import annotations
 
@@ -9,7 +12,11 @@ from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
+from integration.conftest import (
+    auth_headers_for,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from tomori.models.account import Account
 from tomori.models.account_role import AccountRole
 from tomori.models.audit_log import AuditLog
@@ -24,16 +31,22 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Verify ranking + all 5 excluded[].reason values + 422 eligibility errors on dispatch."""
+    (
+        """Verify ranking + all 5 excluded[].reason values + 422 eligibility """
+        """errors on dispatch."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     js_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     js_pt2 = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0002")
     region_id = int(js_pt["region_id"])
 
-    # Create target ticket for candidate computation (fault_type="LAMP_OUT": tech1 matches skill!)
+    # Create target ticket for candidate computation (fault_type="LAMP_OUT": tech1
+    # matches skill!)
     r_t = await api_client.post(
         "/api/v1/tickets",
         json={
@@ -53,7 +66,9 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
         role_insp = await s.scalar(select(Role).where(Role.code == "INSPECTOR"))
         assert role_tech is not None and role_insp is not None
 
-        def _mk_acc(uname: str, *, status: str = "ACTIVE", max_disp: int = 3) -> Account:
+        def _mk_acc(
+            uname: str, *, status: str = "ACTIVE", max_disp: int = 3
+        ) -> Account:
             acc = Account(
                 username=uname,
                 full_name=uname,
@@ -73,7 +88,13 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
         acc_lower_score = _mk_acc("tech_lower_score")
         await s.flush()
 
-        for acc in (acc_no_scope, acc_expired, acc_inactive, acc_overloaded, acc_lower_score):
+        for acc in (
+            acc_no_scope,
+            acc_expired,
+            acc_inactive,
+            acc_overloaded,
+            acc_lower_score,
+        ):
             s.add(AccountRole(account_id=acc.id, role_id=role_tech.id))
         s.add(AccountRole(account_id=acc_wrong_role.id, role_id=role_insp.id))
 
@@ -108,7 +129,9 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
             is_active=True,
             valid_from=datetime.now(UTC) - timedelta(days=1),
         )
-        s.add_all([expired_scope, wrong_role_scope, overloaded_scope, lower_score_scope])
+        s.add_all(
+            [expired_scope, wrong_role_scope, overloaded_scope, lower_score_scope]
+        )
         await s.flush()
         exp_sid = expired_scope.id
         wr_sid = wrong_role_scope.id
@@ -120,7 +143,8 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
         overloaded_id = acc_overloaded.id
         await s.commit()
 
-    # Give `tech_overloaded` 1 active dispatch on js_pt2 so active_count == max_active_dispatch (1)
+    # Give `tech_overloaded` 1 active dispatch on js_pt2 so active_count ==
+    # max_active_dispatch (1)
     r_t2 = await api_client.post(
         "/api/v1/tickets",
         json={
@@ -136,7 +160,9 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
     r_d_load = await api_client.post(
         f"/api/v1/tickets/{load_ticket_id}/dispatch",
         json={"technician_account_id": overloaded_id, "scope_authorization_id": ov_sid},
-        headers=await ticket_operation_headers(api_client, admin_hdr, load_ticket_id, "dispatch"),
+        headers=await ticket_operation_headers(
+            api_client, admin_hdr, load_ticket_id, "dispatch"
+        ),
     )
     assert r_d_load.status_code == 201
 
@@ -150,7 +176,8 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
     cands = body["candidates"]
     assert len(cands) >= 2
     assert cands[0]["recommend_score"] >= cands[1]["recommend_score"]
-    # Both tech1 and tech2 have LAMP_OUT in seed skills and 0 active -> deterministic tie-break
+    # Both tech1 and tech2 have LAMP_OUT in seed skills and 0 active -> deterministic
+    # tie-break
     assert {c["username"] for c in cands}.issuperset({"tech1", "tech2"})
     assert [c["username"] for c in cands] == ["tech1", "tech2", "tech_lower_score"]
     assert [c["recommend_score"] for c in cands] == [0.875, 0.875, 0.525]
@@ -171,7 +198,8 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
         "OVERLOADED",
     }
 
-    # Direct dispatch checks: 422 DISPATCH_TECHNICIAN_NOT_ELIGIBLE vs TECHNICIAN_OVERLOADED
+    # Direct dispatch checks: 422 DISPATCH_TECHNICIAN_NOT_ELIGIBLE vs
+    # TECHNICIAN_OVERLOADED
     for bad_uid, bad_sid, exp_code, exp_reason in (
         (no_scope_id, ov_sid, "DISPATCH_TECHNICIAN_NOT_ELIGIBLE", "NO_REGION_SCOPE"),
         (expired_id, exp_sid, "DISPATCH_TECHNICIAN_NOT_ELIGIBLE", "SCOPE_EXPIRED"),
@@ -182,7 +210,9 @@ async def test_dispatch_candidates_ranking_and_all_5_excluded_reasons(
         r_rej = await api_client.post(
             f"/api/v1/tickets/{tid}/dispatch",
             json={"technician_account_id": bad_uid, "scope_authorization_id": bad_sid},
-            headers=await ticket_operation_headers(api_client, admin_hdr, tid, "dispatch"),
+            headers=await ticket_operation_headers(
+                api_client, admin_hdr, tid, "dispatch"
+            ),
         )
         assert r_rej.status_code == 422
         err = r_rej.json()["error"]
@@ -198,12 +228,20 @@ async def _ranking_fixture(
 ) -> tuple[int, dict[str, int], dict[str, str]]:
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
-    points = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
-    region_id = next(p["region_id"] for p in points if p["point_code"] == "SL-ZZ-JS-0001")
+    points = (
+        await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+    ).json()["items"]
+    region_id = next(
+        p["region_id"] for p in points if p["point_code"] == "SL-ZZ-JS-0001"
+    )
 
     async with AsyncSession(async_engine, expire_on_commit=False) as session:
         accounts = list(
-            (await session.scalars(select(Account).where(Account.username.in_(counts)))).all()
+            (
+                await session.scalars(
+                    select(Account).where(Account.username.in_(counts))
+                )
+            ).all()
         )
         assert {account.username for account in accounts} == set(counts)
         ids = {account.username: account.id for account in accounts}
@@ -245,7 +283,10 @@ async def _ranking_fixture(
         f"/api/v1/tickets/{target_id}/dispatch-candidates", headers=admin_hdr
     )
     assert response.status_code == 200
-    scopes = {c["username"]: c["scope_authorization_id"] for c in response.json()["candidates"]}
+    scopes = {
+        c["username"]: c["scope_authorization_id"]
+        for c in response.json()["candidates"]
+    }
     dispatch_ids: dict[str, list[int]] = {username: [] for username in counts}
     for username, count in counts.items():
         for _ in range(count):
@@ -326,12 +367,17 @@ async def test_equal_score_and_load_prefers_older_dispatch(
 async def test_electrical_safety_six_piece_collects_all_missing_items(
     api_client: AsyncClient,
 ) -> None:
-    """Incomplete safety checklist returns 422 ELECTRICAL_SAFETY_CHECK_REQUIRED with ALL missing."""
+    (
+        """Incomplete safety checklist returns 422 """
+        """ELECTRICAL_SAFETY_CHECK_REQUIRED with ALL missing."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     tech_hdr = await auth_headers_for(api_client, "tech1")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     js_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
 
     r_t = await api_client.post(
@@ -346,7 +392,9 @@ async def test_electrical_safety_six_piece_collects_all_missing_items(
     )
     tid = int(r_t.json()["id"])
     cands = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     t1 = next(c for c in cands if c["username"] == "tech1")
     r_d = await api_client.post(
@@ -396,13 +444,19 @@ async def test_48h_sla_p4_coverage_regrade_no_extension_and_scan_idempotency(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """P4 gets 48h deadline; regrade never extends it; 2nd /sla/scan returns marked_overdue=0."""
+    (
+        """P4 gets 48h deadline; regrade never extends it; 2nd /sla/scan """
+        """returns marked_overdue=0."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     zd_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-ZD-0001")
 
-    # SL-ZZ-ZD-0001 (BRANCH) + OTHER + safety_flag=False -> P4 fallback, STILL gets 48h deadline!
+    # SL-ZZ-ZD-0001 (BRANCH) + OTHER + safety_flag=False -> P4 fallback, STILL gets 48h
+    # deadline!
     r_p4 = await api_client.post(
         "/api/v1/tickets",
         json={
@@ -431,11 +485,16 @@ async def test_48h_sla_p4_coverage_regrade_no_extension_and_scan_idempotency(
     )
     assert r_regrade.status_code == 200
     assert r_regrade.json()["priority"] == "P1"
-    assert datetime.fromisoformat(r_regrade.json()["repair_deadline_at"]) == orig_deadline
+    assert (
+        datetime.fromisoformat(r_regrade.json()["repair_deadline_at"]) == orig_deadline
+    )
 
-    # Dispatch to tech2 (has REPAIR on ZZ-ZD-01) and backdate both repair_deadline & accept_deadline
+    # Dispatch to tech2 (has REPAIR on ZZ-ZD-01) and backdate both repair_deadline &
+    # accept_deadline
     cands = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     t2 = next(c for c in cands if c["username"] == "tech2")
     r_d = await api_client.post(
@@ -456,7 +515,9 @@ async def test_48h_sla_p4_coverage_regrade_no_extension_and_scan_idempotency(
             {"past": past, "tid": t["id"]},
         )
         await s.execute(
-            text("UPDATE dispatch_records SET accept_deadline_at = :past WHERE id = :did"),
+            text(
+                "UPDATE dispatch_records SET accept_deadline_at = :past WHERE id = :did"
+            ),
             {"past": past, "did": did},
         )
         await s.commit()
@@ -488,7 +549,9 @@ async def test_48h_sla_p4_coverage_regrade_no_extension_and_scan_idempotency(
         assert db_d.status == "TIMEOUT_REASSIGNED"
 
         sla_audits = (
-            await s.scalars(select(AuditLog.action).where(AuditLog.ticket_id == t["id"]))
+            await s.scalars(
+                select(AuditLog.action).where(AuditLog.ticket_id == t["id"])
+            )
         ).all()
         assert "SLA_TIMEOUT_MARKED" in sla_audits
         assert "DISPATCH_TIMEOUT_REASSIGNED" in sla_audits

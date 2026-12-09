@@ -21,8 +21,12 @@ async def test_candidate_aba_old_response_does_not_clear_new_loading(
     inspector = api_login(backend_server, "inspector1")
     pa = create_lighting_point(backend_server, admin, point_code="SL-CAND-ABA-A")
     pb = create_lighting_point(backend_server, admin, point_code="SL-CAND-ABA-B")
-    a = _create_ticket(backend_server, inspector, fault_type="OTHER", title="候选A", point_id=pa)
-    b = _create_ticket(backend_server, inspector, fault_type="OTHER", title="候选B", point_id=pb)
+    a = _create_ticket(
+        backend_server, inspector, fault_type="OTHER", title="候选A", point_id=pa
+    )
+    b = _create_ticket(
+        backend_server, inspector, fault_type="OTHER", title="候选B", point_id=pb
+    )
     no_a = api_get(backend_server, admin, f"/api/v1/tickets/{a}").json()["ticket_no"]
     no_b = api_get(backend_server, admin, f"/api/v1/tickets/{b}").json()["ticket_no"]
     hit = [asyncio.Event(), asyncio.Event()]
@@ -69,11 +73,16 @@ async def test_candidate_aba_old_response_does_not_clear_new_loading(
             assert not delivered[1].is_set()
             # Component-level ABA tests await the old handler's Promise settlement.
             await expect(page.get_by_test_id("dispatch-open-btn")).to_be_disabled()
-            assert "查询区域候选人中" in await page.get_by_test_id("dispatch-open-btn").inner_text()
+            assert (
+                "查询区域候选人中"
+                in await page.get_by_test_id("dispatch-open-btn").inner_text()
+            )
             assert await page.get_by_text("旧候选标记", exact=False).count() == 0
             release[1].set()
             await asyncio.wait_for(delivered[1].wait(), 10)
-            await page.get_by_text("新候选标记", exact=False).first.wait_for(state="visible")
+            await page.get_by_text("新候选标记", exact=False).first.wait_for(
+                state="visible"
+            )
             assert await page.get_by_text("旧候选标记", exact=False).count() == 0
             await expect(page.get_by_test_id("dispatch-open-btn")).to_be_enabled()
         finally:

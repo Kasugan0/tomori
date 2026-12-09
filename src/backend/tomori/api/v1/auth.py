@@ -2,26 +2,28 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-from typing import Final
-
 from fastapi import APIRouter, Depends, Query, Response, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.api.deps import (
     CurrentPrincipal,
     RequestContext,
+    add_request_audit,
     get_current_principal,
     get_request_context,
     require_roles,
 )
+from tomori.api.errors import ErrorEnvelope, error_responses
+from tomori.api.v1._auth_accounts import (
+    build_new_account,
+    list_account_rows,
+    profile_changes,
+)
+from tomori.api.v1._auth_scopes import list_scope_rows
 from tomori.db.session import get_session
 from tomori.models.account import Account
-from tomori.models.account_role import AccountRole
-from tomori.models.audit_log import AuditLog
-from tomori.models.maintenance_region import MaintenanceRegion
 from tomori.models.role import Role
 from tomori.models.scope_authorization import ScopeAuthorization
 from tomori.schemas.auth import (
@@ -37,7 +39,14 @@ from tomori.schemas.auth import (
     ScopeAuthorizationCreateIn,
     ScopeAuthorizationOut,
 )
-from tomori.schemas.common import AccountStatus, PaginatedResponse, RoleCode, ScopeType, StatusOut
+from tomori.schemas.common import (
+    AccountStatus,
+    PaginatedResponse,
+    RoleCode,
+    ScopeType,
+    StatusOut,
+)
+from tomori.services.account_admin import apply_account_update, insert_account
 from tomori.services.auth import (
     authenticate_account,
     create_access_token,
@@ -55,20 +64,14 @@ from tomori.services.exceptions import (
     VALIDATION_ERROR,
     AppError,
 )
-from tomori.services.request_identity import (
-    audit_snapshot_with_raw_request_id,
-    canonical_audit_request_id,
+from tomori.services.scope_admin import (
+    deactivate_scope,
+    load_grant_region,
+    replace_scope,
 )
 from tomori.services.scope_locks import acquire_scope_locks
 
 router = APIRouter(tags=["auth"])
-
-# 角色与可授 scope_type 的一一映射（明显错配即拒，如 TECHNICIAN 不得持 MANAGE）
-_ROLE_SCOPE_TYPE: Final[dict[str, str]] = {
-    "ADMIN": "MANAGE",
-    "INSPECTOR": "INSPECT",
-    "TECHNICIAN": "REPAIR",
-}
 
 
 def _to_scope_out(
@@ -76,20 +79,10 @@ def _to_scope_out(
     region_code: str | None = None,
     region_name: str | None = None,
 ) -> ScopeAuthorizationOut:
-    return ScopeAuthorizationOut(
-        id=scope.id,
-        account_id=scope.account_id,
-        region_id=scope.region_id,
-        region_code=region_code,
-        region_name=region_name,
-        scope_type=scope.scope_type,  # type: ignore[arg-type]
-        is_active=scope.is_active,
-        valid_from=scope.valid_from,
-        valid_to=scope.valid_to,
-        granted_by_account_id=scope.granted_by_account_id,
-        remark=scope.remark,
-        created_at=scope.created_at,
-    )
+    out = ScopeAuthorizationOut.model_validate(scope)
+    out.region_code = region_code
+    out.region_name = region_name
+    return out
 
 
 async def _build_account_out(
@@ -125,43 +118,6 @@ async def _build_account_out(
     )
 
 
-def _add_audit(
-    session: AsyncSession,
-    ctx: RequestContext,
-    *,
-    actor: Account | None,
-    role_code: str | None,
-    action: str,
-    resource_type: str,
-    resource_id: int | None,
-    response_status: int,
-    snapshot: dict[str, object] | None = None,
-) -> None:
-    session.add(
-        AuditLog(
-            request_id=canonical_audit_request_id(ctx.request_id),
-            actor_account_id=actor.id if actor else None,
-            actor_username=actor.username if actor else None,
-            actor_role_code=role_code,
-            action=action,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            ticket_id=None,
-            method=ctx.method,
-            path=ctx.path[:256],
-            request_payload=None,
-            request_payload_hash=None,
-            idempotency_key=None,
-            response_status=response_status,
-            error_code=None,
-            business_snapshot_json=audit_snapshot_with_raw_request_id(snapshot, ctx.request_id),
-            response_body_json=None,
-            client_ip=ctx.client_ip,
-            user_agent=ctx.user_agent[:256] if ctx.user_agent else None,
-        )
-    )
-
-
 async def _lock_accounts(
     session: AsyncSession, principal: CurrentPrincipal, target_id: int
 ) -> Account | None:
@@ -188,7 +144,25 @@ async def _lock_accounts(
 
 
 # 1. POST /auth/login
-@router.post("/auth/login", response_model=LoginOut, summary="账号密码登录签发 JWT")
+@router.post(
+    "/auth/login",
+    response_model=LoginOut,
+    responses={
+        401: {
+            "model": ErrorEnvelope,
+            "description": "用户名或密码无效（INVALID_CREDENTIALS）",
+        },
+        403: {
+            "model": ErrorEnvelope,
+            "description": "账号停用或锁定（ACCOUNT_DISABLED）",
+        },
+        422: {
+            "model": ErrorEnvelope,
+            "description": "请求参数校验失败（VALIDATION_ERROR）",
+        },
+    },
+    summary="账号密码登录签发 JWT",
+)
 async def login(
     payload: LoginIn,
     session: AsyncSession = Depends(get_session),  # noqa: B008
@@ -223,7 +197,7 @@ async def login(
         token_version=account.token_version,
         role_code=role_code,
     )
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
         actor=account,
@@ -249,7 +223,9 @@ async def login(
 
 
 # 2. POST /auth/logout
-@router.post("/auth/logout", response_model=StatusOut, summary="退出登录（token_version 吊销）")
+@router.post(
+    "/auth/logout", response_model=StatusOut, summary="退出登录（token_version 吊销）"
+)
 async def logout(
     principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
@@ -259,7 +235,7 @@ async def logout(
     if account is None:
         raise AppError(INVALID_CREDENTIALS, "账号不存在")
     account.token_version += 1
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
         actor=account,
@@ -300,6 +276,9 @@ async def get_me(
 @router.post(
     "/auth/change-password",
     response_model=StatusOut,
+    responses={
+        401: {"model": ErrorEnvelope, "description": "Bearer 凭证或原密码无效"},
+    },
     summary="当前用户修改密码并吊销旧凭证",
 )
 async def change_password(
@@ -309,12 +288,14 @@ async def change_password(
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> StatusOut:
     account = await _lock_accounts(session, principal, principal.account.id)
-    if account is None or not verify_password(payload.old_password, account.password_hash):
+    if account is None or not verify_password(
+        payload.old_password, account.password_hash
+    ):
         raise AppError(INVALID_CREDENTIALS, "原密码错误")
 
     account.password_hash = hash_password(payload.new_password)
     account.token_version += 1
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
         actor=principal.account,
@@ -344,40 +325,15 @@ async def list_accounts(
     _principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> PaginatedResponse[AccountOut]:
-    stmt = (
-        select(Account, Role.code)
-        .join(AccountRole, AccountRole.account_id == Account.id)
-        .join(Role, Role.id == AccountRole.role_id)
+    rows, total = await list_account_rows(
+        session,
+        role_code=role_code,
+        region_id=region_id,
+        account_status=account_status,
+        keyword=keyword,
+        page=page,
+        page_size=page_size,
     )
-    if role_code is not None:
-        stmt = stmt.where(Role.code == role_code)
-    if account_status is not None:
-        stmt = stmt.where(Account.status == account_status)
-    if region_id is not None:
-        now = datetime.now(UTC)
-        scope_sub = select(ScopeAuthorization.account_id).where(
-            ScopeAuthorization.region_id == region_id,
-            ScopeAuthorization.is_active.is_(True),
-            ScopeAuthorization.valid_from <= now,
-            (ScopeAuthorization.valid_to.is_(None)) | (ScopeAuthorization.valid_to > now),
-        )
-        stmt = stmt.where(Account.id.in_(scope_sub))
-    if keyword and keyword.strip():
-        kw = f"%{keyword.strip()}%"
-        stmt = stmt.where(
-            or_(
-                Account.username.ilike(kw),
-                Account.full_name.ilike(kw),
-                Account.employee_no.ilike(kw),
-            )
-        )
-
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
-    rows = (
-        await session.execute(
-            stmt.order_by(Account.id.desc()).offset((page - 1) * page_size).limit(page_size)
-        )
-    ).all()
     items = [await _build_account_out(session, acc, role_code=rc) for acc, rc in rows]
     return PaginatedResponse[AccountOut](
         items=items,
@@ -392,6 +348,7 @@ async def list_accounts(
     "/accounts",
     response_model=AccountOut,
     status_code=status.HTTP_201_CREATED,
+    responses=error_responses(404, 422),
     summary="创建账号并绑定单一角色（仅 ADMIN）",
 )
 async def create_account(
@@ -406,37 +363,14 @@ async def create_account(
     if role is None:
         raise AppError(RESOURCE_NOT_FOUND, "角色不存在", {"resource_type": "ROLE"})
 
-    acc = Account(
-        username=payload.username,
-        full_name=payload.full_name,
-        employee_no=payload.employee_no,
-        phone=payload.phone,
-        email=payload.email,
-        status="ACTIVE",
-        skills=payload.skills,
-        max_active_dispatch=payload.max_active_dispatch,
-        manager_account_id=payload.manager_account_id,
+    acc = await insert_account(
+        session,
+        build_new_account(payload),
+        password=payload.password,
+        role=role,
+        actor=principal.account,
     )
-    acc.password_hash = hash_password(payload.password)
-    session.add(acc)
-    try:
-        await session.flush()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise AppError(
-            VALIDATION_ERROR,
-            "用户名或工号已存在",
-            {"username": payload.username},
-        ) from exc
-
-    session.add(
-        AccountRole(
-            account_id=acc.id,
-            role_id=role.id,
-            granted_by_account_id=principal.account.id,
-        )
-    )
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
         actor=principal.account,
@@ -447,7 +381,7 @@ async def create_account(
         response_status=201,
         snapshot={"username": acc.username, "role_code": payload.role_code},
     )
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
         actor=principal.account,
@@ -465,7 +399,12 @@ async def create_account(
 
 
 # 7. PATCH /accounts/{id}
-@router.patch("/accounts/{account_id}", response_model=AccountOut, summary="编辑账号（仅 ADMIN）")
+@router.patch(
+    "/accounts/{account_id}",
+    response_model=AccountOut,
+    responses=error_responses(404, 422),
+    summary="编辑账号（仅 ADMIN）",
+)
 async def update_account(
     account_id: int,
     payload: AccountUpdateIn,
@@ -481,41 +420,13 @@ async def update_account(
             {"resource_type": "ACCOUNT", "resource_id": account_id},
         )
 
-    if (
-        account_id == principal.account.id
-        and payload.status is not None
-        and payload.status != acc.status
-    ):
-        raise AppError(
-            VALIDATION_ERROR,
-            "管理员禁止修改自身账号状态以防自锁死",
-            {"field": "status"},
-        )
-
-    prev_status = acc.status
-    if payload.full_name is not None:
-        acc.full_name = payload.full_name
-    if "employee_no" in payload.model_fields_set:
-        acc.employee_no = payload.employee_no
-    if "phone" in payload.model_fields_set:
-        acc.phone = payload.phone
-    if "email" in payload.model_fields_set:
-        acc.email = payload.email
-    if payload.skills is not None:
-        acc.skills = payload.skills
-    if payload.max_active_dispatch is not None:
-        acc.max_active_dispatch = payload.max_active_dispatch
-    if "manager_account_id" in payload.model_fields_set:
-        acc.manager_account_id = payload.manager_account_id
-
-    disabled_now = False
-    if payload.status is not None and payload.status != acc.status:
-        acc.status = payload.status
-        if payload.status != "ACTIVE":
-            acc.token_version += 1
-            disabled_now = True
-
-    _add_audit(
+    prev_status, disabled_now = apply_account_update(
+        acc,
+        profile_changes(payload),
+        status=payload.status,
+        updating_self=account_id == principal.account.id,
+    )
+    add_request_audit(
         session,
         ctx,
         actor=principal.account,
@@ -539,6 +450,7 @@ async def update_account(
 @router.post(
     "/accounts/{account_id}/reset-password",
     response_model=StatusOut,
+    responses=error_responses(404),
     summary="管理员重置账号密码（仅 ADMIN）",
 )
 async def reset_account_password(
@@ -557,7 +469,7 @@ async def reset_account_password(
         )
     acc.password_hash = hash_password(payload.new_password)
     acc.token_version += 1
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
         actor=principal.account,
@@ -573,7 +485,9 @@ async def reset_account_password(
 
 
 # 9. GET /roles
-@router.get("/roles", response_model=list[RoleOut], summary="角色字典只读列表（仅 ADMIN）")
+@router.get(
+    "/roles", response_model=list[RoleOut], summary="角色字典只读列表（仅 ADMIN）"
+)
 async def list_roles(
     _principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
@@ -598,26 +512,15 @@ async def list_scope_authorizations(
     _principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> PaginatedResponse[ScopeAuthorizationOut]:
-    stmt = select(ScopeAuthorization, MaintenanceRegion.region_code, MaintenanceRegion.name).join(
-        MaintenanceRegion, MaintenanceRegion.id == ScopeAuthorization.region_id
+    rows, total = await list_scope_rows(
+        session,
+        account_id=account_id,
+        region_id=region_id,
+        scope_type=scope_type,
+        is_active=is_active,
+        page=page,
+        page_size=page_size,
     )
-    if account_id is not None:
-        stmt = stmt.where(ScopeAuthorization.account_id == account_id)
-    if region_id is not None:
-        stmt = stmt.where(ScopeAuthorization.region_id == region_id)
-    if scope_type is not None:
-        stmt = stmt.where(ScopeAuthorization.scope_type == scope_type)
-    if is_active is not None:
-        stmt = stmt.where(ScopeAuthorization.is_active.is_(is_active))
-
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
-    rows = (
-        await session.execute(
-            stmt.order_by(ScopeAuthorization.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-    ).all()
     items = [_to_scope_out(s, rc, rn) for s, rc, rn in rows]
     return PaginatedResponse[ScopeAuthorizationOut](
         items=items,
@@ -632,6 +535,7 @@ async def list_scope_authorizations(
     "/scope-authorizations",
     response_model=ScopeAuthorizationOut,
     status_code=status.HTTP_201_CREATED,
+    responses=error_responses(404, 422),
     summary="授予业务范围授权（仅 ADMIN；同人同区同类型先停旧再授新）",
 )
 async def create_scope_authorization(
@@ -642,79 +546,25 @@ async def create_scope_authorization(
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> ScopeAuthorizationOut:
     await guard_actor_write(session, principal)
-    acc = await session.scalar(select(Account).where(Account.id == payload.account_id))
-    if acc is None:
-        raise AppError(
-            RESOURCE_NOT_FOUND,
-            "目标账号不存在",
-            {"resource_type": "ACCOUNT", "resource_id": payload.account_id},
-        )
-
-    # 角色-授权类型错配拦截：ADMIN→MANAGE / INSPECTOR→INSPECT / TECHNICIAN→REPAIR
-    role_code = await get_account_role_code(session, acc.id)
-    expected_scope = _ROLE_SCOPE_TYPE.get(role_code or "")
-    if expected_scope is None:
-        raise AppError(
-            VALIDATION_ERROR,
-            "目标账号缺少有效角色，无法授予区域授权",
-            {"account_id": acc.id, "role_code": role_code},
-        )
-    if payload.scope_type != expected_scope:
-        raise AppError(
-            VALIDATION_ERROR,
-            "角色与授权类型不匹配",
-            {
-                "account_id": acc.id,
-                "role_code": role_code,
-                "scope_type": payload.scope_type,
-                "expected_scope_type": expected_scope,
-            },
-        )
-
-    region = await session.scalar(
-        select(MaintenanceRegion).where(MaintenanceRegion.id == payload.region_id)
-    )
-    if region is None:
-        raise AppError(
-            RESOURCE_NOT_FOUND,
-            "目标运维区域不存在",
-            {"resource_type": "REGION", "resource_id": payload.region_id},
-        )
-
-    key = (payload.account_id, payload.region_id, payload.scope_type)
-    locks = await acquire_scope_locks(session, [(key, "exclusive")])
-    # 锁后重新读取同键活跃授权，保留因果链不物理删除。
-    old_active = (
-        await session.scalars(
-            select(ScopeAuthorization)
-            .where(
-                ScopeAuthorization.account_id == payload.account_id,
-                ScopeAuthorization.region_id == payload.region_id,
-                ScopeAuthorization.scope_type == payload.scope_type,
-                ScopeAuthorization.is_active.is_(True),
-            )
-            .execution_options(populate_existing=True)
-        )
-    ).all()
-    locks.require(key, "exclusive")
-    for prev in old_active:
-        prev.is_active = False
-
-    await session.flush()
-
-    new_scope = ScopeAuthorization(
+    region = await load_grant_region(
+        session,
         account_id=payload.account_id,
         region_id=payload.region_id,
         scope_type=payload.scope_type,
-        is_active=True,
-        valid_from=payload.valid_from or datetime.now(UTC),
-        valid_to=payload.valid_to,
-        granted_by_account_id=principal.account.id,
-        remark=payload.remark,
+        get_role_code=get_account_role_code,
     )
-    session.add(new_scope)
-    await session.flush()
-    _add_audit(
+    new_scope = await replace_scope(
+        session,
+        account_id=payload.account_id,
+        region_id=payload.region_id,
+        scope_type=payload.scope_type,
+        valid_from=payload.valid_from,
+        valid_to=payload.valid_to,
+        remark=payload.remark,
+        actor=principal.account,
+        acquire_locks=acquire_scope_locks,
+    )
+    add_request_audit(
         session,
         ctx,
         actor=principal.account,
@@ -741,6 +591,7 @@ async def create_scope_authorization(
 @router.delete(
     "/scope-authorizations/{scope_id}",
     response_model=ScopeAuthorizationOut,
+    responses=error_responses(404),
     summary="软停用业务范围授权（不物理删除）",
 )
 async def deactivate_scope_authorization(
@@ -750,38 +601,10 @@ async def deactivate_scope_authorization(
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> ScopeAuthorizationOut:
     await guard_actor_write(session, principal)
-    not_found = AppError(
-        RESOURCE_NOT_FOUND,
-        "授权记录不存在",
-        {"resource_type": "SCOPE_AUTHORIZATION", "resource_id": scope_id},
+    scope, rcode, rname = await deactivate_scope(
+        session, scope_id, acquire_locks=acquire_scope_locks
     )
-    key_row = (
-        await session.execute(
-            select(
-                ScopeAuthorization.account_id,
-                ScopeAuthorization.region_id,
-                ScopeAuthorization.scope_type,
-            ).where(ScopeAuthorization.id == scope_id)
-        )
-    ).first()
-    if key_row is None:
-        raise not_found
-    account_id, region_id, scope_type = key_row
-    locks = await acquire_scope_locks(session, [((account_id, region_id, scope_type), "exclusive")])
-    row = (
-        await session.execute(
-            select(ScopeAuthorization, MaintenanceRegion.region_code, MaintenanceRegion.name)
-            .join(MaintenanceRegion, MaintenanceRegion.id == ScopeAuthorization.region_id)
-            .where(ScopeAuthorization.id == scope_id)
-            .execution_options(populate_existing=True)
-        )
-    ).first()
-    if row is None:
-        raise not_found
-    scope, rcode, rname = row
-    locks.require((scope.account_id, scope.region_id, scope.scope_type), "exclusive")
-    scope.is_active = False
-    _add_audit(
+    add_request_audit(
         session,
         ctx,
         actor=principal.account,

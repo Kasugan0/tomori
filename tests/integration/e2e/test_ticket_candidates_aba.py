@@ -21,8 +21,12 @@ async def test_ticket_candidate_aba_old_error_does_not_clear_new_request(
     inspector = api_login(backend_server, "inspector1")
     pa = create_lighting_point(backend_server, admin, point_code="SL-TC-ABA-A")
     pb = create_lighting_point(backend_server, admin, point_code="SL-TC-ABA-B")
-    a = _create_ticket(backend_server, inspector, fault_type="OTHER", title="详情A", point_id=pa)
-    b = _create_ticket(backend_server, inspector, fault_type="OTHER", title="详情B", point_id=pb)
+    a = _create_ticket(
+        backend_server, inspector, fault_type="OTHER", title="详情A", point_id=pa
+    )
+    b = _create_ticket(
+        backend_server, inspector, fault_type="OTHER", title="详情B", point_id=pb
+    )
     hit = [asyncio.Event(), asyncio.Event()]
     release = [asyncio.Event(), asyncio.Event()]
     delivered = [asyncio.Event(), asyncio.Event()]
@@ -64,7 +68,9 @@ async def test_ticket_candidate_aba_old_error_does_not_clear_new_request(
             assert statuses == [200] and not delivered[0].is_set()
 
             def matches_detail(response: Response) -> bool:
-                return response.url.endswith(f"/tickets/{tid}") and response.status == 200
+                return (
+                    response.url.endswith(f"/tickets/{tid}") and response.status == 200
+                )
 
             for tid in (b, a):
                 async with page.expect_response(matches_detail):
@@ -86,9 +92,13 @@ async def test_ticket_candidate_aba_old_error_does_not_clear_new_request(
             await asyncio.wait_for(delivered[1].wait(), 10)
             await page.get_by_text("正在查询本区域合规维修员").wait_for(state="hidden")
             await (
-                page.get_by_role("dialog", name="指派区域授权维修员").locator(".el-select").click()
+                page.get_by_role("dialog", name="指派区域授权维修员")
+                .locator(".el-select")
+                .click()
             )
-            await page.get_by_text("最新详情候选", exact=False).first.wait_for(state="visible")
+            await page.get_by_text("最新详情候选", exact=False).first.wait_for(
+                state="visible"
+            )
             assert await page.get_by_text("旧详情候选错误", exact=False).count() == 0
         finally:
             await browser.close()

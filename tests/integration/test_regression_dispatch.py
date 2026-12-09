@@ -26,8 +26,12 @@ from httpx import AsyncClient, Response
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-import tomori.services.dispatch as dispatch_service
-from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
+import tomori.services.dispatching.service as dispatch_service
+from integration.conftest import (
+    auth_headers_for,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from integration.test_api_state_machine import (
     _accept_and_complete,
     _create_manual_ticket,
@@ -54,12 +58,18 @@ async def _backdate(
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         if ticket_id is not None:
             await s.execute(
-                text("UPDATE fault_tickets SET repair_deadline_at = :past WHERE id = :tid"),
+                text(
+                    "UPDATE fault_tickets SET repair_deadline_at = :past "
+                    "WHERE id = :tid"
+                ),
                 {"past": past, "tid": ticket_id},
             )
         if dispatch_id is not None:
             await s.execute(
-                text("UPDATE dispatch_records SET accept_deadline_at = :past WHERE id = :did"),
+                text(
+                    "UPDATE dispatch_records SET accept_deadline_at = :past "
+                    "WHERE id = :did"
+                ),
                 {"past": past, "did": dispatch_id},
             )
         await s.commit()
@@ -72,7 +82,10 @@ async def _drive_to_rework_pending_dispatch(
     insp_hdr: dict[str, str],
     tech_hdr: dict[str, str],
 ) -> tuple[int, dict[str, Any]]:
-    """建单 -> 派工 tech1 -> 接单完工 -> 验收驳回。返回 (ticket_id, rework_order JSON)。"""
+    (
+        """建单 -> 派工 tech1 -> 接单完工 -> 验收驳回。"""
+        """返回 (ticket_id, rework_order JSON)。"""
+    )
     ticket = await _create_manual_ticket(api_client, insp_hdr)
     tid = int(ticket["id"])
     d0 = await _dispatch_to_tech1(api_client, admin_hdr, tid)
@@ -106,7 +119,9 @@ async def test_overdue_reject_redispatch_gets_fresh_accept_deadline(
     admin_hdr = await auth_headers_for(api_client, "admin")
     tech1_hdr = await auth_headers_for(api_client, "tech1")
     tech2_hdr = await auth_headers_for(api_client, "tech2")
-    tid, did = await _create_ticket_and_dispatch(api_client, title="task-23 逾期拒单重派")
+    tid, did = await _create_ticket_and_dispatch(
+        api_client, title="task-23 逾期拒单重派"
+    )
 
     past = datetime.now(UTC) - timedelta(hours=2)
     await _backdate(async_engine, ticket_id=tid, dispatch_id=did, past=past)
@@ -120,7 +135,9 @@ async def test_overdue_reject_redispatch_gets_fresh_accept_deadline(
     assert rejected.json()["status"] == "REJECTED"
 
     cands = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     cand = next(c for c in cands if c["username"] == "tech2")
     before = datetime.now(UTC)
@@ -140,7 +157,8 @@ async def test_overdue_reject_redispatch_gets_fresh_accept_deadline(
     # 有效接单期限：必须为未来，不得沿用票上已过期的 repair_deadline_at
     assert accept_deadline > before
     assert accept_deadline != past
-    # 逾期回退窗口 = sla_policy.statutory_deadline_hours（48h，response_minutes 为 null）
+    # 逾期回退窗口 = sla_policy.statutory_deadline_hours（48h，response_minutes 为
+    # null）
     assert accept_deadline - dispatched_at == timedelta(hours=48)
 
     # 接单 200 —— 修复前此处必为 422 INVALID_STATE_TRANSITION（死锁回归断言）
@@ -170,7 +188,9 @@ async def test_overdue_timeout_recycle_redispatch_gets_fresh_accept_deadline(
     """
     admin_hdr = await auth_headers_for(api_client, "admin")
     tech1_hdr = await auth_headers_for(api_client, "tech1")
-    tid, did = await _create_ticket_and_dispatch(api_client, title="task-23 超时回收重派")
+    tid, did = await _create_ticket_and_dispatch(
+        api_client, title="task-23 超时回收重派"
+    )
 
     past = datetime.now(UTC) - timedelta(hours=2)
     await _backdate(async_engine, ticket_id=tid, dispatch_id=did, past=past)
@@ -239,7 +259,9 @@ async def test_rework_dispatch_reject_recovers_consistent_states(
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         rw = await s.scalar(select(ReworkOrder).where(ReworkOrder.id == rework["id"]))
         t = await s.scalar(select(FaultTicket).where(FaultTicket.id == tid))
-        d1 = await s.scalar(select(DispatchRecord).where(DispatchRecord.id == first["id"]))
+        d1 = await s.scalar(
+            select(DispatchRecord).where(DispatchRecord.id == first["id"])
+        )
         assert rw is not None and rw.status == "PENDING_DISPATCH"
         assert t is not None and t.status == "PENDING_DISPATCH"
         assert t.dispatch_reject_count == 1
@@ -261,7 +283,9 @@ async def test_rework_dispatch_reject_recovers_consistent_states(
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         rw = await s.scalar(select(ReworkOrder).where(ReworkOrder.id == rework["id"]))
-        d2 = await s.scalar(select(DispatchRecord).where(DispatchRecord.id == second["id"]))
+        d2 = await s.scalar(
+            select(DispatchRecord).where(DispatchRecord.id == second["id"])
+        )
         t = await s.scalar(select(FaultTicket).where(FaultTicket.id == tid))
         assert rw is not None and rw.status == "PASSED"
         assert rw.status in REWORK_TERMINAL_STATES
@@ -302,7 +326,9 @@ async def test_rework_three_rejections_enter_review_and_cancel(
     resolved = await api_client.post(
         f"/api/v1/tickets/{tid}/review-resolve",
         json={"resolution": "TERMINATE_CANCEL", "reason": "现场条件不足终止工单"},
-        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "review_resolve"),
+        headers=await ticket_operation_headers(
+            api_client, admin_hdr, tid, "review_resolve"
+        ),
     )
     assert resolved.status_code == 200, resolved.text
     assert resolved.json()["status"] == "CANCELLED"
@@ -311,7 +337,9 @@ async def test_rework_three_rejections_enter_review_and_cancel(
         statuses = list(
             (
                 await s.scalars(
-                    select(DispatchRecord.status).where(DispatchRecord.id.in_(dispatch_ids))
+                    select(DispatchRecord.status).where(
+                        DispatchRecord.id.in_(dispatch_ids)
+                    )
                 )
             ).all()
         )
@@ -354,7 +382,9 @@ async def test_rework_dispatch_escalate_review_resolves_terminal_states(
     # 终态一致：派工 ESCALATED 终态 + accepted_at 置空（ck 约束）；返修单/工单进复核
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         rw = await s.scalar(select(ReworkOrder).where(ReworkOrder.id == rework["id"]))
-        d1 = await s.scalar(select(DispatchRecord).where(DispatchRecord.id == first["id"]))
+        d1 = await s.scalar(
+            select(DispatchRecord).where(DispatchRecord.id == first["id"])
+        )
         t = await s.scalar(select(FaultTicket).where(FaultTicket.id == tid))
         assert rw is not None and rw.status == "IN_MANUAL_REVIEW"
         assert d1 is not None and d1.status == "ESCALATED"
@@ -365,7 +395,9 @@ async def test_rework_dispatch_escalate_review_resolves_terminal_states(
     resolved = await api_client.post(
         f"/api/v1/tickets/{tid}/review-resolve",
         json={"resolution": "APPROVE_REASSIGN", "reason": "批准重新派工处理升级现场"},
-        headers=await ticket_operation_headers(api_client, admin_hdr, tid, "review_resolve"),
+        headers=await ticket_operation_headers(
+            api_client, admin_hdr, tid, "review_resolve"
+        ),
     )
     assert resolved.status_code == 200, resolved.text
     assert resolved.json()["status"] == "PENDING_DISPATCH"
@@ -431,7 +463,9 @@ async def test_rework_dispatch_sla_timeout_recycle_recovers_consistent_states(
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         rw = await s.scalar(select(ReworkOrder).where(ReworkOrder.id == rework["id"]))
-        d1 = await s.scalar(select(DispatchRecord).where(DispatchRecord.id == first["id"]))
+        d1 = await s.scalar(
+            select(DispatchRecord).where(DispatchRecord.id == first["id"])
+        )
         t = await s.scalar(select(FaultTicket).where(FaultTicket.id == tid))
         assert d1 is not None and d1.status == "TIMEOUT_REASSIGNED"
         assert d1.status in DISPATCH_TERMINAL_STATES
@@ -444,8 +478,12 @@ async def test_rework_dispatch_sla_timeout_recycle_recovers_consistent_states(
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         rw = await s.scalar(select(ReworkOrder).where(ReworkOrder.id == rework["id"]))
-        d1 = await s.scalar(select(DispatchRecord).where(DispatchRecord.id == first["id"]))
-        d2 = await s.scalar(select(DispatchRecord).where(DispatchRecord.id == second["id"]))
+        d1 = await s.scalar(
+            select(DispatchRecord).where(DispatchRecord.id == first["id"])
+        )
+        d2 = await s.scalar(
+            select(DispatchRecord).where(DispatchRecord.id == second["id"])
+        )
         t = await s.scalar(select(FaultTicket).where(FaultTicket.id == tid))
         assert rw is not None and rw.status == "DISPATCHED"
         assert d1 is not None and d1.status == "TIMEOUT_REASSIGNED"
@@ -489,10 +527,14 @@ async def test_concurrent_dispatch_respects_technician_active_cap(
         ("SL-ZZ-JS-0001", "task-23 并发预置1"),
         ("SL-ZZ-JS-0002", "task-23 并发预置2"),
     ):
-        await _create_ticket_and_dispatch(api_client, point_code=point_code, title=title)
+        await _create_ticket_and_dispatch(
+            api_client, point_code=point_code, title=title
+        )
 
     # 新建 2 个金水区点位（2 个种子点位已各挂 1 张 LAMP_OUT 活跃单）
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     region_id = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")["region_id"]
     new_points: list[dict[str, Any]] = []
     for code, name in (("SL-REG-01", "回归并发点位1"), ("SL-REG-02", "回归并发点位2")):
@@ -531,7 +573,9 @@ async def test_concurrent_dispatch_respects_technician_active_cap(
     t2 = await _new_ticket(int(new_points[1]["id"]), "task-23 并发派工2")
 
     cands = (
-        await api_client.get(f"/api/v1/tickets/{t1}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{t1}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     cand = next(c for c in cands if c["username"] == "tech1")
     assert cand["active_dispatch_count"] == 2
@@ -553,10 +597,16 @@ async def test_concurrent_dispatch_respects_technician_active_cap(
             await release.wait()
         return count
 
-    monkeypatch.setattr(dispatch_service, "_count_active_dispatches", synchronized_count)
+    monkeypatch.setattr(
+        dispatch_service, "_count_active_dispatches", synchronized_count
+    )
 
-    first_headers = await ticket_operation_headers(api_client, admin_hdr, t1, "dispatch")
-    second_headers = await ticket_operation_headers(api_client, admin_hdr, t2, "dispatch")
+    first_headers = await ticket_operation_headers(
+        api_client, admin_hdr, t1, "dispatch"
+    )
+    second_headers = await ticket_operation_headers(
+        api_client, admin_hdr, t2, "dispatch"
+    )
 
     async def _dispatch(tid: int, headers: dict[str, str]) -> Response:
         return await api_client.post(
@@ -593,7 +643,9 @@ async def test_concurrent_dispatch_respects_technician_active_cap(
                     )
                     await asyncio.sleep(0.02)
         release.set()
-        results = await asyncio.wait_for(asyncio.gather(first_task, second_task), timeout=15)
+        results = await asyncio.wait_for(
+            asyncio.gather(first_task, second_task), timeout=15
+        )
     finally:
         release.set()
         tasks = [task for task in (first_task, second_task) if task is not None]
@@ -620,9 +672,13 @@ async def test_concurrent_dispatch_respects_technician_active_cap(
 
         # 被拒一方工单保持 PENDING_DISPATCH 可再派，且未残留任何派工行
         loser_tid = t1 if results[0] is loser else t2
-        loser_ticket = await s.scalar(select(FaultTicket).where(FaultTicket.id == loser_tid))
+        loser_ticket = await s.scalar(
+            select(FaultTicket).where(FaultTicket.id == loser_tid)
+        )
         loser_dispatch_cnt = await s.scalar(
-            select(func.count(DispatchRecord.id)).where(DispatchRecord.ticket_id == loser_tid)
+            select(func.count(DispatchRecord.id)).where(
+                DispatchRecord.ticket_id == loser_tid
+            )
         )
         assert loser_ticket is not None and loser_ticket.status == "PENDING_DISPATCH"
         assert loser_dispatch_cnt == 0

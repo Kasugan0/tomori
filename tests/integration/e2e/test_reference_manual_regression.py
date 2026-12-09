@@ -5,8 +5,17 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 from playwright.sync_api import Page
 
-from integration.e2e.conftest import api_get, api_login, create_lighting_point, login, select_option
-from integration.e2e.test_candidate_decisions_regression import _analyze_with, _message_box_click
+from integration.e2e.conftest import (
+    api_get,
+    api_login,
+    create_lighting_point,
+    login,
+    select_option,
+)
+from integration.e2e.test_candidate_decisions_regression import (
+    _analyze_with,
+    _message_box_click,
+)
 
 
 def test_reference_only_modified_becomes_manual_ticket(
@@ -51,13 +60,18 @@ def test_reference_only_modified_becomes_manual_ticket(
         d["candidate_id"] == candidate["candidate_id"] and d["decision"] == "modified"
         for d in request["candidate_decisions"]
     )
-    detail = api_get(backend_server, inspector, f"/api/v1/tickets/{response.json()['id']}")
+    detail = api_get(
+        backend_server, inspector, f"/api/v1/tickets/{response.json()['id']}"
+    )
     assert detail.status_code == 200, detail.text
     assert any(
         row["action"] == "TICKET_CREATED"
         and any(
-            d["candidate_id"] == candidate["candidate_id"] and d["decision"] == "modified"
-            for d in (row.get("business_snapshot_json") or {}).get("candidate_decisions", [])
+            d["candidate_id"] == candidate["candidate_id"]
+            and d["decision"] == "modified"
+            for d in (row.get("business_snapshot_json") or {}).get(
+                "candidate_decisions", []
+            )
         )
         for row in detail.json()["timeline"]
     )

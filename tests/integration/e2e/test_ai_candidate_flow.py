@@ -1,22 +1,32 @@
-"""AI candidate flow E2E: real upload -> real `POST /tickets/ai-candidates` -> frozen UI anchors.
+"""AI candidate flow E2E: real upload -> real `POST\
+ /tickets/ai-candidates` -> frozen UI anchors.
 
 Two real backends are exercised:
 
-* `18142` (`YOLO_INFERENCE_MODE=auto`, no custom weights) -> the OpenCV baseline runs and
-  produces real candidates, so `D-30` reference boxes render as grey dashed rectangles that
+* `18142` (`YOLO_INFERENCE_MODE=auto`, no custom weights) -> the\
+ OpenCV baseline runs and
+  produces real candidates, so `D-30` reference boxes render as\
+ grey dashed rectangles that
   are *not* selectable as faults and the submit button stays hard-gated.
-* `18143` + frontend `15175` (`YOLO_INFERENCE_MODE=strict_custom`) -> the backend refuses to
+* `18143` + frontend `15175`\
+ (`YOLO_INFERENCE_MODE=strict_custom`) -> the backend refuses to
   silently degrade and returns `503 VISION_DISABLED` with
-  `details.fallback.action == "MANUAL_REPORT"`; the frontend must reveal the fallback alert
-  and auto-enter manual-report mode, after which a real manual ticket can still be created.
+  `details.fallback.action == "MANUAL_REPORT"`; the frontend\
+ must reveal the fallback alert
+  and auto-enter manual-report mode, after which a real manual\
+ ticket can still be created.
 
-Each AI test creates its own fresh lighting point via `POST /lighting-points` so the real
+Each AI test creates its own fresh lighting point via `POST\
+ /lighting-points` so the real
 `409 DUPLICATE_ACTIVE_TICKET` guard (per point + fault type) never fires across tests.
 
-NOTE (deviation already reported to Lead): `docs/DESIGN.md:1189` names the fallback anchor
-`vision-fallback-banner`, but `src/frontend/src/views/inspection/InspectionReportView.vue:660`
+NOTE (deviation already reported to Lead): `docs/DESIGN.md:1189`\
+ names the fallback anchor
+`vision-fallback-banner`, but\
+ `src/frontend/src/views/inspection/InspectionReportView.vue:660`
 implements `inspection-vision-disabled` with `data-code` + `data-fallback-action`.
-`src/frontend/src` is the frozen implementation, so the assertions target the real anchor.
+`src/frontend/src` is the frozen implementation, so the\
+ assertions target the real anchor.
 """
 
 from __future__ import annotations
@@ -52,7 +62,9 @@ def test_ai_candidates_baseline_d30_reference_boxes_default_unselected(
 
     login(page, frontend_url, "inspector1")
     page.wait_for_url("**/inspection/new", timeout=20_000)
-    select_option(page, "inspection-pole-select", f"inspection-pole-option-{point_code}")
+    select_option(
+        page, "inspection-pole-select", f"inspection-pole-option-{point_code}"
+    )
     page.get_by_test_id("inspection-photo-input").set_input_files(
         str(e2e_upload_files["night_normal_lit"])
     )
@@ -64,7 +76,10 @@ def test_ai_candidates_baseline_d30_reference_boxes_default_unselected(
     )
 
     with page.expect_response(
-        lambda r: r.url.endswith("/api/v1/tickets/ai-candidates") and r.request.method == "POST"
+        lambda r: (
+            r.url.endswith("/api/v1/tickets/ai-candidates")
+            and r.request.method == "POST"
+        )
     ) as analyze_info:
         page.get_by_test_id("inspection-ai-analyze-btn").click()
     analyze_response = analyze_info.value
@@ -77,19 +92,29 @@ def test_ai_candidates_baseline_d30_reference_boxes_default_unselected(
     assert result["image_quality"]["scene_lighting"] == "night"
     candidates = result["candidates"]
     assert candidates, "基线推理应至少返回 1 个候选框"
-    ref_index = next(idx for idx, c in enumerate(candidates) if c["is_fault_candidate"] is False)
+    ref_index = next(
+        idx for idx, c in enumerate(candidates) if c["is_fault_candidate"] is False
+    )
     assert candidates[ref_index]["visual_signal_state"] == "NORMAL_LIT"
     assert body["ticket"] is None, "全部为参照候选时不得建单（docs/API.md §5 step 10）"
 
     # 前端渲染：候选列表 + 「本次未建单」提示 + 参照框未选中
-    page.get_by_test_id("inspection-candidates-list").wait_for(state="visible", timeout=20_000)
-    page.get_by_test_id("inspection-no-ticket-notice").wait_for(state="visible", timeout=20_000)
+    page.get_by_test_id("inspection-candidates-list").wait_for(
+        state="visible", timeout=20_000
+    )
+    page.get_by_test_id("inspection-no-ticket-notice").wait_for(
+        state="visible", timeout=20_000
+    )
 
     ref_card = page.get_by_test_id(f"inspection-candidate-item-{ref_index}")
     assert ref_card.get_attribute("data-is-fault-candidate") == "false"
     assert "is-ref-card" in (ref_card.get_attribute("class") or "")
-    assert ref_card.get_attribute("data-decision") == "pending", "参照候选默认不得被选中"
-    assert page.get_by_test_id(f"inspection-candidate-confirm-{ref_index}").is_disabled()
+    assert ref_card.get_attribute("data-decision") == "pending", (
+        "参照候选默认不得被选中"
+    )
+    assert page.get_by_test_id(
+        f"inspection-candidate-confirm-{ref_index}"
+    ).is_disabled()
 
     # 灰虚线参照框：真实 computed style 必须是 dashed（.bbox-overlay-rect.is-reference）
     bbox = page.get_by_test_id(f"inspection-candidate-bbox-{ref_index}")
@@ -111,7 +136,8 @@ def test_vision_disabled_503_reveals_fallback_banner_and_manual_mode(
     strict_vision_backend: str,
     e2e_upload_files: dict[str, object],
 ) -> None:
-    """`strict_custom` 无自定义权重 -> 真实 503 VISION_DISABLED -> 兜底横幅 + 人工模式建单."""
+    """`strict_custom` 无自定义权重 -> 真实 503 VISION_DISABLED -> 兜底横幅\
+ + 人工模式建单."""
     admin_token = api_login(strict_vision_backend, "admin")
     point_code = "SL-E2E-VIS-0001"
     create_lighting_point(strict_vision_backend, admin_token, point_code=point_code)
@@ -119,19 +145,25 @@ def test_vision_disabled_503_reveals_fallback_banner_and_manual_mode(
     page.set_viewport_size({"width": 1440, "height": 900})
     login(page, strict_vision_frontend, "inspector1")
     page.wait_for_url("**/inspection/new", timeout=20_000)
-    select_option(page, "inspection-pole-select", f"inspection-pole-option-{point_code}")
+    select_option(
+        page, "inspection-pole-select", f"inspection-pole-option-{point_code}"
+    )
     page.get_by_test_id("inspection-photo-input").set_input_files(
         str(e2e_upload_files["occluded_fault"])
     )
 
     with page.expect_response(
-        lambda r: r.url.endswith("/api/v1/tickets/ai-candidates") and r.request.method == "POST"
+        lambda r: (
+            r.url.endswith("/api/v1/tickets/ai-candidates")
+            and r.request.method == "POST"
+        )
     ) as analyze_info:
         page.get_by_test_id("inspection-ai-analyze-btn").click()
     error_response = analyze_info.value
     assert error_response.status == 503, error_response.text()
 
-    # D3 兜底契约：fallback.action / resubmit_required / message_key，且不含 evidence_ids
+    # D3 兜底契约：fallback.action / resubmit_required / message_key，且不含
+    # evidence_ids
     error_body = error_response.json()["error"]
     assert error_body["code"] == "VISION_DISABLED"
     fallback = error_body["details"]["fallback"]
@@ -153,7 +185,9 @@ def test_vision_disabled_503_reveals_fallback_banner_and_manual_mode(
         ".textContent.includes('提交人工报障单')",
         timeout=20_000,
     )
-    page.get_by_test_id("inspection-fault-desc-input").fill("视觉识别不可用，按人工判定报障")
+    page.get_by_test_id("inspection-fault-desc-input").fill(
+        "视觉识别不可用，按人工判定报障"
+    )
 
     submit_button = page.get_by_test_id("inspection-submit-btn")
     assert submit_button.is_enabled(), "已选点位 + 人工模式 + 已选图 -> 应允许人工提交"
@@ -191,7 +225,9 @@ def test_ai_candidates_endpoint_contract_via_direct_api(
     payload = resp.json()
     assert payload["ticket"] is None
     assert payload["evidences"][0]["evidence_type"] == "INSPECTION_PHOTO"
-    assert payload["evidences"][0]["ticket_id"] is None, "step 10 孤儿证据 ticket_id 必须为 NULL"
+    assert payload["evidences"][0]["ticket_id"] is None, (
+        "step 10 孤儿证据 ticket_id 必须为 NULL"
+    )
 
     with (
         _localhost_client() as client,
@@ -246,7 +282,9 @@ def test_multi_image_upload_creates_evidence_tabs(
     page.set_viewport_size({"width": 1440, "height": 900})
     login(page, frontend_url, "inspector1")
     page.wait_for_url("**/inspection/new", timeout=20_000)
-    select_option(page, "inspection-pole-select", f"inspection-pole-option-{point_code}")
+    select_option(
+        page, "inspection-pole-select", f"inspection-pole-option-{point_code}"
+    )
     lighting = page.get_by_text("巡查光照提示", exact=True).locator("..")
     lighting.locator(".el-select__wrapper").click()
     labels = {"night": "夜间 (night)", "auto": "自动测光 (auto)"}
@@ -258,7 +296,10 @@ def test_multi_image_upload_creates_evidence_tabs(
         ]
     )
     with page.expect_response(
-        lambda r: r.url.endswith("/api/v1/tickets/ai-candidates") and r.request.method == "POST"
+        lambda r: (
+            r.url.endswith("/api/v1/tickets/ai-candidates")
+            and r.request.method == "POST"
+        )
     ) as analyze_info:
         page.get_by_test_id("inspection-ai-analyze-btn").click()
     response = analyze_info.value
@@ -268,7 +309,9 @@ def test_multi_image_upload_creates_evidence_tabs(
     assert len(body["evidences"]) == 2
     assert all(ev["ai_result_json"]["inference_mode"] for ev in body["evidences"])
 
-    page.get_by_test_id("inspection-ai-status").wait_for(state="visible", timeout=20_000)
+    page.get_by_test_id("inspection-ai-status").wait_for(
+        state="visible", timeout=20_000
+    )
     assert page.get_by_test_id("inspection-candidates-list").is_visible()
     tabs = page.get_by_role("button", name=re.compile(r"^第 \d+ 张$"))
     assert tabs.count() == 2, tabs.count()
@@ -283,7 +326,9 @@ def test_multi_image_upload_creates_evidence_tabs(
     second_path = f"**/api/v1/evidence/{evidence_ids[1]}/raw"
 
     def fail_second(route: Route) -> None:
-        route.fulfill(status=500, content_type="application/json", body='{"error":"failed"}')
+        route.fulfill(
+            status=500, content_type="application/json", body='{"error":"failed"}'
+        )
 
     page.route(second_path, fail_second)
     with page.expect_response(
@@ -342,9 +387,14 @@ def test_corrupt_stored_evidence_shows_placeholder_and_revokes_blob(
       };
     })()""")
     login(page, frontend_url, "inspector1")
-    select_option(page, "inspection-pole-select", f"inspection-pole-option-{point_code}")
+    select_option(
+        page, "inspection-pole-select", f"inspection-pole-option-{point_code}"
+    )
     page.get_by_test_id("inspection-photo-input").set_input_files(
-        [str(e2e_upload_files["night_normal_lit"]), str(e2e_upload_files["occluded_fault"])]
+        [
+            str(e2e_upload_files["night_normal_lit"]),
+            str(e2e_upload_files["occluded_fault"]),
+        ]
     )
     with page.expect_response(
         lambda response: (
@@ -382,10 +432,13 @@ def test_corrupt_stored_evidence_shows_placeholder_and_revokes_blob(
         expect(viewer).to_contain_text("暂无图像或无权访问", timeout=20_000)
         expect(image).to_have_count(0)
         page.wait_for_function(
-            """(size) => {
+            (
+                """(size) => {
           const matching = window.__e2eCreatedBlobs.filter(blob => blob.size === size);
-          return matching.length === 1 && window.__e2eRevokedBlobs.includes(matching[0].url);
-        }""",
+          return matching.length === 1 && """
+                """window.__e2eRevokedBlobs.includes(matching[0].url);
+        }"""
+            ),
             arg=len(corrupted),
         )
     finally:

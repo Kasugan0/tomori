@@ -1,3 +1,5 @@
+"""Coordinate caller-owned upload files with database commit and rollback outcomes."""
+
 from __future__ import annotations
 
 import asyncio
@@ -33,9 +35,10 @@ async def join_task[T](task: asyncio.Task[T]) -> T:
 
 
 class FileJournal:
-    """Track files in a controlled upload directory shared only by cooperating processes.
+    """Track files in a controlled upload directory shared by cooperating processes.
 
-    Identity checks before unlink are non-atomic and do not protect hostile directory mutation.
+    Identity checks before unlink are non-atomic and do not protect hostile directory
+    mutation.
     """
 
     def __init__(self) -> None:
@@ -53,6 +56,10 @@ class FileJournal:
             raise RuntimeError(f"media identity changed: {path}")
         self._identities[path] = identity
         self.owned_paths.add(path)
+
+    def owned_identity(self, path: Path) -> tuple[int, int]:
+        """Return the device and inode recorded when the caller registered the file."""
+        return self._identities[path]
 
     def discard_owned(self, path: Path) -> None:
         if path not in self.owned_paths:
@@ -81,7 +88,9 @@ class FileJournal:
                 try:
                     created_stat = os.fstat(created.fileno())
                 except OSError as retry_error:
-                    first_error.add_note(f"annotation fstat retry failed: {retry_error!r}")
+                    first_error.add_note(
+                        f"annotation fstat retry failed: {retry_error!r}"
+                    )
                     raise first_error from None
             self.track_created(path, created_stat)
         except BaseException as original:
@@ -94,7 +103,9 @@ class FileJournal:
         created.close()
         return analysis_id, path
 
-    async def run_worker(self, func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    async def run_worker(
+        self, func: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+    ) -> T:
         if self._worker is not None and not self._worker.done():
             raise RuntimeError("media worker already running")
         task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
@@ -160,4 +171,6 @@ class FileJournal:
             if errors:
                 raise ExceptionGroup("media cleanup failed", errors)
         elif self.state is JournalState.UNKNOWN:
-            logger.warning("media commit outcome unknown; retaining files: %s", self.owned_paths)
+            logger.warning(
+                "media commit outcome unknown; retaining files: %s", self.owned_paths
+            )

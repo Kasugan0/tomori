@@ -96,17 +96,22 @@ async def _seed(connection: AsyncConnection, code: str) -> None:
 
 async def _state(
     connection: AsyncConnection,
-) -> tuple[str, Sequence[Row[Any]], Sequence[Row[Any]], Sequence[Row[Any]], Sequence[Row[Any]]]:
+) -> tuple[
+    str, Sequence[Row[Any]], Sequence[Row[Any]], Sequence[Row[Any]], Sequence[Row[Any]]
+]:
     revision = (
         await connection.execute(text("SELECT version_num FROM alembic_version"))
     ).scalar_one()
     columns = (
         await connection.execute(
-            text("""
-        SELECT column_name, data_type, character_maximum_length, is_nullable, column_default
+            text(
+                """
+        SELECT column_name, data_type, character_maximum_length, """
+                """is_nullable, column_default
         FROM information_schema.columns WHERE table_schema = 'public'
         AND table_name = 'lighting_points' ORDER BY ordinal_position
-    """)
+    """
+            )
         )
     ).all()
     constraints = (
@@ -119,7 +124,9 @@ async def _state(
     """)
         )
     ).all()
-    points = (await connection.execute(text("SELECT * FROM lighting_points ORDER BY id"))).all()
+    points = (
+        await connection.execute(text("SELECT * FROM lighting_points ORDER BY id"))
+    ).all()
     regions = (
         await connection.execute(text("SELECT * FROM maintenance_regions ORDER BY id"))
     ).all()
@@ -143,14 +150,17 @@ async def _delete_point(connection: AsyncConnection, code: str) -> None:
 async def _cleanup(connection: AsyncConnection, code: str) -> None:
     await _delete_point(connection, code)
     await connection.execute(
-        text("DELETE FROM maintenance_regions WHERE region_code = :code"), {"code": code}
+        text("DELETE FROM maintenance_regions WHERE region_code = :code"),
+        {"code": code},
     )
 
 
 def test_pole_migration_round_trip() -> None:
     url = _url()
     verify_disposable_database(url, PREFIX)
-    asyncio.run(_run(url, lambda connection: _ensure_empty(connection, make_url(url).database)))
+    asyncio.run(
+        _run(url, lambda connection: _ensure_empty(connection, make_url(url).database))
+    )
     _migrate(url, "upgrade", REV5)
     code = f"t184-{uuid.uuid4().hex[:24]}"
     try:
@@ -168,7 +178,8 @@ def test_pole_migration_round_trip() -> None:
         asyncio.run(_run(url, lambda connection: _set_pole(connection, code, "P-184")))
         populated = asyncio.run(_run(url, _state))
         with pytest.raises(
-            Exception, match="Cannot downgrade: lighting_points.pole_number contains data"
+            Exception,
+            match="Cannot downgrade: lighting_points.pole_number contains data",
         ):
             _migrate(url, "downgrade", REV5)
         assert asyncio.run(_run(url, _state)) == populated

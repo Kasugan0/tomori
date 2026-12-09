@@ -1,3 +1,5 @@
+"""配置 Alembic 在线迁移与离线 SQL 生成。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +13,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 import tomori.models  # noqa: F401
 from tomori.db.base import Base
+from tomori.db.session import async_engine_url
 from tomori.settings import get_settings
 
 # this is the Alembic Config object, which provides
@@ -80,13 +83,15 @@ async def run_async_migrations() -> None:
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
+        url=async_engine_url(database_url),
         poolclass=pool.NullPool,
     )
 
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-
-    await connectable.dispose()
+    try:
+        async with connectable.connect() as connection:
+            await connection.run_sync(do_run_migrations)
+    finally:
+        await connectable.dispose()
 
 
 def run_migrations_online() -> None:

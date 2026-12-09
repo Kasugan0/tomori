@@ -56,7 +56,9 @@ def upgrade() -> None:
         "rework_orders",
         ["ticket_id"],
         unique=True,
-        postgresql_where=sa.text("status NOT IN ('PASSED', 'CLOSED_BY_REVIEW', 'CANCELLED')"),
+        postgresql_where=sa.text(
+            "status NOT IN ('PASSED', 'CLOSED_BY_REVIEW', 'CANCELLED')"
+        ),
     )
     op.create_index(
         "uq_audit_logs_idempotency",
@@ -64,7 +66,8 @@ def upgrade() -> None:
         ["actor_account_id", "method", "path", "idempotency_key"],
         unique=True,
         postgresql_where=sa.text(
-            "idempotency_key IS NOT NULL AND response_status >= 200 AND response_status < 300"
+            "idempotency_key IS NOT NULL "
+            "AND response_status >= 200 AND response_status < 300"
         ),
     )
 
@@ -102,14 +105,18 @@ def upgrade() -> None:
         "fault_tickets",
         ["region_id", "priority", "created_at"],
         unique=False,
-        postgresql_where=sa.text("status IN ('PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH')"),
+        postgresql_where=sa.text(
+            "status IN ('PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH')"
+        ),
     )
     op.create_index(
         "ix_fault_tickets_sla_scan",
         "fault_tickets",
         ["is_sla_overdue", "response_deadline_at", "repair_deadline_at"],
         unique=False,
-        postgresql_where=sa.text("status NOT IN ('CLOSED', 'CANCELLED', 'AI_CANDIDATE_PENDING')"),
+        postgresql_where=sa.text(
+            "status NOT IN ('CLOSED', 'CANCELLED', 'AI_CANDIDATE_PENDING')"
+        ),
     )
     op.create_index(
         "ix_fault_tickets_manual_review",
@@ -159,15 +166,21 @@ def downgrade() -> None:
     """Drop all 12 partial non-unique indexes and 6 partial unique indexes."""
     # Drop 12 partial non-unique indexes in reverse order
     op.drop_index("ix_notification_tasks_dead_letter", table_name="notification_tasks")
-    op.drop_index("ix_notification_tasks_recipient_unread", table_name="notification_tasks")
+    op.drop_index(
+        "ix_notification_tasks_recipient_unread", table_name="notification_tasks"
+    )
     op.drop_index("ix_notification_tasks_pending_due", table_name="notification_tasks")
     op.drop_index("ix_audit_logs_ticket_id", table_name="audit_logs")
-    op.drop_index("ix_dispatch_records_technician_active", table_name="dispatch_records")
+    op.drop_index(
+        "ix_dispatch_records_technician_active", table_name="dispatch_records"
+    )
     op.drop_index("ix_fault_tickets_manual_review", table_name="fault_tickets")
     op.drop_index("ix_fault_tickets_sla_scan", table_name="fault_tickets")
     op.drop_index("ix_fault_tickets_pending_dispatch", table_name="fault_tickets")
     op.drop_index("ix_fault_tickets_pending_candidates", table_name="fault_tickets")
-    op.drop_index("ix_scope_authorizations_account_id_active", table_name="scope_authorizations")
+    op.drop_index(
+        "ix_scope_authorizations_account_id_active", table_name="scope_authorizations"
+    )
     op.drop_index("ix_accounts_status", table_name="accounts")
     op.drop_index("ix_maintenance_regions_is_active", table_name="maintenance_regions")
 
@@ -177,4 +190,6 @@ def downgrade() -> None:
     op.drop_index("uq_dispatch_records_active_ticket", table_name="dispatch_records")
     op.drop_index("uq_fault_tickets_active_point_type", table_name="fault_tickets")
     op.drop_index("uq_business_rules_code_active", table_name="business_rules")
-    op.drop_index("uq_scope_authorizations_account_region_type", table_name="scope_authorizations")
+    op.drop_index(
+        "uq_scope_authorizations_account_region_type", table_name="scope_authorizations"
+    )

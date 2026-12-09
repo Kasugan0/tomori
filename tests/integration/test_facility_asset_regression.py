@@ -39,7 +39,9 @@ def _err(resp: Any) -> dict[str, Any]:
 
 
 async def _point_id(client: AsyncClient, headers: dict[str, str], code: str) -> int:
-    items = (await client.get("/api/v1/lighting-points", headers=headers)).json()["items"]
+    items = (await client.get("/api/v1/lighting-points", headers=headers)).json()[
+        "items"
+    ]
     return int(next(p for p in items if p["point_code"] == code)["id"])
 
 
@@ -51,7 +53,9 @@ async def _asset_id(
     importance: str | None = None,
 ) -> int:
     items = (
-        await client.get(f"/api/v1/facility-assets?lighting_point_id={point_id}", headers=headers)
+        await client.get(
+            f"/api/v1/facility-assets?lighting_point_id={point_id}", headers=headers
+        )
     ).json()["items"]
     if importance is None:
         return int(items[0]["id"])
@@ -111,7 +115,9 @@ async def test_facility_asset_pass_through_grades_confirmed_ticket_p2(
     r_conf = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=build_confirm_payload(r.json()["evidences"]),
-        headers=await ticket_operation_headers(api_client, insp_hdr, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, ticket_id, "confirm"
+        ),
     )
     assert r_conf.status_code == 200, r_conf.text
     # JS-0001 MAIN 路段 + HIGH 资产 -> R2 -> P2（确认时读取 importance）
@@ -142,8 +148,12 @@ async def test_facility_asset_validation_guards(
 
     # 2) 资产点位 != 显式 lighting_point_id -> 422
     async with AsyncSession(async_engine) as session:
-        tickets_before = await session.scalar(select(func.count()).select_from(FaultTicket))
-        evidences_before = await session.scalar(select(func.count()).select_from(FaultEvidence))
+        tickets_before = await session.scalar(
+            select(func.count()).select_from(FaultTicket)
+        )
+        evidences_before = await session.scalar(
+            select(func.count()).select_from(FaultEvidence)
+        )
     files_before = _uploaded_files(isolated_upload_dir)
     r_mismatch = await _ai_candidates(
         api_client,
@@ -160,8 +170,13 @@ async def test_facility_asset_validation_guards(
         "lighting_point_id": pt2,
     }
     async with AsyncSession(async_engine) as session:
-        assert await session.scalar(select(func.count()).select_from(FaultTicket)) == tickets_before
-        evidence_count = await session.scalar(select(func.count()).select_from(FaultEvidence))
+        assert (
+            await session.scalar(select(func.count()).select_from(FaultTicket))
+            == tickets_before
+        )
+        evidence_count = await session.scalar(
+            select(func.count()).select_from(FaultEvidence)
+        )
         assert evidence_count == evidences_before
     assert _uploaded_files(isolated_upload_dir) == files_before
 
@@ -209,7 +224,9 @@ async def test_asset_reverse_lookup_zero_candidate(api_client: AsyncClient) -> N
     assert response.json()["evidences"][0]["ticket_id"] is None
 
 
-async def test_asset_mismatch_denies_unauthorized_scope(api_client: AsyncClient) -> None:
+async def test_asset_mismatch_denies_unauthorized_scope(
+    api_client: AsyncClient,
+) -> None:
     inspector = await auth_headers_for(api_client, "inspector1")
     admin = await auth_headers_for(api_client, "admin")
     point_id = await _point_id(api_client, admin, "SL-ZZ-JS-0001")

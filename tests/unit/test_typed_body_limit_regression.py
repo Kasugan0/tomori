@@ -65,7 +65,9 @@ def app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 
     account = Account(id=1, username="inspector", status="ACTIVE", token_version=1)
     inspector = CurrentPrincipal(
-        account=account, role_code="INSPECTOR", authenticated_token_version=account.token_version
+        account=account,
+        role_code="INSPECTOR",
+        authenticated_token_version=account.token_version,
     )
     app.dependency_overrides[get_current_principal] = lambda: inspector
 
@@ -104,7 +106,11 @@ async def _drive(
             index, chunk = next(queue)
         except StopIteration:
             return {"type": "http.disconnect"}
-        return {"type": "http.request", "body": chunk, "more_body": index < len(chunks) - 1}
+        return {
+            "type": "http.request",
+            "body": chunk,
+            "more_body": index < len(chunks) - 1,
+        }
 
     async def send(message: Message) -> None:
         sent.append(dict(message))
@@ -116,8 +122,12 @@ async def _drive(
 def _envelope(sent: list[dict[str, Any]]) -> dict[str, Any]:
     """断言无双响应并返回解析后的错误信封。"""
     starts = [m for m in sent if m["type"] == "http.response.start"]
-    assert len(starts) == 1, f"无双响应要求恰好一条 response.start，实际 {len(starts)} 条"
-    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    assert len(starts) == 1, (
+        f"无双响应要求恰好一条 response.start，实际 {len(starts)} 条"
+    )
+    body = b"".join(
+        m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+    )
     envelope: dict[str, Any] = json.loads(body)
     envelope["_status"] = starts[0]["status"]
     return envelope
@@ -166,7 +176,11 @@ async def test_chunked_body_over_limit_returns_single_413(
 ) -> None:
     """分块累积超限 → 中间件唯一 413 `IMAGE_SIZE_EXCEEDED`，且恰好一条响应。"""
     resolved = sizes(LIMIT)
-    chunks = _multipart_chunks(resolved) if kind == "multipart" else [b"x" * n for n in resolved]
+    chunks = (
+        _multipart_chunks(resolved)
+        if kind == "multipart"
+        else [b"x" * n for n in resolved]
+    )
     sent = await _drive(app, headers, path, chunks)
     envelope = _envelope(sent)
     assert envelope["_status"] == 413
@@ -188,7 +202,9 @@ def _padded(body: bytes, limit: int) -> bytes:
         pytest.param(
             _TICKETS,
             _MULTIPART,
-            b'--lim\r\nContent-Disposition: form-data; name="title"\r\n\r\nx\r\n--lim--\r\n',
+            b"--lim\r\n"
+            b'Content-Disposition: form-data; name="title"\r\n\r\n'
+            b"x\r\n--lim--\r\n",
             id="manual-multipart-tickets",
         ),
     ],
@@ -218,18 +234,25 @@ async def test_chunked_body_at_exact_limit_passes_middleware(
     assert envelope["error"]["code"] == VALIDATION_ERROR
 
 
-async def test_typed_body_at_exact_limit_creates_and_commits_region(app: FastAPI) -> None:
-    """Exercise typed parsing and the real create route; persistence is an in-memory session spy."""
+async def test_typed_body_at_exact_limit_creates_and_commits_region(
+    app: FastAPI,
+) -> None:
+    """Exercise typed parsing and the real create route; \
+persistence is an in-memory session spy."""
     added: list[object] = []
     committed: list[object] = []
     events: list[str] = []
     account = Account(id=2, username="admin", status="ACTIVE", token_version=1)
     admin = CurrentPrincipal(
-        account=account, role_code="ADMIN", authenticated_token_version=account.token_version
+        account=account,
+        role_code="ADMIN",
+        authenticated_token_version=account.token_version,
     )
 
     class RegionSession:
-        async def execute(self, statement: object, params: dict[str, str] | None = None) -> None:
+        async def execute(
+            self, statement: object, params: dict[str, str] | None = None
+        ) -> None:
             events.append(params["lock_name"] if params else "region lock")
 
         async def scalar(self, statement: object) -> Account:
@@ -269,7 +292,13 @@ async def test_typed_body_at_exact_limit_creates_and_commits_region(app: FastAPI
     assert envelope["region_code"] == payload["region_code"]
     assert envelope["name"] == payload["name"]
     assert envelope["id"] == 42
-    assert events == ["tomori:actor-auth:2", "region lock", "flush", "commit", "refresh"]
+    assert events == [
+        "tomori:actor-auth:2",
+        "region lock",
+        "flush",
+        "commit",
+        "refresh",
+    ]
     regions = [value for value in committed if isinstance(value, MaintenanceRegion)]
     assert len(regions) == 1
     region = regions[0]

@@ -26,16 +26,17 @@ async def _observe_candidate_error(page: Page, path: str) -> None:
     # The next page-side poll runs after the XHR event and its Axios/Vue microtasks.
     await page.evaluate(
         """path => {
-            const open = XMLHttpRequest.prototype.open;
-            XMLHttpRequest.prototype.open = function(method, url, ...args) {
-                open.call(this, method, url, ...args);
-                if (method !== 'GET' || new URL(url, document.baseURI).pathname !== path) return;
-                XMLHttpRequest.prototype.open = open;
-                this.addEventListener('loadend', () => {
-                    window.__candidateResponseStatus = this.status;
-                }, { once: true });
-            };
-        }""",
+    const open = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function(method, url, ...args) {
+        open.call(this, method, url, ...args);
+        if (method !== 'GET'
+            || new URL(url, document.baseURI).pathname !== path) return;
+        XMLHttpRequest.prototype.open = open;
+        this.addEventListener('loadend', () => {
+            window.__candidateResponseStatus = this.status;
+        }, { once: true });
+    };
+}""",
         path,
     )
 
@@ -46,7 +47,9 @@ def _artifact_capture() -> None:
 
 
 @pytest.mark.parametrize("case", ["stale500", "current500", "current401"])
-async def test_candidate_error_context(backend_server: str, frontend_url: str, case: str) -> None:
+async def test_candidate_error_context(
+    backend_server: str, frontend_url: str, case: str
+) -> None:
     admin = api_login(backend_server, "admin")
     inspector = api_login(backend_server, "inspector1")
     pa = create_lighting_point(backend_server, admin, point_code=f"SL-CERR-A-{case}")
@@ -102,16 +105,27 @@ async def test_candidate_error_context(backend_server: str, frontend_url: str, c
             await asyncio.wait_for(delivered.wait(), 10)
             if case == "current401":
                 await page.wait_for_url("**/login?**")
-                assert await page.evaluate("sessionStorage.getItem('tomori_access_token')") is None
+                assert (
+                    await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+                    is None
+                )
             elif case == "current500":
                 await page.get_by_text("候选请求注入失败", exact=False).first.wait_for(
                     state="visible"
                 )
-                assert await page.evaluate("sessionStorage.getItem('tomori_access_token')") == admin
+                assert (
+                    await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+                    == admin
+                )
             else:
                 await page.wait_for_function("window.__candidateResponseStatus === 500")
-                assert await page.get_by_text("候选请求注入失败", exact=False).count() == 0
-                assert await page.evaluate("sessionStorage.getItem('tomori_access_token')") == admin
+                assert (
+                    await page.get_by_text("候选请求注入失败", exact=False).count() == 0
+                )
+                assert (
+                    await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+                    == admin
+                )
                 await expect(selected).to_contain_text(no_b)
             assert hits == [("GET", candidate_path)]
         finally:

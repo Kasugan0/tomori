@@ -1,4 +1,4 @@
-"""统一数据库迁移与可选演示数据初始化 CLI（`tomori init-db` / `tomori seed-demo`）。"""
+"""统一数据库迁移与演示数据初始化 CLI（`tomori init-db` / `tomori seed-demo`）。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from alembic import command
 from alembic.config import Config
 
 from tomori.db import session as db_session_mod
-from tomori.services.auth import seed_demo_data
+from tomori.services.seeding import seed_demo_data
 from tomori.settings import Settings, get_settings
 
 DemoSeedProfile = Literal["basic", "rich"]
@@ -37,7 +37,8 @@ def _resolve_alembic_ini(explicit_path: str | None = None) -> Path:
         return repo_candidate
 
     raise FileNotFoundError(
-        "Alembic config file 'alembic.ini' not found in current directory or backend directory"
+        "Alembic config file 'alembic.ini' not found in current "
+        "directory or backend directory"
     )
 
 
@@ -49,7 +50,9 @@ def run_upgrade_head(settings: Settings, *, alembic_ini: str | None = None) -> N
     if script_loc and not Path(script_loc).is_absolute():
         resolved_loc = (ini_path.parent / script_loc).resolve()
         alembic_cfg.set_main_option("script_location", str(resolved_loc))
-    alembic_cfg.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+    alembic_cfg.set_main_option(
+        "sqlalchemy.url", settings.database_url.replace("%", "%%")
+    )
     command.upgrade(alembic_cfg, "head")
 
 
@@ -59,9 +62,7 @@ async def _seed_demo_once(*, profile: DemoSeedProfile | None = None) -> dict[str
         async with session_factory() as session, session.begin():
             return await seed_demo_data(session, profile=profile)
     finally:
-        await db_session_mod.get_engine().dispose()
-        db_session_mod.get_engine.cache_clear()
-        db_session_mod.get_async_sessionmaker.cache_clear()
+        await db_session_mod.dispose_engine()
 
 
 def _is_production(settings: Settings) -> bool:
@@ -76,7 +77,8 @@ def _cmd_init_db(
     settings = get_settings()
     if settings.seed_demo and _is_production(settings):
         logger.error(
-            "Refusing to seed demo accounts in production (APP_ENV=production, SEED_DEMO=true)"
+            "Refusing to seed demo accounts in production "
+            "(APP_ENV=production, SEED_DEMO=true)"
         )
         return 1
 
@@ -112,29 +114,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     init_parser = subparsers.add_parser(
         "init-db",
-        help="Run Alembic upgrade head and optionally seed demo data when SEED_DEMO=true",
+        help=(
+            "Run Alembic upgrade head and optionally seed demo data when SEED_DEMO=true"
+        ),
     )
     init_parser.add_argument(
-        "--alembic-ini",
-        default=None,
-        help="Optional explicit path to alembic.ini",
+        "--alembic-ini", default=None, help="Optional explicit path to alembic.ini"
     )
     init_parser.add_argument(
         "--profile",
         choices=("basic", "rich"),
         default=None,
-        help="Optional demo seed profile override (basic or rich; defaults to SEED_DEMO_PROFILE)",
+        help="Optional demo seed profile override (defaults to SEED_DEMO_PROFILE)",
     )
-
     seed_parser = subparsers.add_parser(
-        "seed-demo",
-        help="Idempotently seed demo accounts, assets, and scenarios",
+        "seed-demo", help="Idempotently seed demo accounts, assets, and scenarios"
     )
     seed_parser.add_argument(
         "--profile",
         choices=("basic", "rich"),
         default=None,
-        help="Demo seed profile (basic or rich; defaults to SEED_DEMO_PROFILE)",
+        help="Demo seed profile (defaults to SEED_DEMO_PROFILE)",
     )
     return parser
 

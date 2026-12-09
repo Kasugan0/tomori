@@ -58,18 +58,24 @@ def _assert_materials(rows: list[dict[str, Any]]) -> None:
         assert actual["material_name"] == expected["material_name"]
         assert Decimal(str(actual["quantity"])) == Decimal(expected["quantity"])
         assert actual["unit"] == expected["unit"]
-        assert (None if actual["unit_price"] is None else Decimal(str(actual["unit_price"]))) == (
+        assert (
+            None if actual["unit_price"] is None else Decimal(str(actual["unit_price"]))
+        ) == (
             None if expected["unit_price"] is None else Decimal(expected["unit_price"])
         )
 
 
 @pytest.mark.parametrize("quantity", [None, "-0.001", "0.0001", "NaN"])
 @pytest.mark.parametrize("schema", [CompleteRepairIn, RepairProcessPatchIn])
-def test_material_quantity_invalid_contract(schema: type[BaseModel], quantity: object) -> None:
+def test_material_quantity_invalid_contract(
+    schema: type[BaseModel], quantity: object
+) -> None:
     material = {**MATERIALS[0], "quantity": quantity}
     data: dict[str, Any] = {"materials": [material]}
     if schema is CompleteRepairIn:
-        data.update({**SAFETY_OK, "arrived_at": datetime.now(UTC), "repair_summary": "完成"})
+        data.update(
+            {**SAFETY_OK, "arrived_at": datetime.now(UTC), "repair_summary": "完成"}
+        )
     with pytest.raises(ValidationError) as error:
         schema.model_validate(data)
     assert any(e["loc"] == ("materials", 0, "quantity") for e in error.value.errors())
@@ -77,7 +83,9 @@ def test_material_quantity_invalid_contract(schema: type[BaseModel], quantity: o
 
 async def _accepted(api_client: AsyncClient) -> tuple[int, int, dict[str, str]]:
     tech = await auth_headers_for(api_client, "tech1")
-    ticket_id, dispatch_id = await _create_ticket_and_dispatch(api_client, title="FR24 零数量")
+    ticket_id, dispatch_id = await _create_ticket_and_dispatch(
+        api_client, title="FR24 零数量"
+    )
     response = await api_client.post(
         f"/api/v1/dispatches/{dispatch_id}/accept",
         headers={**tech, "Idempotency-Key": new_idem_key("zero-accept")},
@@ -107,11 +115,15 @@ async def test_complete_preserves_zero_and_audits_row_count(
     detail = await api_client.get(f"/api/v1/repair-processes/{repair_id}", headers=tech)
     assert detail.status_code == 200, detail.text
     _assert_materials(detail.json()["materials"])
-    assert {row["id"] for row in detail.json()["materials"]} == set(body["material_usage_ids"])
+    assert {row["id"] for row in detail.json()["materials"]} == set(
+        body["material_usage_ids"]
+    )
     async with AsyncSession(async_engine) as session:
         rows = (
             await session.scalars(
-                select(MaterialUsage).where(MaterialUsage.repair_process_id == repair_id)
+                select(MaterialUsage).where(
+                    MaterialUsage.repair_process_id == repair_id
+                )
             )
         ).all()
         assert len(rows) == 2
@@ -246,15 +258,20 @@ async def _seed_material(connection: AsyncConnection) -> None:
     """)
     )
     await connection.execute(
-        text("""
+        text(
+            """
         INSERT INTO material_usages
-            (id, repair_process_id, ticket_id, material_code, material_name, quantity, unit)
+            (id, repair_process_id, ticket_id, material_code, """
+            """material_name, quantity, unit)
         VALUES (1, 1, 2, 'positive', 'Positive', 1, 'PCS')
-    """)
+    """
+        )
     )
 
 
-async def _reject_quantity(connection: AsyncConnection, quantity: int, constraint: str) -> None:
+async def _reject_quantity(
+    connection: AsyncConnection, quantity: int, constraint: str
+) -> None:
     with pytest.raises(IntegrityError) as error:
         async with connection.begin_nested():
             await connection.execute(
@@ -267,11 +284,14 @@ async def _reject_quantity(connection: AsyncConnection, quantity: int, constrain
 
 async def _insert_zero(connection: AsyncConnection) -> None:
     await connection.execute(
-        text("""
+        text(
+            """
         INSERT INTO material_usages
-            (id, repair_process_id, ticket_id, material_code, material_name, quantity, unit)
+            (id, repair_process_id, ticket_id, material_code, """
+            """material_name, quantity, unit)
         VALUES (2, 1, 2, 'zero', 'Zero', 0, 'PCS')
-    """)
+    """
+        )
     )
 
 
@@ -307,7 +327,9 @@ def test_migration_zero_quantity_round_trip() -> None:
     asyncio.run(
         _run(
             url,
-            lambda c: _reject_quantity(c, -1, "ck_material_usages_quantity_non_negative"),
+            lambda c: _reject_quantity(
+                c, -1, "ck_material_usages_quantity_non_negative"
+            ),
         )
     )
     asyncio.run(_run(url, _insert_zero))
@@ -327,6 +349,8 @@ def test_migration_zero_quantity_round_trip() -> None:
     asyncio.run(
         _run(
             url,
-            lambda c: _reject_quantity(c, -1, "ck_material_usages_quantity_non_negative"),
+            lambda c: _reject_quantity(
+                c, -1, "ck_material_usages_quantity_non_negative"
+            ),
         )
     )

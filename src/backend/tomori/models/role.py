@@ -1,3 +1,9 @@
+"""映射账号角色字典。
+
+角色代码唯一，取值限于 ADMIN、INSPECTOR 和 TECHNICIAN。每个角色保存
+必填的显示名称和可选的角色说明。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime

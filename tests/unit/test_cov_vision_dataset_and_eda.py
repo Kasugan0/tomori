@@ -6,14 +6,19 @@ from typing import Any
 import pytest
 
 from tomori.vision import eda
-from tomori.vision.dataset_prep import core, manifest_cli
-from tomori.vision.dataset_prep.core import (
-    DatasetPrepConfig,
-    DatasetSourceSpec,
-    _build_id_map,
+from tomori.vision.dataset_prep import (
+    coco,
+    images,
+    labels,
+    manifest_cli,
+    models,
+    sources,
 )
 from tomori.vision.dataset_prep.manifest_cli import _parse_source_arg, main
+from tomori.vision.dataset_prep.models import DatasetPrepConfig, DatasetSourceSpec
+from tomori.vision.dataset_prep.sources import _build_id_map
 from tomori.vision.eda import _percentiles
+from unit.test_vision_etl_and_eda import _write_noise_img
 
 
 def test_dataset_explicit_map_drops_unspecified_classes(tmp_path: Path) -> None:
@@ -47,7 +52,9 @@ def test_dataset_config_invalid_options_are_rejected(
     tmp_path: Path, kwargs: dict[str, Any], message: str
 ) -> None:
     with pytest.raises(ValueError, match=message):
-        DatasetPrepConfig((DatasetSourceSpec("x", tmp_path),), tmp_path / "out", **kwargs)
+        DatasetPrepConfig(
+            (DatasetSourceSpec("x", tmp_path),), tmp_path / "out", **kwargs
+        )
     with pytest.raises(ValueError, match="至少需要"):
         DatasetPrepConfig((), tmp_path / "out")
 
@@ -103,7 +110,9 @@ def test_eda_discovers_real_images_and_excludes_lfs_pointers(tmp_path: Path) -> 
 
     (tmp_path / "labels").mkdir()
     Image.new("RGB", (30, 20), "white").save(tmp_path / "image.jpg")
-    (tmp_path / "pointer.jpg").write_text("version https://git-lfs.github.com/spec/v1\n")
+    (tmp_path / "pointer.jpg").write_text(
+        "version https://git-lfs.github.com/spec/v1\n"
+    )
     (tmp_path / "video.mp4").write_bytes(b"video")
     (tmp_path / ".hidden").mkdir()
     Image.new("RGB", (2, 2)).save(tmp_path / ".hidden" / "hidden.png")
@@ -184,17 +193,17 @@ def test_eda_cli_rejects_malformed_source(tmp_path: Path) -> None:
 
 
 def test_coco_polygon_fallback_and_invalid_geometry() -> None:
-    assert core._extract_coco_xyxy_from_ann({"bbox": [2, 3, 4, 5]}) == (
+    assert coco._extract_coco_xyxy_from_ann({"bbox": [2, 3, 4, 5]}) == (
         "coco_bbox",
         (2, 3, 6, 8),
     )
-    assert core._extract_coco_xyxy_from_ann(
+    assert coco._extract_coco_xyxy_from_ann(
         {
             "bbox": ["broken", 0, 2, 3],
             "segmentation": [["bad", 1, 2, 3, 4, 5], [1, 2, 4, 2, 4, 8]],
         }
     ) == ("coco_polygon", (1, 2, 4, 8))
-    assert core._extract_coco_xyxy_from_ann({"bbox": [float("nan"), 0, 1, 1]}) is None
+    assert coco._extract_coco_xyxy_from_ann({"bbox": [float("nan"), 0, 1, 1]}) is None
 
 
 def test_coco_index_uses_image_id_and_avoids_ambiguous_fallback(tmp_path: Path) -> None:
@@ -212,12 +221,50 @@ def test_coco_index_uses_image_id_and_avoids_ambiguous_fallback(tmp_path: Path) 
         ],
     }
     (tmp_path / "annotations.json").write_text(json.dumps(data))
-    index = core._discover_coco_index(tmp_path)
+    _write_noise_img(tmp_path / "a/lamp.jpg", "a")
+    _write_noise_img(tmp_path / "b/lamp.jpg", "b")
+    index = coco._discover_coco_index(tmp_path)
     assert index is not None
-    assert index.by_basename["lamp.jpg"] is None
-    found = core._lookup_coco_entry(index, tmp_path, tmp_path / "a" / "lamp.jpg")
+    found = coco._lookup_coco_entry(index, tmp_path, tmp_path / "a" / "lamp.jpg")
     assert found == (80, 40, [("coco_bbox", "damaged", (1, 2, 4, 6))])
-    assert core._lookup_coco_entry(index, tmp_path, tmp_path / "unknown" / "lamp.jpg") is None
+    assert (
+        coco._lookup_coco_entry(index, tmp_path, tmp_path / "unknown" / "lamp.jpg")
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("labelled_path", "other_path"),
+    [
+        ("train/lamp.jpg", "val/lamp.jpg"),
+        ("train/lamp.jpg", "images/train/lamp.jpg"),
+        ("exports/lamp.jpg", None),
+    ],
+)
+def test_coco_source_matches_only_the_labelled_image(
+    tmp_path: Path, labelled_path: str, other_path: str | None
+) -> None:
+    labelled = tmp_path / "train/lamp.jpg"
+    _write_noise_img(labelled, "labelled")
+    if other_path is not None:
+        other = tmp_path / other_path
+        _write_noise_img(other, "unlabelled")
+        assert other.read_bytes() != labelled.read_bytes()
+    data = {
+        "images": [{"id": 1, "file_name": labelled_path, "width": 256, "height": 256}],
+        "categories": [{"id": 1, "name": "streetlight_on"}],
+        "annotations": [{"image_id": 1, "category_id": 1, "bbox": [32, 64, 64, 128]}],
+    }
+    (tmp_path / "annotations.json").write_text(json.dumps(data), encoding="utf-8")
+    spec = DatasetSourceSpec("sample", tmp_path, format_hint="coco")
+    stats = models.SourceStats("sample", str(tmp_path))
+    samples: list[models._ImageSample] = []
+
+    manifest_cli._scan_source(spec, min_box_px=1, stats=stats, samples=samples)
+
+    assert stats.skipped_missing_labels == int(other_path is not None)
+    assert [sample.image_path for sample in samples] == [labelled]
+    assert samples[0].boxes == [(0, 0.25, 0.5, 0.25, 0.5)]
 
 
 def test_yolo_parser_accounts_for_malformed_dropped_clipped_and_kept(
@@ -231,8 +278,8 @@ def test_yolo_parser_accounts_for_malformed_dropped_clipped_and_kept(
         "0 0.05 0.05 0.4 0.4\n0 0.5 0.5 0.001 0.001\n"
         "0 0.1 0.1 0.3 0.1 0.3 0.3\n"
     )
-    stats = core.SourceStats("sample", str(tmp_path))
-    boxes, had_rows = core._parse_yolo_labels(
+    stats = models.SourceStats("sample", str(tmp_path))
+    boxes, had_rows = labels._parse_yolo_labels(
         path,
         {0: (0, "on"), 1: (None, "drop")},
         upright_w=100,
@@ -269,8 +316,12 @@ def test_dataset_cli_real_small_dataset_creates_manifest(
         "names: [streetlight_on, streetlight_off, streetlight_damaged]\n"
     )
     for index in range(9):
-        image = Image.frombytes("RGB", (64, 64), random.Random(index).randbytes(64 * 64 * 3))
-        ImageDraw.Draw(image).rectangle((index % 3 * 8, 5, index % 3 * 8 + 8, 40), fill="white")
+        image = Image.frombytes(
+            "RGB", (64, 64), random.Random(index).randbytes(64 * 64 * 3)
+        )
+        ImageDraw.Draw(image).rectangle(
+            (index % 3 * 8, 5, index % 3 * 8 + 8, 40), fill="white"
+        )
         image.save(images / f"lamp-{index}.png")
         (labels / f"lamp-{index}.txt").write_text(f"{index % 3} 0.5 0.5 0.5 0.5\n")
     Image.new("RGB", (64, 64), "purple").save(images / "unlabelled.png")
@@ -313,7 +364,10 @@ def test_dataset_cli_real_small_dataset_creates_manifest(
         "video_id,labels_present,num_objects\nvideo-a,on,1\nvideo-a,off,invalid\nvideo-b,off,2\n"
     )
     report_dir = tmp_path / "report"
-    assert eda.main(["--source", f"merged={dataset_dir}", "--output-dir", str(report_dir)]) == 0
+    assert (
+        eda.main(["--source", f"merged={dataset_dir}", "--output-dir", str(report_dir)])
+        == 0
+    )
     report = json.loads((report_dir / "dataset_eda.json").read_text())
     dataset = report["datasets"][0]
     assert dataset["image_count"] == 9
@@ -341,56 +395,69 @@ def test_dataset_cli_real_small_dataset_creates_manifest(
 def test_all_exif_orientations_map_coordinates(
     orientation: int, expected: tuple[float, float]
 ) -> None:
-    assert core._transform_norm_point_for_exif(0.2, 0.3, orientation) == pytest.approx(expected)
+    assert images._transform_norm_point_for_exif(
+        0.2, 0.3, orientation
+    ) == pytest.approx(expected)
 
 
 def test_annotation_clip_reversed_bounds_nonfinite_and_size_threshold() -> None:
-    swapped, clipped, degenerate = core._clip_and_validate_xyxy(
+    swapped, clipped, degenerate = images._clip_and_validate_xyxy(
         0.8, 0.9, 0.2, 0.3, img_w=100, img_h=100, min_box_px=2
     )
     assert swapped == pytest.approx((0.5, 0.6, 0.6, 0.6))
     assert (clipped, degenerate) == (False, False)
-    assert core._clip_and_validate_xyxy(
+    assert images._clip_and_validate_xyxy(
         float("nan"), 0, 1, 1, img_w=100, img_h=100, min_box_px=2
     ) == (None, False, True)
     assert (
-        core._clip_and_validate_xyxy(0, 0, 0.02, 0.02, img_w=100, img_h=100, min_box_px=2)[2]
+        images._clip_and_validate_xyxy(
+            0, 0, 0.02, 0.02, img_w=100, img_h=100, min_box_px=2
+        )[2]
         is False
     )
-    assert core._clip_and_validate_xyxy(0, 0, 0, 1, img_w=100, img_h=100, min_box_px=2)[2] is True
+    assert (
+        images._clip_and_validate_xyxy(0, 0, 0, 1, img_w=100, img_h=100, min_box_px=2)[
+            2
+        ]
+        is True
+    )
 
 
 def test_phash_rejects_empty_and_corrupt_files(tmp_path: Path) -> None:
     path = tmp_path / "bad.jpg"
     path.write_bytes(b"")
     with pytest.raises(ValueError, match="空图片"):
-        core.compute_phash64(path)
+        images.compute_phash64(path)
     path.write_bytes(b"broken")
     with pytest.raises(ValueError, match="图片损坏"):
-        core.compute_phash64(path)
+        images.compute_phash64(path)
 
 
 def test_class_names_fallback_and_explicit_mapping(tmp_path: Path) -> None:
     (tmp_path / "data.yaml").write_text("names: [\n")
     (tmp_path / "classes.txt").write_text("on\n\noff\n")
-    assert core._parse_yaml_or_text_names(tmp_path) == {0: "on", 1: "off"}
-    (tmp_path / "data.yaml").write_text("names: {1: streetlight_off, 0: streetlight_on}\n")
-    assert core._parse_yaml_or_text_names(tmp_path) == {
+    assert sources._parse_yaml_or_text_names(tmp_path) == {0: "on", 1: "off"}
+    (tmp_path / "data.yaml").write_text(
+        "names: {1: streetlight_off, 0: streetlight_on}\n"
+    )
+    assert sources._parse_yaml_or_text_names(tmp_path) == {
         0: "streetlight_on",
         1: "streetlight_off",
     }
-    assert core._resolve_target_class_value(None) is None
-    assert core._resolve_target_class_value("DROP") is None
-    assert core._resolve_target_class_value(1) == 1
-    assert core._resolve_target_class_value("streetlight_on") == 0
+    assert sources._resolve_target_class_value(None) is None
+    assert sources._resolve_target_class_value("DROP") is None
+    assert sources._resolve_target_class_value(1) == 1
+    assert sources._resolve_target_class_value("streetlight_on") == 0
     with pytest.raises(ValueError, match="非法目标类别"):
-        core._resolve_target_class_value(99)
+        sources._resolve_target_class_value(99)
     with pytest.raises(ValueError, match="无法解析"):
-        core._resolve_target_class_value("no such class")
-    strict = DatasetSourceSpec("x", tmp_path, class_name_map={"broken": 2}, drop_unmapped=False)
-    assert core._resolve_name_to_target("broken", strict) == 2
+        sources._resolve_target_class_value("no such class")
+    strict = DatasetSourceSpec(
+        "x", tmp_path, class_name_map={"broken": 2}, drop_unmapped=False
+    )
+    assert sources._resolve_name_to_target("broken", strict) == 2
     with pytest.raises(ValueError, match="未映射类别"):
-        core._resolve_name_to_target("unknown", strict)
+        sources._resolve_name_to_target("unknown", strict)
 
 
 def test_materialize_symlink_replacement_and_hardlink_fallback(
@@ -427,7 +494,9 @@ def test_voc_dataset_cli_preserves_label_and_counts_invalid_boxes(
     images.mkdir(parents=True)
     labels.mkdir()
     for i in range(3):
-        image = Image.frombytes("RGB", (40, 40), random.Random(i).randbytes(40 * 40 * 3))
+        image = Image.frombytes(
+            "RGB", (40, 40), random.Random(i).randbytes(40 * 40 * 3)
+        )
         image.save(images / f"lamp{i}.png")
         (labels / f"lamp{i}.xml").write_text(
             "<annotation><size><width>40</width><height>40</height></size>"

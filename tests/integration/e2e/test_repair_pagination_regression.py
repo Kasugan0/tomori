@@ -16,7 +16,11 @@ from integration.e2e.conftest import (
     create_lighting_point,
     login,
 )
-from integration.e2e.test_deep_business_flows import _api_reject_dispatch, _create_ticket, _dispatch
+from integration.e2e.test_deep_business_flows import (
+    _api_reject_dispatch,
+    _create_ticket,
+    _dispatch,
+)
 
 
 def _retire(backend: str, token: str, path: str, status: str) -> None:
@@ -54,7 +58,9 @@ def _cancel(backend: str, token: str, ticket: int) -> None:
     assert response.status_code == 200, response.text
 
 
-def _reject_if_pending(backend: str, token: str, dispatch: int, pending: list[bool]) -> None:
+def _reject_if_pending(
+    backend: str, token: str, dispatch: int, pending: list[bool]
+) -> None:
     if pending[0]:
         _api_reject_dispatch(backend, token, dispatch, "E2E 验证结束")
 
@@ -68,40 +74,64 @@ def test_repair_workbench_loads_second_page_and_reports_failure(
     tech = api_login(backend_server, "tech1")
     first = None
     for i in range(101):
-        point = create_lighting_point(backend_server, admin, point_code=f"SL-TODO-{run_id}-{i:03d}")
+        point = create_lighting_point(
+            backend_server, admin, point_code=f"SL-TODO-{run_id}-{i:03d}"
+        )
         request.addfinalizer(
-            partial(_retire, backend_server, admin, f"lighting-points/{point}", "RETIRED")
+            partial(
+                _retire, backend_server, admin, f"lighting-points/{point}", "RETIRED"
+            )
         )
         ticket = _create_ticket(
-            backend_server, inspector, fault_type="OTHER", title=f"待办分页{i}", point_id=point
+            backend_server,
+            inspector,
+            fault_type="OTHER",
+            title=f"待办分页{i}",
+            point_id=point,
         )
         request.addfinalizer(partial(_cancel, backend_server, admin, ticket))
         dispatch = _dispatch(backend_server, admin, ticket)
         pending = [True]
-        request.addfinalizer(partial(_reject_if_pending, backend_server, tech, dispatch, pending))
+        request.addfinalizer(
+            partial(_reject_if_pending, backend_server, tech, dispatch, pending)
+        )
         if first is None:
             first = dispatch
         _api_reject_dispatch(backend_server, tech, dispatch, "当前无法处理")
         pending[0] = False
 
-    other_point = create_lighting_point(backend_server, admin, point_code=f"SL-TODO-{run_id}-OTHER")
+    other_point = create_lighting_point(
+        backend_server, admin, point_code=f"SL-TODO-{run_id}-OTHER"
+    )
     request.addfinalizer(
-        partial(_retire, backend_server, admin, f"lighting-points/{other_point}", "RETIRED")
+        partial(
+            _retire, backend_server, admin, f"lighting-points/{other_point}", "RETIRED"
+        )
     )
     other_ticket = _create_ticket(
-        backend_server, inspector, fault_type="OTHER", title="另一维修员待办", point_id=other_point
+        backend_server,
+        inspector,
+        fault_type="OTHER",
+        title="另一维修员待办",
+        point_id=other_point,
     )
     request.addfinalizer(partial(_cancel, backend_server, admin, other_ticket))
     tech2 = api_login(backend_server, "tech2")
     other_dispatch = _dispatch(backend_server, admin, other_ticket, username="tech2")
     request.addfinalizer(
-        partial(_api_reject_dispatch, backend_server, tech2, other_dispatch, "E2E 验证结束")
+        partial(
+            _api_reject_dispatch, backend_server, tech2, other_dispatch, "E2E 验证结束"
+        )
     )
-    other_response = api_get(backend_server, tech2, "/api/v1/dispatches?page=1&page_size=100")
+    other_response = api_get(
+        backend_server, tech2, "/api/v1/dispatches?page=1&page_size=100"
+    )
     assert other_response.status_code == 200, other_response.text
     other_ids = {item["id"] for item in other_response.json()["items"]}
     assert other_dispatch in other_ids and first not in other_ids
-    first_page = api_get(backend_server, tech, "/api/v1/dispatches?page=1&page_size=100")
+    first_page = api_get(
+        backend_server, tech, "/api/v1/dispatches?page=1&page_size=100"
+    )
     second = api_get(backend_server, tech, "/api/v1/dispatches?page=2&page_size=100")
     assert first_page.status_code == 200, first_page.text
     assert second.status_code == 200, second.text
@@ -131,7 +161,9 @@ def test_repair_workbench_loads_second_page_and_reports_failure(
     try:
         page.reload(wait_until="networkidle")
         assert hits
-        assert "待办后页错误" in page.get_by_test_id("error-banner-message").inner_text()
+        assert (
+            "待办后页错误" in page.get_by_test_id("error-banner-message").inner_text()
+        )
     finally:
         failure = sys.exception()
         try:

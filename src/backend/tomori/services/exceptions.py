@@ -164,4 +164,6 @@ class AppError(Exception):
         self.http_status = http_status
         self.message = message
         self.message_key = message_key or MESSAGE_KEY_BY_CODE[code]
-        self.details: dict[str, Any] | None = dict(details) if details is not None else None
+        self.details: dict[str, Any] | None = (
+            dict(details) if details is not None else None
+        )

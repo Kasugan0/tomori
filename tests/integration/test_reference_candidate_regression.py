@@ -1,4 +1,7 @@
-"""Reference candidate decisions are optional, traceable, and may be modified into faults."""
+(
+    """Reference candidate decisions are optional, traceable, and may be """
+    """modified into faults."""
+)
 
 from typing import Any
 
@@ -36,7 +39,9 @@ async def test_optional_reference_actions(
         images=[make_occluded_fault_png(), make_night_normal_lit_png()],
     )
     candidates = [
-        (ev["id"], c) for ev in body["evidences"] for c in ev["ai_result_json"]["candidates"]
+        (ev["id"], c)
+        for ev in body["evidences"]
+        for c in ev["ai_result_json"]["candidates"]
     ]
     fault_id, fault = next((e, c) for e, c in candidates if c["is_fault_candidate"])
     ref_id, ref = next((e, c) for e, c in candidates if not c["is_fault_candidate"])
@@ -54,7 +59,9 @@ async def test_optional_reference_actions(
     )
     assert result.status_code == 200, result.text
     audits = await _audit_rows(async_engine, body["ticket"]["id"])
-    snapshot = next(a.business_snapshot_json for a in audits if a.action == "TICKET_CONFIRMED")
+    snapshot = next(
+        a.business_snapshot_json for a in audits if a.action == "TICKET_CONFIRMED"
+    )
     assert snapshot is not None
     saved = snapshot["candidate_decisions"]
     assert {(d["evidence_id"], d["candidate_id"], d["decision"]) for d in saved} == {
@@ -75,7 +82,9 @@ async def test_reference_modification_can_replace_rejected_fault(
         images=[make_occluded_fault_png(), make_night_normal_lit_png()],
     )
     candidates = [
-        (ev["id"], c) for ev in body["evidences"] for c in ev["ai_result_json"]["candidates"]
+        (ev["id"], c)
+        for ev in body["evidences"]
+        for c in ev["ai_result_json"]["candidates"]
     ]
     fault_id, fault = next((e, c) for e, c in candidates if c["is_fault_candidate"])
     ref_id, ref = next((e, c) for e, c in candidates if not c["is_fault_candidate"])
@@ -98,13 +107,17 @@ async def test_reference_modification_can_replace_rejected_fault(
     modified = _decision(ref_id, ref["candidate_id"], "modified", fault_type="LAMP_OUT")
     assert (await attempt([reject, modified, modified.copy()])).status_code == 422
     assert (
-        await attempt([reject, _decision(ref_id, "unknown", "modified", fault_type="LAMP_OUT")])
+        await attempt(
+            [reject, _decision(ref_id, "unknown", "modified", fault_type="LAMP_OUT")]
+        )
     ).status_code == 422
     result = await attempt([reject, modified])
     assert result.status_code == 200, result.text
     assert result.json()["fault_type"] == "LAMP_OUT"
     audits = await _audit_rows(async_engine, body["ticket"]["id"])
-    snapshot = next(a.business_snapshot_json for a in audits if a.action == "TICKET_CONFIRMED")
+    snapshot = next(
+        a.business_snapshot_json for a in audits if a.action == "TICKET_CONFIRMED"
+    )
     assert snapshot is not None
     assert any(
         d["evidence_id"] == ref_id

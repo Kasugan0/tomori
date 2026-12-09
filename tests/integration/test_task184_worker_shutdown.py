@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from tomori.models.account import Account
 from tomori.models.notification_task import NotificationTask
-from tomori.services.auth import seed_demo_data
+from tomori.services.seeding import seed_demo_data
 from tomori.services.state_machine import create_notification_task
 from tomori.workers.notifier import notifier_loop
 
@@ -71,7 +71,9 @@ async def test_notifier_stops_after_inflight_delivery_and_restarts_without_dupli
     assert len(delivered) == 1
     async with factory() as session:
         rows = (
-            await session.scalars(select(NotificationTask).where(NotificationTask.id.in_(task_ids)))
+            await session.scalars(
+                select(NotificationTask).where(NotificationTask.id.in_(task_ids))
+            )
         ).all()
         assert sorted(row.status for row in rows) == ["PENDING", "SENT"]
 
@@ -102,7 +104,9 @@ async def test_notifier_stops_after_inflight_delivery_and_restarts_without_dupli
     assert set(delivered) == task_ids
     async with factory() as session:
         rows = (
-            await session.scalars(select(NotificationTask).where(NotificationTask.id.in_(task_ids)))
+            await session.scalars(
+                select(NotificationTask).where(NotificationTask.id.in_(task_ids))
+            )
         ).all()
         assert len(rows) == 2
         assert all(row.status == "SENT" for row in rows)

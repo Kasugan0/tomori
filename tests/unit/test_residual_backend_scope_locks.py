@@ -87,7 +87,9 @@ def test_validation_precedes_connection_and_sql() -> None:
     async def run() -> None:
         async with offline_session() as (session, _, execute):
             with pytest.raises(ValueError):
-                await acquire_scope_locks(session, [(KEY, "shared"), ((True, 1, "bad"), "shared")])
+                await acquire_scope_locks(
+                    session, [(KEY, "shared"), ((True, 1, "bad"), "shared")]
+                )
             assert not session.in_transaction()
             execute.assert_not_awaited()
 
@@ -117,7 +119,9 @@ def test_partial_failure_rolls_back_and_preserves_error() -> None:
             error = ValueError("second lock failed")
             execute.side_effect = [None, error]
             with pytest.raises(ValueError) as captured:
-                await acquire_scope_locks(session, [(KEY, "shared"), ((2, 1, ""), "exclusive")])
+                await acquire_scope_locks(
+                    session, [(KEY, "shared"), ((2, 1, ""), "exclusive")]
+                )
             assert captured.value is error
             assert not session.in_transaction()
             execute.side_effect = None
@@ -144,8 +148,12 @@ def test_repeated_cancellation_waits_for_rollback() -> None:
                 await original_rollback()
 
             execute.side_effect = block_lock
-            with patch.object(session, "rollback", AsyncMock(side_effect=delayed_rollback)):
-                task = asyncio.create_task(acquire_scope_locks(session, [(KEY, "shared")]))
+            with patch.object(
+                session, "rollback", AsyncMock(side_effect=delayed_rollback)
+            ):
+                task = asyncio.create_task(
+                    acquire_scope_locks(session, [(KEY, "shared")])
+                )
                 await asyncio.wait_for(acquired.wait(), timeout=2)
                 task.cancel("original")
                 await asyncio.wait_for(rollback_started.wait(), timeout=2)
@@ -169,12 +177,18 @@ def test_scope_refresh_uses_database_clock_and_rechecks_transaction() -> None:
             row = ScopeAuthorization()
             rows.first.return_value = row
             scalars = AsyncMock(return_value=rows)
-            with patch.object(session, "scalar", scalar), patch.object(session, "scalars", scalars):
+            with (
+                patch.object(session, "scalar", scalar),
+                patch.object(session, "scalars", scalars),
+            ):
                 assert await locks.valid_scope(KEY) is row
                 assert "clock_timestamp()" in str(scalar.call_args.args[0])
                 statement = scalars.call_args.args[0]
                 assert statement.get_execution_options()["populate_existing"] is True
-                assert datetime(2026, 1, 1, tzinfo=UTC) in statement.compile().params.values()
+                assert (
+                    datetime(2026, 1, 1, tzinfo=UTC)
+                    in statement.compile().params.values()
+                )
                 await session.rollback()
                 with pytest.raises(RuntimeError):
                     await locks.valid_scope(KEY)
@@ -225,7 +239,9 @@ def test_rollback_failure_is_visible_without_replacing_original_error() -> None:
             error = ValueError("lock failure")
             rollback_error = RuntimeError("rollback failure")
             execute.side_effect = error
-            with patch.object(session, "rollback", AsyncMock(side_effect=rollback_error)):
+            with patch.object(
+                session, "rollback", AsyncMock(side_effect=rollback_error)
+            ):
                 with pytest.raises(ValueError) as captured:
                     await acquire_scope_locks(session, [(KEY, "shared")])
                 assert captured.value is error

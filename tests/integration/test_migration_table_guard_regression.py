@@ -27,7 +27,9 @@ def isolated_target() -> str:
     token = os.environ.get("MIGRATION_GUARD_TOKEN", "")
     if not raw:
         pytest.skip("MIGRATION_GUARD_DSN explicitly enables isolated PostgreSQL tests")
-    if not re.fullmatch(r"[0-9a-f]{32}", token) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+    if not re.fullmatch(r"[0-9a-f]{32}", token) or not re.fullmatch(
+        r"[0-9a-f]{64}", container_id
+    ):
         pytest.fail("isolated container ID and token are required")
     url = make_url(raw)
     name = f"migration_guard_{token}"
@@ -43,7 +45,11 @@ def isolated_target() -> str:
     ):
         pytest.fail("invalid isolated migration guard DSN")
     result = subprocess.run(
-        ["docker", "inspect", container_id], capture_output=True, text=True, check=True, timeout=10
+        ["docker", "inspect", container_id],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
     )
     container = json.loads(result.stdout)[0]
     bindings = container["NetworkSettings"]["Ports"].get("5432/tcp")
@@ -59,11 +65,16 @@ def isolated_target() -> str:
     ):
         pytest.fail("container identity, volume, or port mismatch")
     with psycopg.connect(raw.replace("postgresql+psycopg://", "postgresql://")) as conn:
-        assert conn.execute("SELECT current_database(), current_user").fetchone() == (name, name)
+        assert conn.execute("SELECT current_database(), current_user").fetchone() == (
+            name,
+            name,
+        )
     return raw
 
 
-def migrate(revision: str, *, direction: str = "upgrade") -> subprocess.CompletedProcess[str]:
+def migrate(
+    revision: str, *, direction: str = "upgrade"
+) -> subprocess.CompletedProcess[str]:
     dsn = isolated_target()
     env = os.environ.copy()
     env["DATABASE_URL"] = dsn
@@ -96,10 +107,14 @@ def execute(sql: str) -> None:
 
 
 @pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
-def test_migration_timeout_remains_visible(monkeypatch: pytest.MonkeyPatch, direction: str) -> None:
+def test_migration_timeout_remains_visible(
+    monkeypatch: pytest.MonkeyPatch, direction: str
+) -> None:
     target = Mock(return_value="isolated-test-dsn")
     monkeypatch.setattr(sys.modules[__name__], "isolated_target", target)
-    error = subprocess.TimeoutExpired(["alembic", direction], 120, stderr=b"migration stalled")
+    error = subprocess.TimeoutExpired(
+        ["alembic", direction], 120, stderr=b"migration stalled"
+    )
     run = Mock(side_effect=error)
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(subprocess.TimeoutExpired) as exc_info:
@@ -163,7 +178,9 @@ def test_0003_allows_extra_table_but_rejects_missing_expected_table() -> None:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
             "0003_circular_fk_scheme_b",
         )
-        extra_table = conn.execute("SELECT to_regclass('unrelated_extra_table')").fetchone()
+        extra_table = conn.execute(
+            "SELECT to_regclass('unrelated_extra_table')"
+        ).fetchone()
         assert extra_table is not None and extra_table[0]
     downgrade = migrate("0002_partial_unique_indexes", direction="downgrade")
     assert downgrade.returncode == 0, downgrade.stderr
@@ -189,7 +206,10 @@ def test_0003_allows_extra_table_but_rejects_missing_expected_table() -> None:
     assert delayed_fks.isdisjoint(names_before_failure)
     failure = migrate("0003_circular_fk_scheme_b")
     assert failure.returncode != 0
-    assert "Integrity assertion 5 failed: missing tables ['notification_tasks']" in failure.stderr
+    assert (
+        "Integrity assertion 5 failed: missing tables ['notification_tasks']"
+        in failure.stderr
+    )
     with psycopg.connect(
         isolated_target().replace("postgresql+psycopg://", "postgresql://")
     ) as conn:

@@ -1,13 +1,8 @@
-"""系统存活与就绪探针（GET /api/v1/health，不计入 docs/API.md §2 60 条业务端点）。
-
-遵守 D1 视觉隔离纪律：
-- 延迟导入 `tomori.vision.client`，若未装 vision extra 或权重未就绪，
-  `/health` 仍返回 200（`status="ok"`），在 `vision` 字段诚实上报 `ready=false`。
-- 仅当数据库连接失败时返回 503 `SERVICE_UNAVAILABLE`。
-"""
+"""检查数据库可用性并报告视觉推理就绪状态。"""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends
@@ -21,13 +16,10 @@ from tomori.settings import MAX_FILES_PER_REQUEST, get_settings
 router = APIRouter(tags=["health"])
 
 
-@router.get("/health", summary="服务健康检查（DB 连通性与视觉引擎就绪态）")
-async def health_check(
-    session: AsyncSession = Depends(get_session),  # noqa: B008
-) -> dict[str, Any]:
+async def _check_database(session: AsyncSession) -> None:
     try:
-        val = await session.scalar(text("SELECT 1"))
-        if val != 1:
+        result = await session.scalar(text("SELECT 1"))
+        if result != 1:
             raise RuntimeError("SELECT 1 returned unexpected result")
     except Exception as exc:
         raise AppError(
@@ -36,31 +28,31 @@ async def health_check(
             {"component": "postgres"},
         ) from exc
 
-    vision_status: dict[str, Any] = {
-        "ready": False,
-        "mode": None,
-        "detail": "uninitialized",
-    }
-    try:
-        from tomori.vision.client import VisionClient
 
-        probe = VisionClient().check_readiness()
-        vision_status = {
+def _probe_vision() -> dict[str, Any]:
+    unavailable = "视觉推理暂不可用"
+    try:
+        from tomori.vision.client import get_default_vision_client
+
+        probe = get_default_vision_client().check_readiness()
+        return {
             "ready": probe.ready,
             "mode": probe.mode,
-            "detail": probe.detail if probe.ready else "视觉推理暂不可用",
+            "detail": probe.detail if probe.ready else unavailable,
         }
     except Exception:
-        vision_status = {
-            "ready": False,
-            "mode": None,
-            "detail": "视觉推理暂不可用",
-        }
+        return {"ready": False, "mode": None, "detail": unavailable}
 
+
+@router.get("/health", summary="服务健康检查（DB 连通性与视觉引擎就绪态）")
+async def health_check(
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> dict[str, Any]:
+    await _check_database(session)
     return {
         "status": "ok",
         "database": "ok",
-        "vision": vision_status,
+        "vision": await asyncio.to_thread(_probe_vision),
         "upload_limits": {
             "max_file_bytes": get_settings().max_upload_size_bytes,
             "max_files": MAX_FILES_PER_REQUEST,

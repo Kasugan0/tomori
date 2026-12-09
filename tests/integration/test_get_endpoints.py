@@ -1,4 +1,6 @@
-"""P1 GET endpoint coverage gap tests: 403/404/pagination structure/region scoping/filters.
+(
+    """P1 GET endpoint coverage gap tests: 403/404/pagination structure/region"""
+    """ scoping/filters.
 
 Coverage targets (real PG17, exact `error.code` where applicable):
 - ADMIN-only GET lists -> `403 FORBIDDEN_ROLE` for INSPECTOR/TECHNICIAN;
@@ -6,10 +8,12 @@ Coverage targets (real PG17, exact `error.code` where applicable):
 - region-scoped GET lists -> filtered (not 403) for scoped roles;
   cross-region detail GETs -> `403 FORBIDDEN_REGION_SCOPE`;
 - `PaginatedResponse` structure: `items`/`total`/`page`/`page_size`/`total_pages`;
-- out-of-range `page` -> `items=[]` (not 500); `page_size=101` -> `422 VALIDATION_ERROR`;
+- out-of-range `page` -> `items=[]` (not 500); `page_size=101` ->"""
+    """ `422 VALIDATION_ERROR`;
 - detail GETs -> `404 RESOURCE_NOT_FOUND` on missing ids;
 - ordering stability + filter parameters actually filter.
 """
+)
 
 from __future__ import annotations
 
@@ -21,7 +25,17 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, clear_settings_cache, new_idem_key
+from integration.conftest import (
+    auth_headers_for,
+    clear_settings_cache,
+    new_idem_key,
+    ticket_operation_headers,
+)
+from integration.test_api_state_machine import (
+    _accept_and_complete,
+    _create_manual_ticket,
+    _dispatch_to_tech1,
+)
 from tomori.models.account import Account
 from tomori.services.state_machine import create_notification_task
 
@@ -45,7 +59,10 @@ def _assert_paginated(body: dict[str, Any]) -> None:
 async def test_admin_only_get_lists_return_403_for_inspector_and_technician(
     api_client: AsyncClient,
 ) -> None:
-    """ADMIN-only GET lists: FORBIDDEN_ROLE for non-admin; 200 + paginated shape for admin."""
+    (
+        """ADMIN-only GET lists: FORBIDDEN_ROLE for non-admin; 200 + paginated"""
+        """ shape for admin."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     tech1_hdr = await auth_headers_for(api_client, "tech1")
@@ -90,7 +107,9 @@ async def test_repair_technician_only_get_lists_return_403_for_inspector(
         "/api/v1/material-usages",
     ):
         r = await api_client.get(path, headers=insp_hdr)
-        assert r.status_code == 403, f"{path} expected 403 got {r.status_code}: {r.text}"
+        assert r.status_code == 403, (
+            f"{path} expected 403 got {r.status_code}: {r.text}"
+        )
         assert _err(r)["code"] == "FORBIDDEN_ROLE"
         # ADMIN + TECHNICIAN both allowed
         for hdr in (admin_hdr, tech1_hdr):
@@ -99,10 +118,135 @@ async def test_repair_technician_only_get_lists_return_403_for_inspector(
             _assert_paginated(r_ok.json())
 
 
+async def test_dispatch_creation_location_resolves_with_list_visibility(
+    api_client: AsyncClient,
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    owner = await auth_headers_for(api_client, "tech1")
+    other = await auth_headers_for(api_client, "tech2")
+    ticket_id = (await _create_manual_ticket(api_client, inspector))["id"]
+    candidates = await api_client.get(
+        f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin
+    )
+    assert candidates.status_code == 200, candidates.text
+    target = next(
+        c for c in candidates.json()["candidates"] if c["username"] == "tech1"
+    )
+    payload = {
+        "technician_account_id": target["account_id"],
+        "scope_authorization_id": target["scope_authorization_id"],
+    }
+    headers = await ticket_operation_headers(api_client, admin, ticket_id, "dispatch")
+    path = f"/api/v1/tickets/{ticket_id}/dispatch"
+    created = await api_client.post(path, json=payload, headers=headers)
+    assert created.status_code == 201, created.text
+    location = created.headers["location"]
+    assert location == f"/api/v1/dispatches/{created.json()['id']}"
+
+    for visible in (admin, owner):
+        detail = await api_client.get(location, headers=visible)
+        page = await api_client.get(
+            "/api/v1/dispatches", params={"ticket_id": ticket_id}, headers=visible
+        )
+        assert detail.status_code == page.status_code == 200
+        assert page.json()["items"] == [detail.json()]
+
+    foreign = await api_client.get(location, headers=other)
+    absent = await api_client.get(
+        "/api/v1/dispatches/9223372036854775807", headers=owner
+    )
+    for missing in (foreign, absent):
+        assert missing.status_code == 404, missing.text
+        assert _err(missing)["code"] == "RESOURCE_NOT_FOUND"
+        assert _err(missing)["message"] == "派工记录不存在"
+    forbidden = await api_client.get(location, headers=inspector)
+    assert forbidden.status_code == 403, forbidden.text
+    assert _err(forbidden)["code"] == "FORBIDDEN_ROLE"
+
+    replay = await api_client.post(path, json=payload, headers=headers)
+    assert replay.status_code == 201, replay.text
+    assert replay.headers["x-idempotent-replay"] == "true"
+    assert "location" not in replay.headers
+    assert replay.json() == created.json()
+
+
+async def test_list_rework_orders_filters_before_pagination_and_applies_scope(
+    api_client: AsyncClient,
+) -> None:
+    admin = await auth_headers_for(api_client, "admin")
+    inspector = await auth_headers_for(api_client, "inspector1")
+    technician = await auth_headers_for(api_client, "tech1")
+    ticket = await _create_manual_ticket(api_client, inspector)
+    ticket_id = int(ticket["id"])
+    other = await _create_manual_ticket(api_client, inspector, fault_type="OCCLUDED")
+    ids = []
+    for cycle in range(3):
+        dispatch = await _dispatch_to_tech1(api_client, admin, ticket_id)
+        await _accept_and_complete(api_client, technician, int(dispatch["id"]))
+        rejected = await api_client.post(
+            f"/api/v1/tickets/{ticket_id}/acceptance",
+            json={"decision": "REJECTED", "comment": f"第{cycle + 1}次验收不合格"},
+            headers=await ticket_operation_headers(
+                api_client, inspector, ticket_id, "acceptance"
+            ),
+        )
+        assert rejected.status_code == 200, rejected.text
+        ids.append(rejected.json()["rework_order"]["id"])
+
+    path = "/api/v1/rework-orders"
+
+    async def get_page(headers: dict[str, str], **params: Any) -> dict[str, Any]:
+        response = await api_client.get(path, headers=headers, params=params)
+        assert response.status_code == 200, response.text
+        body: dict[str, Any] = response.json()
+        _assert_paginated(body)
+        return body
+
+    for page, expected in enumerate(([ids[1]], [ids[0]], []), start=1):
+        result = await get_page(
+            admin,
+            ticket_id=ticket_id,
+            requires_manual_review=False,
+            page=page,
+            page_size=1,
+        )
+        assert (result["page"], result["page_size"], result["total"]) == (page, 1, 2)
+        assert [order["id"] for order in result["items"]] == expected
+
+    params = {"status": "IN_MANUAL_REVIEW", "page_size": 1}
+    visible = await get_page(admin, ticket_id=ticket_id, **params)
+    assert visible["total"] == 1
+    assert [order["id"] for order in visible["items"]] == [ids[-1]]
+    assert visible["items"][0]["requires_manual_review"] is True
+    assert (await get_page(admin, ticket_id=other["id"], **params))["total"] == 0
+    assert await get_page(inspector, ticket_id=ticket_id, **params) == visible
+    assert await get_page(technician, ticket_id=ticket_id, **params) == visible
+
+    me = await api_client.get("/api/v1/auth/me", headers=inspector)
+    assert me.status_code == 200, me.text
+    grant = next(
+        item
+        for item in me.json()["scope_authorizations"]
+        if item["scope_type"] == "INSPECT" and item["region_id"] == ticket["region_id"]
+    )
+    revoked = await api_client.delete(
+        f"/api/v1/scope-authorizations/{grant['id']}", headers=admin
+    )
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["is_active"] is False
+    hidden = await get_page(inspector, ticket_id=ticket_id, **params)
+    assert hidden == {**visible, "items": [], "total": 0, "total_pages": 0}
+    assert await get_page(admin, ticket_id=ticket_id, **params) == visible
+
+
 async def test_region_scoped_get_lists_filter_and_detail_403(
     api_client: AsyncClient,
 ) -> None:
-    """Region-scoped lists filter (not 403); cross-region detail -> 403 FORBIDDEN_REGION_SCOPE."""
+    (
+        """Region-scoped lists filter (not 403); cross-region detail -> 403"""
+        """ FORBIDDEN_REGION_SCOPE."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
@@ -134,9 +278,9 @@ async def test_region_scoped_get_lists_filter_and_detail_403(
     assert r_assets.status_code == 200
     _assert_paginated(r_assets.json())
 
-    all_points = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
-        "items"
-    ]
+    all_points = (
+        await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+    ).json()["items"]
     asset_ids = set()
     for code in ("SL-ZZ-JS-0001", "SL-ZZ-ZD-0001"):
         point = next(p for p in all_points if p["point_code"] == code)
@@ -155,17 +299,21 @@ async def test_region_scoped_get_lists_filter_and_detail_403(
         asset_ids.add(created_asset.json()["id"])
         if code == "SL-ZZ-JS-0001":
             allowed_asset = created_asset.json()["id"]
-    scoped_assets = await api_client.get("/api/v1/facility-assets?page_size=100", headers=insp_hdr)
+    scoped_assets = await api_client.get(
+        "/api/v1/facility-assets?page_size=100", headers=insp_hdr
+    )
     assert scoped_assets.status_code == 200
-    assert {a["id"] for a in scoped_assets.json()["items"]} & asset_ids == {allowed_asset}
+    assert {a["id"] for a in scoped_assets.json()["items"]} & asset_ids == {
+        allowed_asset
+    }
 
     # Detail: cross-region ticket detail -> 403 FORBIDDEN_REGION_SCOPE
     # (admin creates ticket on ZD; inspector1 lacks INSPECT there)
     zd_pts = next(
         p
-        for p in (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
-            "items"
-        ]
+        for p in (
+            await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+        ).json()["items"]
         if p["point_code"] == "SL-ZZ-ZD-0001"
     )
     r_t = await api_client.post(
@@ -188,11 +336,16 @@ async def test_region_scoped_get_lists_filter_and_detail_403(
 async def test_pagination_structure_out_of_range_and_page_size_cap(
     api_client: AsyncClient,
 ) -> None:
-    """Pagination: out-of-range page -> items=[]; page_size=101 -> 422 VALIDATION_ERROR."""
+    (
+        """Pagination: out-of-range page -> items=[]; page_size=101 -> 422"""
+        """ VALIDATION_ERROR."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
 
     # Out-of-range page on accounts -> items=[] (not 500)
-    r_far = await api_client.get("/api/v1/accounts?page=999&page_size=20", headers=admin_hdr)
+    r_far = await api_client.get(
+        "/api/v1/accounts?page=999&page_size=20", headers=admin_hdr
+    )
     assert r_far.status_code == 200, r_far.text
     body = r_far.json()
     _assert_paginated(body)
@@ -206,7 +359,9 @@ async def test_pagination_structure_out_of_range_and_page_size_cap(
     assert _err(r_cap)["code"] == "VALIDATION_ERROR"
 
     # Empty-set semantics on acceptances for a nonexistent ticket_id
-    r_empty = await api_client.get("/api/v1/acceptances?ticket_id=999999", headers=admin_hdr)
+    r_empty = await api_client.get(
+        "/api/v1/acceptances?ticket_id=999999", headers=admin_hdr
+    )
     assert r_empty.status_code == 200
     body = r_empty.json()
     _assert_paginated(body)
@@ -238,7 +393,9 @@ async def test_get_list_ordering_stability_and_filter_parameters(
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    points = (await api_client.get("/api/v1/lighting-points", headers=insp_hdr)).json()["items"]
+    points = (await api_client.get("/api/v1/lighting-points", headers=insp_hdr)).json()[
+        "items"
+    ]
     point = next(p for p in points if p["point_code"] == "SL-ZZ-JS-0001")
     ticket_ids = []
     for index, fault in enumerate(("LAMP_OUT", "FIXTURE_DAMAGED")):
@@ -269,7 +426,9 @@ async def test_get_list_ordering_stability_and_filter_parameters(
         "/api/v1/auth/login", json={"username": "inspector1", "password": "invalid"}
     )
     assert failed.status_code == 401
-    all_audits = await api_client.get("/api/v1/audit-logs?page_size=100", headers=admin_hdr)
+    all_audits = await api_client.get(
+        "/api/v1/audit-logs?page_size=100", headers=admin_hdr
+    )
     assert all_audits.status_code == 200
     audit_rows = all_audits.json()["items"]
     failed_id = next(a["id"] for a in audit_rows if a["action"] == "LOGIN_FAILED")
@@ -315,7 +474,9 @@ async def test_get_list_ordering_stability_and_filter_parameters(
 
     # Filter: /notifications?is_read=false — seed one notification then check filter
     async with AsyncSession(async_engine, expire_on_commit=False) as s, s.begin():
-        inspector = await s.scalar(select(Account).where(Account.username == "inspector1"))
+        inspector = await s.scalar(
+            select(Account).where(Account.username == "inspector1")
+        )
         assert inspector is not None
         n = create_notification_task(
             s,
@@ -363,7 +524,9 @@ async def test_get_list_ordering_stability_and_filter_parameters(
     )
     assert all_scopes.status_code == 200
     other_ids = {
-        scope["id"] for scope in all_scopes.json()["items"] if scope["account_id"] != tech1["id"]
+        scope["id"]
+        for scope in all_scopes.json()["items"]
+        if scope["account_id"] != tech1["id"]
     }
     assert other_ids
     assert not ({scope["id"] for scope in scopes} & other_ids)
@@ -376,9 +539,14 @@ async def test_notifications_are_per_user_scoped(
     keys = ("admin", "inspector1", "tech1")
     headers = {key: await auth_headers_for(api_client, key) for key in keys}
     ids: dict[str, int] = {}
-    async with AsyncSession(async_engine, expire_on_commit=False) as session, session.begin():
+    async with (
+        AsyncSession(async_engine, expire_on_commit=False) as session,
+        session.begin(),
+    ):
         for key in keys:
-            account = await session.scalar(select(Account).where(Account.username == key))
+            account = await session.scalar(
+                select(Account).where(Account.username == key)
+            )
             assert account is not None
             task = create_notification_task(
                 session,
@@ -391,7 +559,9 @@ async def test_notifications_are_per_user_scoped(
             await session.flush()
             ids[key] = task.id
     for key in keys:
-        response = await api_client.get("/api/v1/notifications?page_size=100", headers=headers[key])
+        response = await api_client.get(
+            "/api/v1/notifications?page_size=100", headers=headers[key]
+        )
         assert response.status_code == 200, response.text
         _assert_paginated(response.json())
         seen = {item["id"] for item in response.json()["items"]}
@@ -412,7 +582,8 @@ async def test_health_endpoint_structure_and_vision_degraded_modes(
     assert isinstance(body["vision"], dict)
     for key in ("ready", "mode", "detail"):
         assert key in body["vision"]
-    # Test env resolves `auto` -> baseline_pretrained_opencv: ready=True, honest non-degraded
+    # Test env resolves `auto` -> baseline_pretrained_opencv: ready=True, honest
+    # non-degraded
     assert body["vision"]["ready"] is True
     assert body["vision"]["mode"] == "baseline_pretrained_opencv"
     assert isinstance(body["vision"]["detail"], str) and body["vision"]["detail"]
@@ -440,7 +611,9 @@ async def test_health_endpoint_structure_and_vision_degraded_modes(
     assert probe.weights_path == str(strict_cfg.yolo_weights_path)
     assert "降级" in probe.detail or "不可" in probe.detail or "不可用" in probe.detail
 
-    disabled_cfg = strict_cfg.__class__(**{**vars(strict_cfg), "yolo_inference_enabled": False})
+    disabled_cfg = strict_cfg.__class__(
+        **{**vars(strict_cfg), "yolo_inference_enabled": False}
+    )
     probe2 = VisionClient(settings=disabled_cfg).check_readiness()
     assert probe2.ready is False
 

@@ -29,10 +29,14 @@ _SUCCESS = {
 }
 
 
-async def _region_scopes(engine: AsyncEngine, region_id: int) -> dict[int, dict[str, object]]:
+async def _region_scopes(
+    engine: AsyncEngine, region_id: int
+) -> dict[int, dict[str, object]]:
     async with AsyncSession(engine) as session:
         rows = await session.execute(
-            select(ScopeAuthorization.__table__).where(ScopeAuthorization.region_id == region_id)
+            select(ScopeAuthorization.__table__).where(
+                ScopeAuthorization.region_id == region_id
+            )
         )
         return {
             row["id"]: {key: value for key, value in row.items() if key != "updated_at"}
@@ -65,7 +69,9 @@ async def _successful_audits(
         ("accept", "REPAIR"),
     ],
 )
-@pytest.mark.parametrize("delete_first", [True, False], ids=["delete-first", "business-first"])
+@pytest.mark.parametrize(
+    "delete_first", [True, False], ids=["delete-first", "business-first"]
+)
 async def test_dispatch_scope_delete_order(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
@@ -74,7 +80,9 @@ async def test_dispatch_scope_delete_order(
     scope_type: str,
     delete_first: bool,
 ) -> None:
-    ticket_id, candidate = await _prepare(api_client, dispatched=operation != "dispatch")
+    ticket_id, candidate = await _prepare(
+        api_client, dispatched=operation != "dispatch"
+    )
     before = await _snapshot(async_engine, ticket_id)
     (ticket,), dispatches, notifications = before
     region_id = ticket.region_id
@@ -96,7 +104,9 @@ async def test_dispatch_scope_delete_order(
         technician_id = candidate["account_id"]
         repair_scope_id = candidate["scope_authorization_id"]
         path = f"/api/v1/tickets/{ticket_id}/{operation}"
-        headers = await ticket_operation_headers(api_client, admin_headers, ticket_id, operation)
+        headers = await ticket_operation_headers(
+            api_client, admin_headers, ticket_id, operation
+        )
         payload = {
             "technician_account_id": technician_id,
             "scope_authorization_id": repair_scope_id,
@@ -175,8 +185,11 @@ async def test_dispatch_scope_delete_order(
 
     idem_key = headers["Idempotency-Key"]
     if operation != "accept":
-        # Read the fence with a fresh operation identity to check the committed generation.
-        current = await ticket_operation_headers(api_client, admin_headers, ticket_id, operation)
+        # Read the fence with a fresh operation identity to check the committed
+        # generation.
+        current = await ticket_operation_headers(
+            api_client, admin_headers, ticket_id, operation
+        )
         assert int(current["X-Operation-Generation"]) == (
             int(headers["X-Operation-Generation"]) + int(not delete_first)
         )
@@ -221,7 +234,10 @@ async def test_dispatch_scope_delete_order(
     if operation == "accept":
         assert len(records) == 1
         assert saved_dispatch.id == dispatches[0].id
-        assert saved_dispatch.status == "ACCEPTED" and saved_dispatch.accepted_at is not None
+        assert (
+            saved_dispatch.status == "ACCEPTED"
+            and saved_dispatch.accepted_at is not None
+        )
         assert saved_ticket.status == "IN_REPAIR"
         async with AsyncSession(async_engine) as session:
             admin_ids = await list_region_admin_ids(session, region_id)
@@ -231,7 +247,10 @@ async def test_dispatch_scope_delete_order(
         )
     else:
         assert len(records) == len(dispatches) + 1
-        assert saved_dispatch.status == "PENDING_ACCEPT" and saved_dispatch.accepted_at is None
+        assert (
+            saved_dispatch.status == "PENDING_ACCEPT"
+            and saved_dispatch.accepted_at is None
+        )
         assert saved_ticket.status == "DISPATCHED"
         expected_notifications = Counter(
             {("TICKET_DISPATCHED", technician_id, saved_dispatch.id): 1}
@@ -239,8 +258,14 @@ async def test_dispatch_scope_delete_order(
         if operation == "reassign":
             assert saved_ticket == ticket
             old_dispatch, _ = records
-            assert old_dispatch.id == dispatches[0].id and old_dispatch.status == "ESCALATED"
-            assert old_dispatch.technician_account_id == dispatches[0].technician_account_id
+            assert (
+                old_dispatch.id == dispatches[0].id
+                and old_dispatch.status == "ESCALATED"
+            )
+            assert (
+                old_dispatch.technician_account_id
+                == dispatches[0].technician_account_id
+            )
             expected_notifications[
                 (
                     "DISPATCH_TIMEOUT_REASSIGNED",
@@ -257,7 +282,43 @@ async def test_dispatch_scope_delete_order(
     assert replay.headers["X-Idempotent-Replay"] == "true"
     assert replay.json() == response
     assert await _snapshot(async_engine, ticket_id) == committed
-    (success,) = await _successful_audits(async_engine, ticket_id, path, idem_key)
+    audits = await _successful_audits(async_engine, ticket_id, path, idem_key)
+    assert len(audits) == 2
+    (success,) = (a for a in audits if a.idempotency_key == idem_key)
+    (extra,) = (a for a in audits if a.idempotency_key is None)
+    assert (extra.request_id, extra.actor_account_id, extra.path, extra.ticket_id) == (
+        UUID(business_id),
+        actor_id,
+        path,
+        ticket_id,
+    )
+    if operation == "reassign":
+        assert (extra.resource_type, extra.resource_id, extra.action) == (
+            "DISPATCH",
+            dispatches[0].id,
+            "DISPATCH_ESCALATED",
+        )
+        extra_states = ("PENDING_ACCEPT", "ESCALATED")
+    else:
+        assert (extra.resource_type, extra.resource_id, extra.action) == (
+            "FAULT_TICKET",
+            ticket_id,
+            action,
+        )
+        extra_states = (ticket.status, saved_ticket.status)
+    assert extra.business_snapshot_json is not None
+    assert (
+        extra.business_snapshot_json["from_status"],
+        extra.business_snapshot_json["to_status"],
+    ) == extra_states
+    assert success.business_snapshot_json is not None
+    assert (
+        success.business_snapshot_json["from_status"],
+        success.business_snapshot_json["to_status"],
+    ) == (
+        "PENDING_ACCEPT" if operation == "accept" else None,
+        saved_dispatch.status,
+    )
     assert success.request_id == UUID(business_id)
     assert (success.action, success.actor_account_id, success.response_status) == (
         action,

@@ -8,8 +8,9 @@
 提交期间异常可能导致状态不确定；临时目录不会在此阶段自动删除。
 断电持久性取决于文件系统和存储设备。
 
-**D1 延迟导入纪律**：模块顶层仅导入标准库；`cv2` / `numpy` / `PIL` / `tomori.vision.config`
-全部在函数体内延迟导入，因此在仅装了 `opencv-python-headless` + `pillow` 的远端 venv
+**D1 延迟导入纪律**：模块顶层仅导入标准库；
+`cv2` / `numpy` / `PIL` / `tomori.vision.config` 全部在函数体内延迟导入，
+因此在仅装了 `opencv-python-headless` + `pillow` 的远端 venv
 （无需本仓库包）也能以 `python -` 直接执行。
 """
 
@@ -33,7 +34,19 @@ from typing import Any, Final
 
 IMAGE_SUFFIXES: Final[frozenset[str]] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 VIDEO_SUFFIXES: Final[frozenset[str]] = frozenset(
-    {".mp4", ".mov", ".avi", ".mkv", ".flv", ".webm", ".m4v", ".ts", ".mpg", ".mpeg", ".wmv"}
+    {
+        ".mp4",
+        ".mov",
+        ".avi",
+        ".mkv",
+        ".flv",
+        ".webm",
+        ".m4v",
+        ".ts",
+        ".mpg",
+        ".mpeg",
+        ".wmv",
+    }
 )
 
 # COCO 目标尺度分档（像素面积）
@@ -82,12 +95,13 @@ def _percentiles(values: Sequence[float], points: Sequence[float]) -> dict[str, 
 def _dist_summary(values: Sequence[float]) -> dict[str, Any]:
     if not values:
         return {"count": 0}
+    quantiles = _percentiles(values, (0.5, 0.95))
     return {
         "count": len(values),
         "min": round(float(min(values)), 2),
-        "median": _percentiles(values, (0.5,))["p50"],
+        "median": quantiles["p50"],
         "mean": round(sum(values) / len(values), 2),
-        "p95": _percentiles(values, (0.95,))["p95"],
+        "p95": quantiles["p95"],
         "max": round(float(max(values)), 2),
     }
 
@@ -109,7 +123,9 @@ def _is_lfs_pointer(path: Path) -> bool:
 
 
 def discover_dataset(name: str, root: Path) -> DatasetFacts:
-    """只读扫描一个数据集根目录，收集图片/视频/标注目录清单（跳过 .git 与 LFS 指针）。"""
+    """只读扫描一个数据集根目录，收集图片/视频/标注目录清单
+    （跳过 .git 与 LFS 指针）。
+    """
     images: list[Path] = []
     videos: list[Path] = []
     label_dirs: list[Path] = []
@@ -137,12 +153,16 @@ def discover_dataset(name: str, root: Path) -> DatasetFacts:
         label_dirs=tuple(label_dirs),
         metadata_csv=metadata_csv if metadata_csv.is_file() else None,
         data_yaml=data_yaml if data_yaml.is_file() else None,
-        prep_manifest_json=prep_manifest if _lstat_or_none(prep_manifest) is not None else None,
+        prep_manifest_json=prep_manifest
+        if _lstat_or_none(prep_manifest) is not None
+        else None,
     )
 
 
 def _read_image_header(path: Path) -> tuple[int, int, int] | None:
-    """只读图像头获取 EXIF 转正后宽高与方向 `(upright_w, upright_h, ori)`，失败返回 None。"""
+    """只读图像头获取 EXIF 转正后宽高与方向 `(upright_w, upright_h, ori)`，
+    失败返回 None。
+    """
     Image: Any = __import__("PIL.Image", fromlist=["Image"])
     try:
         with Image.open(path) as probe:
@@ -237,25 +257,14 @@ def _read_metadata_csv(path: Path) -> list[dict[str, str]]:
         return [dict(row) for row in csv.DictReader(fh)]
 
 
-def analyze_dataset(
+def _measure_images(
     facts: DatasetFacts,
-    *,
-    brightness_sample_size: int = 600,
-    seed: int = 42,
-    class_names: Sequence[str] = (),
-    box_samples: list[tuple[float, float, tuple[int, int]]] | None = None,
-) -> dict[str, Any]:
-    """对单个数据集做分辨率/体积/框尺度/类别/亮度/分组规模全量统计（只读）。"""
-    rng = random.Random(seed)
-    report: dict[str, Any] = {
-        "name": facts.name,
-        "root": str(facts.root),
-        "image_count": len(facts.images),
-        "video_count": len(facts.videos),
-        "video_samples": [str(p.relative_to(facts.root)) for p in facts.videos[:20]],
-    }
-
-    # --- 1. 分辨率 / 长宽比 / 文件体积 / EXIF ---
+) -> tuple[
+    dict[str, Any],
+    dict[tuple[str, ...], tuple[int, int]],
+    dict[str, tuple[int, int] | None],
+]:
+    """汇总图像头信息并建立标注匹配所需的尺寸索引。"""
     widths: list[float] = []
     heights: list[float] = []
     aspects: list[float] = []
@@ -285,34 +294,52 @@ def analyze_dataset(
         resolution_counter[f"{width}x{height}"] += 1
 
     total_measured = len(widths)
-    report["resolution"] = {
+    summary = {
         "measured_images": total_measured,
         "header_failures": header_failures,
-        "exif_orientation_counts": {str(k): v for k, v in sorted(exif_ori_counter.items())},
+        "exif_orientation_counts": {
+            str(k): v for k, v in sorted(exif_ori_counter.items())
+        },
         "width": _dist_summary(widths),
         "height": _dist_summary(heights),
         "aspect_ratio": _dist_summary(aspects),
         "file_bytes": _dist_summary(byte_sizes),
         "top_resolutions": resolution_counter.most_common(10),
         "exactly_1280x720": resolution_counter.get("1280x720", 0),
-        "exactly_1280x720_ratio": round(resolution_counter.get("1280x720", 0) / total_measured, 4)
+        "exactly_1280x720_ratio": round(
+            resolution_counter.get("1280x720", 0) / total_measured, 4
+        )
         if total_measured
         else 0.0,
-        "width_ge_1280_ratio": round(sum(1 for w in widths if w >= 1280) / total_measured, 4)
+        "width_ge_1280_ratio": round(
+            sum(1 for w in widths if w >= 1280) / total_measured, 4
+        )
         if total_measured
         else 0.0,
-        "width_gt_1024_ratio": round(sum(1 for w in widths if w > 1024) / total_measured, 4)
+        "width_gt_1024_ratio": round(
+            sum(1 for w in widths if w > 1024) / total_measured, 4
+        )
         if total_measured
         else 0.0,
-        "width_le_1024_ratio": round(sum(1 for w in widths if w <= 1024) / total_measured, 4)
+        "width_le_1024_ratio": round(
+            sum(1 for w in widths if w <= 1024) / total_measured, 4
+        )
         if total_measured
         else 0.0,
     }
+    return summary, per_image_size, stem_size
 
-    # --- 2. 标注框尺度（遍历所有子目录 *.txt，按实际图像宽高还原为像素） ---
+
+def _summarize_boxes(
+    facts: DatasetFacts,
+    per_image_size: dict[tuple[str, ...], tuple[int, int]],
+    stem_size: dict[str, tuple[int, int] | None],
+    class_names: Sequence[str],
+    box_samples: list[tuple[float, float, tuple[int, int]]] | None,
+) -> dict[str, Any]:
+    """按图像原始尺寸汇总匹配的标注，缺标注的可读图片按零框计。"""
     box_px_w: list[float] = []
     box_px_h: list[float] = []
-    box_img_dims: list[tuple[int, int]] = []
     box_area_px: list[float] = []
     box_rel_area: list[float] = []
     boxes_per_image: list[float] = []
@@ -327,7 +354,9 @@ def analyze_dataset(
             label_files += 1
             boxes = _parse_yolo_label_file(lbl)
             rel = lbl.relative_to(facts.root).with_suffix("")
-            key = tuple(p for p in rel.parts if p.lower() not in {"labels", "annotations"})
+            key = tuple(
+                p for p in rel.parts if p.lower() not in {"labels", "annotations"}
+            )
             size = per_image_size.get(key)
             if size is None:
                 size = stem_size.get(lbl.stem)
@@ -348,11 +377,12 @@ def analyze_dataset(
                 area = px_w * px_h
                 box_px_w.append(px_w)
                 box_px_h.append(px_h)
-                box_img_dims.append((img_w, img_h))
                 if box_samples is not None:
                     box_samples.append((px_w, px_h, (img_w, img_h)))
                 box_area_px.append(area)
-                box_rel_area.append(area / float(img_w * img_h) if img_w and img_h else 0.0)
+                box_rel_area.append(
+                    area / float(img_w * img_h) if img_w and img_h else 0.0
+                )
                 class_box_counter[cls_id] += 1
                 present.add(cls_id)
                 if area < COCO_SMALL_MAX_AREA:
@@ -368,7 +398,7 @@ def analyze_dataset(
 
     boxes_per_image.extend([0.0] * (len(per_image_size) - len(matched_images)))
     total_boxes = len(box_area_px)
-    report["boxes"] = {
+    return {
         "label_files": label_files,
         "unmatched_label_files": unmatched_label_files,
         "boxes_per_image_scope": (
@@ -380,17 +410,25 @@ def analyze_dataset(
         "pixel_height": _dist_summary(box_px_h),
         "pixel_area": _dist_summary(box_area_px),
         "relative_area": _dist_summary(box_rel_area),
-        "relative_area_lt_0.1pct": round(sum(1 for r in box_rel_area if r < 0.001) / total_boxes, 4)
+        "relative_area_lt_0.1pct": round(
+            sum(1 for r in box_rel_area if r < 0.001) / total_boxes, 4
+        )
         if total_boxes
         else 0.0,
-        "relative_area_lt_0.5pct": round(sum(1 for r in box_rel_area if r < 0.005) / total_boxes, 4)
+        "relative_area_lt_0.5pct": round(
+            sum(1 for r in box_rel_area if r < 0.005) / total_boxes, 4
+        )
         if total_boxes
         else 0.0,
-        "relative_area_lt_2pct": round(sum(1 for r in box_rel_area if r < 0.02) / total_boxes, 4)
+        "relative_area_lt_2pct": round(
+            sum(1 for r in box_rel_area if r < 0.02) / total_boxes, 4
+        )
         if total_boxes
         else 0.0,
         "coco_scale_buckets": dict(coco_buckets),
-        "scale_bucket_definition": "custom pixel-area bins: <32², 32²–<96², 96²–<192², >=192²",
+        "scale_bucket_definition": (
+            "custom pixel-area bins: <32², 32²–<96², 96²–<192², >=192²"
+        ),
         "class_box_counts": {
             (class_names[c] if 0 <= c < len(class_names) else f"class_{c}"): n
             for c, n in sorted(class_box_counter.items())
@@ -401,15 +439,18 @@ def analyze_dataset(
         },
     }
 
-    # --- 3. 昼夜亮度分布（全量或抽样解码 V 通道，<=0 表示全量） ---
-    sample = list(facts.images)
-    if brightness_sample_size > 0 and len(sample) > brightness_sample_size:
-        sample = rng.sample(sample, brightness_sample_size)
+
+def _summarize_brightness(
+    images: Sequence[Path], *, brightness_sample_size: int, rng: random.Random
+) -> dict[str, Any]:
+    """统计全量或指定样本量的图像亮度。"""
+    if 0 < brightness_sample_size < len(images):
+        images = rng.sample(images, brightness_sample_size)
     v_means: list[float] = []
     v_medians: list[float] = []
     sky_v_medians: list[float] = []
     lighting_counter: Counter[str] = Counter()
-    for path in sample:
+    for path in images:
         stats = _brightness_stats(path)
         if stats is None:
             continue
@@ -418,7 +459,7 @@ def analyze_dataset(
         v_medians.append(v_med)
         sky_v_medians.append(sky_med)
         lighting_counter[_scene_lighting(v_med, sky_med)] += 1
-    report["brightness_v"] = {
+    return {
         "sampled_images": len(v_means),
         "v_mean_distribution": _dist_summary(v_means),
         "v_median_distribution": _dist_summary(v_medians),
@@ -426,34 +467,61 @@ def analyze_dataset(
         "scene_lighting_counts": dict(lighting_counter),
     }
 
-    # --- 4. D1 式 `metadata.csv` 分组规模分布 ---
-    if facts.metadata_csv is not None:
-        rows = _read_metadata_csv(facts.metadata_csv)
-        video_counter: Counter[str] = Counter()
-        labels_present_counter: Counter[str] = Counter()
-        num_objects: list[float] = []
-        for row in rows:
-            vid = (row.get("video_id") or "").strip()
-            if vid:
-                video_counter[vid] += 1
-            lp = (row.get("labels_present") or "").strip()
-            if lp:
-                labels_present_counter[lp] += 1
-            try:
-                num_objects.append(float(row.get("num_objects") or 0))
-            except ValueError:
-                continue
-        group_sizes = [float(n) for n in video_counter.values()]
-        report["groups"] = {
-            "metadata_rows": len(rows),
-            "video_id_count": len(video_counter),
-            "video_id_frame_counts": dict(sorted(video_counter.items())),
-            "video_group_size": _dist_summary(group_sizes),
-            "labels_present_distribution": dict(labels_present_counter),
-            "num_objects_per_image": _dist_summary(num_objects),
-        }
 
-    # --- 5. 多源合并后 `prep_manifest.json` 摘要（来源占比 / 分片分布 / 防泄漏校验） ---
+def _summarize_groups(path: Path) -> dict[str, Any]:
+    """汇总元数据中的视频分组与对象数。"""
+    rows = _read_metadata_csv(path)
+    video_counter: Counter[str] = Counter()
+    labels_present_counter: Counter[str] = Counter()
+    num_objects: list[float] = []
+    for row in rows:
+        vid = (row.get("video_id") or "").strip()
+        if vid:
+            video_counter[vid] += 1
+        lp = (row.get("labels_present") or "").strip()
+        if lp:
+            labels_present_counter[lp] += 1
+        try:
+            num_objects.append(float(row.get("num_objects") or 0))
+        except ValueError:
+            continue
+    group_sizes = [float(n) for n in video_counter.values()]
+    return {
+        "metadata_rows": len(rows),
+        "video_id_count": len(video_counter),
+        "video_id_frame_counts": dict(sorted(video_counter.items())),
+        "video_group_size": _dist_summary(group_sizes),
+        "labels_present_distribution": dict(labels_present_counter),
+        "num_objects_per_image": _dist_summary(num_objects),
+    }
+
+
+def analyze_dataset(
+    facts: DatasetFacts,
+    *,
+    brightness_sample_size: int = 600,
+    seed: int = 42,
+    class_names: Sequence[str] = (),
+    box_samples: list[tuple[float, float, tuple[int, int]]] | None = None,
+) -> dict[str, Any]:
+    """对单个数据集做分辨率/体积/框尺度/类别/亮度/分组规模全量统计（只读）。"""
+    rng = random.Random(seed)
+    report: dict[str, Any] = {
+        "name": facts.name,
+        "root": str(facts.root),
+        "image_count": len(facts.images),
+        "video_count": len(facts.videos),
+        "video_samples": [str(p.relative_to(facts.root)) for p in facts.videos[:20]],
+    }
+    report["resolution"], per_image_size, stem_size = _measure_images(facts)
+    report["boxes"] = _summarize_boxes(
+        facts, per_image_size, stem_size, class_names, box_samples
+    )
+    report["brightness_v"] = _summarize_brightness(
+        facts.images, brightness_sample_size=brightness_sample_size, rng=rng
+    )
+    if facts.metadata_csv is not None:
+        report["groups"] = _summarize_groups(facts.metadata_csv)
     if facts.prep_manifest_json is not None:
         report["merged_manifest"] = _parse_prep_manifest(facts.prep_manifest_json)
     return report
@@ -473,11 +541,13 @@ def _parse_prep_manifest(path: Path) -> dict[str, Any]:
         manifest: Any = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise ValueError(
-            f"解析 prep_manifest.json 失败（JSON 损坏，拒绝静默跳过防泄漏校验状态）: {path}: {exc}"
+            "解析 prep_manifest.json 失败（JSON 损坏，拒绝静默跳过防泄漏校验状态）: "
+            f"{path}: {exc}"
         ) from exc
     if not isinstance(manifest, dict):
         raise ValueError(
-            f"prep_manifest.json 顶层必须是 JSON 对象，实际为 {type(manifest).__name__}: {path}"
+            "prep_manifest.json 顶层必须是 JSON 对象，"
+            f"实际为 {type(manifest).__name__}: {path}"
         )
     for dict_key in ("etl_funnel_totals", "splits", "leakage_checks"):
         if dict_key in manifest and not isinstance(manifest[dict_key], dict):
@@ -489,7 +559,9 @@ def _parse_prep_manifest(path: Path) -> dict[str, Any]:
                 f"prep_manifest.json 字段 'splits' 条目 {sp_name!r} 必须是对象: {path}"
             )
     sources_obj = manifest.get("sources", [])
-    if not isinstance(sources_obj, list) or any(not isinstance(s, dict) for s in sources_obj):
+    if not isinstance(sources_obj, list) or any(
+        not isinstance(s, dict) for s in sources_obj
+    ):
         raise ValueError(f"prep_manifest.json 字段 'sources' 必须是对象列表: {path}")
     return {
         "etl_funnel_totals": manifest.get("etl_funnel_totals", {}),
@@ -526,7 +598,11 @@ def _imgsz_small_object_retention(
     resized_coco_tiny = 0
     resized_min_sides: list[float] = []
     scales: list[float] = []
-    dims = native_dims if native_dims is not None else [(default_w, default_h)] * len(box_px_w)
+    dims = (
+        native_dims
+        if native_dims is not None
+        else [(default_w, default_h)] * len(box_px_w)
+    )
     for w, h, (nw, nh) in zip(box_px_w, box_px_h, dims, strict=True):
         scale = min(imgsz / float(max(1, nw)), imgsz / float(max(1, nh)))
         scales.append(scale)
@@ -542,10 +618,16 @@ def _imgsz_small_object_retention(
         if rw * rh < COCO_SMALL_MAX_AREA:
             resized_coco_tiny += 1
     n = len(box_px_w)
-    mean_scale = (sum(scales) / n) if n else min(imgsz / float(default_w), imgsz / float(default_h))
+    mean_scale = (
+        (sum(scales) / n)
+        if n
+        else min(imgsz / float(default_w), imgsz / float(default_h))
+    )
     # 原生像素信息保留率上限 1.0（上采样不新增原生像素信息，只反映下采样损失）
     mean_kept = (
-        (sum(min(1.0, s * s) for s in scales) / n) if n else min(1.0, mean_scale * mean_scale)
+        (sum(min(1.0, s * s) for s in scales) / n)
+        if n
+        else min(1.0, mean_scale * mean_scale)
     )
     mode_scale = min(imgsz / float(max(1, default_w)), imgsz / float(max(1, default_h)))
     mode_kept = min(1.0, mode_scale * mode_scale)
@@ -556,7 +638,9 @@ def _imgsz_small_object_retention(
         "mode_resolution": f"{default_w}x{default_h}",
         "mode_letterbox_scale": round(mode_scale, 4),
         "mode_native_pixels_kept": round(mode_kept, 4),
-        "mode_resized": f"{round(default_w * mode_scale)}x{round(default_h * mode_scale)}",
+        "mode_resized": (
+            f"{round(default_w * mode_scale)}x{round(default_h * mode_scale)}"
+        ),
         "letterbox_scale": round(mean_scale, 4),
         "native_pixels_kept": round(mean_kept, 4),
         "downsampled_boxes": downsampled_boxes,
@@ -564,7 +648,9 @@ def _imgsz_small_object_retention(
         "upscaled_boxes": upscaled_boxes,
         "upscaled_boxes_ratio": round(upscaled_boxes / n, 4) if n else 0.0,
         "p3_feature_map": f"{imgsz // p3_stride}x{imgsz // p3_stride}",
-        "one_to_many_anchors": (imgsz // 8) ** 2 + (imgsz // 16) ** 2 + (imgsz // 32) ** 2,
+        "one_to_many_anchors": (imgsz // 8) ** 2
+        + (imgsz // 16) ** 2
+        + (imgsz // 32) ** 2,
         "resized_min_side_px": _dist_summary(resized_min_sides),
         "boxes_below_one_p3_cell_lt_8px": below_1cell,
         "boxes_below_one_p3_cell_ratio": round(below_1cell / n, 4) if n else 0.0,
@@ -577,6 +663,292 @@ def _imgsz_small_object_retention(
     }
 
 
+def _append_boxes_markdown(lines: list[str], bx: dict[str, Any]) -> None:
+    if not bx["total_boxes"]:
+        return
+    lines.append("### 标注框尺度")
+    lines.append("")
+    lines.append(
+        f"标注文件 **{bx['label_files']}** 个｜"
+        f"未匹配 **{bx['unmatched_label_files']}** 个｜"
+        f"框总数 **{bx['total_boxes']}** 个；每图统计仅含可读图片，缺标注按零框计。"
+    )
+    lines.append("")
+    lines.append("| 维度 | min | median | mean | p95 | max |")
+    lines.append("|---|---:|---:|---:|---:|---:|")
+    for label, key in (("框宽 (px)", "pixel_width"), ("框高 (px)", "pixel_height")):
+        d = bx[key]
+        lines.append(
+            f"| {label} | {d['min']} | {d['median']} | "
+            f"{d['mean']} | {d['p95']} | {d['max']} |"
+        )
+    for label, key in (("框面积 (px²)", "pixel_area"), ("框相对面积", "relative_area")):
+        d = bx[key]
+        lines.append(
+            f"| {label} | {d['min']} | {d['median']} | "
+            f"{d['mean']} | {d['p95']} | {d['max']} |"
+        )
+    lines.append("")
+    lines.append("| 相对面积阈值 | 框占比 |")
+    lines.append("|---|---:|")
+    lines.append(f"| `< 0.1%` | {bx['relative_area_lt_0.1pct']:.2%} |")
+    lines.append(f"| `< 0.5%` | {bx['relative_area_lt_0.5pct']:.2%} |")
+    lines.append(f"| `< 2%` | {bx['relative_area_lt_2pct']:.2%} |")
+    lines.append("")
+    lines.append("| 自定义面积分桶（阈值见标签，非标准 COCO 三档） | 框数 |")
+    lines.append("|---|---:|")
+    for bucket, cnt in bx["coco_scale_buckets"].items():
+        lines.append(f"| `{bucket}` | {cnt} |")
+    lines.append("")
+    lines.append("| 类别 | 框数 | 出现图数 |")
+    lines.append("|---|---:|---:|")
+    for cname, cnt in bx["class_box_counts"].items():
+        img_cnt = bx["class_image_counts"].get(cname, 0)
+        lines.append(f"| `{cname}` | {cnt} | {img_cnt} |")
+    lines.append("")
+    bpi = bx["boxes_per_image"]
+    lines.append(
+        f"每图框数：min `{bpi['min']}` / median `{bpi['median']}` / "
+        f"mean `{bpi['mean']}` / p95 `{bpi['p95']}` / max `{bpi['max']}`"
+    )
+    lines.append("")
+
+
+def _append_brightness_markdown(lines: list[str], br: dict[str, Any]) -> None:
+    if not br["sampled_images"]:
+        return
+    lines.append("### 昼夜亮度（HSV `V` 通道抽样）")
+    lines.append("")
+    lines.append(f"抽样解码 **{br['sampled_images']}** 张。")
+    lines.append("")
+    vd = br["v_mean_distribution"]
+    lines.append(
+        f"`V` 均值：min `{vd['min']}` / median `{vd['median']}` / "
+        f"mean `{vd['mean']}` / p95 `{vd['p95']}` / max `{vd['max']}`"
+    )
+    lines.append("")
+    lines.append("| 场景判定 | 张数 |")
+    lines.append("|---|---:|")
+    for scene, cnt in br["scene_lighting_counts"].items():
+        lines.append(f"| `{scene}` | {cnt} |")
+    lines.append("")
+
+
+def _append_groups_markdown(lines: list[str], gr: dict[str, Any]) -> None:
+    lines.append("### `video_id` 分组规模（防泄漏切分依据）")
+    lines.append("")
+    lines.append(
+        f"`metadata.csv` 行数 **{gr['metadata_rows']}**｜"
+        f"独立 `video_id` **{gr['video_id_count']}** 个"
+    )
+    lines.append("")
+    gs = gr["video_group_size"]
+    if gs["count"]:
+        lines.append(
+            f"每组帧数：min `{gs['min']}` / median `{gs['median']}` / "
+            f"mean `{gs['mean']}` / p95 `{gs['p95']}` / max `{gs['max']}`"
+        )
+    else:
+        lines.append("每组帧数：无数据")
+    lines.append("")
+    lines.append("| `video_id` | 帧数 |")
+    lines.append("|---|---:|")
+    for vid, cnt in gr["video_id_frame_counts"].items():
+        lines.append(f"| `{vid}` | {cnt} |")
+    lines.append("")
+    if gr["labels_present_distribution"]:
+        lines.append("| `labels_present` | 图数 |")
+        lines.append("|---|---:|")
+        for lp, cnt in gr["labels_present_distribution"].items():
+            lines.append(f"| `{lp}` | {cnt} |")
+        lines.append("")
+
+
+def _append_manifest_markdown(lines: list[str], mm: dict[str, Any]) -> None:
+    lines.append("### 多源合并与分层切分分布（`prep_manifest.json`）")
+    lines.append("")
+    funnel = mm.get("etl_funnel_totals", {})
+    if funnel:
+        bad_cnt = funnel.get("skipped_corrupt_or_empty", 0) + funnel.get(
+            "skipped_missing_labels", 0
+        )
+        lines.append(
+            f"- ETL 总漏斗：输入 `{funnel.get('raw_images_found')}` 张 → "
+            f"视频 `{funnel.get('skipped_videos')}` → 坏图/无标 `{bad_cnt}` → "
+            f"裁剪 `{funnel.get('clipped_boxes')}` / "
+            f"退化丢弃 `{funnel.get('dropped_degenerate_boxes')}` / "
+            f"DROP `{funnel.get('dropped_unmapped_boxes')}` → "
+            f"去重(SHA `{funnel.get('deduped_sha256', 0)}` / "
+            f"RF `{funnel.get('deduped_rf_siblings', 0)}` / "
+            f"pHash `{funnel.get('deduped_phash', 0)}`) → "
+            f"保留 **`{funnel.get('kept_images')}`** 张 / "
+            f"**`{funnel.get('kept_boxes_total')}`** 框"
+        )
+        lines.append("")
+    if mm.get("sources"):
+        lines.append("| 来源 | 格式 | 保留图数 | 保留框数 | DROP 类别 |")
+        lines.append("|---|---|---:|---:|---|")
+        for src in mm["sources"]:
+            lines.append(
+                f"| `{src.get('name')}` | `{src.get('detected_format')}` | "
+                f"{src.get('kept_images')} | {src.get('kept_boxes_total')} | "
+                f"`{src.get('dropped_classes_counts')}` |"
+            )
+        lines.append("")
+    if mm.get("splits"):
+        lines.append("| Split | 图数 | 框数 | 各类别框分布 | 各来源图分布 |")
+        lines.append("|---|---:|---:|---|---|")
+        for sp_name in ("train", "val", "test"):
+            sp = mm["splits"].get(sp_name, {})
+            lines.append(
+                f"| `{sp_name}` | {sp.get('images', 0)} | {sp.get('boxes', 0)} | "
+                f"`{sp.get('class_box_counts', {})}` | "
+                f"`{sp.get('source_image_counts', {})}` |"
+            )
+        lines.append("")
+    else:
+        lines.append("- 分片统计：未提供")
+        lines.append("")
+    leakage_claims = mm.get("leakage_checks")
+    if leakage_claims:
+        lines.append(f"- 清单所载跨 split 检查（未复核）：`{leakage_claims}`")
+    else:
+        lines.append("- 清单所载跨 split 检查（未复核）：未提供或为空")
+    lines.append("")
+
+
+def _append_dataset_markdown(lines: list[str], ds: dict[str, Any]) -> None:
+    lines.append(f"## {ds['name']}")
+    lines.append("")
+    lines.append(f"- 根目录：`{ds['root']}`")
+    lines.append(
+        f"- 静态图片：**{ds['image_count']}** 张｜视频：**{ds['video_count']}** 个"
+    )
+    res = ds["resolution"]
+    lines.append(
+        f"- 分辨率实测：{res['measured_images']} 张成功读头，"
+        f"失败 {res['header_failures']} 张"
+        f"｜EXIF 方向：`{res.get('exif_orientation_counts', {})}`"
+    )
+    lines.append("")
+    lines.append("### 分辨率与体积")
+    lines.append("")
+    lines.append("| 维度 | min | median | mean | p95 | max |")
+    lines.append("|---|---:|---:|---:|---:|---:|")
+    for label, key in (
+        ("宽 (px)", "width"),
+        ("高 (px)", "height"),
+        ("长宽比", "aspect_ratio"),
+        ("体积 (B)", "file_bytes"),
+    ):
+        distribution = res[key]
+        values = (
+            [str(distribution[k]) for k in ("min", "median", "mean", "p95", "max")]
+            if distribution["count"]
+            else ["—"] * 5
+        )
+        lines.append(f"| {label} | {' | '.join(values)} |")
+    lines.append("")
+    lines.append("| 关键占比 | 数值 |")
+    lines.append("|---|---:|")
+    lines.append(
+        f"| 恰好 `1280x720` | {res['exactly_1280x720']} "
+        f"（{res['exactly_1280x720_ratio']:.2%}） |"
+    )
+    lines.append(f"| 宽度 `>= 1280` | {res['width_ge_1280_ratio']:.2%} |")
+    lines.append(f"| 宽度 `> 1024` | {res['width_gt_1024_ratio']:.2%} |")
+    lines.append(f"| 宽度 `<= 1024` | {res['width_le_1024_ratio']:.2%} |")
+    lines.append("")
+    if res["top_resolutions"]:
+        lines.append("Top 分辨率：")
+        lines.append("")
+        lines.append("| 分辨率 | 张数 |")
+        lines.append("|---|---:|")
+        for reso, cnt in res["top_resolutions"]:
+            lines.append(f"| `{reso}` | {cnt} |")
+        lines.append("")
+    _append_boxes_markdown(lines, ds["boxes"])
+    _append_brightness_markdown(lines, ds["brightness_v"])
+    groups = ds.get("groups")
+    if groups:
+        _append_groups_markdown(lines, groups)
+    manifest = ds.get("merged_manifest")
+    if isinstance(manifest, dict):
+        _append_manifest_markdown(lines, manifest)
+
+
+def _append_imgsz_markdown(lines: list[str], cmp: dict[str, Any]) -> None:
+    lines.append("## `imgsz` 决策对比（`1280` vs `1024`）")
+    lines.append("")
+    lines.append(
+        "> 依据：`ultralytics==8.4.216` `cfg/models/26/yolo26.yaml` 中 "
+        "`Detect(P3, P4, P5)` 三层输出 + `engine/trainer.py` letterbox 行为。"
+    )
+    lines.append("")
+    lines.append("| 指标 | `imgsz=1024` | `imgsz=1280` |")
+    lines.append("|---|---:|---:|")
+    lines.append("| 相对 `640` 倍数 | `1.6×` | **`2.0×`** |")
+    lines.append(f"| P3/8 特征图 | `{cmp['p3_1024']}` | `{cmp['p3_1280']}` |")
+    lines.append(f"| P4/16 特征图 | `{cmp['p4_1024']}` | `{cmp['p4_1280']}` |")
+    lines.append(f"| P5/32 特征图 | `{cmp['p5_1024']}` | `{cmp['p5_1280']}` |")
+    lines.append(
+        f"| One-to-Many anchors | `{cmp['anchors_1024']}` | `{cmp['anchors_1280']}` |"
+    )
+    d1024 = cmp["detail_1024"]
+    d1280 = cmp["detail_1280"]
+    mode_res = d1024.get("mode_resolution", "1280x720")
+    m_s1024, m_s1280 = d1024["mode_letterbox_scale"], d1280["mode_letterbox_scale"]
+    m_k1024, m_k1280 = (
+        d1024["mode_native_pixels_kept"],
+        d1280["mode_native_pixels_kept"],
+    )
+    kept_1024, kept_1280 = cmp["kept_1024"], cmp["kept_1280"]
+    lines.append(f"| 众数分辨率 `{mode_res}` 缩放率 | `{m_s1024}` | **`{m_s1280}`** |")
+    lines.append(
+        f"| 众数 `{mode_res}` 原生像素保留 | `{m_k1024:.1%}` | **`{m_k1280:.1%}`** |"
+    )
+    lines.append(
+        f"| 全框均摊原生像素保留率（上限100%） | `{kept_1024:.1%}` | "
+        f"**`{kept_1280:.1%}`** |"
+    )
+    lines.append(
+        f"| 全框发生下采样占比（scale < 1） | "
+        f"`{d1024['downsampled_boxes_ratio']:.2%}` | "
+        f"**`{d1280['downsampled_boxes_ratio']:.2%}`** |"
+    )
+    lines.append(
+        f"| `{mode_res}` 落图尺寸 | `{cmp['resized_1024']}` | `{cmp['resized_1280']}` |"
+    )
+    for row_label, cnt_k, ratio_k in (
+        (
+            "缩后短边 < 1 P3 格（<8px）",
+            "boxes_below_one_p3_cell_lt_8px",
+            "boxes_below_one_p3_cell_ratio",
+        ),
+        (
+            "缩后短边 < 2 P3 格（<16px）",
+            "boxes_below_two_p3_cells_lt_16px",
+            "boxes_below_two_p3_cells_ratio",
+        ),
+        (
+            "缩后短边 < 3 P3 格（<24px）",
+            "boxes_below_three_p3_cells_lt_24px",
+            "boxes_below_three_p3_cells_ratio",
+        ),
+        (
+            "缩后 COCO Tiny（<32×32 px²）",
+            "resized_coco_tiny_lt_32x32",
+            "resized_coco_tiny_ratio",
+        ),
+    ):
+        c1024, r1024 = d1024[cnt_k], d1024[ratio_k]
+        c1280, r1280 = d1280[cnt_k], d1280[ratio_k]
+        lines.append(
+            f"| {row_label} | `{c1024}` ({r1024:.2%}) | **`{c1280}` ({r1280:.2%})** |"
+        )
+    lines.append("")
+
+
 def _render_markdown(report: dict[str, Any]) -> str:
     """把 EDA JSON 渲染为可直接引用的 Markdown 报告。"""
     lines: list[str] = []
@@ -585,271 +957,18 @@ def _render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append(f"> 生成时间：`{gen}`｜只读扫描，未修改任何数据集文件。")
     lines.append(">")
-    lines.append("> 采集口径：分辨率/长宽比/体积来自全量图像**头信息只读**（不解码像素）；")
+    lines.append(
+        "> 采集口径：分辨率/长宽比/体积来自全量图像**头信息只读**（不解码像素）；"
+    )
     lines.append("> 框尺度来自全量 YOLO `.txt` 标注 × 对应图像真实宽高；")
     lines.append("> `V` 通道亮度为**抽样解码**，样本量见各表。")
     lines.append("")
 
     for ds in report["datasets"]:
-        lines.append(f"## {ds['name']}")
-        lines.append("")
-        lines.append(f"- 根目录：`{ds['root']}`")
-        lines.append(f"- 静态图片：**{ds['image_count']}** 张｜视频：**{ds['video_count']}** 个")
-        res = ds["resolution"]
-        lines.append(
-            f"- 分辨率实测：{res['measured_images']} 张成功读头，失败 {res['header_failures']} 张"
-            f"｜EXIF 方向：`{res.get('exif_orientation_counts', {})}`"
-        )
-        lines.append("")
-        lines.append("### 分辨率与体积")
-        lines.append("")
-        lines.append("| 维度 | min | median | mean | p95 | max |")
-        lines.append("|---|---:|---:|---:|---:|---:|")
-        for label, key in (
-            ("宽 (px)", "width"),
-            ("高 (px)", "height"),
-            ("长宽比", "aspect_ratio"),
-            ("体积 (B)", "file_bytes"),
-        ):
-            distribution = res[key]
-            values = (
-                [str(distribution[k]) for k in ("min", "median", "mean", "p95", "max")]
-                if distribution["count"]
-                else ["—"] * 5
-            )
-            lines.append(f"| {label} | {' | '.join(values)} |")
-        lines.append("")
-        lines.append("| 关键占比 | 数值 |")
-        lines.append("|---|---:|")
-        lines.append(
-            f"| 恰好 `1280x720` | {res['exactly_1280x720']} "
-            f"（{res['exactly_1280x720_ratio']:.2%}） |"
-        )
-        lines.append(f"| 宽度 `>= 1280` | {res['width_ge_1280_ratio']:.2%} |")
-        lines.append(f"| 宽度 `> 1024` | {res['width_gt_1024_ratio']:.2%} |")
-        lines.append(f"| 宽度 `<= 1024` | {res['width_le_1024_ratio']:.2%} |")
-        lines.append("")
-        if res["top_resolutions"]:
-            lines.append("Top 分辨率：")
-            lines.append("")
-            lines.append("| 分辨率 | 张数 |")
-            lines.append("|---|---:|")
-            for reso, cnt in res["top_resolutions"]:
-                lines.append(f"| `{reso}` | {cnt} |")
-            lines.append("")
-
-        bx = ds["boxes"]
-        if bx["total_boxes"]:
-            lines.append("### 标注框尺度")
-            lines.append("")
-            lines.append(
-                f"标注文件 **{bx['label_files']}** 个｜"
-                f"未匹配 **{bx['unmatched_label_files']}** 个｜"
-                f"框总数 **{bx['total_boxes']}** 个；每图统计仅含可读图片，缺标注按零框计。"
-            )
-            lines.append("")
-            lines.append("| 维度 | min | median | mean | p95 | max |")
-            lines.append("|---|---:|---:|---:|---:|---:|")
-            for label, key in (("框宽 (px)", "pixel_width"), ("框高 (px)", "pixel_height")):
-                d = bx[key]
-                lines.append(
-                    f"| {label} | {d['min']} | {d['median']} | "
-                    f"{d['mean']} | {d['p95']} | {d['max']} |"
-                )
-            for label, key in (("框面积 (px²)", "pixel_area"), ("框相对面积", "relative_area")):
-                d = bx[key]
-                lines.append(
-                    f"| {label} | {d['min']} | {d['median']} | "
-                    f"{d['mean']} | {d['p95']} | {d['max']} |"
-                )
-            lines.append("")
-            lines.append("| 相对面积阈值 | 框占比 |")
-            lines.append("|---|---:|")
-            lines.append(f"| `< 0.1%` | {bx['relative_area_lt_0.1pct']:.2%} |")
-            lines.append(f"| `< 0.5%` | {bx['relative_area_lt_0.5pct']:.2%} |")
-            lines.append(f"| `< 2%` | {bx['relative_area_lt_2pct']:.2%} |")
-            lines.append("")
-            lines.append("| 自定义面积分桶（阈值见标签，非标准 COCO 三档） | 框数 |")
-            lines.append("|---|---:|")
-            for bucket, cnt in bx["coco_scale_buckets"].items():
-                lines.append(f"| `{bucket}` | {cnt} |")
-            lines.append("")
-            lines.append("| 类别 | 框数 | 出现图数 |")
-            lines.append("|---|---:|---:|")
-            for cname, cnt in bx["class_box_counts"].items():
-                img_cnt = bx["class_image_counts"].get(cname, 0)
-                lines.append(f"| `{cname}` | {cnt} | {img_cnt} |")
-            lines.append("")
-            bpi = bx["boxes_per_image"]
-            lines.append(
-                f"每图框数：min `{bpi['min']}` / median `{bpi['median']}` / "
-                f"mean `{bpi['mean']}` / p95 `{bpi['p95']}` / max `{bpi['max']}`"
-            )
-            lines.append("")
-
-        br = ds["brightness_v"]
-        if br["sampled_images"]:
-            lines.append("### 昼夜亮度（HSV `V` 通道抽样）")
-            lines.append("")
-            lines.append(f"抽样解码 **{br['sampled_images']}** 张。")
-            lines.append("")
-            vd = br["v_mean_distribution"]
-            lines.append(
-                f"`V` 均值：min `{vd['min']}` / median `{vd['median']}` / "
-                f"mean `{vd['mean']}` / p95 `{vd['p95']}` / max `{vd['max']}`"
-            )
-            lines.append("")
-            lines.append("| 场景判定 | 张数 |")
-            lines.append("|---|---:|")
-            for scene, cnt in br["scene_lighting_counts"].items():
-                lines.append(f"| `{scene}` | {cnt} |")
-            lines.append("")
-
-        gr = ds.get("groups")
-        if gr:
-            lines.append("### `video_id` 分组规模（防泄漏切分依据）")
-            lines.append("")
-            lines.append(
-                f"`metadata.csv` 行数 **{gr['metadata_rows']}**｜"
-                f"独立 `video_id` **{gr['video_id_count']}** 个"
-            )
-            lines.append("")
-            gs = gr["video_group_size"]
-            if gs["count"]:
-                lines.append(
-                    f"每组帧数：min `{gs['min']}` / median `{gs['median']}` / "
-                    f"mean `{gs['mean']}` / p95 `{gs['p95']}` / max `{gs['max']}`"
-                )
-            else:
-                lines.append("每组帧数：无数据")
-            lines.append("")
-            lines.append("| `video_id` | 帧数 |")
-            lines.append("|---|---:|")
-            for vid, cnt in gr["video_id_frame_counts"].items():
-                lines.append(f"| `{vid}` | {cnt} |")
-            lines.append("")
-            if gr["labels_present_distribution"]:
-                lines.append("| `labels_present` | 图数 |")
-                lines.append("|---|---:|")
-                for lp, cnt in gr["labels_present_distribution"].items():
-                    lines.append(f"| `{lp}` | {cnt} |")
-                lines.append("")
-
-        mm = ds.get("merged_manifest")
-        if isinstance(mm, dict):
-            lines.append("### 多源合并与分层切分分布（`prep_manifest.json`）")
-            lines.append("")
-            funnel = mm.get("etl_funnel_totals", {})
-            if funnel:
-                bad_cnt = funnel.get("skipped_corrupt_or_empty", 0) + funnel.get(
-                    "skipped_missing_labels", 0
-                )
-                lines.append(
-                    f"- ETL 总漏斗：输入 `{funnel.get('raw_images_found')}` 张 → "
-                    f"视频 `{funnel.get('skipped_videos')}` → 坏图/无标 `{bad_cnt}` → "
-                    f"裁剪 `{funnel.get('clipped_boxes')}` / "
-                    f"退化丢弃 `{funnel.get('dropped_degenerate_boxes')}` / "
-                    f"DROP `{funnel.get('dropped_unmapped_boxes')}` → "
-                    f"去重(SHA `{funnel.get('deduped_sha256', 0)}` / "
-                    f"RF `{funnel.get('deduped_rf_siblings', 0)}` / "
-                    f"pHash `{funnel.get('deduped_phash', 0)}`) → "
-                    f"保留 **`{funnel.get('kept_images')}`** 张 / "
-                    f"**`{funnel.get('kept_boxes_total')}`** 框"
-                )
-                lines.append("")
-            if mm.get("sources"):
-                lines.append("| 来源 | 格式 | 保留图数 | 保留框数 | DROP 类别 |")
-                lines.append("|---|---|---:|---:|---|")
-                for src in mm["sources"]:
-                    lines.append(
-                        f"| `{src.get('name')}` | `{src.get('detected_format')}` | "
-                        f"{src.get('kept_images')} | {src.get('kept_boxes_total')} | "
-                        f"`{src.get('dropped_classes_counts')}` |"
-                    )
-                lines.append("")
-            if mm.get("splits"):
-                lines.append("| Split | 图数 | 框数 | 各类别框分布 | 各来源图分布 |")
-                lines.append("|---|---:|---:|---|---|")
-                for sp_name in ("train", "val", "test"):
-                    sp = mm["splits"].get(sp_name, {})
-                    lines.append(
-                        f"| `{sp_name}` | {sp.get('images', 0)} | {sp.get('boxes', 0)} | "
-                        f"`{sp.get('class_box_counts', {})}` | "
-                        f"`{sp.get('source_image_counts', {})}` |"
-                    )
-                lines.append("")
-            else:
-                lines.append("- 分片统计：未提供")
-                lines.append("")
-            leakage_claims = mm.get("leakage_checks")
-            if leakage_claims:
-                lines.append(f"- 清单所载跨 split 检查（未复核）：`{leakage_claims}`")
-            else:
-                lines.append("- 清单所载跨 split 检查（未复核）：未提供或为空")
-            lines.append("")
-
-    # --- 分辨率决策对比 ---
+        _append_dataset_markdown(lines, ds)
     cmp = report.get("imgsz_comparison")
     if cmp:
-        lines.append("## `imgsz` 决策对比（`1280` vs `1024`）")
-        lines.append("")
-        lines.append(
-            "> 依据：`ultralytics==8.4.216` `cfg/models/26/yolo26.yaml` 中 `Detect(P3, P4, P5)` "
-            "三层输出 + `engine/trainer.py` letterbox 行为。"
-        )
-        lines.append("")
-        lines.append("| 指标 | `imgsz=1024` | `imgsz=1280` |")
-        lines.append("|---|---:|---:|")
-        lines.append("| 相对 `640` 倍数 | `1.6×` | **`2.0×`** |")
-        lines.append(f"| P3/8 特征图 | `{cmp['p3_1024']}` | `{cmp['p3_1280']}` |")
-        lines.append(f"| P4/16 特征图 | `{cmp['p4_1024']}` | `{cmp['p4_1280']}` |")
-        lines.append(f"| P5/32 特征图 | `{cmp['p5_1024']}` | `{cmp['p5_1280']}` |")
-        lines.append(f"| One-to-Many anchors | `{cmp['anchors_1024']}` | `{cmp['anchors_1280']}` |")
-        d1024 = cmp["detail_1024"]
-        d1280 = cmp["detail_1280"]
-        mode_res = d1024.get("mode_resolution", "1280x720")
-        m_s1024, m_s1280 = d1024["mode_letterbox_scale"], d1280["mode_letterbox_scale"]
-        m_k1024, m_k1280 = d1024["mode_native_pixels_kept"], d1280["mode_native_pixels_kept"]
-        kept_1024, kept_1280 = cmp["kept_1024"], cmp["kept_1280"]
-        lines.append(f"| 众数分辨率 `{mode_res}` 缩放率 | `{m_s1024}` | **`{m_s1280}`** |")
-        lines.append(f"| 众数 `{mode_res}` 原生像素保留 | `{m_k1024:.1%}` | **`{m_k1280:.1%}`** |")
-        lines.append(
-            f"| 全框均摊原生像素保留率（上限100%） | `{kept_1024:.1%}` | **`{kept_1280:.1%}`** |"
-        )
-        lines.append(
-            f"| 全框发生下采样占比（scale < 1） | "
-            f"`{d1024['downsampled_boxes_ratio']:.2%}` | "
-            f"**`{d1280['downsampled_boxes_ratio']:.2%}`** |"
-        )
-        lines.append(
-            f"| `{mode_res}` 落图尺寸 | `{cmp['resized_1024']}` | `{cmp['resized_1280']}` |"
-        )
-        for row_label, cnt_k, ratio_k in (
-            (
-                "缩后短边 < 1 P3 格（<8px）",
-                "boxes_below_one_p3_cell_lt_8px",
-                "boxes_below_one_p3_cell_ratio",
-            ),
-            (
-                "缩后短边 < 2 P3 格（<16px）",
-                "boxes_below_two_p3_cells_lt_16px",
-                "boxes_below_two_p3_cells_ratio",
-            ),
-            (
-                "缩后短边 < 3 P3 格（<24px）",
-                "boxes_below_three_p3_cells_lt_24px",
-                "boxes_below_three_p3_cells_ratio",
-            ),
-            (
-                "缩后 COCO Tiny（<32×32 px²）",
-                "resized_coco_tiny_lt_32x32",
-                "resized_coco_tiny_ratio",
-            ),
-        ):
-            c1024, r1024 = d1024[cnt_k], d1024[ratio_k]
-            c1280, r1280 = d1280[cnt_k], d1280[ratio_k]
-            lines.append(f"| {row_label} | `{c1024}` ({r1024:.2%}) | **`{c1280}` ({r1280:.2%})** |")
-        lines.append("")
+        _append_imgsz_markdown(lines, cmp)
     return "\n".join(lines) + "\n"
 
 
@@ -893,7 +1012,9 @@ def _rename_noreplace(source: Path, target: Path) -> None:
         raise OSError(error, os.strerror(error), str(target))
 
 
-def _publish_eda_reports(output_dir: Path, *, json_text: str, markdown_text: str) -> None:
+def _publish_eda_reports(
+    output_dir: Path, *, json_text: str, markdown_text: str
+) -> None:
     if _lstat_or_none(output_dir) is not None:
         raise FileExistsError(f"EDA 输出路径已存在，拒绝覆盖: {output_dir}")
     output_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -908,13 +1029,85 @@ def _publish_eda_reports(output_dir: Path, *, json_text: str, markdown_text: str
         _fsync_dir(output_dir.parent)
     except BaseException as exc:
         if commit_attempted:
-            exc.add_note(f"发布状态可能已改变，请检查目标 {output_dir} 和暂存路径 {stage}")
+            exc.add_note(
+                f"发布状态可能已改变，请检查目标 {output_dir} 和暂存路径 {stage}"
+            )
         else:
             try:
                 shutil.rmtree(stage)
             except OSError as cleanup_exc:
                 exc.add_note(f"清理暂存目录失败: {stage}: {cleanup_exc}")
         raise
+
+
+def _read_class_names(path: Path | None) -> tuple[str, ...]:
+    if path is None:
+        return ()
+    yaml: Any = __import__("yaml")
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        names = loaded.get("names") if isinstance(loaded, dict) else None
+        if isinstance(names, dict):
+            return tuple(
+                str(v) for _, v in sorted(names.items(), key=lambda kv: int(kv[0]))
+            )
+        if isinstance(names, list):
+            return tuple(str(v) for v in names)
+    except Exception:
+        return ()
+    return ()
+
+
+def _compare_image_sizes(
+    primary_name: str,
+    box_widths: Sequence[float],
+    box_heights: Sequence[float],
+    image_sizes: Sequence[tuple[int, int]],
+) -> dict[str, Any]:
+    if not box_widths:
+        return {}
+    mode_dim = Counter(image_sizes).most_common(1)[0][0]
+    cmp_1024 = _imgsz_small_object_retention(
+        box_widths,
+        box_heights,
+        1024,
+        native_dims=image_sizes,
+        default_w=mode_dim[0],
+        default_h=mode_dim[1],
+    )
+    cmp_1280 = _imgsz_small_object_retention(
+        box_widths,
+        box_heights,
+        1280,
+        native_dims=image_sizes,
+        default_w=mode_dim[0],
+        default_h=mode_dim[1],
+    )
+    return {
+        "primary_dataset": primary_name,
+        "boxes_compared": len(box_widths),
+        "mode_resolution": cmp_1024["mode_resolution"],
+        "p3_1024": cmp_1024["p3_feature_map"],
+        "p3_1280": cmp_1280["p3_feature_map"],
+        "p4_1024": "64x64",
+        "p4_1280": "80x80",
+        "p5_1024": "32x32",
+        "p5_1280": "40x40",
+        "anchors_1024": cmp_1024["one_to_many_anchors"],
+        "anchors_1280": cmp_1280["one_to_many_anchors"],
+        "scale_1024": cmp_1024["mode_letterbox_scale"],
+        "scale_1280": cmp_1280["mode_letterbox_scale"],
+        "mean_scale_1024": cmp_1024["letterbox_scale"],
+        "mean_scale_1280": cmp_1280["letterbox_scale"],
+        "kept_1024": cmp_1024["native_pixels_kept"],
+        "kept_1280": cmp_1280["native_pixels_kept"],
+        "resized_1024": cmp_1024["mode_resized"],
+        "resized_1280": cmp_1280["mode_resized"],
+        "below_one_cell_1024": cmp_1024["boxes_below_one_p3_cell_ratio"],
+        "below_one_cell_1280": cmp_1280["boxes_below_one_p3_cell_ratio"],
+        "detail_1024": cmp_1024,
+        "detail_1280": cmp_1280,
+    }
 
 
 def run_eda(
@@ -928,87 +1121,31 @@ def run_eda(
     if _lstat_or_none(output_dir) is not None:
         raise FileExistsError(f"EDA 输出路径已存在，拒绝覆盖: {output_dir}")
     datasets: list[dict[str, Any]] = []
-    primary_box_w: list[float] = []
-    primary_box_h: list[float] = []
-    primary_box_dims: list[tuple[int, int]] = []
+    primary_box_widths: list[float] = []
+    primary_box_heights: list[float] = []
+    primary_image_sizes: list[tuple[int, int]] = []
     primary_name = ""
     for name, root in sources:
         facts = discover_dataset(name, root)
-        class_names: tuple[str, ...] = ()
-        if facts.data_yaml is not None:
-            yaml: Any = __import__("yaml")
-            try:
-                loaded = yaml.safe_load(facts.data_yaml.read_text(encoding="utf-8"))
-                names_obj = loaded.get("names") if isinstance(loaded, dict) else None
-                if isinstance(names_obj, dict):
-                    class_names = tuple(
-                        str(v) for _, v in sorted(names_obj.items(), key=lambda kv: int(kv[0]))
-                    )
-                elif isinstance(names_obj, list):
-                    class_names = tuple(str(v) for v in names_obj)
-            except Exception:
-                class_names = ()
         samples: list[tuple[float, float, tuple[int, int]]] = []
         report = analyze_dataset(
             facts,
             brightness_sample_size=brightness_sample_size,
             seed=seed,
-            class_names=class_names,
-            box_samples=samples if not primary_box_w else None,
+            class_names=_read_class_names(facts.data_yaml),
+            box_samples=samples if not primary_box_widths else None,
         )
         datasets.append(report)
-        if not primary_box_w and samples:
+        if not primary_box_widths and samples:
             primary_name = name
-            for px_w, px_h, dims in samples:
-                primary_box_w.append(px_w)
-                primary_box_h.append(px_h)
-                primary_box_dims.append(dims)
+            for width, height, image_size in samples:
+                primary_box_widths.append(width)
+                primary_box_heights.append(height)
+                primary_image_sizes.append(image_size)
 
-    imgsz_comparison: dict[str, Any] = {}
-    if primary_box_w:
-        mode_dim = Counter(primary_box_dims).most_common(1)[0][0]
-        cmp_1024 = _imgsz_small_object_retention(
-            primary_box_w,
-            primary_box_h,
-            1024,
-            native_dims=primary_box_dims,
-            default_w=mode_dim[0],
-            default_h=mode_dim[1],
-        )
-        cmp_1280 = _imgsz_small_object_retention(
-            primary_box_w,
-            primary_box_h,
-            1280,
-            native_dims=primary_box_dims,
-            default_w=mode_dim[0],
-            default_h=mode_dim[1],
-        )
-        imgsz_comparison = {
-            "primary_dataset": primary_name,
-            "boxes_compared": len(primary_box_w),
-            "mode_resolution": cmp_1024["mode_resolution"],
-            "p3_1024": cmp_1024["p3_feature_map"],
-            "p3_1280": cmp_1280["p3_feature_map"],
-            "p4_1024": "64x64",
-            "p4_1280": "80x80",
-            "p5_1024": "32x32",
-            "p5_1280": "40x40",
-            "anchors_1024": cmp_1024["one_to_many_anchors"],
-            "anchors_1280": cmp_1280["one_to_many_anchors"],
-            "scale_1024": cmp_1024["mode_letterbox_scale"],
-            "scale_1280": cmp_1280["mode_letterbox_scale"],
-            "mean_scale_1024": cmp_1024["letterbox_scale"],
-            "mean_scale_1280": cmp_1280["letterbox_scale"],
-            "kept_1024": cmp_1024["native_pixels_kept"],
-            "kept_1280": cmp_1280["native_pixels_kept"],
-            "resized_1024": cmp_1024["mode_resized"],
-            "resized_1280": cmp_1280["mode_resized"],
-            "below_one_cell_1024": cmp_1024["boxes_below_one_p3_cell_ratio"],
-            "below_one_cell_1280": cmp_1280["boxes_below_one_p3_cell_ratio"],
-            "detail_1024": cmp_1024,
-            "detail_1280": cmp_1280,
-        }
-
+    imgsz_comparison = _compare_image_sizes(
+        primary_name, primary_box_widths, primary_box_heights, primary_image_sizes
+    )
     generated_at = datetime.now(tz=UTC).isoformat()
     payload: dict[str, Any] = {
         "generated_at": generated_at,
@@ -1038,7 +1175,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         required=True,
         help="数据集来源，格式 name=/path，可多次传入",
     )
-    parser.add_argument("--output-dir", type=Path, required=True, help="必须不存在的报告输出目录")
+    parser.add_argument(
+        "--output-dir", type=Path, required=True, help="必须不存在的报告输出目录"
+    )
     parser.add_argument("--brightness-sample-size", type=int, default=600)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -1071,7 +1210,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             for d in payload["datasets"]
         ],
         "imgsz_comparison": {
-            k: v for k, v in payload["imgsz_comparison"].items() if not k.startswith("detail_")
+            k: v
+            for k, v in payload["imgsz_comparison"].items()
+            if not k.startswith("detail_")
         },
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))

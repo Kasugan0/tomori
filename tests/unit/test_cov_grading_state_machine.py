@@ -8,11 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.models.scope_authorization import ScopeAuthorization
 from tomori.schemas.dispatch import MaterialItemIn
-from tomori.services.dispatch import (
+from tomori.services.dispatching.candidates import (
     _is_scope_valid_at,
+    score_candidate,
+)
+from tomori.services.dispatching.repair import (
     _normalize_optional_utc,
     _validate_unique_material_codes,
-    score_candidate,
 )
 from tomori.services.exceptions import AppError
 from tomori.services.grading import (
@@ -23,15 +25,17 @@ from tomori.services.grading import (
 )
 from tomori.services.sla import compute_accept_deadline, compute_deadlines
 from tomori.services.state_machine import (
-    _TICKET_ALLOWED_FROM,
-    TICKET_TRANSITIONS,
-    _assert_transition,
     build_audit_entry,
     compute_notification_backoff,
     create_notification_task,
     enqueue_notifications,
 )
-from tomori.services.ticket_service import _pick_primary_candidate
+from tomori.services.state_machine.support import assert_transition
+from tomori.services.state_machine.ticket import (
+    _TICKET_ALLOWED_FROM,
+    TICKET_TRANSITIONS,
+)
+from tomori.services.tickets.ai import _pick_primary_candidate
 
 
 @pytest.mark.parametrize(
@@ -56,7 +60,9 @@ from tomori.services.ticket_service import _pick_primary_candidate
         ({"fault_type": "LAMP_OUT", "road_level": "SECONDARY"}, False),
     ],
 )
-def test_grading_conditions_are_conjunctive(condition: dict[str, object], expected: bool) -> None:
+def test_grading_conditions_are_conjunctive(
+    condition: dict[str, object], expected: bool
+) -> None:
     assert (
         _condition_matches(
             condition,
@@ -80,7 +86,7 @@ def test_grading_condition_requires_an_asset_for_importance_match() -> None:
 
 
 def test_transition_rejection_explains_allowed_states() -> None:
-    _assert_transition(
+    assert_transition(
         entity="ticket",
         from_status="PENDING_DISPATCH",
         to_status="DISPATCHED",
@@ -88,7 +94,7 @@ def test_transition_rejection_explains_allowed_states() -> None:
         allowed_from_map=_TICKET_ALLOWED_FROM,
     )
     with pytest.raises(AppError) as caught:
-        _assert_transition(
+        assert_transition(
             entity="ticket",
             from_status="CLOSED",
             to_status="DISPATCHED",
@@ -98,10 +104,15 @@ def test_transition_rejection_explains_allowed_states() -> None:
     assert caught.value.details is not None
     assert caught.value.details["from_status"] == "CLOSED"
     assert caught.value.details["allowed_to"] == []
-    assert caught.value.details["allowed_from"] == ["PENDING_DISPATCH", "REWORK_PENDING_DISPATCH"]
+    assert caught.value.details["allowed_from"] == [
+        "PENDING_DISPATCH",
+        "REWORK_PENDING_DISPATCH",
+    ]
 
 
-@pytest.mark.parametrize(("attempt", "minutes"), [(0, 1), (1, 1), (2, 5), (3, 15), (10, 15)])
+@pytest.mark.parametrize(
+    ("attempt", "minutes"), [(0, 1), (1, 1), (2, 5), (3, 15), (10, 15)]
+)
 def test_notification_retry_backoff(attempt: int, minutes: int) -> None:
     assert compute_notification_backoff(attempt) == timedelta(minutes=minutes)
 
@@ -144,7 +155,9 @@ def test_dispatch_scope_validity_at_exact_boundaries(
         scope_type="REPAIR",
         is_active=active,
         valid_from=now + timedelta(microseconds=start_offset),
-        valid_to=now + timedelta(microseconds=end_offset) if end_offset is not None else None,
+        valid_to=now + timedelta(microseconds=end_offset)
+        if end_offset is not None
+        else None,
     )
     assert _is_scope_valid_at(scope, now) is expected
 
@@ -172,8 +185,16 @@ def test_repair_timestamp_requires_offset_and_normalizes_to_utc() -> None:
 
 
 def test_primary_candidate_ignores_nonfault_and_unknown_types() -> None:
-    low = {"is_fault_candidate": True, "candidate_fault_type": "LAMP_OUT", "fused_confidence": 0.3}
-    high = {"is_fault_candidate": True, "candidate_fault_type": "LAMP_OUT", "fused_confidence": 0.7}
+    low = {
+        "is_fault_candidate": True,
+        "candidate_fault_type": "LAMP_OUT",
+        "fused_confidence": 0.3,
+    }
+    high = {
+        "is_fault_candidate": True,
+        "candidate_fault_type": "LAMP_OUT",
+        "fused_confidence": 0.7,
+    }
     nonfault = {
         "is_fault_candidate": False,
         "candidate_fault_type": "LAMP_OUT",
@@ -186,7 +207,9 @@ def test_primary_candidate_ignores_nonfault_and_unknown_types() -> None:
     }
     assert _pick_primary_candidate([{"candidates": [nonfault, unknown]}]) is None
     assert (
-        _pick_primary_candidate([{"candidates": [nonfault, low]}, {"candidates": [unknown, high]}])
+        _pick_primary_candidate(
+            [{"candidates": [nonfault, low]}, {"candidates": [unknown, high]}]
+        )
         == high
     )
 
@@ -200,7 +223,9 @@ def test_sla_response_and_acceptance_cutoff() -> None:
     assert repair == now + timedelta(hours=48)
     assert compute_accept_deadline(now, repair, {"response_minutes": 30}) == response
     assert (
-        compute_accept_deadline(repair - timedelta(minutes=5), repair, {"response_minutes": 30})
+        compute_accept_deadline(
+            repair - timedelta(minutes=5), repair, {"response_minutes": 30}
+        )
         == repair
     )
     assert compute_accept_deadline(now, repair, {"response_minutes": None}) == repair
@@ -215,13 +240,17 @@ def test_invalid_sla_response_minutes_rejected(value: object) -> None:
 @pytest.mark.parametrize("value", [0, -1, True, "48", None])
 def test_invalid_sla_statutory_hours_rejected(value: object) -> None:
     with pytest.raises(AppError) as caught:
-        compute_deadlines(datetime(2026, 1, 1, tzinfo=UTC), {"statutory_deadline_hours": value})
+        compute_deadlines(
+            datetime(2026, 1, 1, tzinfo=UTC), {"statutory_deadline_hours": value}
+        )
     assert caught.value.details is not None
     assert caught.value.details["statutory_deadline_hours"] == value
 
 
 @pytest.mark.parametrize("response", [None, False, 0, -1, "30"])
-def test_accept_deadline_uses_repair_deadline_for_nonpositive_policy(response: object) -> None:
+def test_accept_deadline_uses_repair_deadline_for_nonpositive_policy(
+    response: object,
+) -> None:
     now = datetime(2026, 1, 1, tzinfo=UTC)
     repair_deadline = now + timedelta(hours=48)
     assert (
@@ -251,7 +280,11 @@ def test_grading_rejects_invalid_inputs(
 @pytest.mark.parametrize(
     ("code", "payload", "message"),
     [
-        ("sla_policy", {"statutory_deadline_hours": 48, "applies_to_priorities": ["P1"]}, "P1..P4"),
+        (
+            "sla_policy",
+            {"statutory_deadline_hours": 48, "applies_to_priorities": ["P1"]},
+            "P1..P4",
+        ),
         (
             "dispatch_scoring_weights",
             {"weights": {"workload": -1, "skill": 1, "on_time_rate": 1}},
@@ -282,7 +315,9 @@ def test_grading_rejects_invalid_inputs(
         (
             "grading_rules",
             {
-                "rules": [{"rule_id": "R1", "priority": "P1", "any": [{"safety_flag": True}]}],
+                "rules": [
+                    {"rule_id": "R1", "priority": "P1", "any": [{"safety_flag": True}]}
+                ],
                 "default_priority": "P4",
                 "default_rule_id": "R1",
             },
@@ -304,10 +339,15 @@ def test_rule_validation_rejects_precise_semantic_errors(
     [
         ({"default_rule_id": "  "}, "default_rule_id"),
         ({"display_names": {"P1": "紧急"}}, "完整覆盖"),
-        ({"display_names": {"P1": "紧急", "P2": "高", "P3": "中", "P4": "  "}}, "不得为空白"),
+        (
+            {"display_names": {"P1": "紧急", "P2": "高", "P3": "中", "P4": "  "}},
+            "不得为空白",
+        ),
     ],
 )
-def test_grading_rule_metadata_validation(override: dict[str, object], message: str) -> None:
+def test_grading_rule_metadata_validation(
+    override: dict[str, object], message: str
+) -> None:
     payload: dict[str, object] = {
         "rules": [{"rule_id": "R1", "priority": "P1", "any": [{"safety_flag": True}]}],
         "default_priority": "P4",
@@ -322,13 +362,21 @@ def test_grading_rule_metadata_validation(override: dict[str, object], message: 
 
 def test_custom_grading_rules_match_and_fall_back() -> None:
     rules = {
-        "rules": [{"rule_id": "  CUSTOM  ", "priority": "P2", "any": [{"road_level": "MAIN"}]}],
+        "rules": [
+            {"rule_id": "  CUSTOM  ", "priority": "P2", "any": [{"road_level": "MAIN"}]}
+        ],
         "default_priority": "P4",
         "default_rule_id": "  FALLBACK  ",
     }
     matched = evaluate_grading("LAMP_OUT", "MAIN", "HIGH", False, rules, rule_version=3)
-    fallback = evaluate_grading("LAMP_OUT", "BRANCH", None, False, rules, rule_version=3)
-    assert (matched.priority, matched.matched_rule_id, matched.rule_version) == ("P2", "CUSTOM", 3)
+    fallback = evaluate_grading(
+        "LAMP_OUT", "BRANCH", None, False, rules, rule_version=3
+    )
+    assert (matched.priority, matched.matched_rule_id, matched.rule_version) == (
+        "P2",
+        "CUSTOM",
+        3,
+    )
     assert (fallback.priority, fallback.matched_rule_id) == ("P4", "FALLBACK")
     assert not fallback.emergency_action_required
 
@@ -379,7 +427,9 @@ def test_notification_creation_preserves_payload_and_enqueues_once() -> None:
     assert notification.payload_json == {"price": "12.50"}
 
 
-def test_notification_fanout_deduplicates_per_event_and_preserves_associations() -> None:
+def test_notification_fanout_deduplicates_per_event_and_preserves_associations() -> (
+    None
+):
     session = AsyncSession()
     created = enqueue_notifications(
         session,
@@ -396,7 +446,10 @@ def test_notification_fanout_deduplicates_per_event_and_preserves_associations()
         ("REPAIR_COMPLETED", 2),
         ("REPAIR_COMPLETED", 3),
     ]
-    assert all(item.related_ticket_id == 7 and item.related_dispatch_id == 8 for item in created)
+    assert all(
+        item.related_ticket_id == 7 and item.related_dispatch_id == 8
+        for item in created
+    )
     assert all(item.payload_json == {"reason": "test"} for item in created)
     assert len(session.new) == 4
 
@@ -452,7 +505,14 @@ def test_audit_metadata_is_normalized_for_database_storage() -> None:
     ("fault", "road", "importance", "safety"),
     list(
         product(
-            ("LAMP_OUT", "FIXTURE_DAMAGED", "OCCLUDED", "ELECTRIC_HAZARD", "FLICKERING", "OTHER"),
+            (
+                "LAMP_OUT",
+                "FIXTURE_DAMAGED",
+                "OCCLUDED",
+                "ELECTRIC_HAZARD",
+                "FLICKERING",
+                "OTHER",
+            ),
             ("EXPRESS", "MAIN", "BRANCH"),
             ("CRITICAL", "HIGH", "NORMAL", None),
             (False, True),

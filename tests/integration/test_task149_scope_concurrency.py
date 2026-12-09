@@ -35,7 +35,9 @@ async def _wait_for_waiters(
     )
     async with asyncio.timeout(15):
         while True:
-            waiting_pids = set((await session.scalars(statement, {"pid": holder_pid})).all())
+            waiting_pids = set(
+                (await session.scalars(statement, {"pid": holder_pid})).all()
+            )
             if waiting_pids == expected_pids:
                 return
             await asyncio.sleep(0.02)
@@ -85,7 +87,9 @@ async def test_concurrent_scope_grants_preserve_history(
     captured = asyncio.Event()
     tasks: list[asyncio.Task[Response]] = []
 
-    async def capture_pid(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def capture_pid(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         task = asyncio.current_task()
         if (
             task in tasks
@@ -112,7 +116,9 @@ async def test_concurrent_scope_grants_preserve_history(
         pid = await holder.scalar(text("SELECT pg_backend_pid()"))
         assert isinstance(pid, int)
         try:
-            for remark, request_id in zip(("first", "second"), request_ids[:2], strict=True):
+            for remark, request_id in zip(
+                ("first", "second"), request_ids[:2], strict=True
+            ):
                 captured.clear()
                 tasks.append(
                     asyncio.create_task(
@@ -192,7 +198,9 @@ async def test_concurrent_scope_grants_preserve_history(
         all_bodies = [*bodies, other.json()]
         audits = list(
             (
-                await session.scalars(select(AuditLog).where(AuditLog.request_id.in_(request_ids)))
+                await session.scalars(
+                    select(AuditLog).where(AuditLog.request_id.in_(request_ids))
+                )
             ).all()
         )
         assert len(audits) == 3

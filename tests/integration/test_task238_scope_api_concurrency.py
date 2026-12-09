@@ -51,7 +51,9 @@ async def _race(
     original_execute = AsyncSession.execute
     original_commit = AsyncSession.commit
 
-    async def record_lock(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def record_lock(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         tag = role.get()
         params = args[0] if args else kwargs.get("params")
         if (
@@ -138,7 +140,9 @@ async def _wait_on_scope(
                 },
             ):
                 return
-            assert not waiter.done(), "HTTP request completed without the expected scope wait"
+            assert not waiter.done(), (
+                "HTTP request completed without the expected scope wait"
+            )
             await asyncio.sleep(0.02)
 
 
@@ -211,7 +215,9 @@ async def _request_ai(
     )
 
 
-@pytest.mark.parametrize("existing", [False, True], ids=["empty-grant", "replace-before-delete"])
+@pytest.mark.parametrize(
+    "existing", [False, True], ids=["empty-grant", "replace-before-delete"]
+)
 async def test_scope_grant_serializes_exact_key_but_allows_other_region(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
@@ -249,10 +255,16 @@ async def test_scope_grant_serializes_exact_key_but_allows_other_region(
             json={**payload, "region_id": other},
         )
         assert response.status_code == 201, response.text
-        await _assert_grants(async_engine, account_id, other, {response.json()["id"]: True})
+        await _assert_grants(
+            async_engine, account_id, other, {response.json()["id"]: True}
+        )
         if not existing:
             denied = await _request_ai(
-                api_client, inspector, denial_id, {"region_id": str(region)}, fault=False
+                api_client,
+                inspector,
+                denial_id,
+                {"region_id": str(region)},
+                fault=False,
             )
             assert denied.status_code == 403, denied.text
             assert denied.json()["error"]["code"] == "FORBIDDEN_REGION_SCOPE"
@@ -267,7 +279,9 @@ async def test_scope_grant_serializes_exact_key_but_allows_other_region(
         while_waiting=parallel_grant,
     )
     assert first_response.status_code == 201, first_response.text
-    assert second_response.status_code == (200 if existing else 201), second_response.text
+    assert second_response.status_code == (200 if existing else 201), (
+        second_response.text
+    )
     first_grant = first_response.json()["id"]
     second_grant = second_response.json()["id"]
     assert first_grant != second_grant
@@ -275,12 +289,17 @@ async def test_scope_grant_serializes_exact_key_but_allows_other_region(
     if existing:
         assert second_grant == initial_id
     await _assert_grants(
-        async_engine, account_id, region, {first_grant: existing, second_grant: not existing}
+        async_engine,
+        account_id,
+        region,
+        {first_grant: existing, second_grant: not existing},
     )
     granted = await _audit(async_engine, first_id, "SCOPE_AUTHORIZATION_GRANTED")
     assert granted.resource_id == first_grant
     assert granted.business_snapshot_json == {**payload, "raw_request_id": first_id}
-    action = "SCOPE_AUTHORIZATION_REVOKED" if existing else "SCOPE_AUTHORIZATION_GRANTED"
+    action = (
+        "SCOPE_AUTHORIZATION_REVOKED" if existing else "SCOPE_AUTHORIZATION_GRANTED"
+    )
     second_audit = await _audit(async_engine, second_id, action)
     assert second_audit.resource_id == second_grant
     assert second_audit.response_status == second_response.status_code
@@ -298,7 +317,11 @@ async def test_scope_grant_serializes_exact_key_but_allows_other_region(
         assert denial.error_code == "FORBIDDEN_REGION_SCOPE"
         allowed = await asyncio.wait_for(
             _request_ai(
-                api_client, inspector, str(uuid4()), {"region_id": str(region)}, fault=False
+                api_client,
+                inspector,
+                str(uuid4()),
+                {"region_id": str(region)},
+                fault=False,
             ),
             _TIMEOUT,
         )
@@ -348,7 +371,11 @@ async def test_scope_change_serializes_with_ai_result(
         grant = await api_client.post(
             _SCOPE,
             headers=admin,
-            json={"account_id": admin_id, "region_id": managed_region, "scope_type": "MANAGE"},
+            json={
+                "account_id": admin_id,
+                "region_id": managed_region,
+                "scope_type": "MANAGE",
+            },
         )
         assert grant.status_code == 201, grant.text
 
@@ -392,11 +419,17 @@ async def test_scope_change_serializes_with_ai_result(
             if change == "expire"
             else {}
         )
-        return await api_client.post(_SCOPE, headers=headers, json={**payload, **window})
+        return await api_client.post(
+            _SCOPE, headers=headers, json={**payload, **window}
+        )
 
     async def ai() -> Response:
         return await _request_ai(
-            api_client, inspector, ai_id, {"lighting_point_id": str(point_id)}, fault=fault
+            api_client,
+            inspector,
+            ai_id,
+            {"lighting_point_id": str(point_id)},
+            fault=fault,
         )
 
     async def move_point() -> None:
@@ -412,7 +445,12 @@ async def test_scope_change_serializes_with_ai_result(
     lock_name = f"tomori:scope:{account_id}:{region}:INSPECT"
     if ai_first:
         result, changed = await _race(
-            async_engine, monkeypatch, lock_name, ai, scope_change, ("shared", "exclusive")
+            async_engine,
+            monkeypatch,
+            lock_name,
+            ai,
+            scope_change,
+            ("shared", "exclusive"),
         )
     else:
         changed, result = await _race(

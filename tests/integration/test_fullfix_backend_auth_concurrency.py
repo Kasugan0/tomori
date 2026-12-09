@@ -45,22 +45,29 @@ async def _wait_blocked(
                 (
                     await observer.scalars(
                         text(
-                            """
+                            (
+                                """
                     WITH RECURSIVE blocked(pid) AS (
                         SELECT CAST(:pid AS integer)
                         UNION
                         SELECT activity.pid
                         FROM pg_stat_activity AS activity
-                        JOIN blocked ON blocked.pid = ANY(pg_blocking_pids(activity.pid))
+                        JOIN blocked ON """
+                                """blocked.pid = ANY(pg_blocking_pids(activity.pid))
                     )
                     SELECT pid FROM blocked WHERE pid != :pid
                     """
+                            )
                         ),
                         {"pid": holder_pid},
                     )
                 ).all()
             )
-            if expected_pids.issubset(blocked) if expected_pids is not None else bool(blocked):
+            if (
+                expected_pids.issubset(blocked)
+                if expected_pids is not None
+                else bool(blocked)
+            ):
                 return
             await asyncio.sleep(0.02)
 
@@ -185,10 +192,14 @@ async def test_cross_admin_resets_do_not_deadlock(
     captured = asyncio.Event()
     tasks: list[asyncio.Task[Response]] = []
 
-    async def capture_pid(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def capture_pid(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         task = asyncio.current_task()
         if task is not None and task in tasks and task not in request_pids:
-            request_pids[task] = await original_scalar(session, text("SELECT pg_backend_pid()"))
+            request_pids[task] = await original_scalar(
+                session, text("SELECT pg_backend_pid()")
+            )
             if len(request_pids) == 2:
                 captured.set()
         return await original_scalar(session, statement, *args, **kwargs)
@@ -214,7 +225,9 @@ async def test_cross_admin_resets_do_not_deadlock(
         ]
         try:
             await asyncio.wait_for(captured.wait(), timeout=15)
-            await _wait_blocked(async_engine, pid, expected_pids=set(request_pids.values()))
+            await _wait_blocked(
+                async_engine, pid, expected_pids=set(request_pids.values())
+            )
             await holder.commit()
             responses = await asyncio.wait_for(asyncio.gather(*tasks), timeout=15)
         finally:

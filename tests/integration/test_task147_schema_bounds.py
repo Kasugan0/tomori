@@ -23,7 +23,9 @@ from tomori.models.repair_process import RepairProcess
 from tomori.models.scope_authorization import ScopeAuthorization
 
 
-async def _snapshot(engine: AsyncEngine, *models: type[Any]) -> tuple[tuple[Any, ...], ...]:
+async def _snapshot(
+    engine: AsyncEngine, *models: type[Any]
+) -> tuple[tuple[Any, ...], ...]:
     async with AsyncSession(engine) as session:
         rows = []
         for model in models:
@@ -40,7 +42,9 @@ def _assert_validation(
     assert error["code"] == "VALIDATION_ERROR"
     errors = error["details"]["errors"]
     if root:
-        assert any(item["loc"] == ["body"] and field in item["msg"] for item in errors), errors
+        assert any(
+            item["loc"] == ["body"] and field in item["msg"] for item in errors
+        ), errors
     else:
         loc = (
             ["body", "materials", "0", field]
@@ -69,7 +73,9 @@ async def test_scope_rejects_past_end_with_default_start(
     if valid_from is None:
         payload["valid_from"] = None
     before = await _snapshot(async_engine, ScopeAuthorization, AuditLog)
-    response = await api_client.post("/api/v1/scope-authorizations", json=payload, headers=admin)
+    response = await api_client.post(
+        "/api/v1/scope-authorizations", json=payload, headers=admin
+    )
     _assert_validation(response, "valid_to", root=True)
     assert await _snapshot(async_engine, ScopeAuthorization, AuditLog) == before
 
@@ -91,7 +97,9 @@ async def test_scope_rejects_naive_datetime(
     }
     payload[field] = (now + timedelta(hours=1)).replace(tzinfo=None).isoformat()
     before = await _snapshot(async_engine, ScopeAuthorization, AuditLog)
-    response = await api_client.post("/api/v1/scope-authorizations", json=payload, headers=admin)
+    response = await api_client.post(
+        "/api/v1/scope-authorizations", json=payload, headers=admin
+    )
     _assert_validation(response, field)
     assert await _snapshot(async_engine, ScopeAuthorization, AuditLog) == before
 
@@ -116,7 +124,9 @@ async def test_scope_accepts_aware_window(
     )
     assert response.status_code == 201, response.text
     assert datetime.fromisoformat(response.json()["valid_from"]) == now
-    assert datetime.fromisoformat(response.json()["valid_to"]) == now + timedelta(days=1)
+    assert datetime.fromisoformat(response.json()["valid_to"]) == now + timedelta(
+        days=1
+    )
     async with AsyncSession(async_engine) as session:
         stored = await session.get(ScopeAuthorization, response.json()["id"])
         assert stored is not None
@@ -202,10 +212,17 @@ async def test_master_data_numeric_bounds(
         ),
     ):
         before = await _snapshot(async_engine, LightingPoint, FacilityAsset, AuditLog)
-        rejected = await api_client.post(url, json={**payload, field: invalid}, headers=admin)
+        rejected = await api_client.post(
+            url, json={**payload, field: invalid}, headers=admin
+        )
         _assert_validation(rejected, field)
-        assert await _snapshot(async_engine, LightingPoint, FacilityAsset, AuditLog) == before
-        accepted = await api_client.post(url, json={**payload, field: valid}, headers=admin)
+        assert (
+            await _snapshot(async_engine, LightingPoint, FacilityAsset, AuditLog)
+            == before
+        )
+        accepted = await api_client.post(
+            url, json={**payload, field: valid}, headers=admin
+        )
         assert accepted.status_code == 201, accepted.text
         assert str(accepted.json()[field]) == str(valid)
 
@@ -221,13 +238,18 @@ async def test_master_data_numeric_bounds(
         before = await _snapshot(async_engine, LightingPoint, FacilityAsset, AuditLog)
         rejected = await api_client.patch(url, json={field: invalid}, headers=admin)
         _assert_validation(rejected, field)
-        assert await _snapshot(async_engine, LightingPoint, FacilityAsset, AuditLog) == before
+        assert (
+            await _snapshot(async_engine, LightingPoint, FacilityAsset, AuditLog)
+            == before
+        )
         accepted = await api_client.patch(url, json={field: valid}, headers=admin)
         assert accepted.status_code == 200, accepted.text
         assert str(accepted.json()[field]) == str(valid)
 
 
-async def test_material_numeric_bounds(api_client: AsyncClient, async_engine: AsyncEngine) -> None:
+async def test_material_numeric_bounds(
+    api_client: AsyncClient, async_engine: AsyncEngine
+) -> None:
     admin = await auth_headers_for(api_client, "admin")
     inspector = await auth_headers_for(api_client, "inspector1")
     technician = await auth_headers_for(api_client, "tech1")
@@ -277,7 +299,9 @@ async def test_material_numeric_bounds(api_client: AsyncClient, async_engine: As
         f"/api/v1/dispatches/{dispatch_id}/complete",
         json={
             **payload,
-            "materials": [{**material, "quantity": "9999999.999", "unit_price": "9999999999.99"}],
+            "materials": [
+                {**material, "quantity": "9999999.999", "unit_price": "9999999999.99"}
+            ],
         },
         headers={**technician, "Idempotency-Key": new_idem_key("task147-complete")},
     )

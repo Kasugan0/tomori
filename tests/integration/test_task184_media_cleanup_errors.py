@@ -21,7 +21,7 @@ from tomori.api.v1 import tickets
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
-from tomori.services.media import validate_and_normalize_image
+from tomori.services.media_io.images import validate_and_normalize_image
 
 
 @pytest.fixture(autouse=True)
@@ -36,7 +36,8 @@ def handled_app_errors(
     def register_with_observer(app: FastAPI) -> None:
         register_exception_handlers(app)
         original = cast(
-            Callable[[Request, Exception], Awaitable[Response]], app.exception_handlers[AppError]
+            Callable[[Request, Exception], Awaitable[Response]],
+            app.exception_handlers[AppError],
         )
 
         async def observe(request: Request, exc: Exception) -> Response:
@@ -72,18 +73,24 @@ async def test_manual_ticket_keeps_business_error_when_one_upload_cannot_be_remo
     attempted: list[Path] = []
     ticket_id: int | None = None
     evidence_ids: list[int] = []
-    primary = AppError(VALIDATION_ERROR, "manual ticket rejected after upload", {"stage": "enrich"})
+    primary = AppError(
+        VALIDATION_ERROR, "manual ticket rejected after upload", {"stage": "enrich"}
+    )
     secondary = PermissionError("injected unlink failure")
 
     async def reject_after_upload(session: AsyncSession, ticket: FaultTicket) -> None:
         nonlocal ticket_id
         ticket_id = ticket.id
         assert (
-            await session.scalar(select(FaultTicket.id).where(FaultTicket.id == ticket_id))
+            await session.scalar(
+                select(FaultTicket.id).where(FaultTicket.id == ticket_id)
+            )
             == ticket_id
         )
         rows = (
-            await session.scalars(select(FaultEvidence).where(FaultEvidence.ticket_id == ticket_id))
+            await session.scalars(
+                select(FaultEvidence).where(FaultEvidence.ticket_id == ticket_id)
+            )
         ).all()
         assert len(rows) == 2
         assert {row.media_mime for row in rows} == set(expected)
@@ -154,6 +161,8 @@ async def test_manual_ticket_keeps_business_error_when_one_upload_cannot_be_remo
             )
         ).all()
         assert (
-            await observer.scalar(select(AuditLog.id).where(AuditLog.idempotency_key == key))
+            await observer.scalar(
+                select(AuditLog.id).where(AuditLog.idempotency_key == key)
+            )
             is None
         )

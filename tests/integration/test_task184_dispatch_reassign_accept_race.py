@@ -10,21 +10,30 @@ from httpx import AsyncClient, Response
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
+from integration.conftest import (
+    auth_headers_for,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from integration.test_api_state_machine import _create_manual_ticket, _dispatch_to_tech1
 from tomori.api.v1 import dispatches
 from tomori.models.audit_log import AuditLog
 from tomori.models.dispatch_record import DispatchRecord
 from tomori.models.fault_ticket import FaultTicket
 from tomori.models.notification_task import NotificationTask
-from tomori.services.dispatch import accept_dispatch, reassign_ticket
+from tomori.services.dispatching.service import accept_dispatch, reassign_ticket
 
 
 async def _wait_for_row_lock(
-    observer: AsyncSession, waiter: int, blocker: int, table: str, request: asyncio.Task[Response]
+    observer: AsyncSession,
+    waiter: int,
+    blocker: int,
+    table: str,
+    request: asyncio.Task[Response],
 ) -> None:
     assert waiter != blocker
-    # pg_stat_activity may truncate a wide ORM SELECT before its FROM / FOR UPDATE clause.
+    # pg_stat_activity may truncate a wide ORM SELECT before its FROM / FOR UPDATE
+    # clause.
     statement = text("""
         SELECT wait_event_type = 'Lock' AND wait_event IN ('transactionid', 'tuple')
                AND :blocker = ANY(pg_blocking_pids(pid)) AND lower(query) LIKE :prefix
@@ -33,17 +42,23 @@ async def _wait_for_row_lock(
     while True:
         await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
         if await observer.scalar(
-            statement, {"blocker": blocker, "waiter": waiter, "prefix": f"select {table}.%"}
+            statement,
+            {"blocker": blocker, "waiter": waiter, "prefix": f"select {table}.%"},
         ):
             return
         if request.done():
-            pytest.fail(f"request returned before waiting on {table}: {request.result().text}")
+            pytest.fail(
+                f"request returned before waiting on {table}: {request.result().text}"
+            )
         await asyncio.sleep(0.02)
 
 
 @pytest.mark.parametrize("first", ["reassign", "accept"])
 async def test_reassign_and_accept_serialize_on_same_ticket(
-    first: str, api_client: AsyncClient, async_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    first: str,
+    api_client: AsyncClient,
+    async_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     admin = await auth_headers_for(api_client, "admin")
     inspector = await auth_headers_for(api_client, "inspector1")
@@ -58,7 +73,9 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
         f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin
     )
     assert candidates.status_code == 200, candidates.text
-    target = next(c for c in candidates.json()["candidates"] if c["username"] == "tech2")
+    target = next(
+        c for c in candidates.json()["candidates"] if c["username"] == "tech2"
+    )
     assert target["account_id"] != old_tech
     payload = {
         "technician_account_id": target["account_id"],
@@ -71,7 +88,9 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
     }
     headers = {
         "accept": {**technician, "Idempotency-Key": new_idem_key("accept-race")},
-        "reassign": await ticket_operation_headers(api_client, admin, ticket_id, "reassign"),
+        "reassign": await ticket_operation_headers(
+            api_client, admin, ticket_id, "reassign"
+        ),
     }
     second = "accept" if first == "reassign" else "reassign"
     pids: dict[str, asyncio.Future[int]] = {}
@@ -80,7 +99,9 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
         pids[kind] = asyncio.get_running_loop().create_future()
 
         async def observed(tx: AsyncSession, **kwargs: Any) -> Any:
-            pids[kind].set_result((await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+            pids[kind].set_result(
+                (await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+            )
             return await service(tx, **kwargs)
 
         monkeypatch.setattr(dispatches, service.__name__, observed)
@@ -90,7 +111,9 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
 
     async def post(kind: str) -> Response:
         return await api_client.post(
-            paths[kind], headers=headers[kind], json=payload if kind == "reassign" else None
+            paths[kind],
+            headers=headers[kind],
+            json=payload if kind == "reassign" else None,
         )
 
     async with (
@@ -99,17 +122,25 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
         AsyncSession(async_engine) as gate,
         AsyncSession(async_engine) as observer,
     ):
-        before_notice = await gate.scalar(select(func.coalesce(func.max(NotificationTask.id), 0)))
-        before_audit = await gate.scalar(select(func.coalesce(func.max(AuditLog.id), 0)))
+        before_notice = await gate.scalar(
+            select(func.coalesce(func.max(NotificationTask.id), 0))
+        )
+        before_audit = await gate.scalar(
+            select(func.coalesce(func.max(AuditLog.id), 0))
+        )
         repair_deadline = await gate.scalar(
             select(FaultTicket.repair_deadline_at).where(FaultTicket.id == ticket_id)
         )
         assert (
-            before_notice is not None and before_audit is not None and repair_deadline is not None
+            before_notice is not None
+            and before_audit is not None
+            and repair_deadline is not None
         )
         assert (
             await gate.scalar(
-                select(DispatchRecord.id).where(DispatchRecord.id == old_id).with_for_update()
+                select(DispatchRecord.id)
+                .where(DispatchRecord.id == old_id)
+                .with_for_update()
             )
             == old_id
         )
@@ -117,11 +148,15 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
         # The first request holds the ticket while it waits for the original dispatch.
         winner = group.create_task(post(first))
         winner_pid = await pids[first]
-        await _wait_for_row_lock(observer, winner_pid, gate_pid, "dispatch_records", winner)
+        await _wait_for_row_lock(
+            observer, winner_pid, gate_pid, "dispatch_records", winner
+        )
         loser = group.create_task(post(second))
         loser_pid = await pids[second]
         assert len({gate_pid, winner_pid, loser_pid}) == 3
-        await _wait_for_row_lock(observer, loser_pid, winner_pid, "fault_tickets", loser)
+        await _wait_for_row_lock(
+            observer, loser_pid, winner_pid, "fault_tickets", loser
+        )
         await gate.rollback()
 
     success, failure = winner.result(), loser.result()
@@ -132,10 +167,14 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
     result = success.json()
     assert result["ticket_id"] == ticket_id and result["ticket_status"] == ticket_status
     assert result["status"] == ("ACCEPTED" if accepted else "PENDING_ACCEPT")
-    assert result["technician_account_id"] == (old_tech if accepted else target["account_id"])
+    assert result["technician_account_id"] == (
+        old_tech if accepted else target["account_id"]
+    )
     error = failure.json()["error"]
     assert error["code"] == "INVALID_STATE_TRANSITION"
-    assert error["details"]["entity"] == ("fault_tickets" if accepted else "dispatch_records")
+    assert error["details"]["entity"] == (
+        "fault_tickets" if accepted else "dispatch_records"
+    )
     assert error["details"]["from_status"] == ("IN_REPAIR" if accepted else "CANCELLED")
     assert error["details"]["to_status"] == ("DISPATCHED" if accepted else "ACCEPTED")
 
@@ -184,11 +223,14 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
             )
         ).all()
         assert Counter(
-            (n.event_type, n.recipient_account_id, n.related_dispatch_id) for n in notices
+            (n.event_type, n.recipient_account_id, n.related_dispatch_id)
+            for n in notices
         ) == Counter(expected_notices)
         for notice in notices:
             notice_payload = notice.payload_json
-            assert notice_payload is not None and notice_payload["ticket_id"] == ticket_id
+            assert (
+                notice_payload is not None and notice_payload["ticket_id"] == ticket_id
+            )
             if accepted:
                 assert notice_payload["to_status"] == "IN_REPAIR"
             else:
@@ -196,12 +238,32 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
                 assert notice_payload["new_dispatch_id"] == result["id"]
         audits = (
             await check.scalars(
-                select(AuditLog).where(AuditLog.id > before_audit, AuditLog.ticket_id == ticket_id)
+                select(AuditLog).where(
+                    AuditLog.id > before_audit, AuditLog.ticket_id == ticket_id
+                )
             )
         ).all()
-        assert len(audits) == 1
-        audit = audits[0]
-        assert audit.action == ("DISPATCH_ACCEPTED" if accepted else "TICKET_REASSIGNED")
+        assert len(audits) == 2
+        key = headers[first]["Idempotency-Key"]
+        (audit,) = (row for row in audits if row.idempotency_key == key)
+        (extra,) = (row for row in audits if row.idempotency_key is None)
+        assert str(audit.request_id) == success.headers["X-Request-Id"]
+        assert extra.request_id == audit.request_id and extra.path == paths[first]
+        assert (extra.resource_type, extra.resource_id, extra.action) == (
+            ("FAULT_TICKET", ticket_id, "DISPATCH_ACCEPTED")
+            if accepted
+            else ("DISPATCH", old_id, "DISPATCH_CANCELLED")
+        )
+        assert extra.business_snapshot_json is not None
+        assert (
+            extra.business_snapshot_json["from_status"],
+            extra.business_snapshot_json["to_status"],
+        ) == (
+            ("DISPATCHED", "IN_REPAIR") if accepted else ("PENDING_ACCEPT", "CANCELLED")
+        )
+        assert audit.action == (
+            "DISPATCH_ACCEPTED" if accepted else "TICKET_REASSIGNED"
+        )
         assert (
             audit.path == paths[first]
             and audit.idempotency_key == headers[first]["Idempotency-Key"]
@@ -210,8 +272,10 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
         assert audit.resource_type == "DISPATCH" and audit.resource_id == result["id"]
         assert audit.response_status == 200 and audit.response_body_json == result
         snapshot = audit.business_snapshot_json
-        assert snapshot is not None and snapshot["from_status"] == "DISPATCHED"
-        assert snapshot["to_status"] == ticket_status
+        assert snapshot is not None
+        assert (snapshot["from_status"], snapshot["to_status"]) == (
+            ("PENDING_ACCEPT", "ACCEPTED") if accepted else (None, "PENDING_ACCEPT")
+        )
         if accepted:
             assert snapshot["dispatch_id"] == old_id
         else:
@@ -227,7 +291,9 @@ async def test_reassign_and_accept_serialize_on_same_ticket(
             is None
         )
 
-    fence = await api_client.get(f"/api/v1/tickets/{ticket_id}/operation-fence", headers=admin)
+    fence = await api_client.get(
+        f"/api/v1/tickets/{ticket_id}/operation-fence", headers=admin
+    )
     assert fence.status_code == 200, fence.text
     base_generation = int(headers["reassign"]["X-Operation-Generation"])
     assert fence.json()["generation"] == str(base_generation + int(not accepted))

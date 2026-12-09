@@ -61,7 +61,9 @@ async def test_response_timeout_upgrades_once_to_repair(
                 )
             ).all()
         )
-        counts = Counter((item.event_type, item.recipient_account_id) for item in notifications)
+        counts = Counter(
+            (item.event_type, item.recipient_account_id) for item in notifications
+        )
         assert {event for event, _ in counts} == {
             "DISPATCH_RESPONSE_TIMEOUT",
             "REPAIR_SLA_TIMEOUT",
@@ -78,7 +80,8 @@ async def test_response_timeout_upgrades_once_to_repair(
             ).all()
         )
         assert Counter(
-            cast(dict[str, Any], row.business_snapshot_json)["overdue_stage"] for row in audits
+            cast(dict[str, Any], row.business_snapshot_json)["overdue_stage"]
+            for row in audits
         ) == {
             "RESPONSE": 1,
             "REPAIR": 1,

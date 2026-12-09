@@ -1,19 +1,6 @@
-"""通知队列异步投递、退避重试与 PROCESSING 卡死自愈 worker（状态机 D）。
+"""在同一轮事务内回收卡住的通知、抢占到期任务并记录投递结果。
 
-严格遵循 `docs/DESIGN.md` §2.4 / §3.1 与 `docs/API.md` §2.5：
-- 全部状态变更统一收敛经由 `tomori.services.state_machine.transition_notification` 执行，
-  绝不在 worker 内直写 `task.status`。
-- `FAILED` 重试抢占严格遵循 `FAILED → PENDING`（`D5`）→ `PENDING → PROCESSING`（`D2`）两步合法边；
-- `D3`: `IN_APP`（V1 默认通道）立即成功并经 `transition_notification(..., "SENT")` 置为 `SENT`。
-- `D4`: 投递失败递增 `attempt_count`、记录 `last_error`，若 `attempt_count < max_attempts`
-  经 `transition_notification(..., "FAILED")` 置 `FAILED` 并按 `(60, 300, 900)` 秒退避。
-- `D4 → D6`: 若 `attempt_count >= max_attempts`，依次经 `FAILED`（`D4`）→ `DEAD_LETTER`（`D6`），
-  写 `NOTIFICATION_DEAD_LETTER` 审计行，并经 `create_notification_task` 向全部活跃 `ADMIN`
-  生成 `NOTIFICATION_DEAD_LETTER` 告警通知。
-- `PROCESSING` 10 分钟卡死自愈：扫描 `updated_at < now - 10min` 的任务，若
-  `attempt_count + 1 < max_attempts` 则经 `transition_notification(..., "PENDING")` 退回；
-  否则经 `transition_notification(..., "DEAD_LETTER")`（`worker_processing_timeout_10m`）
-  并向全部活跃 `ADMIN` 发出 `NOTIFICATION_DEAD_LETTER` 告警。
+失败投递按重试策略重新排队或进入死信。循环逐轮创建会话，事务异常回滚后于下一轮重试。
 """
 
 from __future__ import annotations
@@ -48,7 +35,9 @@ MAX_LAST_ERROR_LENGTH: Final[int] = 512
 _NOTIFIER_AUDIT_META: Final[dict[str, str]] = {"path": "/internal/workers/notifier"}
 
 DeliveryResult = bool | None
-ChannelDispatcher = Callable[[NotificationTask], Awaitable[DeliveryResult] | DeliveryResult]
+ChannelDispatcher = Callable[
+    [NotificationTask], Awaitable[DeliveryResult] | DeliveryResult
+]
 
 __all__ = [
     "DEFAULT_NOTIFIER_BATCH_SIZE",
@@ -71,12 +60,15 @@ def _truncate_error(raw: str) -> str:
 
 
 def compute_backoff_seconds(attempt_count: int) -> int:
-    """D4 失败退避秒数（薄壳委托 `state_machine.compute_notification_backoff`，表只留一份）。"""
+    (
+        "D4 失败退避秒数（薄壳委托 `state_machine.compute_notification_backoff`"
+        r"，表只留一份）。"
+    )
     return int(compute_notification_backoff(attempt_count).total_seconds())
 
 
 def default_channel_dispatcher(task: NotificationTask) -> None:
-    """V1 默认通道投递器：`IN_APP` 立即成功；`SMS`/`EMAIL` 未接网关时抛错触发重试与死信。"""
+    "V1 默认通道投递器：`IN_APP` 立即成功；`SMS`/`EMAIL` 未接网关时抛错触发重试与死信。"
     if task.channel == "IN_APP":
         return
     raise RuntimeError(f"channel_{task.channel.lower()}_not_configured_in_v1")
@@ -86,7 +78,9 @@ async def _fan_out_dead_letter_alerts(
     session: AsyncSession,
     dead_tasks: Sequence[NotificationTask],
 ) -> int:
-    eligible = [task for task in dead_tasks if task.event_type != "NOTIFICATION_DEAD_LETTER"]
+    eligible = [
+        task for task in dead_tasks if task.event_type != "NOTIFICATION_DEAD_LETTER"
+    ]
     if not eligible:
         return 0
 
@@ -138,12 +132,14 @@ async def recover_stuck_processing_tasks(
     timeout_minutes: int = PROCESSING_TIMEOUT_MINUTES,
     now: datetime | None = None,
 ) -> int:
-    """回收卡在 `PROCESSING` 超过 10 分钟的通知任务（`DESIGN.md` §2.4）。
+    """回收卡在 `PROCESSING` 超过指定时限的通知任务。
 
-    - 若 `attempt_count + 1 < max_attempts`：经 `transition_notification(..., "PENDING")` 退回，
-      递增 `attempt_count`，置 `next_retry_at = now` 立即可重试（`write_audit=False`）。
-    - 若 `attempt_count + 1 >= max_attempts`：经 `transition_notification(..., "DEAD_LETTER")`，
-      置 `last_error="worker_processing_timeout_10m"`，记死信审计并向活跃 `ADMIN` 告警。
+    - 若 `attempt_count + 1 < max_attempts`：经
+      `transition_notification(..., "PENDING")` 退回，递增 `attempt_count`，
+      置 `next_retry_at = now` 立即可重试（`write_audit=False`）。
+    - 若 `attempt_count + 1 >= max_attempts`：经
+      `transition_notification(..., "DEAD_LETTER")`，置
+      `last_error="worker_processing_timeout_10m"`，记死信审计并向活跃 `ADMIN` 告警。
     """
     if timeout_minutes < 1:
         raise ValueError("timeout_minutes must be >= 1")
@@ -161,7 +157,7 @@ async def recover_stuck_processing_tasks(
             .order_by(NotificationTask.updated_at.asc(), NotificationTask.id.asc())
             .with_for_update(skip_locked=True)
         )
-        stuck_tasks = list((await session.scalars(stmt)).all())
+        stuck_tasks = (await session.scalars(stmt)).all()
         if not stuck_tasks:
             return 0
 
@@ -219,7 +215,9 @@ async def process_due_notifications_once(
 
     async def _run() -> dict[str, int]:
         current_time = ensure_utc(now)
-        effective_dispatcher = dispatcher if dispatcher is not None else default_channel_dispatcher
+        effective_dispatcher = (
+            dispatcher if dispatcher is not None else default_channel_dispatcher
+        )
 
         claim_stmt = (
             select(NotificationTask)
@@ -240,7 +238,7 @@ async def process_due_notifications_once(
             .limit(batch_size)
             .with_for_update(skip_locked=True)
         )
-        tasks = list((await session.scalars(claim_stmt)).all())
+        tasks = (await session.scalars(claim_stmt)).all()
         if not tasks:
             return {
                 "claimed": 0,
@@ -250,7 +248,8 @@ async def process_due_notifications_once(
                 "dead_letter_alerts_created": 0,
             }
 
-        # 严格遵循状态机 D 合法边：FAILED 须先经 D5 (FAILED → PENDING)，再走 D2 (→ PROCESSING)
+        # 严格遵循状态机 D 合法边：FAILED 须先经 D5 (FAILED → PENDING)，
+        # 再走 D2 (→ PROCESSING)
         for task in tasks:
             if task.status == "FAILED":
                 await transition_notification(
@@ -280,37 +279,24 @@ async def process_due_notifications_once(
                 if inspect.isawaitable(outcome):
                     outcome = await outcome
                 if outcome is False:
-                    raise RuntimeError(f"channel_{task.channel.lower()}_delivery_returned_false")
-            except asyncio.CancelledError:
-                raise
+                    raise RuntimeError(
+                        f"channel_{task.channel.lower()}_delivery_returned_false"
+                    )
             except Exception as exc:
                 next_attempt = min(task.attempt_count + 1, task.max_attempts)
                 err_msg = _truncate_error(str(exc) or type(exc).__name__)
+                await transition_notification(
+                    session,
+                    task,
+                    "FAILED",
+                    attempt_count=next_attempt,
+                    last_error=err_msg,
+                    now=current_time,
+                    write_audit=False,
+                )
                 if next_attempt < task.max_attempts:
-                    backoff_seconds = compute_backoff_seconds(next_attempt)
-                    await transition_notification(
-                        session,
-                        task,
-                        "FAILED",
-                        attempt_count=next_attempt,
-                        last_error=err_msg,
-                        next_retry_at=current_time + timedelta(seconds=backoff_seconds),
-                        now=current_time,
-                        write_audit=False,
-                    )
                     failed_count += 1
                 else:
-                    # D4 (PROCESSING → FAILED) -> D6 (FAILED → DEAD_LETTER)
-                    await transition_notification(
-                        session,
-                        task,
-                        "FAILED",
-                        attempt_count=next_attempt,
-                        last_error=err_msg,
-                        next_retry_at=None,
-                        now=current_time,
-                        write_audit=False,
-                    )
                     await transition_notification(
                         session,
                         task,
@@ -358,7 +344,7 @@ async def notifier_loop(
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     dispatcher: ChannelDispatcher | None = None,
 ) -> None:
-    """周期性通知投递与卡死自愈后台循环，响应 `stop_event` 或 `CancelledError` 优雅退出。"""
+    "周期性通知投递与卡死自愈后台循环，响应 `stop_event` 或 `CancelledError` 优雅退出。"
     if interval_seconds <= 0:
         raise ValueError("interval_seconds must be > 0")
 

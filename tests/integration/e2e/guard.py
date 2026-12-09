@@ -1,7 +1,8 @@
 """Cross-platform pure-Python E2E lease, 4-port preflight, and `tomori_test` DB guard.
 
 Implements E2E environment preflight and mutual exclusion using stdlib + `psycopg`:
-- Atomic directory lease at `.team/runtime/e2e.lock` with JSON owner/PID/timestamp metadata.
+- Atomic directory lease at `.team/runtime/e2e.lock` with JSON\
+ owner/PID/timestamp metadata.
 - Full 4-port preflight covering both main E2E (`18142`, `15174`) and `strict_custom`
   vision-fallback E2E (`18143`, `15175`).
 - Real PostgreSQL connectivity and database-name verification against `tomori_test`.
@@ -86,7 +87,9 @@ def interprocess_file_lock(lock_path: Path, *, timeout: float = 60.0) -> Iterato
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("Timed out waiting for integration database lock") from None
+                    raise TimeoutError(
+                        "Timed out waiting for integration database lock"
+                    ) from None
                 time.sleep(min(0.1, remaining))
         try:
             yield
@@ -94,8 +97,11 @@ def interprocess_file_lock(lock_path: Path, *, timeout: float = 60.0) -> Iterato
             release()
 
 
-def is_port_listening(port: int, *, host: str = "127.0.0.1", timeout: float = 0.5) -> bool:
-    """Return True if a TCP listener accepts connections on `port` (IPv4 or IPv6 loopback)."""
+def is_port_listening(
+    port: int, *, host: str = "127.0.0.1", timeout: float = 0.5
+) -> bool:
+    """Return True if a TCP listener accepts connections on `port` (IPv4\
+ or IPv6 loopback)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock4:
         sock4.settimeout(timeout)
         if sock4.connect_ex((host, port)) == 0:
@@ -116,13 +122,16 @@ def is_port_listening(port: int, *, host: str = "127.0.0.1", timeout: float = 0.
 def find_listening_ports(
     ports: Sequence[tuple[int, str]] = E2E_PORTS,
 ) -> list[tuple[int, str]]:
-    """Return every `(port, label)` from `ports` that currently has an active listener."""
+    """Return every `(port, label)` from `ports` that currently has an\
+ active listener."""
     return [(port, label) for port, label in ports if is_port_listening(port)]
 
 
 def resolve_e2e_database_url(explicit_url: str | None = None) -> str:
     """Require an explicitly configured E2E target."""
-    raw = explicit_url if explicit_url is not None else os.environ.get("E2E_DATABASE_URL")
+    raw = (
+        explicit_url if explicit_url is not None else os.environ.get("E2E_DATABASE_URL")
+    )
     if not raw:
         raise RuntimeError("E2E_DATABASE_URL must be explicitly configured")
     return raw
@@ -160,7 +169,8 @@ def _pid_is_alive(pid: int) -> bool:
 
 
 def read_lock_metadata(lock_dir: Path = DEFAULT_LOCK_DIR) -> dict[str, Any] | None:
-    """Read JSON metadata (or legacy `owner.env`) from an active `e2e.lock` directory."""
+    """Read JSON metadata (or legacy `owner.env`) from an active\
+ `e2e.lock` directory."""
     meta_json = lock_dir / "owner.json"
     if meta_json.is_file():
         try:
@@ -209,7 +219,8 @@ def claim_e2e(
     ports: Sequence[tuple[int, str]] = E2E_PORTS,
     stream: TextIO | None = None,
 ) -> int:
-    """Verify 4 E2E ports + `tomori_test` readiness and atomically acquire `e2e.lock`."""
+    """Verify 4 E2E ports + `tomori_test` readiness and atomically acquire\
+ `e2e.lock`."""
     effective_owner = owner.strip() if owner and owner.strip() else f"pid-{os.getpid()}"
     lock_dir.parent.mkdir(parents=True, exist_ok=True)
 
@@ -230,7 +241,8 @@ def claim_e2e(
             f"[e2e-guard] ERROR: E2E lock already held at {lock_dir} "
             f"(owner={held_owner!r}, pid={held_pid!r}, host={held_host!r}, "
             f"acquired_at={held_at!r}{alive_note}). "
-            "Use `uv run --no-sync --project src/backend python tests/integration/e2e/guard.py "
+            "Use `uv run --no-sync --project src/backend python "
+            "tests/integration/e2e/guard.py "
             "release --force` if stale.",
         )
         return 1
@@ -318,7 +330,8 @@ def release_e2e(
             formatted = ", ".join(f"{port} ({label})" for port, label in busy)
             _emit(
                 stream,
-                f"[e2e-guard] ERROR: E2E port(s) still listening before release: {formatted}",
+                "[e2e-guard] ERROR: E2E port(s) still listening before release: "
+                f"{formatted}",
             )
             return 1
 
@@ -339,20 +352,23 @@ def status_e2e(
     ports: Sequence[tuple[int, str]] = E2E_PORTS,
     stream: TextIO | None = None,
 ) -> int:
-    """Inspect current E2E lock state, all 4 E2E ports, and `tomori_test` connectivity."""
+    """Inspect current E2E lock state, all 4 E2E ports, and `tomori_test`\
+ connectivity."""
     if lock_dir.exists():
         meta = read_lock_metadata(lock_dir) or {}
         held_pid = meta.get("pid")
         alive_str = (
             str(_pid_is_alive(held_pid))
-            if isinstance(held_pid, int) and meta.get("hostname") == socket.gethostname()
+            if isinstance(held_pid, int)
+            and meta.get("hostname") == socket.gethostname()
             else "unknown"
         )
         _emit(
             stream,
             f"[e2e-guard] lock: HELD at {lock_dir} "
             f"(owner={meta.get('owner', 'unknown')!r}, pid={held_pid!r}, "
-            f"pid_alive={alive_str}, acquired_at={meta.get('acquired_at', 'unknown')!r})",
+            f"pid_alive={alive_str}, "
+            f"acquired_at={meta.get('acquired_at', 'unknown')!r})",
         )
     else:
         _emit(stream, f"[e2e-guard] lock: FREE ({lock_dir})")
@@ -373,7 +389,10 @@ def status_e2e(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python tests/integration/e2e/guard.py",
-        description="Pure-Python E2E lease, 4-port preflight, and tomori_test connectivity guard",
+        description=(
+            "Pure-Python E2E lease, 4-port preflight, and tomori_test connectivity "
+            "guard"
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -382,13 +401,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show E2E lock metadata, 4-port status, and tomori_test readiness",
     )
 
-    claim_p = sub.add_parser("claim", help="Verify 4 E2E ports + tomori_test and acquire e2e.lock")
+    claim_p = sub.add_parser(
+        "claim", help="Verify 4 E2E ports + tomori_test and acquire e2e.lock"
+    )
     claim_p.add_argument("--owner", default=None, help="Lease owner identifier")
     claim_p.add_argument("--lock-dir", type=Path, default=DEFAULT_LOCK_DIR)
 
-    rel_p = sub.add_parser("release", help="Verify 4 E2E ports stopped and release e2e.lock")
+    rel_p = sub.add_parser(
+        "release", help="Verify 4 E2E ports stopped and release e2e.lock"
+    )
     rel_p.add_argument("--owner", default=None, help="Expected lease owner identifier")
-    rel_p.add_argument("--force", action="store_true", help="Skip owner and port checks")
+    rel_p.add_argument(
+        "--force", action="store_true", help="Skip owner and port checks"
+    )
     rel_p.add_argument("--lock-dir", type=Path, default=DEFAULT_LOCK_DIR)
 
     return parser
@@ -401,7 +426,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "claim":
         return claim_e2e(owner=args.owner, lock_dir=args.lock_dir)
     if args.command == "release":
-        return release_e2e(owner=args.owner, force=bool(args.force), lock_dir=args.lock_dir)
+        return release_e2e(
+            owner=args.owner, force=bool(args.force), lock_dir=args.lock_dir
+        )
     return 2  # pragma: no cover
 
 

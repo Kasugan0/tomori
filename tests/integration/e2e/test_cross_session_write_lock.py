@@ -22,7 +22,11 @@ async def test_old_write_cannot_release_new_write_lock(
     inspector = api_login(backend_server, "inspector1")
     point = create_lighting_point(backend_server, admin, point_code="SL-E2E-WRITE-SESS")
     tid = _create_ticket(
-        backend_server, inspector, fault_type="OTHER", title="跨会话写锁", point_id=point
+        backend_server,
+        inspector,
+        fault_type="OTHER",
+        title="跨会话写锁",
+        point_id=point,
     )
     a_hit, a_release, a_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
     b_hit, b_release, b_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -42,7 +46,9 @@ async def test_old_write_cannot_release_new_write_lock(
                 list(DEMO_CREDENTIALS["inspector1"]),
             )
 
-            token_a = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            token_a = await page.evaluate(
+                "sessionStorage.getItem('tomori_access_token')"
+            )
 
             async def intercept(route: Route) -> None:
                 if route.request.url.endswith("/cancel"):
@@ -65,12 +71,16 @@ async def test_old_write_cannot_release_new_write_lock(
             await page.route(f"**/api/v1/tickets/{tid}/cancel", intercept)
             await page.route(f"**/api/v1/tickets/{tid}/regrade", intercept)
             await page.evaluate(
-                """async id => {
+                (
+                    """async id => {
               const {useTicketsStore} = await import('/src/stores/tickets.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
-              window.writeA = useTicketsStore(pinia).cancel(id, '旧会话撤销', crypto.randomUUID())
+              window.writeA = """
+                    """useTicketsStore(pinia).cancel(id, '旧会话撤销', """
+                    """crypto.randomUUID())
                 .then(() => 'resolved', () => 'rejected');
-            }""",
+            }"""
+                ),
                 tid,
             )
             await asyncio.wait_for(a_hit.wait(), 10)
@@ -84,7 +94,9 @@ async def test_old_write_cannot_release_new_write_lock(
             }""",
                 list(DEMO_CREDENTIALS["admin"]),
             )
-            token_b = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            token_b = await page.evaluate(
+                "sessionStorage.getItem('tomori_access_token')"
+            )
             await page.evaluate(
                 """async id => {
               const {useTicketsStore} = await import('/src/stores/tickets.ts');
@@ -98,7 +110,9 @@ async def test_old_write_cannot_release_new_write_lock(
             await asyncio.wait_for(b_hit.wait(), 10)
             assert token_a and token_b and token_a != token_b
             assert auth_headers == {"A": f"Bearer {token_a}", "B": f"Bearer {token_b}"}
-            assert results == [("B", 200)] and not a_done.is_set() and not b_done.is_set()
+            assert (
+                results == [("B", 200)] and not a_done.is_set() and not b_done.is_set()
+            )
             a_release.set()
             await asyncio.wait_for(a_done.wait(), 10)
             assert await page.evaluate("window.writeA") == "rejected"
@@ -132,14 +146,23 @@ async def test_old_write_cannot_release_new_write_lock(
 async def test_ui_old_write_does_not_unlock_new_session(
     backend_server: str, frontend_url: str
 ) -> None:
-    """Observe delivery and the new UI lock; deferred unit tests cover promise settlement."""
+    (
+        """Observe delivery and the new UI lock; deferred unit tests cover promise"""
+        """ settlement."""
+    )
     admin = api_login(backend_server, "admin")
     inspector = api_login(backend_server, "inspector1")
     point = create_lighting_point(backend_server, admin, point_code="SL-E2E-WRITE-UI")
     tid = _create_ticket(
-        backend_server, inspector, fault_type="OTHER", title="界面跨会话写锁", point_id=point
+        backend_server,
+        inspector,
+        fault_type="OTHER",
+        title="界面跨会话写锁",
+        point_id=point,
     )
-    ticket_no = api_get(backend_server, inspector, f"/api/v1/tickets/{tid}").json()["ticket_no"]
+    ticket_no = api_get(backend_server, inspector, f"/api/v1/tickets/{tid}").json()[
+        "ticket_no"
+    ]
     old_ready, old_release = asyncio.Event(), asyncio.Event()
     new_ready, new_release = asyncio.Event(), asyncio.Event()
     statuses: dict[str, int] = {}
@@ -150,7 +173,9 @@ async def test_ui_old_write_does_not_unlock_new_session(
         await page.get_by_test_id("auth-username-input").fill(username)
         await page.get_by_placeholder("请输入密码").fill(secret)
         await page.get_by_test_id("auth-login-submit").click()
-        await page.wait_for_url("**/dashboard" if account == "admin" else "**/inspection/new")
+        await page.wait_for_url(
+            "**/dashboard" if account == "admin" else "**/inspection/new"
+        )
 
     async def open_ticket(page: Page) -> None:
         await page.get_by_test_id("nav-desktop-workorders").click()
@@ -195,7 +220,9 @@ async def test_ui_old_write_does_not_unlock_new_session(
             await page.wait_for_url("**/login")
             await login_ui(page, "inspector1")
             await open_ticket(page)
-            await page.get_by_test_id("workorder-cancel-reason-input").fill("新会话撤销")
+            await page.get_by_test_id("workorder-cancel-reason-input").fill(
+                "新会话撤销"
+            )
             await page.get_by_test_id("workorder-cancel-confirm-btn").click()
             await (
                 page.get_by_role("dialog", name="确认撤销误报")
@@ -206,14 +233,16 @@ async def test_ui_old_write_does_not_unlock_new_session(
             assert statuses["new"] == 200
             await expect(page.get_by_test_id("workorder-cancel-btn")).to_be_disabled()
             async with page.expect_request_finished(
-                lambda req: req.method == "POST" and req.url.endswith(f"/tickets/{tid}/regrade")
+                lambda req: (
+                    req.method == "POST" and req.url.endswith(f"/tickets/{tid}/regrade")
+                )
             ):
                 old_release.set()
             assert not any(url.endswith(f"/tickets/{tid}/cancel") for url in finished)
             await expect(page.get_by_test_id("workorder-cancel-btn")).to_be_disabled()
-            await expect(page.get_by_test_id("workorder-detail-status")).to_have_attribute(
-                "data-status", "PENDING_DISPATCH"
-            )
+            await expect(
+                page.get_by_test_id("workorder-detail-status")
+            ).to_have_attribute("data-status", "PENDING_DISPATCH")
             async with page.expect_response(
                 lambda response: (
                     response.request.method == "POST"
@@ -222,12 +251,12 @@ async def test_ui_old_write_does_not_unlock_new_session(
             ) as cancel_response:
                 new_release.set()
             assert (await cancel_response.value).status == 200
-            await expect(page.get_by_test_id("workorder-detail-status")).to_have_attribute(
-                "data-status", "CANCELLED"
-            )
-            await expect(page.get_by_test_id("workorder-detail-priority")).to_have_attribute(
-                "data-priority", "P1"
-            )
+            await expect(
+                page.get_by_test_id("workorder-detail-status")
+            ).to_have_attribute("data-status", "CANCELLED")
+            await expect(
+                page.get_by_test_id("workorder-detail-priority")
+            ).to_have_attribute("data-priority", "P1")
             await expect(page.get_by_test_id("auth-logout-btn").first).to_be_visible()
         finally:
             old_release.set()

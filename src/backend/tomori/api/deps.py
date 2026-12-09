@@ -1,24 +1,19 @@
-"""FastAPI 三层鉴权依赖、请求上下文提取与 403 同事务审计记录。
-
-严格执行 `docs/API.md` §1.2 次序：
-1. 认证 (`401 TOKEN_MISSING / TOKEN_INVALID / TOKEN_EXPIRED`)
-2. 账号状态 (`403 ACCOUNT_DISABLED`)
-3. 角色 (`403 FORBIDDEN_ROLE`)
-4. 区域授权 (`403 FORBIDDEN_REGION_SCOPE`)
-全部 403 拒绝必须落盘 `audit_logs(action='FORBIDDEN_ACCESS_DENIED')`。
-"""
+"""FastAPI 鉴权依赖、请求上下文与独立提交的 403 审计。"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, Request, Security
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.db.session import get_session
 from tomori.models.account import Account
+from tomori.models.audit_log import AuditLog
 from tomori.services.auth import (
     decode_access_token,
     get_account_role_code,
@@ -32,6 +27,10 @@ from tomori.services.exceptions import (
     TOKEN_INVALID,
     TOKEN_MISSING,
     AppError,
+)
+from tomori.services.request_identity import (
+    audit_snapshot_with_raw_request_id,
+    canonical_audit_request_id,
 )
 
 
@@ -68,6 +67,45 @@ def get_request_context(request: Request) -> RequestContext:
     )
 
 
+def add_request_audit(
+    session: AsyncSession,
+    ctx: RequestContext,
+    *,
+    actor: Account | None,
+    role_code: str | None,
+    action: str,
+    resource_type: str,
+    resource_id: int | None,
+    response_status: int,
+    snapshot: dict[str, object] | None = None,
+) -> None:
+    session.add(
+        AuditLog(
+            request_id=canonical_audit_request_id(ctx.request_id),
+            actor_account_id=actor.id if actor else None,
+            actor_username=actor.username if actor else None,
+            actor_role_code=role_code,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            ticket_id=None,
+            method=ctx.method,
+            path=ctx.path[:256],
+            request_payload=None,
+            request_payload_hash=None,
+            idempotency_key=None,
+            response_status=response_status,
+            error_code=None,
+            business_snapshot_json=audit_snapshot_with_raw_request_id(
+                snapshot, ctx.request_id
+            ),
+            response_body_json=None,
+            client_ip=ctx.client_ip,
+            user_agent=ctx.user_agent[:256] if ctx.user_agent else None,
+        )
+    )
+
+
 async def audit_forbidden_attempt(
     ctx: RequestContext,
     *,
@@ -99,21 +137,28 @@ async def audit_forbidden_attempt(
     )
 
 
+_bearer = HTTPBearer(auto_error=False, bearerFormat="JWT")
+
+
 async def get_current_principal(
     request: Request,
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
+    *,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Security(_bearer)
+    ] = None,
 ) -> CurrentPrincipal:
     """层 1 + 层 2：JWT 认证 + `tv` 吊销核验 + `accounts.status == 'ACTIVE'` 检查。"""
-    auth_header = request.headers.get("authorization")
-    if not auth_header:
-        raise AppError(TOKEN_MISSING, "缺少 Authorization Bearer 登录凭证")
-
-    parts = auth_header.split(" ", 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+    # 直接调用时没有 FastAPI 注入，仍由同一 HTTPBearer 解析请求头。
+    credentials = credentials or await _bearer(request)
+    token = credentials.credentials.strip() if credentials else ""
+    if not token:
+        if not request.headers.get("authorization"):
+            raise AppError(TOKEN_MISSING, "缺少 Authorization Bearer 登录凭证")
         raise AppError(TOKEN_INVALID, "Authorization 头格式无效，应为 Bearer <token>")
 
-    claims = decode_access_token(parts[1].strip())
+    claims = decode_access_token(token)
     account_id = int(claims["sub"])
     token_tv = int(claims["tv"])
 
@@ -140,25 +185,31 @@ async def get_current_principal(
     )
 
 
-def require_roles(*allowed_roles: str) -> Callable[..., CurrentPrincipal]:
+async def require_operation_role(
+    principal: CurrentPrincipal, ctx: RequestContext, roles: tuple[str, ...]
+) -> None:
+    if principal.role_code not in roles:
+        await audit_forbidden_attempt(
+            ctx,
+            account=principal.account,
+            role_code=principal.role_code,
+            error_code=FORBIDDEN_ROLE,
+            reason=f"role {principal.role_code} not in {sorted(roles)}",
+        )
+        raise AppError(FORBIDDEN_ROLE, "当前角色无权执行此操作")
+
+
+def require_roles(*allowed_roles: str) -> Callable[..., Awaitable[CurrentPrincipal]]:
     """层 3：RBAC 角色校验（403 FORBIDDEN_ROLE + 审计）。"""
 
     async def _checker(
         principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
         ctx: RequestContext = Depends(get_request_context),  # noqa: B008
     ) -> CurrentPrincipal:
-        if principal.role_code not in allowed_roles:
-            await audit_forbidden_attempt(
-                ctx,
-                account=principal.account,
-                role_code=principal.role_code,
-                error_code=FORBIDDEN_ROLE,
-                reason=f"role {principal.role_code} not in {sorted(allowed_roles)}",
-            )
-            raise AppError(FORBIDDEN_ROLE, "当前角色无权执行此操作")
+        await require_operation_role(principal, ctx, allowed_roles)
         return principal
 
-    return _checker  # type: ignore[return-value]
+    return _checker
 
 
 async def ensure_region_scope(

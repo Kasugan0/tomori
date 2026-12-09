@@ -1,8 +1,16 @@
+import asyncio
 import json
+import os
 import sys
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from threading import Barrier, Event, get_ident
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import cv2
 import numpy as np
@@ -45,7 +53,9 @@ def test_onnx_postprocess_filters_and_unprojects(client: VisionClient) -> None:
         ],
         dtype=np.float32,
     )
-    found, version = client._postprocess_onnx(image, image, [rows], 2, 10, 10, Path("x.onnx"))
+    found, version = client._postprocess_onnx(
+        image, image, [rows], 2, 10, 10, Path("x.onnx")
+    )
     assert version == "yolo26s-onnx-x"
     assert len(found) == 1
     assert found[0].box == (0, 0, 200, 100)
@@ -66,19 +76,25 @@ def test_onnx_postprocess_rejects_invalid_rows(
 ) -> None:
     image = np.zeros((100, 200, 3), dtype=np.uint8)
     with pytest.raises(ValueError, match=message):
-        client._postprocess_onnx(image, image, [np.array([row])], 2, 10, 10, Path("x.onnx"))
+        client._postprocess_onnx(
+            image, image, [np.array([row])], 2, 10, 10, Path("x.onnx")
+        )
 
 
 def test_onnx_invalid_shape_is_not_empty_success(client: VisionClient) -> None:
     image = np.zeros((4, 4, 3), dtype=np.uint8)
     with pytest.raises(ValueError, match="维度异常"):
-        client._postprocess_onnx(image, image, [np.zeros((2, 2))], 1, 0, 0, Path("x.onnx"))
+        client._postprocess_onnx(
+            image, image, [np.zeros((2, 2))], 1, 0, 0, Path("x.onnx")
+        )
 
 
 def test_pt_postprocess_empty_and_clipped_boxes(client: VisionClient) -> None:
     image = np.zeros((100, 200, 3), dtype=np.uint8)
     empty = SimpleNamespace(xyxy=[], conf=[], cls=[])
-    assert client._postprocess_pt(image, image, [SimpleNamespace(boxes=empty)], Path("x.pt")) == (
+    assert client._postprocess_pt(
+        image, image, [SimpleNamespace(boxes=empty)], Path("x.pt")
+    ) == (
         [],
         "yolo26s-pt-x",
     )
@@ -89,7 +105,9 @@ def test_pt_postprocess_empty_and_clipped_boxes(client: VisionClient) -> None:
         conf=[0.25, 0.1],
         cls=[0, 0],
     )
-    found, _ = client._postprocess_pt(image, image, [SimpleNamespace(boxes=boxes)], Path("x.pt"))
+    found, _ = client._postprocess_pt(
+        image, image, [SimpleNamespace(boxes=boxes)], Path("x.pt")
+    )
     assert len(found) == 1
     assert found[0].box == (0, 0, 200, 100)
     assert found[0].raw_class == "streetlight_on"
@@ -169,6 +187,30 @@ def test_mapping_thresholds_and_fault_semantics(
 
 
 @pytest.mark.parametrize(
+    ("box", "width", "height"),
+    [((3, 0, 4, 1), 12000, 100), ((0, 3, 1, 4), 100, 12000)],
+)
+def test_mapping_preserves_one_pixel_box_on_long_axis(
+    box: tuple[int, int, int, int], width: int, height: int
+) -> None:
+    det = RawDetection(box, "streetlight_off", 0.8, RoiMetrics(40, 50, 20, 10, 0, 0, 0))
+    quality = ImageQuality("pass", 100, 50, 0, 0, "night")
+    result = map_detection(
+        det,
+        quality,
+        image_width=width,
+        image_height=height,
+        inference_mode="yolo26_pt",
+        candidate_id="test",
+    )
+    x1, y1, x2, y2 = box
+    assert result.bbox_px == box
+    assert result.bbox_norm == pytest.approx(
+        (x1 / width, y1 / height, x2 / width, y2 / height)
+    )
+
+
+@pytest.mark.parametrize(
     ("message", "code", "status"),
     [
         ("MAX_IMAGE_PIXELS", "IMAGE_PIXEL_LIMIT_EXCEEDED", 422),
@@ -191,7 +233,9 @@ def test_opencv_decode_exception_maps_to_expected_error(
 def test_decoder_rejects_invalid_channels_and_missing_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(cv2, "imdecode", lambda *args: np.zeros((10, 10), dtype=np.uint8))
+    monkeypatch.setattr(
+        cv2, "imdecode", lambda *args: np.zeros((10, 10), dtype=np.uint8)
+    )
     with pytest.raises(VisionError) as caught:
         image_io.decode_imdecode_bgr(b"x")
     assert caught.value.details["reason"] == "INVALID_CHANNELS"
@@ -290,7 +334,6 @@ def test_settings_coercion_and_environment_overrides(
         "YOLO_CONF_THRESHOLD": "0.4",
         "YOLO_IOU_THRESHOLD": "0.5",
         "YOLO_DEVICE": "cpu",
-        "YOLO_FALLBACK_MODEL": " fallback.pt ",
         "YOLO_AUTOINSTALL": "off",
     }
     for key, value in env.items():
@@ -303,7 +346,6 @@ def test_settings_coercion_and_environment_overrides(
     assert overridden.yolo_inference_mode == "strict_custom"
     assert overridden.yolo_conf_threshold == 0.4
     assert overridden.yolo_iou_threshold == 0.5
-    assert overridden.yolo_fallback_model == "fallback.pt"
     assert overridden.yolo_autoinstall is False
 
 
@@ -330,6 +372,65 @@ def test_whitelist_validates_real_file_and_exact_size_boundary(tmp_path: Path) -
     with pytest.raises(VisionError) as broken:
         whitelist.validate_bytes(b"\x89PNG\r\n\x1a\ninvalid", "lamp.png")
     assert broken.value.code == "UNSUPPORTED_IMAGE_FORMAT"
+
+
+@pytest.mark.parametrize(
+    "decode", [whitelist.validate_bytes, image_io.decode_bytes_to_bgr]
+)
+def test_missing_optional_heif_plugin_preserves_bad_image_error(
+    decode: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image, UnidentifiedImageError
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        try:
+            raise UnidentifiedImageError("invalid image")
+        except UnidentifiedImageError as error:
+            raise ModuleNotFoundError(
+                "No module named 'pi_heif'", name="pi_heif"
+            ) from error
+
+    monkeypatch.setattr(Image, "open", fail)
+    with pytest.raises(VisionError) as error:
+        decode(b"\x89PNG\r\n\x1a\ninvalid")
+    assert error.value.code == "UNSUPPORTED_IMAGE_FORMAT"
+
+
+@pytest.mark.parametrize(
+    "decode", [whitelist.validate_bytes, image_io.decode_bytes_to_bgr]
+)
+def test_unrelated_missing_module_is_not_hidden(
+    decode: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise ModuleNotFoundError("missing dependency", name="unrelated")
+
+    monkeypatch.setattr(Image, "open", fail)
+    with pytest.raises(ModuleNotFoundError, match="missing dependency"):
+        decode(b"\x89PNG\r\n\x1a\ninvalid")
+
+
+def test_decode_16_bit_grayscale_png_preserves_tones_and_orientation(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
+
+    path = tmp_path / "lamp.png"
+    image = Image.fromarray(
+        np.array([[0, 256, 16384], [32768, 49152, 65535]], dtype=np.uint16)
+    )
+    exif = image.getexif()
+    exif[274] = 6
+    image.save(path, exif=exif)
+
+    valid = whitelist.validate_file(path)
+    assert (valid.width, valid.height) == (3, 2)
+    bgr = image_io.decode_to_bgr(path)
+    expected_gray = np.array([[128, 0], [192, 1], [255, 64]], dtype=np.uint8)
+    expected_bgr = np.repeat(expected_gray[:, :, None], 3, axis=2)
+    np.testing.assert_array_equal(bgr, expected_bgr, strict=True)
 
 
 @pytest.mark.parametrize("method", ["bytes", "file"])
@@ -365,7 +466,9 @@ def test_input_stages_map_errors_without_hiding_validation(
 
     if stage == "whitelist":
         monkeypatch.setattr(
-            whitelist, "validate_bytes" if method == "bytes" else "read_validated_file", fail
+            whitelist,
+            "validate_bytes" if method == "bytes" else "read_validated_file",
+            fail,
         )
     else:
         monkeypatch.setattr(
@@ -431,7 +534,9 @@ def _valid_fault() -> FaultCandidate:
         ({"is_fault_candidate": False}, "必须为空"),
     ],
 )
-def test_candidate_guards_independently(mutation: dict[str, object], message: str) -> None:
+def test_candidate_guards_independently(
+    mutation: dict[str, object], message: str
+) -> None:
     payload = _valid_fault().model_dump()
     payload.update(mutation)
     with pytest.raises(ValidationError, match=message):
@@ -480,7 +585,9 @@ def test_result_guards_independently() -> None:
     det = RawDetection(
         (10, 10, 30, 30), "streetlight_off", 0.6, RoiMetrics(40, 50, 20, 10, 0, 0.1, 0)
     )
-    valid = build_result([det], quality, 100, 100, "yolo26_pt", "v1", "image.jpg").model_dump()
+    valid = build_result(
+        [det], quality, 100, 100, "yolo26_pt", "v1", "image.jpg"
+    ).model_dump()
     mutations: list[tuple[dict[str, object], str]] = [
         (
             {
@@ -495,50 +602,76 @@ def test_result_guards_independently() -> None:
     for mutation, message in mutations:
         with pytest.raises(ValidationError, match=message):
             FaultCandidateResult.model_validate(valid | mutation)
-    empty = build_result([], quality, 100, 100, "yolo26_pt", "v1", "image.jpg").model_dump()
+    empty = build_result(
+        [], quality, 100, 100, "yolo26_pt", "v1", "image.jpg"
+    ).model_dump()
     with pytest.raises(ValidationError, match="没有任何"):
-        FaultCandidateResult.model_validate(empty | {"primary_fault_type_suggestion": "LAMP_OUT"})
+        FaultCandidateResult.model_validate(
+            empty | {"primary_fault_type_suggestion": "LAMP_OUT"}
+        )
 
 
-def test_onnx_session_cache_and_provider_selection(
-    client: VisionClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    path = tmp_path / "model.onnx"
-    path.write_bytes(b"onnx")
-    calls: list[tuple[str, list[str]]] = []
-
-    class Session:
-        def __init__(self, model_path: str, providers: list[str]) -> None:
-            calls.append((model_path, providers))
-
-        def get_inputs(self) -> list[SimpleNamespace]:
-            return [SimpleNamespace(name="input", shape=[1, 3, 1280, 1280])]
-
-        def get_outputs(self) -> list[SimpleNamespace]:
-            return [SimpleNamespace(name="output", shape=[1, 300, 6])]
-
+@pytest.fixture
+def onnx_runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    session = SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="input", shape=[1, 3, 1280, 1280])],
+        get_outputs=lambda: [SimpleNamespace(name="output", shape=[1, 300, 6])],
+    )
     ort = SimpleNamespace(
-        InferenceSession=Session,
+        InferenceSession=Mock(return_value=session),
         get_available_providers=lambda: [
             "CUDAExecutionProvider",
             "CPUExecutionProvider",
         ],
     )
     monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    return ort
+
+
+def test_onnx_session_cache_and_provider_selection(
+    client: VisionClient, onnx_runtime: SimpleNamespace, tmp_path: Path
+) -> None:
+    ort = onnx_runtime
+    path = tmp_path / "model.onnx"
+    path.write_bytes(b"onnx")
     first = client._get_validated_onnx_session(path)
     assert client._get_validated_onnx_session(path) is first
-    assert calls == [(str(path), ["CPUExecutionProvider"])]
+    ort.InferenceSession.assert_called_once_with(
+        str(path), providers=["CPUExecutionProvider"]
+    )
     path.write_bytes(b"onnx updated")
     assert client._get_validated_onnx_session(path) is not first
-    assert len(calls) == 2
+    assert ort.InferenceSession.call_count == 2
     gpu_client = VisionClient(replace(client.settings, yolo_device="cuda"))
     assert gpu_client._select_onnx_providers(ort) == [
         "CUDAExecutionProvider",
         "CPUExecutionProvider",
     ]
-    assert gpu_client._select_onnx_providers(SimpleNamespace(get_available_providers=list)) == [
-        "CPUExecutionProvider"
-    ]
+    assert gpu_client._select_onnx_providers(
+        SimpleNamespace(get_available_providers=list)
+    ) == ["CPUExecutionProvider"]
+
+
+@pytest.mark.usefixtures("onnx_runtime")
+def test_bare_onnx_revalidates_adjacent_metrics(
+    client: VisionClient, tmp_path: Path
+) -> None:
+    path = tmp_path / "model.onnx"
+    path.write_bytes(b"onnx")
+    metadata = path.with_name("metrics.json")
+    assert client._get_validated_onnx_session(path)[1] == len(config.RAW_CLASSES)
+    for count in (2, 3):
+        metadata.write_text(json.dumps({"names": config.RAW_CLASSES[:count]}))
+        assert client._get_validated_onnx_session(path)[1] == count
+
+    metadata.write_text("not json")
+    with pytest.raises(VisionError) as caught:
+        client._get_validated_onnx_session(path)
+    assert caught.value.code == "VISION_DISABLED"
+    assert caught.value.details["analysis_stage"] == "CONFIG_CHECK"
+    assert caught.value.details["error_kind"] == "INVALID_ARGUMENT"
+    metadata.write_text(json.dumps({"names": config.RAW_CLASSES[:1]}))
+    assert client._get_validated_onnx_session(path)[1] == 1
 
 
 def test_onnx_loading_failure_reports_disabled(
@@ -549,7 +682,9 @@ def test_onnx_loading_failure_reports_disabled(
 
     path = tmp_path / "broken.onnx"
     path.write_bytes(b"broken")
-    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=fail))
+    monkeypatch.setitem(
+        sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=fail)
+    )
     with pytest.raises(VisionError) as caught:
         client._get_validated_onnx_session(path)
     assert caught.value.code == "VISION_DISABLED"
@@ -567,7 +702,9 @@ def test_onnx_loading_failure_reports_disabled(
         '{"names": {"x": "streetlight_on"}}',
     ],
 )
-def test_onnx_metrics_metadata_rejected_on_invalid_contract(tmp_path: Path, content: str) -> None:
+def test_onnx_metrics_metadata_rejected_on_invalid_contract(
+    tmp_path: Path, content: str
+) -> None:
     class Session:
         def get_inputs(self) -> list[SimpleNamespace]:
             return [SimpleNamespace(name="in", shape=[1, 3, 1280, 1280])]
@@ -609,6 +746,66 @@ def test_pt_model_cache_invalidates_when_file_changes(
     assert calls == [str(path), str(path)]
 
 
+def test_pt_model_concurrent_loads_once(
+    client: VisionClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "model.pt"
+    path.write_bytes(b"model")
+    loading, contender, release = Event(), Event(), Event()
+    lock = client._lock
+
+    def enter() -> None:
+        if not lock.acquire(blocking=False):
+            contender.set()
+            lock.acquire()
+
+    observed_lock = MagicMock()
+    observed_lock.__enter__.side_effect = enter
+    observed_lock.__exit__.side_effect = lambda *_: lock.release()
+    monkeypatch.setattr(client, "_lock", observed_lock)
+
+    def load(weights: str) -> object:
+        if loading.is_set():
+            # An unprotected second constructor reached the same weights.
+            contender.set()
+        else:
+            loading.set()
+            assert release.wait(5)
+        return object()
+
+    constructor = Mock(side_effect=load)
+    monkeypatch.setenv("YOLO_AUTOINSTALL", "original")
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=constructor))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(client._get_pt_model, path)
+        try:
+            assert loading.wait(5)
+            second = pool.submit(client._get_pt_model, path)
+            assert contender.wait(5)
+        finally:
+            release.set()
+        constructor_result = first.result(timeout=5)
+        contender_result = second.result(timeout=5)
+    constructor.assert_called_once_with(str(path))
+    assert constructor_result is contender_result
+
+
+def test_pt_model_retries_failed_load(
+    client: VisionClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "model.pt"
+    path.write_bytes(b"model")
+    model = object()
+    constructor = Mock(side_effect=[RuntimeError("broken load"), model])
+    monkeypatch.setenv("YOLO_AUTOINSTALL", "original")
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=constructor))
+    with pytest.raises(RuntimeError, match="broken load"):
+        client._get_pt_model(path)
+    assert client._get_pt_model(path) is model
+    assert client._get_pt_model(path) is model
+    assert constructor.call_count == 2
+
+
 def test_onnx_inference_shapes_and_invalid_argument(
     client: VisionClient,
 ) -> None:
@@ -622,7 +819,9 @@ def test_onnx_inference_shapes_and_invalid_argument(
             calls.append((names, inputs))
             return [np.zeros((1, 300, 6))]
 
-    outputs, scale, pad_w, pad_h = client._run_onnx_infer(image, (Session(), "in", "out"))
+    outputs, scale, pad_w, pad_h = client._run_onnx_infer(
+        image, (Session(), "in", "out")
+    )
     assert outputs[0].shape == (1, 300, 6)
     assert (scale, pad_w, pad_h) == (32, 0, 320)
     assert calls[0][0] == ["out"]
@@ -664,7 +863,9 @@ def test_readiness_captures_internal_error_and_strict_mode_raises(
     assert caught.value.details["analysis_stage"] == "CONFIG_CHECK"
 
 
-def test_resolve_backend_direct_onnx_and_invalid_mode(client: VisionClient, tmp_path: Path) -> None:
+def test_resolve_backend_direct_onnx_and_invalid_mode(
+    client: VisionClient, tmp_path: Path
+) -> None:
     path = tmp_path / "model.onnx"
     path.write_bytes(b"model")
     configured = VisionClient(replace(client.settings, yolo_weights_path=path))
@@ -703,6 +904,105 @@ def test_mapping_rejects_invalid_inputs_with_internal_error(field: str) -> None:
             )
     assert caught.value.code == "INTERNAL_ERROR"
     assert caught.value.http_status == 500
+
+
+@pytest.fixture
+def annotation_source(tmp_path: Path) -> Path:
+    source = tmp_path / "lamp.png"
+    assert cv2.imwrite(str(source), np.zeros((64, 96, 3), dtype=np.uint8))
+    return source
+
+
+def test_ticket_annotation_preserves_reserved_file_until_discard(
+    client: VisionClient,
+    annotation_source: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tomori.services.media_journal import FileJournal
+    from tomori.services.tickets.ai import _run_vision_on_file
+
+    journal = FileJournal()
+    reserve = journal.reserve_annotation
+    reserved: dict[Path, os.stat_result] = {}
+
+    def record_reservation(upload_dir: Path) -> tuple[str, Path]:
+        analysis_id, path = reserve(upload_dir)
+        reserved[path] = path.stat()
+        return analysis_id, path
+
+    monkeypatch.setattr(journal, "reserve_annotation", record_reservation)
+    monkeypatch.setattr(
+        vision_client,
+        "analyze_image",
+        partial(vision_client.analyze_image, settings=client.settings),
+    )
+    _, _, _, annotated = asyncio.run(
+        _run_vision_on_file(
+            annotation_source,
+            upload_dir=tmp_path,
+            original_image_url=annotation_source.name,
+            scene_lighting_hint="night",
+            journal=journal,
+        )
+    )
+    assert annotated is not None
+    assert reserved[annotated].st_size == 0
+    rendered = cv2.imread(str(annotated))
+    assert rendered is not None and rendered.shape == (64, 96, 3) and rendered.any()
+    assert os.path.samestat(reserved[annotated], annotated.stat())
+    journal.discard_owned(annotated)
+    assert not journal.owned_paths
+    assert list(annotated.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("existing", ["file", "symlink"])
+def test_standalone_annotation_preserves_existing_destination(
+    client: VisionClient, annotation_source: Path, tmp_path: Path, existing: str
+) -> None:
+    output_dir = client.settings.output_dir
+    output_dir.mkdir()
+    destination = output_dir / "existing_annotated.jpg"
+    target = destination if existing == "file" else tmp_path / "outside.jpg"
+    target.write_bytes(b"untouched")
+    if existing == "symlink":
+        destination.symlink_to(target)
+
+    result = client.analyze_file(annotation_source, analysis_id="existing")
+    assert target.read_bytes() == b"untouched"
+    assert destination.is_symlink() is (existing == "symlink")
+    assert result.annotated_image_url is None
+    assert list(output_dir.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("replacement", ["file", "symlink"])
+def test_annotation_does_not_write_through_replaced_reservation(
+    client: VisionClient, annotation_source: Path, tmp_path: Path, replacement: str
+) -> None:
+    from tomori.services.media_journal import FileJournal
+
+    journal = FileJournal()
+    analysis_id, path = journal.reserve_annotation(tmp_path)
+    reserved = path.stat()
+    original = path.with_name("original-reservation")
+    path.rename(original)
+    target = path if replacement == "file" else tmp_path / "outside.jpg"
+    target.write_bytes(b"untouched")
+    if replacement == "symlink":
+        path.symlink_to(target)
+
+    result = client.analyze_file(
+        annotation_source,
+        analysis_id=analysis_id,
+        annotation_reservation=(path, (reserved.st_dev, reserved.st_ino)),
+    )
+    assert original.stat().st_size == 0
+    assert target.read_bytes() == b"untouched"
+    assert path.is_symlink() is (replacement == "symlink")
+    assert result.annotated_image_url is None
+    with pytest.raises(RuntimeError, match="media identity changed"):
+        journal.discard_owned(path)
+    assert path.exists()
 
 
 def test_annotated_image_draws_fault_and_normal_candidates(tmp_path: Path) -> None:
@@ -797,12 +1097,18 @@ def test_pt_postprocess_valid_box(client: VisionClient) -> None:
     ],
 )
 def test_pt_postprocess_rejects_nonfinite_and_invalid_classes(
-    client: VisionClient, coords: list[float], confidence: float, cls: float, message: str
+    client: VisionClient,
+    coords: list[float],
+    confidence: float,
+    cls: float,
+    message: str,
 ) -> None:
     image = np.zeros((20, 20, 3), dtype=np.uint8)
     boxes = SimpleNamespace(xyxy=[coords], conf=[confidence], cls=[cls])
     with pytest.raises(ValueError, match=message):
-        client._postprocess_pt(image, image, [SimpleNamespace(boxes=boxes)], Path("x.pt"))
+        client._postprocess_pt(
+            image, image, [SimpleNamespace(boxes=boxes)], Path("x.pt")
+        )
 
 
 def test_tensor_like_conversion_detaches_moves_to_cpu_and_materializes() -> None:
@@ -831,14 +1137,210 @@ def test_resolve_settings_fallback_and_application_override(
 ) -> None:
     monkeypatch.delenv("UPLOAD_DIR", raising=False)
     monkeypatch.setattr(config, "load_settings", lambda: client.settings)
-    monkeypatch.setitem(sys.modules, "tomori.settings", SimpleNamespace(get_settings=lambda: None))
+    monkeypatch.setitem(
+        sys.modules, "tomori.settings", SimpleNamespace(get_settings=lambda: None)
+    )
     assert vision_client._resolve_settings() is client.settings
     monkeypatch.setitem(
         sys.modules,
         "tomori.settings",
-        SimpleNamespace(get_settings=lambda: SimpleNamespace(upload_dir=tmp_path / "app")),
+        SimpleNamespace(
+            get_settings=lambda: SimpleNamespace(upload_dir=tmp_path / "app")
+        ),
     )
     monkeypatch.setenv("YOLO_DEVICE", "cuda")
     resolved = vision_client._resolve_settings()
     assert resolved.upload_dir == tmp_path / "app"
     assert resolved.yolo_device == "cuda"
+
+
+@pytest.fixture
+def vision_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> config.Settings:
+    settings = config.Settings(
+        upload_dir=tmp_path,
+        max_upload_bytes=1024,
+        yolo_weights_path=tmp_path / "model.onnx",
+        yolo_inference_enabled=True,
+        yolo_inference_mode="strict_custom",
+        yolo_img_size=config.EXPECTED_YOLO_IMG_SIZE,
+        yolo_conf_threshold=0.25,
+        yolo_device="cpu",
+    )
+    monkeypatch.setattr(vision_client, "_default_client", None)
+    monkeypatch.setattr(
+        vision_client,
+        "_resolve_settings",
+        lambda explicit=None: explicit or replace(settings),
+    )
+    return settings
+
+
+def test_concurrent_initialization_constructs_one_client(
+    monkeypatch: pytest.MonkeyPatch, vision_settings: config.Settings
+) -> None:
+    client_class = vision_client.VisionClient
+    another_constructor = Event()
+
+    def construct(*, settings: config.Settings) -> vision_client.VisionClient:
+        if constructor.call_count > 1:
+            another_constructor.set()
+        else:
+            another_constructor.wait(0.2)
+        return client_class(settings=settings)
+
+    constructor = Mock(side_effect=construct)
+    monkeypatch.setattr(vision_client, "VisionClient", constructor)
+    start = Barrier(8, timeout=5)
+
+    def get_client() -> vision_client.VisionClient:
+        start.wait()
+        return vision_client.get_default_vision_client()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        instances = list(pool.map(lambda _: get_client(), range(8)))
+
+    assert all(instance is instances[0] for instance in instances)
+    constructor.assert_called_once_with(settings=vision_settings)
+
+
+def test_entrypoints_keep_explicit_clients_and_request_arguments_separate(
+    monkeypatch: pytest.MonkeyPatch, vision_settings: config.Settings
+) -> None:
+    analyze_file = Mock(side_effect=lambda instance, *args, **kwargs: instance)
+    analyze_raw = Mock(side_effect=lambda instance, *args, **kwargs: instance)
+    monkeypatch.setattr(
+        vision_client.VisionClient,
+        "analyze_file",
+        lambda *a, **kw: analyze_file(*a, **kw),
+    )
+    monkeypatch.setattr(
+        vision_client.VisionClient,
+        "analyze_bytes",
+        lambda *a, **kw: analyze_raw(*a, **kw),
+    )
+
+    reservation = (vision_settings.output_dir / "file_annotated.jpg", (1, 2))
+    default = vision_client.analyze_image(
+        "file.jpg",
+        analysis_id="file",
+        annotation_reservation=reservation,
+        scene_lighting_hint="night",
+        require_custom=True,
+    )
+    assert (
+        vision_client.analyze_bytes(b"image", analysis_id="bytes", save_annotated=False)
+        is default
+    )
+    explicit_file = vision_client.analyze_image(
+        "explicit.jpg", settings=vision_settings
+    )
+    explicit_bytes = vision_client.analyze_bytes(b"explicit", settings=vision_settings)
+    assert explicit_file is not default
+    assert explicit_bytes is not default
+    assert explicit_file is not explicit_bytes
+    assert analyze_file.call_args_list[0].kwargs == {
+        "original_image_url": None,
+        "scene_lighting_hint": "night",
+        "save_annotated": True,
+        "require_custom": True,
+        "analysis_id": "file",
+        "annotation_reservation": reservation,
+    }
+    assert analyze_raw.call_args_list[0].kwargs == {
+        "filename": None,
+        "original_image_url": None,
+        "scene_lighting_hint": "auto",
+        "save_annotated": False,
+        "require_custom": False,
+        "analysis_id": "bytes",
+    }
+
+
+def test_effective_environment_change_replaces_default_client(
+    monkeypatch: pytest.MonkeyPatch, vision_settings: config.Settings
+) -> None:
+    def resolve_settings(explicit: config.Settings | None = None) -> config.Settings:
+        return (
+            vision_client._apply_env_overrides(vision_settings)
+            if explicit is None
+            else explicit
+        )
+
+    monkeypatch.setattr(vision_client, "_resolve_settings", resolve_settings)
+    monkeypatch.setenv("YOLO_INFERENCE_ENABLED", "false")
+    disabled = vision_client.get_default_vision_client()
+    assert not disabled.settings.yolo_inference_enabled
+
+    monkeypatch.setenv("YOLO_INFERENCE_ENABLED", "true")
+    enabled = vision_client.get_default_vision_client()
+    assert enabled is not disabled
+    assert enabled.settings.yolo_inference_enabled
+    assert not disabled.settings.yolo_inference_enabled
+    assert vision_client.get_default_vision_client() is enabled
+
+
+@pytest.mark.asyncio
+async def test_health_offloads_onnx_load_and_analysis_reuses_session(
+    monkeypatch: pytest.MonkeyPatch, vision_settings: config.Settings
+) -> None:
+    from tomori.api.v1 import health
+
+    vision_settings.yolo_weights_path.touch()
+    loop_thread = get_ident()
+    loader_threads: list[int] = []
+    fake_session = SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="input", shape=[1, 3, 1280, 1280])],
+        get_outputs=lambda: [SimpleNamespace(name="output", shape=[1, 300, 6])],
+    )
+
+    def load_session(*args: object, **kwargs: object) -> SimpleNamespace:
+        loader_threads.append(get_ident())
+        return fake_session
+
+    ran_sessions: list[object] = []
+
+    def infer(
+        _client: vision_client.VisionClient,
+        _image: object,
+        bundle: tuple[object, str, str],
+    ) -> tuple[None, float, float, float]:
+        ran_sessions.append(bundle[0])
+        return None, 1.0, 0.0, 0.0
+
+    monkeypatch.setitem(
+        sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=load_session)
+    )
+    monkeypatch.setattr(
+        health, "get_settings", lambda: SimpleNamespace(max_upload_size_bytes=1024)
+    )
+    monkeypatch.setattr(
+        whitelist,
+        "validate_bytes",
+        lambda *a, **kw: SimpleNamespace(source_name="image.jpg"),
+    )
+    monkeypatch.setattr(
+        image_io, "decode_bytes_to_bgr", lambda _: SimpleNamespace(shape=(64, 64))
+    )
+    quality = ImageQuality("pass", 100, 50, 0, 0, "night")
+    monkeypatch.setattr(
+        vision_client, "_assess_image", lambda *a: (None, None, quality)
+    )
+    monkeypatch.setattr(vision_client.VisionClient, "_run_onnx_infer", infer)
+    monkeypatch.setattr(
+        vision_client.VisionClient,
+        "_postprocess_onnx",
+        lambda *a, **kw: ([], "fake-model"),
+    )
+    db = AsyncMock()
+    db.scalar.return_value = 1
+
+    result = await health.health_check(session=db)
+    assert result["vision"]["ready"] is True
+    assert result["vision"]["mode"] == "yolo26_onnx_e2e"
+    assert len(loader_threads) == 1
+    assert loader_threads[0] != loop_thread
+
+    analysis = vision_client.analyze_bytes(b"image", save_annotated=False)
+    assert analysis.model_version == "fake-model"
+    assert ran_sessions == [fake_session]
+    assert len(loader_threads) == 1

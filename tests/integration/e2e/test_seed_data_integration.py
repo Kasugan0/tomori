@@ -24,7 +24,8 @@ from integration.e2e.conftest import (
 
 def _seed_rich() -> None:
     assert os.environ.get("TOMORI_E2E_SEED_GROUP") == "1", (
-        "Rich seed requires the isolated seed group in tests/integration/e2e/run_split.py"
+        "Rich seed requires the isolated seed group in "
+        "tests/integration/e2e/run_split.py"
     )
     result = subprocess.run(  # noqa: S603 - fixed arguments without shell
         [
@@ -34,7 +35,7 @@ def _seed_rich() -> None:
             "--project",
             str(BACKEND_ROOT),
             "tomori",
-            "seed-demo",
+            "init-db",
             "--profile",
             "rich",
         ],
@@ -59,12 +60,19 @@ def _assert_rich_role_worklists(page: Page, frontend_url: str) -> None:
     ) as listed:
         page.goto(f"{frontend_url}/tickets", wait_until="networkidle")
     assert listed.value.status == 200, listed.value.text()
-    expected_tickets = {"FT-DEMO-0001", "FT-DEMO-0002", "FT-DEMO-0003", "FT-DEMO-0004"}
+    expected_tickets = {
+        "FT-DEMO-0001",
+        "FT-DEMO-0002",
+        "FT-DEMO-0003",
+        "FT-DEMO-0004",
+        "FT-2026-0001",
+        "FT-2026-0002",
+    }
     payload = listed.value.json()
-    assert payload["total"] == 4
+    assert payload["total"] == 6
     assert {row["ticket_no"] for row in payload["items"]} == expected_tickets
-    expect(page.get_by_text("共 4 张工单", exact=True)).to_be_visible()
-    expect(page.locator('[data-testid^="workorder-row-FT-DEMO-"]')).to_have_count(4)
+    expect(page.get_by_text("共 6 张工单", exact=True)).to_be_visible()
+    expect(page.locator('[data-testid^="workorder-row-FT-"]')).to_have_count(6)
     for number in expected_tickets:
         expect(page.get_by_test_id(f"workorder-row-{number}")).to_be_visible()
     expect(page.get_by_test_id("workorder-row-FT-DEMO-0012")).to_have_count(0)
@@ -87,14 +95,18 @@ def _assert_rich_role_worklists(page: Page, frontend_url: str) -> None:
     }
     payload = dispatched.value.json()
     assert payload["total"] == 3
-    assert {row["ticket_no"]: row["status"] for row in payload["items"]} == expected_dispatches
+    assert {
+        row["ticket_no"]: row["status"] for row in payload["items"]
+    } == expected_dispatches
     for label, count in (("全部派工", 3), ("待接单", 1), ("维修中", 0), ("已完工", 2)):
-        expect(page.get_by_role("tab").filter(has_text=label).locator(".tab-count")).to_have_text(
-            str(count)
-        )
+        expect(
+            page.get_by_role("tab").filter(has_text=label).locator(".tab-count")
+        ).to_have_text(str(count))
     expect(page.locator('[data-testid^="repair-row-"]')).to_have_count(3)
     for row in payload["items"]:
-        expect(page.get_by_test_id(f"repair-row-{row['id']}")).to_contain_text(row["ticket_no"])
+        expect(page.get_by_test_id(f"repair-row-{row['id']}")).to_contain_text(
+            row["ticket_no"]
+        )
     page.get_by_role("tab").filter(has_text="待接单").click()
     expect(page.locator('[data-testid^="repair-row-"]')).to_have_count(1)
     expect(page.locator('[data-testid^="repair-row-"]')).to_contain_text("FT-DEMO-0002")
@@ -104,7 +116,10 @@ def _assert_rich_role_worklists(page: Page, frontend_url: str) -> None:
 
 
 def test_rich_seed_is_visible_to_three_roles_and_repeatable(
-    page: Page, frontend_url: str, backend_server: str, e2e_upload_files: dict[str, Path]
+    page: Page,
+    frontend_url: str,
+    backend_server: str,
+    e2e_upload_files: dict[str, Path],
 ) -> None:
     _seed_rich()
     _assert_rich_role_worklists(page, frontend_url)
@@ -125,6 +140,8 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
         "FT-DEMO-0010": "CLOSED",
         "FT-DEMO-0011": "CANCELLED",
         "FT-DEMO-0012": "DISPATCHED",
+        "FT-2026-0001": "PENDING_DISPATCH",
+        "FT-2026-0002": "AI_CANDIDATE_PENDING",
     }
     assert {key: by_number[key]["status"] for key in expected} == expected
     expected_evidence = {
@@ -140,48 +157,56 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
         "FT-DEMO-0010": {"INSPECTION_PHOTO": 1, "ACCEPTANCE_PHOTO": 1},
         "FT-DEMO-0011": {"INSPECTION_PHOTO": 1},
         "FT-DEMO-0012": {"INSPECTION_PHOTO": 1},
+        "FT-2026-0001": {"INSPECTION_PHOTO": 1},
+        "FT-2026-0002": {"INSPECTION_PHOTO": 1},
     }
     assert set(expected_evidence) == set(expected)
     evidence_ids: list[int] = []
     for number, expected_types in expected_evidence.items():
         ticket_id = by_number[number]["id"]
-        evidences = api_get(backend_server, token, f"/api/v1/tickets/{ticket_id}/evidences")
+        evidences = api_get(
+            backend_server, token, f"/api/v1/tickets/{ticket_id}/evidences"
+        )
         assert evidences.status_code == 200, evidences.text
         items = evidences.json()
-        assert Counter(item["evidence_type"] for item in items) == Counter(expected_types), number
+        assert Counter(item["evidence_type"] for item in items) == Counter(
+            expected_types
+        ), number
         assert all(item["ticket_id"] == ticket_id for item in items), number
         evidence_ids.extend(item["id"] for item in items)
-    assert len(evidence_ids) == len(set(evidence_ids)) == 13
+    assert len(evidence_ids) == len(set(evidence_ids)) == 15
 
     page.set_viewport_size({"width": 1280, "height": 800})
     login(page, frontend_url, "admin")
     page.wait_for_url("**/dashboard", timeout=20_000)
     image_results = page.evaluate(
         """async (ids) => {
-      const token = sessionStorage.getItem('tomori_access_token');
-      if (!token) throw new Error('missing browser session');
-      const results = [];
-      for (const id of ids) {
-        const response = await fetch(`/api/v1/evidence/${id}/raw`, {
-          headers: {Authorization: `Bearer ${token}`}
-        });
-        if (!response.ok) { results.push({id, status: response.status, width: 0}); continue; }
-        const url = URL.createObjectURL(await response.blob());
-        try {
-          const image = new Image();
-          image.src = url;
-          await image.decode();
-          results.push({id, status: response.status, width: image.naturalWidth});
-        } finally { URL.revokeObjectURL(url); }
-      }
-      return results;
-    }""",
+  const token = sessionStorage.getItem('tomori_access_token');
+  if (!token) throw new Error('missing browser session');
+  const results = [];
+  for (const id of ids) {
+    const response = await fetch(`/api/v1/evidence/${id}/raw`, {
+      headers: {Authorization: `Bearer ${token}`}
+    });
+    if (!response.ok) {
+      results.push({id, status: response.status, width: 0}); continue;
+    }
+    const url = URL.createObjectURL(await response.blob());
+    try {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      results.push({id, status: response.status, width: image.naturalWidth});
+    } finally { URL.revokeObjectURL(url); }
+  }
+  return results;
+}""",
         evidence_ids,
     )
     assert len(image_results) == len(evidence_ids)
-    assert all(result["status"] == 200 and result["width"] > 0 for result in image_results), (
-        image_results
-    )
+    assert all(
+        result["status"] == 200 and result["width"] > 0 for result in image_results
+    ), image_results
     page.get_by_test_id("nav-desktop-dispatch").click()
     page.get_by_test_id("dispatch-queue-row-FT-DEMO-0001").click()
     page.get_by_test_id("dispatch-open-btn").click()
@@ -203,12 +228,18 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
 
     login(page, frontend_url, "inspector1")
     page.goto(f"{frontend_url}/tickets/{ticket_id}")
-    expect(page.get_by_test_id("workorder-detail-no")).to_have_text("FT-DEMO-0001", timeout=30_000)
+    expect(page.get_by_test_id("workorder-detail-no")).to_have_text(
+        "FT-DEMO-0001", timeout=30_000
+    )
     page.reload()
-    expect(page.get_by_test_id("workorder-detail-no")).to_have_text("FT-DEMO-0001", timeout=30_000)
+    expect(page.get_by_test_id("workorder-detail-no")).to_have_text(
+        "FT-DEMO-0001", timeout=30_000
+    )
     acceptance_id = by_number["FT-DEMO-0004"]["id"]
     page.goto(f"{frontend_url}/tickets/{acceptance_id}")
-    page.get_by_test_id("accept-evidence-compare").wait_for(state="visible", timeout=20_000)
+    page.get_by_test_id("accept-evidence-compare").wait_for(
+        state="visible", timeout=20_000
+    )
     page.locator('input[type="file"]').first.set_input_files(
         str(e2e_upload_files["acceptance_photo"])
     )
@@ -220,7 +251,9 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
     ) as upload:
         page.get_by_role("button", name="立即上传", exact=False).click()
     assert upload.value.status in {200, 201}, upload.value.text()
-    assert {item["evidence_type"] for item in upload.value.json()} == {"ACCEPTANCE_PHOTO"}
+    assert {item["evidence_type"] for item in upload.value.json()} == {
+        "ACCEPTANCE_PHOTO"
+    }
     page.get_by_test_id("accept-pass-btn").click()
     page.get_by_test_id("accept-comment-input").fill("演示工单现场复核通过")
     with page.expect_response(
@@ -285,7 +318,9 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
     assert accepted.value.status == 200, accepted.value.text()
     assert accepted.value.json()["status"] == "ACCEPTED"
     page.reload()
-    expect(page.get_by_test_id("repair-arrival-checkin-btn")).to_be_visible(timeout=30_000)
+    expect(page.get_by_test_id("repair-arrival-checkin-btn")).to_be_visible(
+        timeout=30_000
+    )
     page.get_by_test_id("repair-arrival-checkin-btn").click()
     page.get_by_test_id("repair-safety-checkbox").check()
     safety_items = (
@@ -297,8 +332,12 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
     )
     for item in safety_items:
         page.get_by_test_id(item).check()
-    page.get_by_test_id("repair-safety-note-input").fill("演示流程：断电、验电及防护检查完成")
-    page.get_by_test_id("repair-process-note-input").fill("演示流程：更换损坏部件并复测")
+    page.get_by_test_id("repair-safety-note-input").fill(
+        "演示流程：断电、验电及防护检查完成"
+    )
+    page.get_by_test_id("repair-process-note-input").fill(
+        "演示流程：更换损坏部件并复测"
+    )
     submit = page.get_by_test_id("repair-complete-submit-btn")
     expect(submit).to_be_enabled()
     for item in safety_items:
@@ -306,7 +345,9 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
         expect(submit).to_be_disabled()
         page.get_by_test_id(item).check()
         expect(submit).to_be_enabled()
-    page.locator('input[type="file"]').first.set_input_files(str(e2e_upload_files["repair_photo"]))
+    page.locator('input[type="file"]').first.set_input_files(
+        str(e2e_upload_files["repair_photo"])
+    )
     with page.expect_response(
         lambda response: (
             response.request.method == "POST"
@@ -317,7 +358,9 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
     ) as repair_upload:
         page.get_by_role("button", name="上传维修照片", exact=False).click()
     assert repair_upload.value.status in {200, 201}, repair_upload.value.text()
-    assert {item["evidence_type"] for item in repair_upload.value.json()} == {"REPAIR_PHOTO"}
+    assert {item["evidence_type"] for item in repair_upload.value.json()} == {
+        "REPAIR_PHOTO"
+    }
     with page.expect_response(
         lambda response: (
             response.request.method == "POST"
@@ -351,16 +394,21 @@ def test_rich_seed_is_visible_to_three_roles_and_repeatable(
         f"/api/v1/dispatches?ticket_id={by_number['FT-DEMO-0002']['id']}",
     )
     assert after_dispatch.status_code == 200, after_dispatch.text
-    assert [(item["id"], item["status"]) for item in after_dispatch.json()["items"]] == [
-        (dispatch_id, "COMPLETED")
-    ]
+    assert [
+        (item["id"], item["status"]) for item in after_dispatch.json()["items"]
+    ] == [(dispatch_id, "COMPLETED")]
 
 
 @pytest.mark.parametrize(
-    ("number", "expected_status"), [("FT-DEMO-0005", "CLOSED"), ("FT-DEMO-0011", "CANCELLED")]
+    ("number", "expected_status"),
+    [("FT-DEMO-0005", "CLOSED"), ("FT-DEMO-0011", "CANCELLED")],
 )
 def test_terminal_seed_tickets_reject_cancel_without_state_change(
-    page: Page, frontend_url: str, backend_server: str, number: str, expected_status: str
+    page: Page,
+    frontend_url: str,
+    backend_server: str,
+    number: str,
+    expected_status: str,
 ) -> None:
     _seed_rich()
     token = api_login(backend_server, "admin")
@@ -372,19 +420,26 @@ def test_terminal_seed_tickets_reject_cancel_without_state_change(
     assert original["status"] == expected_status
     login(page, frontend_url, "admin")
     page.goto(f"{frontend_url}/tickets/{original['id']}")
-    expect(page.get_by_test_id("workorder-detail-no")).to_have_text(number, timeout=30_000)
+    expect(page.get_by_test_id("workorder-detail-no")).to_have_text(
+        number, timeout=30_000
+    )
     expect(page.get_by_test_id("workorder-cancel-btn")).to_be_disabled()
     ticket_id = original["id"]
     browser_token = page.evaluate("() => sessionStorage.getItem('tomori_access_token')")
     assert isinstance(browser_token, str) and browser_token
     me = api_get(backend_server, browser_token, "/api/v1/auth/me")
     assert me.status_code == 200, me.text
-    fence = api_get(backend_server, browser_token, f"/api/v1/tickets/{ticket_id}/operation-fence")
+    fence = api_get(
+        backend_server, browser_token, f"/api/v1/tickets/{ticket_id}/operation-fence"
+    )
     assert fence.status_code == 200, fence.text
     snapshot = fence.json()
     assert snapshot["version"] == 1
     headers = build_ticket_operation_headers(
-        {"Authorization": f"Bearer {browser_token}", "Content-Type": "application/json"},
+        {
+            "Authorization": f"Bearer {browser_token}",
+            "Content-Type": "application/json",
+        },
         ticket_id,
         "cancel",
         epoch=snapshot["epoch"],
@@ -410,26 +465,36 @@ def test_terminal_seed_tickets_reject_cancel_without_state_change(
 
 
 def test_duplicate_seed_ticket_links_to_existing_workorder(
-    page: Page, frontend_url: str, backend_server: str, e2e_upload_files: dict[str, Path]
+    page: Page,
+    frontend_url: str,
+    backend_server: str,
+    e2e_upload_files: dict[str, Path],
 ) -> None:
     _seed_rich()
     admin = api_login(backend_server, "admin")
     before = api_get(backend_server, admin, "/api/v1/tickets?keyword=FT-DEMO-0001")
     assert before.status_code == 200, before.text
-    matching = [row for row in before.json()["items"] if row["ticket_no"] == "FT-DEMO-0001"]
+    matching = [
+        row for row in before.json()["items"] if row["ticket_no"] == "FT-DEMO-0001"
+    ]
     assert len(matching) == 1
     existing_id = matching[0]["id"]
     page.set_viewport_size({"width": 1280, "height": 800})
     login(page, frontend_url, "inspector1")
     page.get_by_test_id("inspection-manual-mode-toggle").click()
-    select_option(page, "inspection-pole-select", "inspection-pole-option-SL-ZZ-JS-0001")
+    select_option(
+        page, "inspection-pole-select", "inspection-pole-option-SL-ZZ-JS-0001"
+    )
     page.get_by_test_id("inspection-photo-input").set_input_files(
         str(e2e_upload_files["occluded_fault"])
     )
-    page.get_by_test_id("inspection-fault-desc-input").fill("重复报障测试：已有未关闭灭灯工单")
+    page.get_by_test_id("inspection-fault-desc-input").fill(
+        "重复报障测试：已有未关闭灭灯工单"
+    )
     with page.expect_response(
         lambda response: (
-            response.request.method == "POST" and response.url.endswith("/api/v1/tickets")
+            response.request.method == "POST"
+            and response.url.endswith("/api/v1/tickets")
         )
     ) as submitted:
         page.get_by_test_id("inspection-submit-btn").click()
@@ -442,7 +507,9 @@ def test_duplicate_seed_ticket_links_to_existing_workorder(
     expect(link).to_have_attribute("href", f"/tickets/{existing_id}")
     link.click()
     confirm_message_box(page, "离开")
-    expect(page.get_by_test_id("workorder-detail-no")).to_have_text("FT-DEMO-0001", timeout=30_000)
+    expect(page.get_by_test_id("workorder-detail-no")).to_have_text(
+        "FT-DEMO-0001", timeout=30_000
+    )
 
 
 def test_cross_region_and_cross_technician_access_is_rejected(
@@ -453,11 +520,15 @@ def test_cross_region_and_cross_technician_access_is_rejected(
     tickets = api_get(backend_server, admin, "/api/v1/tickets?keyword=FT-DEMO-0012")
     assert tickets.status_code == 200, tickets.text
     matching = [
-        ticket for ticket in tickets.json()["items"] if ticket["ticket_no"] == "FT-DEMO-0012"
+        ticket
+        for ticket in tickets.json()["items"]
+        if ticket["ticket_no"] == "FT-DEMO-0012"
     ]
     assert len(matching) == 1
     ticket_id = matching[0]["id"]
-    dispatches = api_get(backend_server, admin, f"/api/v1/dispatches?ticket_id={ticket_id}")
+    dispatches = api_get(
+        backend_server, admin, f"/api/v1/dispatches?ticket_id={ticket_id}"
+    )
     assert dispatches.status_code == 200, dispatches.text
     records = dispatches.json()["items"]
     assert len(records) == 1 and records[0]["technician_username"] == "tech3"
@@ -514,7 +585,9 @@ def test_seed_rework_history_and_manual_review_survive_reseed(
     assert by_number["FT-DEMO-0008"]["status"] == "MANUAL_REVIEW"
     login(page, frontend_url, "admin")
     page.goto(f"{frontend_url}/tickets/{rework_id}")
-    expect(page.get_by_test_id("workorder-detail-no")).to_have_text("FT-DEMO-0007", timeout=30_000)
+    expect(page.get_by_test_id("workorder-detail-no")).to_have_text(
+        "FT-DEMO-0007", timeout=30_000
+    )
     expect(page.get_by_test_id("workorder-detail-rework-count")).to_have_text("1")
     page.get_by_test_id("nav-desktop-dispatch").click()
     page.get_by_test_id("dispatch-queue-row-FT-DEMO-0007").click()
@@ -533,11 +606,15 @@ def test_seed_rework_history_and_manual_review_survive_reseed(
     assert reassigned.value.json()["ticket_status"] == "DISPATCHED"
     assert reassigned.value.json()["rework_order_id"] is not None
     page.goto(f"{frontend_url}/tickets/{review_id}")
-    expect(page.get_by_test_id("workorder-manual-review-notice")).to_be_visible(timeout=30_000)
+    expect(page.get_by_test_id("workorder-manual-review-notice")).to_be_visible(
+        timeout=30_000
+    )
     expect(page.get_by_test_id("workorder-detail-rework-count")).to_have_text("3")
     page.get_by_test_id("escalation-manual-review-btn").click()
     page.locator('input[name="review-resolution"][value="TERMINATE_CANCEL"]').check()
-    page.get_by_test_id("escalation-resolve-reason-input").fill("演示：人工复核确认终止处理")
+    page.get_by_test_id("escalation-resolve-reason-input").fill(
+        "演示：人工复核确认终止处理"
+    )
     page.get_by_test_id("escalation-resolve-btn").click()
     with page.expect_response(
         lambda response: (
@@ -549,7 +626,9 @@ def test_seed_rework_history_and_manual_review_survive_reseed(
     assert resolved.value.status == 200, resolved.value.text()
     assert resolved.value.json()["status"] == "CANCELLED"
     page.reload()
-    expect(page.get_by_test_id("workorder-detail-no")).to_have_text("FT-DEMO-0008", timeout=30_000)
+    expect(page.get_by_test_id("workorder-detail-no")).to_have_text(
+        "FT-DEMO-0008", timeout=30_000
+    )
     _seed_rich()
     after = api_get(backend_server, admin, f"/api/v1/tickets/{review_id}")
     after_rework = api_get(backend_server, admin, f"/api/v1/tickets/{rework_id}")

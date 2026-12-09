@@ -1,4 +1,7 @@
-"""L2 API ticket creation, duplicate 409 contract, and full 12-step ai-candidates tests."""
+(
+    """L2 API ticket creation, duplicate 409 contract, and full 12-step """
+    """ai-candidates tests."""
+)
 
 from __future__ import annotations
 
@@ -7,7 +10,7 @@ import uuid
 from pathlib import Path
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -33,8 +36,12 @@ def _upload_files(upload_dir: Path) -> set[Path]:
     return {p.relative_to(upload_dir) for p in upload_dir.rglob("*") if p.is_file()}
 
 
-async def _point_by_code(client: AsyncClient, headers: dict[str, str], code: str) -> dict[str, int]:
-    rows = (await client.get("/api/v1/lighting-points", headers=headers)).json()["items"]
+async def _point_by_code(
+    client: AsyncClient, headers: dict[str, str], code: str
+) -> dict[str, int]:
+    rows = (await client.get("/api/v1/lighting-points", headers=headers)).json()[
+        "items"
+    ]
     pt = next(r for r in rows if r["point_code"] == code)
     return {"id": int(pt["id"]), "region_id": int(pt["region_id"])}
 
@@ -43,7 +50,10 @@ async def test_manual_ticket_create_and_duplicate_409_exact_3_details_keys(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Manual report -> 201 PENDING_DISPATCH + 48h SLA; duplicate -> 409 exact 3-key details."""
+    (
+        """Manual report -> 201 PENDING_DISPATCH + 48h SLA; duplicate -> 409 """
+        """exact 3-key details."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     js_pt = await _point_by_code(api_client, admin_hdr, "SL-ZZ-JS-0001")
@@ -85,7 +95,8 @@ async def test_manual_ticket_create_and_duplicate_409_exact_3_details_keys(
     assert r_adm.json()["report_source"] == "MANUAL_ADMIN"
     assert r_adm.json()["priority"] == "P1"
 
-    # Duplicate active ticket on same (lighting_point_id, fault_type) -> 409 + exact 3 details keys
+    # Duplicate active ticket on same (lighting_point_id, fault_type) -> 409 + exact 3
+    # details keys
     r_dup = await api_client.post(
         "/api/v1/tickets",
         json={
@@ -112,7 +123,9 @@ async def test_manual_ticket_create_and_duplicate_409_exact_3_details_keys(
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         actions = set(
             (
-                await s.scalars(select(AuditLog.action).where(AuditLog.ticket_id == t_body["id"]))
+                await s.scalars(
+                    select(AuditLog.action).where(AuditLog.ticket_id == t_body["id"])
+                )
             ).all()
         )
         assert {"TICKET_CREATED", "TICKET_GRADED"}.issubset(actions)
@@ -156,13 +169,17 @@ async def test_ai_candidates_steps_1_to_6_media_order_and_errors(
     isolated_upload_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify docs/API.md §5 steps 1-6 media validation, priority order, and 503 VISION_DISABLED."""
+    (
+        """Verify docs/API.md §5 steps 1-6 media validation, priority order, """
+        """and 503 VISION_DISABLED."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     js_pt = await _point_by_code(api_client, admin_hdr, "SL-ZZ-JS-0001")
     zd_pt = await _point_by_code(api_client, admin_hdr, "SL-ZZ-ZD-0001")
 
-    # Step 1: out-of-region INSPECTOR with valid static image -> 403 FORBIDDEN_REGION_SCOPE
+    # Step 1: out-of-region INSPECTOR with valid static image -> 403
+    # FORBIDDEN_REGION_SCOPE
     ok_jpg = make_static_image("JPEG")
     r_scope = await api_client.post(
         "/api/v1/tickets/ai-candidates",
@@ -186,7 +203,11 @@ async def test_ai_candidates_steps_1_to_6_media_order_and_errors(
     eleven_files = [
         (
             "files",
-            (f"img_{i}.png", make_static_image("PNG", bg_color=(i * 15, 20, 30)), "image/png"),
+            (
+                f"img_{i}.png",
+                make_static_image("PNG", bg_color=(i * 15, 20, 30)),
+                "image/png",
+            ),
         )
         for i in range(11)
     ]
@@ -225,7 +246,8 @@ async def test_ai_candidates_steps_1_to_6_media_order_and_errors(
         assert r_anim.status_code == 415, f"{fname}: {r_anim.text}"
         assert r_anim.json()["error"]["code"] == "UNSUPPORTED_IMAGE_FORMAT"
 
-    # Step 5b / 5c: video container disguised as .jpg + stream -> 415 MEDIA_VIDEO_STREAM_FORBIDDEN
+    # Step 5b / 5c: video container disguised as .jpg + stream -> 415
+    # MEDIA_VIDEO_STREAM_FORBIDDEN
     mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
     r_vid = await api_client.post(
         "/api/v1/tickets/ai-candidates",
@@ -259,14 +281,17 @@ async def test_ai_candidates_steps_1_to_6_media_order_and_errors(
     assert r_px.status_code == 422
     assert r_px.json()["error"]["code"] == "IMAGE_PIXEL_LIMIT_EXCEEDED"
 
-    # Step 9 fallback: YOLO_INFERENCE_ENABLED=false -> 503 VISION_DISABLED (no evidences/tickets)
+    # Step 9 fallback: YOLO_INFERENCE_ENABLED=false -> 503 VISION_DISABLED (no
+    # evidences/tickets)
     monkeypatch.setenv("YOLO_INFERENCE_ENABLED", "false")
     clear_settings_cache()
     async with AsyncSession(async_engine) as session:
         tickets_before = set((await session.scalars(select(FaultTicket.id))).all())
         evidence_before = set((await session.scalars(select(FaultEvidence.id))).all())
         audits_before = set((await session.scalars(select(AuditLog.id))).all())
-        notifications_before = set((await session.scalars(select(NotificationTask.id))).all())
+        notifications_before = set(
+            (await session.scalars(select(NotificationTask.id))).all()
+        )
     files_before = await asyncio.to_thread(_upload_files, isolated_upload_dir)
     r_503 = await api_client.post(
         "/api/v1/tickets/ai-candidates",
@@ -282,15 +307,22 @@ async def test_ai_candidates_steps_1_to_6_media_order_and_errors(
     assert err_503["details"]["fallback"]["resubmit_required"] is True
     assert "evidence_ids" not in err_503["details"]
     async with AsyncSession(async_engine) as session:
-        assert set((await session.scalars(select(FaultTicket.id))).all()) == tickets_before
-        assert set((await session.scalars(select(FaultEvidence.id))).all()) == evidence_before
+        assert (
+            set((await session.scalars(select(FaultTicket.id))).all()) == tickets_before
+        )
+        assert (
+            set((await session.scalars(select(FaultEvidence.id))).all())
+            == evidence_before
+        )
         assert set((await session.scalars(select(AuditLog.id))).all()) == audits_before
         assert (
-            set((await session.scalars(select(NotificationTask.id))).all()) == notifications_before
+            set((await session.scalars(select(NotificationTask.id))).all())
+            == notifications_before
         )
     assert await asyncio.to_thread(_upload_files, isolated_upload_dir) == files_before
 
-    # Manual fallback POST /tickets MUST succeed 201 even while YOLO_INFERENCE_ENABLED=false (D1)
+    # Manual fallback POST /tickets MUST succeed 201 even while
+    # YOLO_INFERENCE_ENABLED=false (D1)
     r_fallback_manual = await api_client.post(
         "/api/v1/tickets",
         data={
@@ -310,12 +342,16 @@ async def test_ai_candidates_step10_zero_fault_d30_orphan_and_step11_draft_ticke
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Step 10 (D-30 NORMAL_LIT -> 200 ticket=null, ticket_id=NULL) & Step 11 (201 draft)."""
+    (
+        """Step 10 (D-30 NORMAL_LIT -> 200 ticket=null, ticket_id=NULL) & Step """
+        """11 (201 draft)."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     js_pt = await _point_by_code(api_client, admin_hdr, "SL-ZZ-JS-0001")
 
-    # Step 10: night normal lit -> D-30 returns NORMAL_LIT (is_fault_candidate=False), no ticket
+    # Step 10: night normal lit -> D-30 returns NORMAL_LIT (is_fault_candidate=False),
+    # no ticket
     normal_lit_png = make_night_normal_lit_png()
     r_step10 = await api_client.post(
         "/api/v1/tickets/ai-candidates",
@@ -339,13 +375,16 @@ async def test_ai_candidates_step10_zero_fault_d30_orphan_and_step11_draft_ticke
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         assert len((await s.scalars(select(FaultTicket))).all()) == 0
-        db_ev = await s.scalar(select(FaultEvidence).where(FaultEvidence.id == ev10["id"]))
+        db_ev = await s.scalar(
+            select(FaultEvidence).where(FaultEvidence.id == ev10["id"])
+        )
         assert db_ev is not None
         assert db_ev.ticket_id is None
         assert db_ev.evidence_type == "INSPECTION_PHOTO"
         assert db_ev.analysis_id is not None
 
-    # Step 11: occluded foliage fault -> 201 AI_CANDIDATE_PENDING + evidence + binary stream
+    # Step 11: occluded foliage fault -> 201 AI_CANDIDATE_PENDING + evidence + binary
+    # stream
     occluded_png = make_occluded_fault_png()
     r_step11 = await api_client.post(
         "/api/v1/tickets/ai-candidates",
@@ -372,7 +411,9 @@ async def test_ai_candidates_step10_zero_fault_d30_orphan_and_step11_draft_ticke
     assert r_raw.status_code == 200
     assert r_raw.headers["content-type"].startswith("image/")
 
-    r_ann = await api_client.get(f"/api/v1/evidence/{ev11['id']}/annotated", headers=insp_hdr)
+    r_ann = await api_client.get(
+        f"/api/v1/evidence/{ev11['id']}/annotated", headers=insp_hdr
+    )
     assert r_ann.status_code == 200
     assert r_ann.headers["content-type"].startswith("image/")
 
@@ -381,7 +422,9 @@ async def test_ai_candidates_step10_zero_fault_d30_orphan_and_step11_draft_ticke
     r_conf = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=build_confirm_payload(b11["evidences"]),
-        headers=await ticket_operation_headers(api_client, insp_hdr, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, ticket_id, "confirm"
+        ),
     )
     assert r_conf.status_code == 200
     confirmed = r_conf.json()
@@ -390,7 +433,8 @@ async def test_ai_candidates_step10_zero_fault_d30_orphan_and_step11_draft_ticke
     assert confirmed["response_deadline_at"] is None
     assert confirmed["repair_deadline_at"] is not None
 
-    # Upload supplementary evidence via POST /tickets/{id}/evidences (task-92 regression)
+    # Upload supplementary evidence via POST /tickets/{id}/evidences (task-92
+    # regression)
     supp_jpg = make_static_image("JPEG", bg_color=(12, 88, 144))
     r_up = await api_client.post(
         f"/api/v1/tickets/{draft['id']}/evidences",
@@ -403,3 +447,62 @@ async def test_ai_candidates_step10_zero_fault_d30_orphan_and_step11_draft_ticke
     assert len(up_items) == 1
     assert up_items[0]["ticket_id"] == draft["id"]
     assert up_items[0]["evidence_type"] == "INSPECTION_PHOTO"
+
+
+@pytest.mark.parametrize("multipart", [False, True], ids=["json", "multipart"])
+@pytest.mark.parametrize("fault_type", ["FLICKERING", "ELECTRIC_HAZARD", "LAMP_OUT"])
+async def test_manual_ticket_note_depends_on_fault_type(
+    api_client: AsyncClient, multipart: bool, fault_type: str
+) -> None:
+    headers = await auth_headers_for(api_client, "inspector1")
+    points = await api_client.get("/api/v1/lighting-points", headers=headers)
+    assert points.status_code == 200, points.text
+    point_id = next(
+        item["id"]
+        for item in points.json()["items"]
+        if item["point_code"] == "SL-ZZ-JS-0001"
+    )
+    payload: dict[str, int | str | None] = {
+        "lighting_point_id": int(point_id),
+        "fault_type": fault_type,
+        "title": "现场巡查报障",
+        "description": "现场描述不能代替人工判定依据",
+    }
+    headers["Idempotency-Key"] = new_idem_key("manual-note")
+
+    async def post_report(fields: dict[str, int | str | None]) -> Response:
+        if multipart:
+            return await api_client.post(
+                "/api/v1/tickets",
+                headers=headers,
+                files=[
+                    (name, (None, str(value)))
+                    for name, value in fields.items()
+                    if value is not None
+                ],
+            )
+        return await api_client.post("/api/v1/tickets", headers=headers, json=fields)
+
+    valid_payload = dict(payload)
+    if fault_type != "LAMP_OUT":
+        invalid_payloads = [
+            {**payload},
+            {**payload, "manual_note": ""},
+            {**payload, "manual_note": " \t　 "},
+        ]
+        if not multipart:
+            invalid_payloads.append({**payload, "manual_note": None})
+        for invalid_payload in invalid_payloads:
+            response = await post_report(invalid_payload)
+            assert response.status_code == 422, response.text
+            error = response.json()["error"]
+            assert error["code"] == "VALIDATION_ERROR"
+            assert any(
+                "manual_note" in item["msg"] for item in error["details"]["errors"]
+            )
+        valid_payload["manual_note"] = " 巡查员在现场确认该故障 "
+
+    created = await post_report(valid_payload)
+    assert created.status_code == 201, created.text
+    assert created.json()["fault_type"] == fault_type
+    assert created.json()["status"] == "PENDING_DISPATCH"

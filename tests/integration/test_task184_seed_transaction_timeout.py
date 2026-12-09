@@ -15,7 +15,7 @@ from sqlalchemy.sql import Executable
 
 from integration.conftest import reset_to_post_migration_baseline
 from tomori.models.maintenance_region import MaintenanceRegion
-from tomori.services.auth import _DEMO_SEED_ADVISORY_LOCK_KEY, seed_demo_data
+from tomori.services.seeding import _DEMO_SEED_ADVISORY_LOCK_KEY, seed_demo_data
 
 _BACKEND_PID = text("SELECT pg_backend_pid()")
 _LOCK_TIMEOUT = text("SHOW lock_timeout")
@@ -34,10 +34,12 @@ def _observe_seed_lock_timeout(connection: Connection | None) -> Iterator[list[s
         params: dict[str, object],
         _execution_options: object,
     ) -> None:
-        if _DEMO_SEED_ADVISORY_LOCK_KEY in params.values() and "pg_advisory_xact_lock(" in str(
-            statement
+        if (
+            _DEMO_SEED_ADVISORY_LOCK_KEY in params.values()
+            and "pg_advisory_xact_lock(" in str(statement)
         ):
-            # exec_driver_sql skips before_execute and reads the GUC on this transaction.
+            # exec_driver_sql skips before_execute and reads the GUC on this
+            # transaction.
             observed.append(conn.exec_driver_sql("SHOW lock_timeout").scalar_one())
 
     event.listen(connection, "before_execute", observe)
@@ -73,7 +75,8 @@ async def test_seed_lock_timeout_rolls_back_callers_transaction(
         async_engine.connect() as observer,
         AsyncSession(bind=contender) as session,
     ):
-        # Persist the caller setting across rollback while keeping the same backend checked out.
+        # Persist the caller setting across rollback while keeping the same backend
+        # checked out.
         await contender.execute(text("SET SESSION lock_timeout = '750ms'"))
         await contender.execute(text("SET SESSION statement_timeout = '0'"))
         await contender.commit()
@@ -133,7 +136,10 @@ async def test_seed_success_restores_lock_timeout_in_callers_transaction(
     async_engine: AsyncEngine, caller_timeout: str, seed_timeout: str
 ) -> None:
     await reset_to_post_migration_baseline(async_engine)
-    async with async_engine.connect() as observer, AsyncSession(async_engine) as session:
+    async with (
+        async_engine.connect() as observer,
+        AsyncSession(async_engine) as session,
+    ):
         await session.execute(
             text("SELECT set_config('lock_timeout', :timeout, true)"),
             {"timeout": caller_timeout},

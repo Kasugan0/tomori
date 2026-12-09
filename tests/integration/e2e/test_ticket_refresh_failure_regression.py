@@ -18,7 +18,9 @@ def test_cancel_success_followed_by_detail_get_failure(
 ) -> None:
     admin = api_login(backend_server, "admin")
     inspector = api_login(backend_server, "inspector1")
-    point = create_lighting_point(backend_server, admin, point_code="SL-E2E-REFRESH-001")
+    point = create_lighting_point(
+        backend_server, admin, point_code="SL-E2E-REFRESH-001"
+    )
     tid = _create_ticket(
         backend_server, inspector, fault_type="OTHER", title="刷新失败", point_id=point
     )
@@ -49,7 +51,9 @@ def test_cancel_success_followed_by_detail_get_failure(
     pattern = f"**/api/v1/tickets/{tid}"
     page.route(pattern, fail_get)
     with page.expect_response(
-        lambda r: r.url.endswith(f"/tickets/{tid}/cancel") and r.request.method == "POST"
+        lambda r: (
+            r.url.endswith(f"/tickets/{tid}/cancel") and r.request.method == "POST"
+        )
     ) as result:
         page.get_by_test_id("workorder-cancel-confirm-btn").click()
         page.get_by_role("dialog", name="确认撤销误报").get_by_role(
@@ -62,17 +66,23 @@ def test_cancel_success_followed_by_detail_get_failure(
     response = api_get(backend_server, inspector, f"/api/v1/tickets/{tid}")
     assert response.status_code == 200 and response.json()["status"] == "CANCELLED"
     assert len(posts) == 1
-    assert page.get_by_test_id("workorder-cancel-btn").is_disabled(), "写成功后界面仍显示可撤销"
+    assert page.get_by_test_id("workorder-cancel-btn").is_disabled(), (
+        "写成功后界面仍显示可撤销"
+    )
     assert page.get_by_text("工单已撤销", exact=False).is_visible()
     assert page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).is_visible()
     page.unroute(pattern, handler=fail_get)
     with page.expect_response(
         lambda r: (
-            r.url.endswith(f"/tickets/{tid}") and r.request.method == "GET" and r.status == 200
+            r.url.endswith(f"/tickets/{tid}")
+            and r.request.method == "GET"
+            and r.status == 200
         )
     ):
         page.get_by_role("button", name="重新加载详情").click()
-    expect(page.get_by_text("操作已成功，但工单详情刷新失败", exact=False)).to_have_count(0)
+    expect(
+        page.get_by_text("操作已成功，但工单详情刷新失败", exact=False)
+    ).to_have_count(0)
     assert len(posts) == 1
 
 
@@ -82,9 +92,15 @@ def test_acceptance_success_followed_by_detail_get_failure(
     admin = api_login(backend_server, "admin")
     inspector = api_login(backend_server, "inspector1")
     technician = api_login(backend_server, "tech1")
-    point = create_lighting_point(backend_server, admin, point_code="SL-E2E-ACCEPT-REFRESH")
+    point = create_lighting_point(
+        backend_server, admin, point_code="SL-E2E-ACCEPT-REFRESH"
+    )
     tid = _create_ticket(
-        backend_server, inspector, fault_type="OTHER", title="验收刷新失败", point_id=point
+        backend_server,
+        inspector,
+        fault_type="OTHER",
+        title="验收刷新失败",
+        point_id=point,
     )
     did = _dispatch(backend_server, admin, tid)
     _api_accept_dispatch(backend_server, technician, did)
@@ -117,7 +133,9 @@ def test_acceptance_success_followed_by_detail_get_failure(
 
     page.route(f"**/api/v1/tickets/{tid}", fail_get)
     with page.expect_response(
-        lambda r: r.url.endswith(f"/tickets/{tid}/acceptance") and r.request.method == "POST"
+        lambda r: (
+            r.url.endswith(f"/tickets/{tid}/acceptance") and r.request.method == "POST"
+        )
     ) as result:
         page.get_by_test_id("accept-submit-btn").click()
     assert result.value.status == 200, result.value.text()
@@ -125,16 +143,23 @@ def test_acceptance_success_followed_by_detail_get_failure(
     page.get_by_test_id("error-banner-message").wait_for(state="visible")
     assert hits and len(posts) == 1
     response = api_get(backend_server, inspector, f"/api/v1/tickets/{tid}")
-    assert response.status_code == 200 and response.json()["status"] == "REWORK_PENDING_DISPATCH"
+    assert (
+        response.status_code == 200
+        and response.json()["status"] == "REWORK_PENDING_DISPATCH"
+    )
     assert page.get_by_test_id("accept-submit-btn").count() == 0
     assert page.get_by_text("已驳回返修", exact=False).is_visible()
     assert page.get_by_text("操作已成功，但工单详情刷新失败", exact=False).is_visible()
     page.unroute(f"**/api/v1/tickets/{tid}", handler=fail_get)
     with page.expect_response(
         lambda r: (
-            r.url.endswith(f"/tickets/{tid}") and r.request.method == "GET" and r.status == 200
+            r.url.endswith(f"/tickets/{tid}")
+            and r.request.method == "GET"
+            and r.status == 200
         )
     ):
         page.get_by_role("button", name="重新加载详情").click()
-    expect(page.get_by_text("操作已成功，但工单详情刷新失败", exact=False)).to_have_count(0)
+    expect(
+        page.get_by_text("操作已成功，但工单详情刷新失败", exact=False)
+    ).to_have_count(0)
     assert len(posts) == 1

@@ -4,6 +4,8 @@
 
 > **与自动化测试的关系**：当前 `tests/unit/`、`tests/integration/`、`tests/integration/e2e/` 中的自动化测试**不直接读取本目录文件**，而是在运行时通过代码生成字节载荷——共用生成器位于 `tests/integration/conftest.py`（`make_static_image`、`make_night_normal_lit_png`、`make_occluded_fault_png`、`make_animated_bytes`、`make_minimal_png_with_dimensions`），`tests/integration/e2e/conftest.py` 复用这些函数并在会话临时目录中落盘 `e2e_upload_files`（`night_normal_lit.png`、`occluded_fault.png`、`repair_photo.jpg`、`acceptance_photo.jpg`）。本目录中的 4 个合成 PNG 文件与对应生成器保持字节级一致。
 
+演示初始化使用[后端演示素材](../../src/backend/assets/demo/)中的原始 JPEG。`tomori init-db` 按[统一种子 SQL](../../src/database/seed.sql)的档位清单校验并发布这些图片。本目录的上传测试样本与演示工单各自维护；演示图和点位的关联、AI 候选框及置信度均为教学模拟。[演示图片与模拟工单](../../docs/05-数据设计.md#演示图片与模拟工单)
+
 ## 文件清单
 
 ### 顶层静态样本（7 个文件）

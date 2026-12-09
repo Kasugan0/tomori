@@ -29,7 +29,9 @@ SPEC.loader.exec_module(backup)
 def external_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, Mock]:
     calls = {}
     for name in ("run", "output", "inspect"):
-        calls[name] = Mock(side_effect=AssertionError(f"Unexpected external call: {name}"))
+        calls[name] = Mock(
+            side_effect=AssertionError(f"Unexpected external call: {name}")
+        )
         monkeypatch.setattr(backup, name, calls[name])
     monkeypatch.setattr(
         backup.subprocess, "run", Mock(side_effect=AssertionError("Unexpected process"))
@@ -38,7 +40,9 @@ def external_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, Mock]:
 
 
 @pytest.fixture
-def recovery_io(monkeypatch: pytest.MonkeyPatch, info: dict[str, str]) -> dict[str, Any]:
+def recovery_io(
+    monkeypatch: pytest.MonkeyPatch, info: dict[str, str]
+) -> dict[str, Any]:
     commands: list[list[str]] = []
     state: dict[str, Any] = {"commands": commands}
     cid = "c" * 64
@@ -60,19 +64,24 @@ def recovery_io(monkeypatch: pytest.MonkeyPatch, info: dict[str, str]) -> dict[s
         if args[-1] == "SELECT to_regclass('public.operation_epoch') IS NOT NULL":
             return "f"
         assert args[-1] == (
-            "SELECT json_build_array(current_user, current_database(), pg_is_in_recovery())"
+            "SELECT json_build_array("
+            "current_user, current_database(), pg_is_in_recovery())"
         )
         return json.dumps([info["user"], info["database"], False])
 
     def inspect(kind: str, name: str) -> dict[str, Any]:
-        labels = dict(arg.split("=", 1) for arg in commands[0] if arg.startswith("tomori."))
+        labels = dict(
+            arg.split("=", 1) for arg in commands[0] if arg.startswith("tomori.")
+        )
         if kind == "volume":
             return {"Name": name, "Driver": "local", "Options": {}, "Labels": labels}
         assert kind == "container" and name == cid
         args = state["create"]
         mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
         pg = dict(part.split("=", 1) for part in mounts[1].split(",") if "=" in part)
-        credential = dict(part.split("=", 1) for part in mounts[0].split(",") if "=" in part)
+        credential = dict(
+            part.split("=", 1) for part in mounts[0].split(",") if "=" in part
+        )
         return {
             "Id": cid,
             "Name": "/" + args[args.index("--name") + 1],
@@ -80,7 +89,12 @@ def recovery_io(monkeypatch: pytest.MonkeyPatch, info: dict[str, str]) -> dict[s
             "Config": {"Labels": labels},
             "HostConfig": {"NetworkMode": "none"},
             "Mounts": [
-                {"Type": "volume", "Name": pg["source"], "Destination": pg["target"], "RW": True},
+                {
+                    "Type": "volume",
+                    "Name": pg["source"],
+                    "Destination": pg["target"],
+                    "RW": True,
+                },
                 {
                     "Type": "bind",
                     "Source": credential["source"],
@@ -166,7 +180,9 @@ def compose(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     def fake_inspect(kind: str, name: str) -> dict[str, Any]:
         inspected.append((kind, name))
         if kind == "container":
-            return containers[{"d" * 64: "db-id", "b" * 64: "backend-id"}.get(name, name)]
+            return containers[
+                {"d" * 64: "db-id", "b" * 64: "backend-id"}.get(name, name)
+            ]
         return {
             "Id": name,
             "Name": name,
@@ -204,9 +220,9 @@ def test_target_uses_compose_identity_and_upload_mount(
 def test_target_rejects_wrong_compose_labels(
     compose: dict[str, Any], service: str, label: str
 ) -> None:
-    compose["containers"][f"{service}-id"]["Config"]["Labels"][f"com.docker.compose.{label}"] = (
-        "wrong"
-    )
+    compose["containers"][f"{service}-id"]["Config"]["Labels"][
+        f"com.docker.compose.{label}"
+    ] = "wrong"
     with pytest.raises(ValueError, match="identity mismatch"):
         backup.target("tomori-prod")
 
@@ -229,7 +245,9 @@ def test_target_rejects_live_database_identity_mismatch(
         backup.target("tomori-prod")
 
 
-@pytest.mark.parametrize("mounts", [[], [{"Type": "bind", "Destination": "/app/uploads"}]])
+@pytest.mark.parametrize(
+    "mounts", [[], [{"Type": "bind", "Destination": "/app/uploads"}]]
+)
 def test_target_rejects_missing_or_nonvolume_upload_mount(
     compose: dict[str, Any], mounts: list[dict[str, str]]
 ) -> None:
@@ -239,13 +257,17 @@ def test_target_rejects_missing_or_nonvolume_upload_mount(
 
 
 @pytest.mark.parametrize("service", ["backend", "frontend", "init"])
-def test_target_rejects_running_application(compose: dict[str, Any], service: str) -> None:
+def test_target_rejects_running_application(
+    compose: dict[str, Any], service: str
+) -> None:
     compose["containers"][f"{service}-id"]["State"]["Running"] = True
     with pytest.raises(ValueError):
         backup.target("tomori-prod")
 
 
-def make_backup(dest: Path, info: dict[str, str], *, unsafe: bool = False) -> dict[str, Any]:
+def make_backup(
+    dest: Path, info: dict[str, str], *, unsafe: bool = False
+) -> dict[str, Any]:
     (dest / "database.dump").write_bytes(b"database")
     with tarfile.open(dest / "uploads.tar.gz", "w:gz") as archive:
         entry = tarfile.TarInfo("../escape" if unsafe else "photo.txt")
@@ -254,7 +276,8 @@ def make_backup(dest: Path, info: dict[str, str], *, unsafe: bool = False) -> di
     manifest = {
         "target": {key: info[key] for key in ("project", "user", "database", "volume")},
         "sha256": {
-            name: backup.digest(dest / name) for name in ("database.dump", "uploads.tar.gz")
+            name: backup.digest(dest / name)
+            for name in ("database.dump", "uploads.tar.gz")
         },
     }
     (dest / "manifest.json").write_text(json.dumps(manifest))
@@ -319,7 +342,9 @@ def test_restore_rejects_unsafe_archive_before_writes(
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     transfer = Mock()
     monkeypatch.setattr(backup, "transfer", transfer)
-    with pytest.raises(ValueError, match="^Unsafe (or duplicate )?uploads archive entry$"):
+    with pytest.raises(
+        ValueError, match="^Unsafe (or duplicate )?uploads archive entry$"
+    ):
         backup.restore(tmp_path, info, allow_legacy=True)
     transfer.assert_not_called()
 
@@ -334,7 +359,11 @@ def test_backup_writes_transfer_bytes_and_manifest_digests(
     calls: list[tuple[list[str], dict[str, str] | None]] = []
 
     def transfer(
-        args: list[str], stream: BinaryIO, *, reading: bool, info: dict[str, str] | None = None
+        args: list[str],
+        stream: BinaryIO,
+        *,
+        reading: bool,
+        info: dict[str, str] | None = None,
     ) -> None:
         assert reading is False
         stream.write(payloads[len(calls)])
@@ -359,8 +388,13 @@ def test_backup_writes_transfer_bytes_and_manifest_digests(
     assert manifest["version"] == 2
     assert manifest["database_summary"] == summary
     assert manifest["target"] == info
-    assert manifest["uploads"]["photo.txt"]["sha256"] == hashlib.sha256(b"image").hexdigest()
-    for name, payload in zip(("database.dump", "uploads.tar.gz"), payloads, strict=True):
+    assert (
+        manifest["uploads"]["photo.txt"]["sha256"]
+        == hashlib.sha256(b"image").hexdigest()
+    )
+    for name, payload in zip(
+        ("database.dump", "uploads.tar.gz"), payloads, strict=True
+    ):
         assert (dest / name).read_bytes() == payload
         assert manifest["sha256"][name] == hashlib.sha256(payload).hexdigest()
 
@@ -387,7 +421,11 @@ def test_restore_transfers_database_then_uploads(
     transfers: list[tuple[list[str], bytes, dict[str, str] | None]] = []
 
     def transfer(
-        args: list[str], stream: BinaryIO, *, reading: bool, info: dict[str, str] | None = None
+        args: list[str],
+        stream: BinaryIO,
+        *,
+        reading: bool,
+        info: dict[str, str] | None = None,
     ) -> None:
         payload = stream.read() if reading else b""
         if not reading:
@@ -500,6 +538,7 @@ def helper_io(
         "name": name,
         "cid": cid,
         "wrong_identity": False,
+        "removed": False,
     }
 
     def output(command: list[str]) -> str:
@@ -510,6 +549,8 @@ def helper_io(
         if command == ["docker", "wait", cid]:
             return "0"
         assert command[:4] == ["docker", "container", "inspect", "--format"]
+        if state["removed"]:
+            raise subprocess.CalledProcessError(1, command, stderr="No such container")
         if command[-1] == name:
             return cid
         assert command[-1] == cid
@@ -525,7 +566,14 @@ def helper_io(
             actual_labels,
             "none",
             True,
-            [{"Type": "volume", "Name": info["volume"], "Destination": "/data", "RW": False}],
+            [
+                {
+                    "Type": "volume",
+                    "Name": info["volume"],
+                    "Destination": "/data",
+                    "RW": False,
+                }
+            ],
         ]
         return "\n".join(json.dumps(field) for field in fields)
 
@@ -540,6 +588,9 @@ def helper_io(
                 state["wrong_identity"] = True
             if "start_error" in state:
                 raise state["start_error"]
+        else:
+            assert not state["removed"], "Container was already removed"
+            state["removed"] = True
 
     state["output"] = Mock(side_effect=output)
     state["run"] = Mock(side_effect=run)
@@ -552,7 +603,9 @@ def helper_events(helper_io: dict[str, Any]) -> list[dict[str, Any]]:
     return [json.loads(line) for line in helper_io["ledger"].read_text().splitlines()]
 
 
-def test_helper_transfer_records_identity_and_deletion(helper_io: dict[str, Any]) -> None:
+def test_helper_transfer_records_identity_and_deletion(
+    helper_io: dict[str, Any],
+) -> None:
     stream = io.BytesIO()
     backup.transfer(helper_io["args"], stream, reading=False, info=helper_io["info"])
     events = helper_events(helper_io)
@@ -578,7 +631,9 @@ def test_helper_creation_or_start_exception_reconciles_and_deletes(
     failure = RuntimeError("connection lost")
     helper_io[stage + "_error"] = failure
     with pytest.raises(RuntimeError) as exc:
-        backup.transfer(helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"])
+        backup.transfer(
+            helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"]
+        )
     assert exc.value is failure
     assert helper_io["run"].call_args_list[-1].args[0] == [
         "docker",
@@ -600,7 +655,9 @@ def test_helper_identity_mismatch_never_deletes(
 ) -> None:
     helper_io["wrong_after_start" if after_start else "wrong_identity"] = True
     with pytest.raises(ValueError) as exc:
-        backup.transfer(helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"])
+        backup.transfer(
+            helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"]
+        )
     assert exc.value.args == ("Helper container identity mismatch",)
     if after_start:
         helper_io["run"].assert_called_once()
@@ -608,7 +665,9 @@ def test_helper_identity_mismatch_never_deletes(
     else:
         helper_io["run"].assert_not_called()
     assert [event["status"] for event in helper_events(helper_io)] == (
-        ["planned", "created", "cleanup-error"] if after_start else ["planned", "cleanup-error"]
+        ["planned", "created", "cleanup-error"]
+        if after_start
+        else ["planned", "cleanup-error"]
     )
     assert "Helper cleanup failed: ValueError" in exc.value.__notes__
 
@@ -629,7 +688,9 @@ def test_helper_ledger_failure_preserves_error_and_resource_accounting(
 
     monkeypatch.setattr(backup, "_helper_record", fail_record)
     with pytest.raises(OSError) as exc:
-        backup.transfer(helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"])
+        backup.transfer(
+            helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"]
+        )
     assert exc.value is failure
     if status == "planned":
         helper_io["output"].assert_not_called()
@@ -639,24 +700,39 @@ def test_helper_ledger_failure_preserves_error_and_resource_accounting(
         helper_io["run"].assert_called_once_with(
             ["docker", "container", "rm", "--force", helper_io["cid"]]
         )
-        assert [event["status"] for event in helper_events(helper_io)] == ["planned", "deleted"]
+        assert [event["status"] for event in helper_events(helper_io)] == [
+            "planned",
+            "deleted",
+        ]
         assert "Helper recovery record failed: OSError" in exc.value.__notes__
     else:
-        assert helper_io["run"].call_args_list[-1].args[0] == [
+        assert helper_io["run"].call_count == 2
+        assert helper_io["run"].call_args.args[0] == [
             "docker",
             "container",
             "rm",
-            "--force",
             helper_io["cid"],
         ]
-        assert helper_events(helper_io)[-1]["status"] == "cleanup-error"
+        assert helper_io["removed"]
+        assert [event["status"] for event in helper_events(helper_io)] == [
+            "planned",
+            "created",
+        ]
+        assert (
+            "Helper container removed; deletion record failed: OSError"
+            in exc.value.__notes__
+        )
 
 
-def test_helper_cancelled_start_reconciles_before_reraising(helper_io: dict[str, Any]) -> None:
+def test_helper_cancelled_start_reconciles_before_reraising(
+    helper_io: dict[str, Any],
+) -> None:
     failure = KeyboardInterrupt()
     helper_io["start_error"] = failure
     with pytest.raises(KeyboardInterrupt) as exc:
-        backup.transfer(helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"])
+        backup.transfer(
+            helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"]
+        )
     assert exc.value is failure
     assert helper_events(helper_io)[-1] == {
         "status": "deleted",
@@ -680,7 +756,9 @@ def test_legacy_restore_requires_explicit_confirmation(
     source = tmp_path / "source"
     source.mkdir()
     make_backup(source, info)
-    with pytest.raises(ValueError, match="^Version 1 backup requires --confirm-legacy-backup$"):
+    with pytest.raises(
+        ValueError, match="^Version 1 backup requires --confirm-legacy-backup$"
+    ):
         backup.restore(source, info)
     for call in external_calls.values():
         call.assert_not_called()
@@ -694,29 +772,83 @@ def test_helper_transient_ledger_failure_cleans_verified_identity(
 ) -> None:
     record = backup._helper_record
     failure = OSError("first ledger write failed")
-    failed = False
+    attempts = 0
 
     def record_once(path: str, event: dict[str, Any]) -> None:
-        nonlocal failed
-        if event["status"] == status and not failed:
-            failed = True
-            raise failure
+        nonlocal attempts
+        if event["status"] == status:
+            attempts += 1
+            if attempts == 1:
+                raise failure
         record(path, event)
 
     monkeypatch.setattr(backup, "_helper_record", record_once)
     with pytest.raises(OSError) as exc:
-        backup.transfer(helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"])
+        backup.transfer(
+            helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"]
+        )
     assert exc.value is failure
-    assert failed
-    assert helper_io["run"].call_args_list[-1].args[0] == [
+    assert helper_io["removed"]
+    if status == "created":
+        assert attempts == 2
+        helper_io["run"].assert_called_once_with(
+            ["docker", "container", "rm", "--force", helper_io["cid"]]
+        )
+        assert [event["status"] for event in helper_events(helper_io)] == [
+            "planned",
+            "created",
+            "deleted",
+        ]
+    else:
+        assert attempts == 1
+        assert helper_io["run"].call_count == 2
+        assert helper_io["run"].call_args.args[0] == [
+            "docker",
+            "container",
+            "rm",
+            helper_io["cid"],
+        ]
+        assert [event["status"] for event in helper_events(helper_io)] == [
+            "planned",
+            "created",
+        ]
+        assert exc.value.__notes__ == [
+            "Helper container removed; deletion record failed: OSError"
+        ]
+
+
+def test_helper_cleanup_preserves_start_error_when_deletion_record_fails(
+    helper_io: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = backup._helper_record
+    failure = RuntimeError("helper failed to start")
+    helper_io["start_error"] = failure
+
+    def fail_deletion_record(path: str, event: dict[str, Any]) -> None:
+        if event["status"] == "deleted":
+            raise OSError("ledger unavailable")
+        record(path, event)
+
+    monkeypatch.setattr(backup, "_helper_record", fail_deletion_record)
+    with pytest.raises(RuntimeError) as exc:
+        backup.transfer(
+            helper_io["args"], io.BytesIO(), reading=False, info=helper_io["info"]
+        )
+    assert exc.value is failure
+    assert helper_io["removed"]
+    assert helper_io["run"].call_count == 2
+    assert helper_io["run"].call_args.args[0] == [
         "docker",
         "container",
         "rm",
         "--force",
         helper_io["cid"],
     ]
-    assert helper_events(helper_io)[-1] == {
-        "status": "deleted",
-        "name": helper_io["name"],
-        "id": helper_io["cid"],
-    }
+    assert [event["status"] for event in helper_events(helper_io)] == [
+        "planned",
+        "created",
+        "created",
+    ]
+    assert exc.value.__notes__ == [
+        "Helper container removed; deletion record failed: OSError"
+    ]

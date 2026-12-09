@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from integration.conftest import auth_headers_for
 from tomori.models.audit_log import AuditLog
-from tomori.services.exceptions import AppError
+from tomori.services.exceptions import INVALID_RULE_PAYLOAD, AppError
+from tomori.services.grading import validate_rule_payload
 
 
 async def test_region_create_authorization_parent_and_duplicate_rollback(
@@ -37,15 +38,24 @@ async def test_region_create_authorization_parent_and_duplicate_rollback(
     assert denied.headers["X-Request-Id"] == str(request_id)
     async with AsyncSession(async_engine) as session:
         audit = (
-            await session.scalars(select(AuditLog).where(AuditLog.request_id == request_id))
+            await session.scalars(
+                select(AuditLog).where(AuditLog.request_id == request_id)
+            )
         ).one()
         assert (audit.action, audit.resource_type, audit.error_code) == (
             "FORBIDDEN_ACCESS_DENIED",
             "AUTH",
             "FORBIDDEN_ROLE",
         )
-        assert (audit.method, audit.path, audit.response_status) == ("POST", "/api/v1/regions", 403)
-        assert (audit.actor_username, audit.actor_role_code) == ("inspector1", "INSPECTOR")
+        assert (audit.method, audit.path, audit.response_status) == (
+            "POST",
+            "/api/v1/regions",
+            403,
+        )
+        assert (audit.actor_username, audit.actor_role_code) == (
+            "inspector1",
+            "INSPECTOR",
+        )
         assert audit.actor_account_id is not None
         assert audit.business_snapshot_json == {
             "reason": "role INSPECTOR not in ['ADMIN']",
@@ -60,15 +70,23 @@ async def test_region_create_authorization_parent_and_duplicate_rollback(
     create_request_id = uuid4()
     raw_create_id = create_request_id.hex
     created = await api_client.post(
-        "/api/v1/regions", json=payload, headers={**admin, "X-Request-Id": raw_create_id}
+        "/api/v1/regions",
+        json=payload,
+        headers={**admin, "X-Request-Id": raw_create_id},
     )
     assert created.status_code == 201, created.text
     assert created.headers["X-Request-Id"] == raw_create_id
     async with AsyncSession(async_engine) as session:
         created_audit = (
-            await session.scalars(select(AuditLog).where(AuditLog.request_id == create_request_id))
+            await session.scalars(
+                select(AuditLog).where(AuditLog.request_id == create_request_id)
+            )
         ).one()
-        assert (created_audit.action, created_audit.resource_id, created_audit.response_status) == (
+        assert (
+            created_audit.action,
+            created_audit.resource_id,
+            created_audit.response_status,
+        ) == (
             "REGION_CREATED",
             created.json()["id"],
             201,
@@ -82,7 +100,9 @@ async def test_region_create_authorization_parent_and_duplicate_rollback(
     assert duplicate.json()["error"]["code"] == "VALIDATION_ERROR"
     listing = await api_client.get("/api/v1/regions?page_size=100", headers=admin)
     assert listing.status_code == 200
-    matching = [item for item in listing.json() if item["region_code"] == payload["region_code"]]
+    matching = [
+        item for item in listing.json() if item["region_code"] == payload["region_code"]
+    ]
     assert len(matching) == 1 and matching[0]["id"] == created.json()["id"]
     region_id = created.json()["id"]
     region_url = f"/api/v1/regions/{region_id}"
@@ -90,7 +110,8 @@ async def test_region_create_authorization_parent_and_duplicate_rollback(
         region_url, json={"parent_region_id": region_id}, headers=admin
     )
     assert (
-        self_parent.status_code == 422 and self_parent.json()["error"]["code"] == "VALIDATION_ERROR"
+        self_parent.status_code == 422
+        and self_parent.json()["error"]["code"] == "VALIDATION_ERROR"
     )
     missing_parent = await api_client.patch(
         region_url, json={"parent_region_id": 999999}, headers=admin
@@ -100,7 +121,10 @@ async def test_region_create_authorization_parent_and_duplicate_rollback(
     absent = await api_client.patch(
         "/api/v1/regions/999999", json={"name": "Absent"}, headers=admin
     )
-    assert absent.status_code == 404 and absent.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    assert (
+        absent.status_code == 404
+        and absent.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    )
     parent_id = next(item["id"] for item in listing.json() if item["id"] != region_id)
     changed = await api_client.patch(
         region_url,
@@ -117,11 +141,15 @@ async def test_region_create_authorization_parent_and_duplicate_rollback(
     assert changed.status_code == 200, changed.text
     assert changed.json()["parent_region_id"] == parent_id
     assert changed.json()["name"] == "Updated" and changed.json()["is_active"] is False
-    detached = await api_client.patch(region_url, json={"parent_region_id": None}, headers=admin)
+    detached = await api_client.patch(
+        region_url, json={"parent_region_id": None}, headers=admin
+    )
     assert detached.status_code == 200 and detached.json()["parent_region_id"] is None
 
 
-async def test_point_and_asset_update_boundaries_and_rollback(api_client: AsyncClient) -> None:
+async def test_point_and_asset_update_boundaries_and_rollback(
+    api_client: AsyncClient,
+) -> None:
     admin = await auth_headers_for(api_client, "admin")
     me = await api_client.get("/api/v1/auth/me", headers=admin)
     assert me.status_code == 200, me.text
@@ -214,15 +242,22 @@ async def test_point_and_asset_update_boundaries_and_rollback(api_client: AsyncC
     assert missing_region.status_code == 403, missing_region.text
     error = missing_region.json()["error"]
     assert error["code"] == "FORBIDDEN_REGION_SCOPE"
-    assert error["details"] == {"region_id": missing_region_id, "required_scope": "MANAGE"}
+    assert error["details"] == {
+        "region_id": missing_region_id,
+        "required_scope": "MANAGE",
+    }
     missing_point = await api_client.patch(
         "/api/v1/lighting-points/999999", json={"name": "Absent"}, headers=admin
     )
     assert missing_point.status_code == 404, missing_point.text
     assert missing_point.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
-    moved = await api_client.patch(point_url, json={"region_id": destination}, headers=admin)
+    moved = await api_client.patch(
+        point_url, json={"region_id": destination}, headers=admin
+    )
     assert moved.status_code == 200 and moved.json()["region_id"] == destination
-    cleared = await api_client.patch(point_url, json={"install_height_m": None}, headers=admin)
+    cleared = await api_client.patch(
+        point_url, json={"install_height_m": None}, headers=admin
+    )
     assert cleared.status_code == 200 and cleared.json()["install_height_m"] is None
     updated = await api_client.patch(
         asset_url,
@@ -239,7 +274,9 @@ async def test_point_and_asset_update_boundaries_and_rollback(api_client: AsyncC
     )
     assert updated.status_code == 200, updated.text
     assert float(updated.json()["rated_power_w"]) == 0
-    rejected = await api_client.patch(asset_url, json={"rated_power_w": "-0.01"}, headers=admin)
+    rejected = await api_client.patch(
+        asset_url, json={"rated_power_w": "-0.01"}, headers=admin
+    )
     assert rejected.status_code == 422
     assets = await api_client.get(
         f"/api/v1/facility-assets?lighting_point_id={point_id}&asset_type=OTHER&importance=HIGH",
@@ -247,11 +284,18 @@ async def test_point_and_asset_update_boundaries_and_rollback(api_client: AsyncC
     )
     assert assets.status_code == 200 and len(assets.json()["items"]) == 1
     assert float(assets.json()["items"][0]["rated_power_w"]) == 0
-    cleared_asset = await api_client.patch(asset_url, json={"rated_power_w": None}, headers=admin)
-    assert cleared_asset.status_code == 200 and cleared_asset.json()["rated_power_w"] is None
+    cleared_asset = await api_client.patch(
+        asset_url, json={"rated_power_w": None}, headers=admin
+    )
+    assert (
+        cleared_asset.status_code == 200
+        and cleared_asset.json()["rated_power_w"] is None
+    )
 
 
-async def test_account_update_authorization_and_revocation(api_client: AsyncClient) -> None:
+async def test_account_update_authorization_and_revocation(
+    api_client: AsyncClient,
+) -> None:
     admin = await auth_headers_for(api_client, "admin")
     technician = await auth_headers_for(api_client, "tech1")
     me = await api_client.get("/api/v1/auth/me", headers=admin)
@@ -263,11 +307,17 @@ async def test_account_update_authorization_and_revocation(api_client: AsyncClie
     assert self_disable.status_code == 422
     assert self_disable.json()["error"]["code"] == "VALIDATION_ERROR"
     still_admin = await api_client.get("/api/v1/auth/me", headers=admin)
-    assert still_admin.status_code == 200 and still_admin.json()["account"]["status"] == "ACTIVE"
+    assert (
+        still_admin.status_code == 200
+        and still_admin.json()["account"]["status"] == "ACTIVE"
+    )
     absent = await api_client.patch(
         "/api/v1/accounts/999999", json={"full_name": "x"}, headers=admin
     )
-    assert absent.status_code == 404 and absent.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    assert (
+        absent.status_code == 404
+        and absent.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    )
     lookup = await api_client.get("/api/v1/accounts?keyword=tech1", headers=admin)
     assert lookup.status_code == 200
     matches = [item for item in lookup.json()["items"] if item["username"] == "tech1"]
@@ -285,9 +335,14 @@ async def test_account_update_authorization_and_revocation(api_client: AsyncClie
     assert filtered.status_code == 200
     assert [item["id"] for item in filtered.json()["items"]] == [account_id]
     forbidden = await api_client.patch(
-        f"/api/v1/accounts/{account_id}", json={"full_name": "unauthorized"}, headers=technician
+        f"/api/v1/accounts/{account_id}",
+        json={"full_name": "unauthorized"},
+        headers=technician,
     )
-    assert forbidden.status_code == 403 and forbidden.json()["error"]["code"] == "FORBIDDEN_ROLE"
+    assert (
+        forbidden.status_code == 403
+        and forbidden.json()["error"]["code"] == "FORBIDDEN_ROLE"
+    )
     updated = await api_client.patch(
         f"/api/v1/accounts/{account_id}",
         json={
@@ -318,11 +373,15 @@ async def test_account_update_authorization_and_revocation(api_client: AsyncClie
     assert still_revoked.status_code == 401
 
 
-async def test_rule_version_activation_and_payload_immutability(api_client: AsyncClient) -> None:
+async def test_rule_version_activation_and_payload_immutability(
+    api_client: AsyncClient,
+) -> None:
     admin = await auth_headers_for(api_client, "admin")
     inspector = await auth_headers_for(api_client, "inspector1")
     path = "/api/v1/business-rules"
-    current = await api_client.get(f"{path}?rule_code=sla_policy&is_active=true", headers=admin)
+    current = await api_client.get(
+        f"{path}?rule_code=sla_policy&is_active=true", headers=admin
+    )
     assert current.status_code == 200, current.text
     rows = current.json()["items"]
     assert len(rows) == 1
@@ -333,7 +392,9 @@ async def test_rule_version_activation_and_payload_immutability(api_client: Asyn
         json={"rule_code": "sla_policy", "rule_value": original["rule_value"]},
         headers=inspector,
     )
-    assert denied.status_code == 403 and denied.json()["error"]["code"] == "FORBIDDEN_ROLE"
+    assert (
+        denied.status_code == 403 and denied.json()["error"]["code"] == "FORBIDDEN_ROLE"
+    )
     replacement = await api_client.post(
         path,
         json={
@@ -348,35 +409,53 @@ async def test_rule_version_activation_and_payload_immutability(api_client: Asyn
     assert newer["version"] == original["version"] + 1 and newer["is_active"] is True
     assert newer["id"] != original_id
     invalid = await api_client.patch(
-        f"{path}/{newer['id']}", json={"rule_value": original["rule_value"]}, headers=admin
+        f"{path}/{newer['id']}",
+        json={"rule_value": original["rule_value"]},
+        headers=admin,
     )
     assert invalid.status_code == 422
     assert invalid.json()["error"]["code"] == "RULE_VALUE_IMMUTABLE"
-    missing = await api_client.patch(f"{path}/999999", json={"is_active": False}, headers=admin)
-    assert missing.status_code == 404 and missing.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    missing = await api_client.patch(
+        f"{path}/999999", json={"is_active": False}, headers=admin
+    )
+    assert (
+        missing.status_code == 404
+        and missing.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    )
     reactivated = await api_client.patch(
-        f"{path}/{original_id}", json={"is_active": True, "description": "restored"}, headers=admin
+        f"{path}/{original_id}",
+        json={"is_active": True, "description": "restored"},
+        headers=admin,
     )
     assert reactivated.status_code == 200, reactivated.text
     assert (
-        reactivated.json()["is_active"] is True and reactivated.json()["description"] == "restored"
+        reactivated.json()["is_active"] is True
+        and reactivated.json()["description"] == "restored"
     )
-    active = await api_client.get(f"{path}?rule_code=sla_policy&is_active=true", headers=admin)
+    active = await api_client.get(
+        f"{path}?rule_code=sla_policy&is_active=true", headers=admin
+    )
     assert active.status_code == 200
     assert [item["id"] for item in active.json()["items"]] == [original_id]
-    inactive = await api_client.get(f"{path}?rule_code=sla_policy&is_active=false", headers=admin)
+    inactive = await api_client.get(
+        f"{path}?rule_code=sla_policy&is_active=false", headers=admin
+    )
     assert inactive.status_code == 200
     assert newer["id"] in {item["id"] for item in inactive.json()["items"]}
     deactivated = await api_client.patch(
         f"{path}/{original_id}", json={"is_active": False}, headers=admin
     )
     assert deactivated.status_code == 200 and deactivated.json()["is_active"] is False
-    none_active = await api_client.get(f"{path}?rule_code=sla_policy&is_active=true", headers=admin)
+    none_active = await api_client.get(
+        f"{path}?rule_code=sla_policy&is_active=true", headers=admin
+    )
     assert none_active.status_code == 200 and none_active.json()["items"] == []
 
 
 @pytest.mark.parametrize("database_result", [0, RuntimeError("offline")])
-async def test_health_database_failures_report_service_unavailable(database_result: object) -> None:
+async def test_health_database_failures_report_service_unavailable(
+    database_result: object,
+) -> None:
     from tomori.api.v1.health import health_check
 
     session = AsyncMock()
@@ -419,7 +498,9 @@ async def test_health_vision_probe_exception_reports_degraded(
     assert "RuntimeError" not in str(result)
 
 
-async def test_health_exposes_real_probe_result(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_health_exposes_real_probe_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from types import SimpleNamespace
 
     from tomori.api.v1 import health
@@ -493,7 +574,9 @@ def test_idempotency_replay_rejects_changed_payload_and_preserves_response() -> 
     from tomori.models.audit_log import AuditLog
 
     original = AuditLog(
-        request_payload_hash="hash-a", response_status=201, response_body_json={"id": 42}
+        request_payload_hash="hash-a",
+        response_status=201,
+        response_body_json={"id": 42},
     )
     replay = _check_or_replay(original, current_hash="hash-a", request_id="req-2")
     assert replay.status_code == 201
@@ -550,7 +633,9 @@ async def test_idempotency_failed_handler_rolls_back_without_audit(
     session = AsyncMock()
     session.scalar.return_value = True
     handler = AsyncMock(side_effect=RuntimeError("write failed"))
-    monkeypatch.setattr(idempotency, "_find_completed_2xx_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        idempotency, "_find_completed_2xx_record", AsyncMock(return_value=None)
+    )
     with pytest.raises(RuntimeError, match="write failed"):
         await idempotency.run_idempotent(
             session,
@@ -593,7 +678,9 @@ async def test_idempotency_success_commits_audits_and_response(
             location="/tickets/42",
         )
     )
-    monkeypatch.setattr(idempotency, "_find_completed_2xx_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        idempotency, "_find_completed_2xx_record", AsyncMock(return_value=None)
+    )
     response = await idempotency.run_idempotent(
         session,
         actor=Account(id=7, username="alice"),
@@ -671,68 +758,75 @@ async def test_idempotency_replay_commits_without_handler(
 
 
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "location"),
     [
-        {"statutory_deadline_hours": True},
-        {"statutory_deadline_hours": 0},
-        {"response_minutes": False},
-        {"emergency_notice_hours": True},
-        {"applies_to_priorities": ["P1", "P2", "P3"]},
-        {"unexpected": "field"},
+        ({"statutory_deadline_hours": True}, ["statutory_deadline_hours"]),
+        ({"statutory_deadline_hours": 0}, ["statutory_deadline_hours"]),
+        ({"response_minutes": False}, ["response_minutes"]),
+        ({"response_minutes": "15"}, ["response_minutes"]),
+        ({"emergency_notice_hours": True}, ["emergency_notice_hours"]),
+        ({"applies_to_priorities": ["P1", "P2", "P3"]}, []),
+        ({"unexpected": "field"}, ["unexpected"]),
     ],
 )
-def test_sla_policy_rejects_invalid_boundaries(changes: dict[str, object]) -> None:
-    from pydantic import ValidationError
-
-    from tomori.schemas.master_data import SlaPolicyValue
-
-    with pytest.raises(ValidationError):
-        SlaPolicyValue.model_validate({"statutory_deadline_hours": 48, **changes})
+def test_sla_policy_rejects_invalid_boundaries(
+    changes: dict[str, object], location: list[str]
+) -> None:
+    with pytest.raises(AppError) as caught:
+        validate_rule_payload("sla_policy", {"statutory_deadline_hours": 48, **changes})
+    assert caught.value.code == INVALID_RULE_PAYLOAD
+    assert caught.value.details is not None
+    assert [error["loc"] for error in caught.value.details["errors"]] == [location]
 
 
 def test_sla_policy_default_and_dispatch_weight_sum() -> None:
-    from pydantic import ValidationError
-
-    from tomori.schemas.master_data import DispatchScoringWeights, SlaPolicyValue
-
-    policy = SlaPolicyValue.model_validate({"statutory_deadline_hours": 48})
-    assert set(policy.applies_to_priorities) == {"P1", "P2", "P3", "P4"}
-    good = DispatchScoringWeights.model_validate(
-        {"workload": 0.4, "skill": 0.4, "on_time_rate": 0.2}
-    )
-    assert good.workload == 0.4
-    with pytest.raises(ValidationError, match="权重之和"):
-        DispatchScoringWeights.model_validate({"workload": 0.4, "skill": 0.4, "on_time_rate": 0.1})
+    policy = validate_rule_payload("sla_policy", {"statutory_deadline_hours": 48})
+    assert set(policy["applies_to_priorities"]) == {"P1", "P2", "P3", "P4"}
+    weights = {"workload": 0.4, "skill": 0.4, "on_time_rate": 0.2}
+    good = validate_rule_payload("dispatch_scoring_weights", {"weights": weights})
+    assert good["weights"]["workload"] == 0.4
+    with pytest.raises(AppError) as caught:
+        validate_rule_payload(
+            "dispatch_scoring_weights", {"weights": {**weights, "on_time_rate": 0.1}}
+        )
+    assert caught.value.code == INVALID_RULE_PAYLOAD
+    assert caught.value.details is not None
+    assert "权重之和" in caught.value.details["errors"][0]["msg"]
 
 
 def test_grading_rules_reject_empty_conditions_and_duplicate_identifiers() -> None:
-    from pydantic import ValidationError
-
-    from tomori.schemas.master_data import GradingRulesValue
-
     base: dict[str, Any] = {
-        "rules": [{"rule_id": "risk", "priority": "P1", "any": [{"safety_flag": True}]}],
+        "rules": [
+            {"rule_id": "risk", "priority": "P1", "any": [{"safety_flag": True}]}
+        ],
         "default_priority": "P4",
         "default_rule_id": "default",
     }
-    assert GradingRulesValue.model_validate(base).rules[0].rule_id == "risk"
-    with pytest.raises(ValidationError, match="至少包含一个"):
-        GradingRulesValue.model_validate(
-            {**base, "rules": [{"rule_id": "risk", "priority": "P1", "any": [{}]}]}
-        )
-    with pytest.raises(ValidationError, match="重复的 rule_id"):
-        GradingRulesValue.model_validate({**base, "rules": base["rules"] * 2})
-    with pytest.raises(ValidationError, match="default_rule_id"):
-        GradingRulesValue.model_validate({**base, "default_rule_id": "risk"})
-    with pytest.raises(ValidationError, match="display_names 必须覆盖"):
-        GradingRulesValue.model_validate({**base, "display_names": {"P1": "urgent"}})
-    with pytest.raises(ValidationError, match="显示文案不得为空"):
-        GradingRulesValue.model_validate(
-            {**base, "display_names": {"P1": " ", "P2": "2", "P3": "3", "P4": "4"}}
-        )
+    valid = validate_rule_payload("grading_rules", base)
+    assert valid["rules"][0]["rule_id"] == "risk"
+    for changes, message in (
+        (
+            {"rules": [{"rule_id": "risk", "priority": "P1", "any": [{}]}]},
+            "至少需包含一个",
+        ),
+        ({"rules": base["rules"] * 2}, "重复的 rule_id"),
+        ({"default_rule_id": "risk"}, "default_rule_id"),
+        ({"display_names": {"P1": "urgent"}}, "display_names 必须完整覆盖"),
+        (
+            {"display_names": {"P1": " ", "P2": "2", "P3": "3", "P4": "4"}},
+            "文案不得为空白",
+        ),
+    ):
+        with pytest.raises(AppError) as caught:
+            validate_rule_payload("grading_rules", {**base, **changes})
+        assert caught.value.code == INVALID_RULE_PAYLOAD
+        assert caught.value.details is not None
+        assert message in caught.value.details["errors"][0]["msg"]
 
 
-async def test_region_scope_bypass_allow_and_denial_audit(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_region_scope_bypass_allow_and_denial_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from types import SimpleNamespace
 
     from tomori.api import deps
@@ -760,7 +854,11 @@ async def test_region_scope_bypass_allow_and_denial_audit(monkeypatch: pytest.Mo
     principal.role_code = "INSPECTOR"
     assert (
         await deps.ensure_region_scope(
-            session, ctx=ctx, principal=typed_principal, region_id=5, scope_type="INSPECT"
+            session,
+            ctx=ctx,
+            principal=typed_principal,
+            region_id=5,
+            scope_type="INSPECT",
         )
         == 77
     )

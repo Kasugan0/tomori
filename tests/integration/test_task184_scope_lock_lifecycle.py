@@ -14,7 +14,9 @@ KEY = (18401, 18402, "")
 
 @pytest_asyncio.fixture
 async def pooled_engine(migrated_test_db: str) -> AsyncIterator[AsyncEngine]:
-    engine = create_async_engine(migrated_test_db, pool_size=3, max_overflow=0, pool_timeout=5)
+    engine = create_async_engine(
+        migrated_test_db, pool_size=3, max_overflow=0, pool_timeout=5
+    )
     try:
         yield engine
     finally:
@@ -161,7 +163,9 @@ async def test_repeated_cancellation_rolls_back_partial_batch(
             await observer.rollback()
             await holder.rollback()
             await asyncio.wait_for(_pid(waiter), 10)
-            fresh = await asyncio.wait_for(acquire_scope_locks(waiter, [(KEY, "exclusive")]), 10)
+            fresh = await asyncio.wait_for(
+                acquire_scope_locks(waiter, [(KEY, "exclusive")]), 10
+            )
             fresh.require(KEY, "exclusive")
         finally:
             release_rollback.set()

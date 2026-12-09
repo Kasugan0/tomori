@@ -1,3 +1,5 @@
+"""Canonicalize request IDs for audit storage and retain raw IDs in audit metadata."""
+
 from __future__ import annotations
 
 import uuid

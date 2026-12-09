@@ -63,14 +63,18 @@ async def test_concurrent_scanners_skip_locked_ticket(
         try:
             await asyncio.wait_for(locked.wait(), timeout=10)
             async with second.begin():
-                skipped = await asyncio.wait_for(run_sla_scan(second, now=now), timeout=10)
+                skipped = await asyncio.wait_for(
+                    run_sla_scan(second, now=now), timeout=10
+                )
             assert skipped["marked_overdue"] == 0
             assert skipped["notifications_created"] == 0
             release.set()
             marked = await asyncio.wait_for(task, timeout=10)
             assert marked["marked_overdue"] == 2
             async with second.begin():
-                repeated = await asyncio.wait_for(run_sla_scan(second, now=now), timeout=10)
+                repeated = await asyncio.wait_for(
+                    run_sla_scan(second, now=now), timeout=10
+                )
             assert repeated["marked_overdue"] == 0
             assert repeated["notifications_created"] == 0
         finally:
@@ -94,7 +98,9 @@ async def test_concurrent_scanners_skip_locked_ticket(
                 )
             ).all()
         )
-        counts = Counter((item.event_type, item.recipient_account_id) for item in notifications)
+        counts = Counter(
+            (item.event_type, item.recipient_account_id) for item in notifications
+        )
         assert {event for event, _ in counts} == {
             "DISPATCH_RESPONSE_TIMEOUT",
             "REPAIR_SLA_TIMEOUT",
@@ -111,7 +117,8 @@ async def test_concurrent_scanners_skip_locked_ticket(
             ).all()
         )
         assert Counter(
-            cast(dict[str, Any], row.business_snapshot_json)["overdue_stage"] for row in audits
+            cast(dict[str, Any], row.business_snapshot_json)["overdue_stage"]
+            for row in audits
         ) == {
             "RESPONSE": 1,
             "REPAIR": 1,
@@ -128,7 +135,9 @@ async def test_repair_timeout_excludes_closed_and_pending_acceptance(
     now = datetime.now(UTC)
     for fault_type in ("LAMP_OUT", "OCCLUDED"):
         ticket_id = int(
-            (await _create_manual_ticket(api_client, inspector, fault_type=fault_type))["id"]
+            (await _create_manual_ticket(api_client, inspector, fault_type=fault_type))[
+                "id"
+            ]
         )
         ids.append(ticket_id)
         async with AsyncSession(async_engine) as session, session.begin():
@@ -146,7 +155,9 @@ async def test_repair_timeout_excludes_closed_and_pending_acceptance(
     response = await api_client.post(
         f"/api/v1/tickets/{ids[0]}/acceptance",
         json={"decision": "APPROVED", "comment": "验收通过"},
-        headers=await ticket_operation_headers(api_client, inspector, ids[0], "acceptance"),
+        headers=await ticket_operation_headers(
+            api_client, inspector, ids[0], "acceptance"
+        ),
     )
     assert response.status_code == 200, response.text
     assert response.json()["ticket"]["status"] == "CLOSED"
@@ -159,7 +170,11 @@ async def test_repair_timeout_excludes_closed_and_pending_acceptance(
         await run_sla_scan(session, now=now)
     async with AsyncSession(async_engine) as session:
         tickets = list(
-            (await session.scalars(select(FaultTicket).where(FaultTicket.id.in_(ids)))).all()
+            (
+                await session.scalars(
+                    select(FaultTicket).where(FaultTicket.id.in_(ids))
+                )
+            ).all()
         )
         assert {item.status for item in tickets} == {"CLOSED", "PENDING_ACCEPTANCE"}
         assert all(item.overdue_stage == "RESPONSE" for item in tickets)
@@ -185,5 +200,6 @@ async def test_repair_timeout_excludes_closed_and_pending_acceptance(
             ).all()
         )
         assert Counter(
-            cast(dict[str, Any], row.business_snapshot_json)["overdue_stage"] for row in audits
+            cast(dict[str, Any], row.business_snapshot_json)["overdue_stage"]
+            for row in audits
         ) == {"RESPONSE": 2}

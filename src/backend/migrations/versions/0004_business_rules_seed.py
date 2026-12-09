@@ -130,7 +130,8 @@ def upgrade() -> None:
     insert_stmt = sa.text(
         "INSERT INTO business_rules "
         "(rule_code, version, rule_value, description, is_active) "
-        "VALUES (:rule_code, :version, CAST(:rule_value AS jsonb), :description, :is_active)"
+        "VALUES (:rule_code, :version, CAST(:rule_value AS jsonb), "
+        ":description, :is_active)"
     )
     for rule_code, rule_value, description in _SEED_RULES:
         op.execute(

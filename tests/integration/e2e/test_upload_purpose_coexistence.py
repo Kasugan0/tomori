@@ -32,33 +32,43 @@ async def test_two_purposes_coexist_on_same_ticket(
                 admin,
             )
             await page.goto(f"{frontend_url}/tickets/{tid}", wait_until="networkidle")
-            await page.evaluate("""() => {
+            await page.evaluate(
+                """() => {
               const input = document.createElement('input');
-              input.type = 'file'; input.id = 'purpose-test-file'; document.body.append(input);
-            }""")
+              input.type = 'file'; input.id = """
+                """'purpose-test-file'; document.body.append(input);
+            }"""
+            )
             await page.locator("#purpose-test-file").set_input_files(
                 str(e2e_upload_files["acceptance_photo"])
             )
-            await page.evaluate("""() => {
+            await page.evaluate(
+                """() => {
               const input = document.createElement('input');
-              input.type = 'file'; input.id = 'purpose-test-file-two'; document.body.append(input);
-            }""")
+              input.type = 'file'; input.id = """
+                """'purpose-test-file-two'; document.body.append(input);
+            }"""
+            )
             await page.locator("#purpose-test-file-two").set_input_files(
                 str(e2e_upload_files["repair_photo"])
             )
             result = await page.evaluate(
-                """async id => {
+                (
+                    """async id => {
               const {useTicketsStore} = await import('/src/stores/tickets.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
               const store = useTicketsStore(pinia);
               const file = document.querySelector('#purpose-test-file').files[0];
-              const a = await store.uploadEvidence(id, [file], 'ACCEPTANCE_PHOTO', 'acceptance');
+              const a = await store.uploadEvidence(id, """
+                    """[file], 'ACCEPTANCE_PHOTO', 'acceptance');
               const other = document.querySelector('#purpose-test-file-two').files[0];
-              const u = await store.uploadEvidence(id, [other], 'ACCEPTANCE_PHOTO', 'urge');
+              const u = await store.uploadEvidence(id, """
+                    """[other], 'ACCEPTANCE_PHOTO', 'urge');
               return {a: a.map(x => x.id), u: u.map(x => x.id),
                 acceptance: store.getUploadedEvidence(id, 'acceptance'),
                 urge: store.getUploadedEvidence(id, 'urge')};
-            }""",
+            }"""
+                ),
                 tid,
             )
             assert len(result["a"]) == len(result["u"]) == 1
@@ -79,4 +89,6 @@ async def test_two_purposes_coexist_on_same_ticket(
         finally:
             await browser.close()
     detail = api_get(backend_server, admin, f"/api/v1/tickets/{tid}").json()
-    assert set(result["a"] + result["u"]).issubset({item["id"] for item in detail["evidences"]})
+    assert set(result["a"] + result["u"]).issubset(
+        {item["id"] for item in detail["evidences"]}
+    )

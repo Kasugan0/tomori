@@ -1,13 +1,15 @@
-"""验收、返修单、人工复核、通知任务、操作审计与 SLA 扫描路由（12 个端点，docs/API.md §2.5）。"""
+"""验收、返修单、人工复核、通知任务、操作审计与 SLA 扫描路由。"""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import partial
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime
-from sqlalchemy import func, select, update
+from sqlalchemy import ColumnElement, Select, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.api.deps import (
@@ -21,7 +23,12 @@ from tomori.api.deps import (
 )
 from tomori.api.idempotency import IdempotentOutcome, hash_json_payload
 from tomori.api.operation_fence import run_fenced
-from tomori.api.operation_preflight import OperationRequest, operation_preflight
+from tomori.api.operation_preflight import (
+    OPERATION_ERRORS,
+    OPERATION_WRITE_OPENAPI,
+    OperationRequest,
+    operation_preflight,
+)
 from tomori.db.session import get_session
 from tomori.models.acceptance_record import AcceptanceRecord
 from tomori.models.audit_log import AuditLog
@@ -40,6 +47,7 @@ from tomori.schemas.operations import (
     SlaScanResponseOut,
 )
 from tomori.schemas.ticket import FaultTicketOut
+from tomori.services.acceptance.service import review_resolve_ticket, submit_acceptance
 from tomori.services.auth import get_authorized_region_ids
 from tomori.services.authorization import guard_actor_write
 from tomori.services.exceptions import (
@@ -49,78 +57,122 @@ from tomori.services.exceptions import (
     AppError,
 )
 from tomori.services.request_identity import canonical_audit_request_id
-from tomori.services.rework import review_resolve_ticket, submit_acceptance
 from tomori.services.sla import run_sla_scan
 from tomori.services.state_machine import transition_notification
-from tomori.services.ticket_service import ticket_to_out
+from tomori.services.tickets.detail import ticket_to_out
 
 router = APIRouter(tags=["operations"])
+
+_ACCEPTANCE_PREFLIGHT = operation_preflight("acceptance", ("INSPECTOR",))
+_REVIEW_RESOLVE_PREFLIGHT = operation_preflight("review_resolve", ("ADMIN",))
+
+
+async def _query_page[Row, Item](
+    session: AsyncSession,
+    stmt: Select[tuple[Row]],
+    response_model: type[PaginatedResponse[Item]],
+    page: int,
+    page_size: int,
+    *ordering: ColumnElement[Any],
+) -> PaginatedResponse[Item]:
+    """用同一筛选条件统计总数和查询当前页，只为分页查询添加排序。"""
+    total = (
+        await session.scalar(select(func.count()).select_from(stmt.subquery()))
+    ) or 0
+    rows = await session.scalars(
+        stmt.order_by(*ordering).offset((page - 1) * page_size).limit(page_size)
+    )
+    return response_model.model_validate(
+        {"items": rows.all(), "total": int(total), "page": page, "page_size": page_size}
+    )
+
+
+async def _lock_ticket(tx: AsyncSession, ticket_id: int) -> FaultTicket:
+    """对工单加 `FOR UPDATE` 行锁，锁随调用方事务释放。工单缺失时抛出 404。"""
+    ticket = await tx.scalar(
+        select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
+    )
+    if ticket is None:
+        raise AppError(
+            RESOURCE_NOT_FOUND,
+            "故障工单不存在",
+            {"resource_type": "FAULT_TICKET", "resource_id": ticket_id},
+        )
+    return ticket
+
+
+async def _submit_acceptance(
+    tx: AsyncSession,
+    *,
+    ticket_id: int,
+    payload: AcceptanceSubmitIn,
+    principal: CurrentPrincipal,
+    ctx: RequestContext,
+) -> IdempotentOutcome:
+    """在栅栏事务内执行验收，flush 后刷新工单和新建返修单以构造响应。
+
+    `run_fenced` 负责持久化返回的审计信息、推进栅栏代次并提交。
+    """
+    ticket = await _lock_ticket(tx, ticket_id)
+    await ensure_region_scope(
+        tx,
+        ctx=ctx,
+        principal=principal,
+        region_id=ticket.region_id,
+        scope_type="INSPECT",
+        resource_type="ACCEPTANCE",
+        resource_id=ticket.id,
+        ticket_id=ticket.id,
+    )
+    acceptance, updated_ticket, rework, audits = await submit_acceptance(
+        tx,
+        ticket=ticket,
+        payload=payload,
+        actor=principal.account,
+        actor_role_code=principal.role_code,
+    )
+    await tx.flush()
+    await tx.refresh(updated_ticket)
+    if rework is not None:
+        await tx.refresh(rework)
+    resp_model = AcceptanceResponseOut(
+        acceptance_id=acceptance.id,
+        decision=acceptance.decision,  # type: ignore[arg-type]
+        ticket=ticket_to_out(updated_ticket),
+        rework_order=ReworkOrderOut.model_validate(rework)
+        if rework is not None
+        else None,
+    )
+    primary_audit = audits[0]
+    return IdempotentOutcome(
+        status_code=200,
+        body=resp_model.model_dump(mode="json"),
+        action=primary_audit.action,
+        resource_type="ACCEPTANCE",
+        resource_id=acceptance.id,
+        ticket_id=updated_ticket.id,
+        business_snapshot_json=primary_audit.business_snapshot_json,
+        sanitized_request_payload=payload.model_dump(mode="json"),
+        extra_audits=audits[1:],
+    )
 
 
 # 1. POST /tickets/{id}/acceptance (幂等 #11)
 @router.post(
     "/tickets/{ticket_id}/acceptance",
+    openapi_extra=OPERATION_WRITE_OPENAPI,
+    responses=OPERATION_ERRORS,
     response_model=AcceptanceResponseOut,
     summary="巡查员验收通过或驳回（同事务创建返修单 / 超阈值强制人工复核）",
 )
 async def submit_acceptance_route(
     ticket_id: int,
     payload: AcceptanceSubmitIn,
-    operation: OperationRequest = Depends(operation_preflight("acceptance", ("INSPECTOR",))),  # noqa: B008
+    operation: OperationRequest = Depends(_ACCEPTANCE_PREFLIGHT),
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
     principal = operation.principal
-
-    async def _handler(tx: AsyncSession) -> IdempotentOutcome:
-        ticket = await tx.scalar(
-            select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
-        )
-        if ticket is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "故障工单不存在",
-                {"resource_type": "FAULT_TICKET", "resource_id": ticket_id},
-            )
-        await ensure_region_scope(
-            tx,
-            ctx=ctx,
-            principal=principal,
-            region_id=ticket.region_id,
-            scope_type="INSPECT",
-            resource_type="ACCEPTANCE",
-            resource_id=ticket.id,
-            ticket_id=ticket.id,
-        )
-        acceptance, updated_ticket, rework, audits = await submit_acceptance(
-            tx,
-            ticket=ticket,
-            payload=payload,
-            actor=principal.account,
-            actor_role_code=principal.role_code,
-        )
-        await tx.flush()
-        await tx.refresh(updated_ticket)
-        if rework is not None:
-            await tx.refresh(rework)
-        resp_model = AcceptanceResponseOut(
-            acceptance_id=acceptance.id,
-            decision=acceptance.decision,  # type: ignore[arg-type]
-            ticket=ticket_to_out(updated_ticket),
-            rework_order=ReworkOrderOut.model_validate(rework) if rework is not None else None,
-        )
-        primary_audit = audits[0]
-        return IdempotentOutcome(
-            status_code=200,
-            body=resp_model.model_dump(mode="json"),
-            action=primary_audit.action,
-            resource_type="ACCEPTANCE",
-            resource_id=acceptance.id,
-            ticket_id=updated_ticket.id,
-            business_snapshot_json=primary_audit.business_snapshot_json,
-            sanitized_request_payload=payload.model_dump(mode="json"),
-            extra_audits=audits[1:],
-        )
 
     return await run_fenced(
         session,
@@ -129,7 +181,13 @@ async def submit_acceptance_route(
         ctx,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
         allowed_roles=operation.allowed_roles,
-        handler=_handler,
+        handler=partial(
+            _submit_acceptance,
+            ticket_id=ticket_id,
+            payload=payload,
+            principal=principal,
+            ctx=ctx,
+        ),
     )
 
 
@@ -147,7 +205,9 @@ async def list_acceptances(
     principal: CurrentPrincipal = Depends(get_current_principal),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> PaginatedResponse[AcceptanceRecordOut]:
-    stmt = select(AcceptanceRecord).join(FaultTicket, FaultTicket.id == AcceptanceRecord.ticket_id)
+    stmt = select(AcceptanceRecord).join(
+        FaultTicket, FaultTicket.id == AcceptanceRecord.ticket_id
+    )
     if principal.role_code != "ADMIN":
         # 验收记录属巡查域：须持该区域 INSPECT 或 MANAGE 有效授权
         allowed = await get_authorized_region_ids(
@@ -163,19 +223,13 @@ async def list_acceptances(
     if decision is not None:
         stmt = stmt.where(AcceptanceRecord.decision == decision)
 
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
-    rows = (
-        await session.scalars(
-            stmt.order_by(AcceptanceRecord.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-    ).all()
-    return PaginatedResponse[AcceptanceRecordOut](
-        items=[AcceptanceRecordOut.model_validate(r) for r in rows],
-        total=int(total),
-        page=page,
-        page_size=page_size,
+    return await _query_page(
+        session,
+        stmt,
+        PaginatedResponse[AcceptanceRecordOut],
+        page,
+        page_size,
+        AcceptanceRecord.id.desc(),
     )
 
 
@@ -198,7 +252,9 @@ async def list_rework_orders(
     if principal.role_code != "ADMIN":
         # 返修单跨巡查/维修两域：按角色映射类型 + MANAGE 兜底
         required_types = (
-            {"INSPECT", "MANAGE"} if principal.role_code == "INSPECTOR" else {"REPAIR", "MANAGE"}
+            {"INSPECT", "MANAGE"}
+            if principal.role_code == "INSPECTOR"
+            else {"REPAIR", "MANAGE"}
         )
         allowed = await get_authorized_region_ids(
             session, principal.account.id, scope_types=required_types
@@ -213,19 +269,17 @@ async def list_rework_orders(
     if ticket_id is not None:
         stmt = stmt.where(ReworkOrder.ticket_id == ticket_id)
     if requires_manual_review is not None:
-        stmt = stmt.where(ReworkOrder.requires_manual_review.is_(requires_manual_review))
-
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
-    rows = (
-        await session.scalars(
-            stmt.order_by(ReworkOrder.id.desc()).offset((page - 1) * page_size).limit(page_size)
+        stmt = stmt.where(
+            ReworkOrder.requires_manual_review.is_(requires_manual_review)
         )
-    ).all()
-    return PaginatedResponse[ReworkOrderOut](
-        items=[ReworkOrderOut.model_validate(r) for r in rows],
-        total=int(total),
-        page=page,
-        page_size=page_size,
+
+    return await _query_page(
+        session,
+        stmt,
+        PaginatedResponse[ReworkOrderOut],
+        page,
+        page_size,
+        ReworkOrder.id.desc(),
     )
 
 
@@ -241,7 +295,9 @@ async def get_rework_order(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> ReworkOrderOut:
-    rework = await session.scalar(select(ReworkOrder).where(ReworkOrder.id == rework_order_id))
+    rework = await session.scalar(
+        select(ReworkOrder).where(ReworkOrder.id == rework_order_id)
+    )
     if rework is None:
         raise AppError(
             RESOURCE_NOT_FOUND,
@@ -268,53 +324,61 @@ async def get_rework_order(
     return ReworkOrderOut.model_validate(rework)
 
 
+async def _resolve_review(
+    tx: AsyncSession,
+    *,
+    ticket_id: int,
+    payload: ReviewResolveIn,
+    principal: CurrentPrincipal,
+) -> IdempotentOutcome:
+    """在栅栏事务内执行复核裁决，flush 后刷新工单以构造响应。
+
+    `run_fenced` 负责持久化返回的审计信息、推进栅栏代次并提交。
+    """
+    ticket = await _lock_ticket(tx, ticket_id)
+    updated, audits = await review_resolve_ticket(
+        tx,
+        ticket=ticket,
+        payload=payload,
+        actor=principal.account,
+        actor_role_code=principal.role_code,
+    )
+    await tx.flush()
+    await tx.refresh(updated)
+    out = ticket_to_out(updated)
+    primary_audit = audits[0]
+    return IdempotentOutcome(
+        status_code=200,
+        body=out.model_dump(mode="json"),
+        action=primary_audit.action,
+        resource_type="FAULT_TICKET",
+        resource_id=updated.id,
+        ticket_id=updated.id,
+        business_snapshot_json=primary_audit.business_snapshot_json,
+        sanitized_request_payload=payload.model_dump(mode="json"),
+        extra_audits=audits[1:],
+    )
+
+
 # 5. POST /tickets/{id}/review-resolve (幂等 #12)
 @router.post(
     "/tickets/{ticket_id}/review-resolve",
+    openapi_extra=OPERATION_WRITE_OPENAPI,
+    responses=OPERATION_ERRORS,
     response_model=FaultTicketOut,
-    summary="管理员人工复核裁决三出口（APPROVE_REASSIGN / SPECIAL_CLOSE / TERMINATE_CANCEL）",
+    summary=(
+        "管理员人工复核裁决三出口"
+        r"（APPROVE_REASSIGN / SPECIAL_CLOSE / TERMINATE_CANCEL）"
+    ),
 )
 async def review_resolve_route(
     ticket_id: int,
     payload: ReviewResolveIn,
-    operation: OperationRequest = Depends(operation_preflight("review_resolve", ("ADMIN",))),  # noqa: B008
+    operation: OperationRequest = Depends(_REVIEW_RESOLVE_PREFLIGHT),
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> JSONResponse:
     principal = operation.principal
-
-    async def _handler(tx: AsyncSession) -> IdempotentOutcome:
-        ticket = await tx.scalar(
-            select(FaultTicket).where(FaultTicket.id == ticket_id).with_for_update()
-        )
-        if ticket is None:
-            raise AppError(
-                RESOURCE_NOT_FOUND,
-                "故障工单不存在",
-                {"resource_type": "FAULT_TICKET", "resource_id": ticket_id},
-            )
-        updated, audits = await review_resolve_ticket(
-            tx,
-            ticket=ticket,
-            payload=payload,
-            actor=principal.account,
-            actor_role_code=principal.role_code,
-        )
-        await tx.flush()
-        await tx.refresh(updated)
-        out = ticket_to_out(updated)
-        primary_audit = audits[0]
-        return IdempotentOutcome(
-            status_code=200,
-            body=out.model_dump(mode="json"),
-            action=primary_audit.action,
-            resource_type="FAULT_TICKET",
-            resource_id=updated.id,
-            ticket_id=updated.id,
-            business_snapshot_json=primary_audit.business_snapshot_json,
-            sanitized_request_payload=payload.model_dump(mode="json"),
-            extra_audits=audits[1:],
-        )
 
     return await run_fenced(
         session,
@@ -323,7 +387,9 @@ async def review_resolve_route(
         ctx,
         payload_hash=hash_json_payload(payload.model_dump(mode="json")),
         allowed_roles=operation.allowed_roles,
-        handler=_handler,
+        handler=partial(
+            _resolve_review, ticket_id=ticket_id, payload=payload, principal=principal
+        ),
     )
 
 
@@ -349,19 +415,14 @@ async def list_notifications(
     if event_type and event_type.strip():
         stmt = stmt.where(NotificationTask.event_type == event_type.strip())
 
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
-    rows = (
-        await session.scalars(
-            stmt.order_by(NotificationTask.created_at.desc(), NotificationTask.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-    ).all()
-    return PaginatedResponse[NotificationTaskOut](
-        items=[NotificationTaskOut.model_validate(r) for r in rows],
-        total=int(total),
-        page=page,
-        page_size=page_size,
+    return await _query_page(
+        session,
+        stmt,
+        PaginatedResponse[NotificationTaskOut],
+        page,
+        page_size,
+        NotificationTask.created_at.desc(),
+        NotificationTask.id.desc(),
     )
 
 
@@ -387,7 +448,10 @@ async def mark_notification_read(
             "通知任务不存在",
             {"resource_type": "NOTIFICATION", "resource_id": notification_id},
         )
-    if task.recipient_account_id != principal.account.id and principal.role_code != "ADMIN":
+    if (
+        task.recipient_account_id != principal.account.id
+        and principal.role_code != "ADMIN"
+    ):
         await audit_forbidden_attempt(
             ctx,
             account=principal.account,
@@ -403,7 +467,10 @@ async def mark_notification_read(
     if not task.is_read:
         await session.execute(
             update(NotificationTask)
-            .where(NotificationTask.id == notification_id, NotificationTask.is_read.is_(False))
+            .where(
+                NotificationTask.id == notification_id,
+                NotificationTask.is_read.is_(False),
+            )
             .values(is_read=True, read_at=datetime.now(UTC))
             .execution_options(synchronize_session=False)
         )
@@ -425,20 +492,71 @@ async def list_dead_letter_notifications(
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> PaginatedResponse[NotificationTaskOut]:
     stmt = select(NotificationTask).where(NotificationTask.status == "DEAD_LETTER")
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
-    rows = (
-        await session.scalars(
-            stmt.order_by(NotificationTask.created_at.desc(), NotificationTask.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-    ).all()
-    return PaginatedResponse[NotificationTaskOut](
-        items=[NotificationTaskOut.model_validate(r) for r in rows],
-        total=int(total),
-        page=page,
-        page_size=page_size,
+    return await _query_page(
+        session,
+        stmt,
+        PaginatedResponse[NotificationTaskOut],
+        page,
+        page_size,
+        NotificationTask.created_at.desc(),
+        NotificationTask.id.desc(),
     )
+
+
+async def _resolve_dead_letter(
+    session: AsyncSession,
+    notification_id: int,
+    principal: CurrentPrincipal,
+    ctx: RequestContext,
+    *,
+    to_status: str,
+    action: str,
+    verb: str,
+) -> NotificationTaskOut:
+    """锁定死信通知并写入状态变更和审计，提交后刷新通知以构造响应。"""
+    await guard_actor_write(session, principal)
+    task = await session.scalar(
+        select(NotificationTask)
+        .where(NotificationTask.id == notification_id)
+        .with_for_update()
+    )
+    if task is None:
+        raise AppError(
+            RESOURCE_NOT_FOUND,
+            "通知任务不存在",
+            {"resource_type": "NOTIFICATION", "resource_id": notification_id},
+        )
+    # 管理端点只接管死信；后台 worker 负责处理超时恢复和自动重试。
+    if task.status != "DEAD_LETTER":
+        raise AppError(
+            INVALID_STATE_TRANSITION,
+            f"仅 DEAD_LETTER 通知任务可{verb}，当前为 {task.status}",
+            {
+                "entity": "notification_tasks",
+                "from_status": task.status,
+                "to_status": to_status,
+            },
+        )
+    await transition_notification(
+        session,
+        task,
+        to_status=to_status,
+        actor_account_id=principal.account.id,
+        action=action,
+        audit_meta={
+            "request_id": ctx.request_id,
+            "method": ctx.method,
+            "path": ctx.path,
+            "client_ip": ctx.client_ip,
+            "user_agent": ctx.user_agent,
+            "actor_username": principal.account.username,
+            "actor_role_code": principal.role_code,
+        },
+        persist_audit=True,
+    )
+    await session.commit()
+    await session.refresh(task)
+    return NotificationTaskOut.model_validate(task)
 
 
 # 9. POST /notifications/{id}/retry
@@ -453,48 +571,15 @@ async def retry_dead_letter_notification(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> NotificationTaskOut:
-    await guard_actor_write(session, principal)
-    task = await session.scalar(
-        select(NotificationTask).where(NotificationTask.id == notification_id).with_for_update()
-    )
-    if task is None:
-        raise AppError(
-            RESOURCE_NOT_FOUND,
-            "通知任务不存在",
-            {"resource_type": "NOTIFICATION", "resource_id": notification_id},
-        )
-    # HTTP 契约仅允许 DEAD_LETTER->PENDING；PROCESSING->PENDING 归 worker 自愈、
-    # FAILED->PENDING 归自动重试，均不经此端点（D7）。
-    if task.status != "DEAD_LETTER":
-        raise AppError(
-            INVALID_STATE_TRANSITION,
-            f"仅 DEAD_LETTER 通知任务可重试，当前为 {task.status}",
-            {
-                "entity": "notification_tasks",
-                "from_status": task.status,
-                "to_status": "PENDING",
-            },
-        )
-    await transition_notification(
+    return await _resolve_dead_letter(
         session,
-        task,
+        notification_id,
+        principal,
+        ctx,
         to_status="PENDING",
-        actor_account_id=principal.account.id,
         action="NOTIFICATION_RETRIED",
-        audit_meta={
-            "request_id": ctx.request_id,
-            "method": ctx.method,
-            "path": ctx.path,
-            "client_ip": ctx.client_ip,
-            "user_agent": ctx.user_agent,
-            "actor_username": principal.account.username,
-            "actor_role_code": principal.role_code,
-        },
-        persist_audit=True,
+        verb="重试",
     )
-    await session.commit()
-    await session.refresh(task)
-    return NotificationTaskOut.model_validate(task)
 
 
 # 10. POST /notifications/{id}/acknowledge
@@ -509,46 +594,15 @@ async def acknowledge_dead_letter_notification(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     ctx: RequestContext = Depends(get_request_context),  # noqa: B008
 ) -> NotificationTaskOut:
-    await guard_actor_write(session, principal)
-    task = await session.scalar(
-        select(NotificationTask).where(NotificationTask.id == notification_id).with_for_update()
-    )
-    if task is None:
-        raise AppError(
-            RESOURCE_NOT_FOUND,
-            "通知任务不存在",
-            {"resource_type": "NOTIFICATION", "resource_id": notification_id},
-        )
-    if task.status != "DEAD_LETTER":
-        raise AppError(
-            INVALID_STATE_TRANSITION,
-            f"仅 DEAD_LETTER 通知任务可确认，当前为 {task.status}",
-            {
-                "entity": "notification_tasks",
-                "from_status": task.status,
-                "to_status": "SENT",
-            },
-        )
-    await transition_notification(
+    return await _resolve_dead_letter(
         session,
-        task,
+        notification_id,
+        principal,
+        ctx,
         to_status="SENT",
-        actor_account_id=principal.account.id,
         action="NOTIFICATION_ACKNOWLEDGED",
-        audit_meta={
-            "request_id": ctx.request_id,
-            "method": ctx.method,
-            "path": ctx.path,
-            "client_ip": ctx.client_ip,
-            "user_agent": ctx.user_agent,
-            "actor_username": principal.account.username,
-            "actor_role_code": principal.role_code,
-        },
-        persist_audit=True,
+        verb="确认",
     )
-    await session.commit()
-    await session.refresh(task)
-    return NotificationTaskOut.model_validate(task)
 
 
 # 11. GET /audit-logs
@@ -592,19 +646,14 @@ async def list_audit_logs(
     if response_status is not None:
         stmt = stmt.where(AuditLog.response_status == response_status)
 
-    total = (await session.scalar(select(func.count()).select_from(stmt.subquery()))) or 0
-    rows = (
-        await session.scalars(
-            stmt.order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-    ).all()
-    return PaginatedResponse[AuditLogOut](
-        items=[AuditLogOut.model_validate(r) for r in rows],
-        total=int(total),
-        page=page,
-        page_size=page_size,
+    return await _query_page(
+        session,
+        stmt,
+        PaginatedResponse[AuditLogOut],
+        page,
+        page_size,
+        AuditLog.created_at.desc(),
+        AuditLog.id.desc(),
     )
 
 
@@ -612,7 +661,10 @@ async def list_audit_logs(
 @router.post(
     "/sla/scan",
     response_model=SlaScanResponseOut,
-    summary="手动触发三段幂等 SLA 超时扫描（含 MANUAL_REVIEW 与超时派工回收，仅 ADMIN）",
+    summary=(
+        "手动触发三段幂等 SLA 超时扫描"
+        r"（含 MANUAL_REVIEW 与超时派工回收，仅 ADMIN）"
+    ),
 )
 async def trigger_sla_scan(
     principal: CurrentPrincipal = Depends(require_roles("ADMIN")),  # noqa: B008

@@ -13,8 +13,11 @@ component "vision\n按需加载视觉依赖" as vision
 component "models / db" as models
 }
 database "PostgreSQL 17" as pg
+folder "上传目录\n原图与标注图" as uploads
+component "tomori CLI\ninit-db / seed-demo" as cli
 package "src/database" {
-artifact "schema.sql / seed.sql" as sql
+artifact "schema.sql\n独立建表 DDL" as schema
+artifact "seed.sql\n唯一演示数据源" as seed
 }
 artifact "migrations/\nAlembic" as migrations
 user --> spa
@@ -24,8 +27,18 @@ svc --> models
 svc --> vision
 workers --> svc
 models --> pg
-sql ..> pg : 初始化脚本
-migrations ..> pg : 迁移
+svc --> uploads : 保存与读取证据
+cli ..> migrations : init-db 先迁移至 head
+migrations ..> pg : 版本化迁移
+cli ..> seed : 可选播种
+cli ..> pg : 执行种子 SQL
+cli ..> uploads : 校验并发布演示图片
+schema ..> pg : 独立建表，无 Alembic 台账
+note bottom of cli
+  演示图片先发布，再提交种子事务。
+  单独执行 seed.sql 只写记录和证据路径。
+  Web 启动不执行迁移或播种。
+end note
 note bottom of vision
 进程内模块；权重及运行模式取决于配置。
 历史模型产物身份尚需核验。

@@ -10,17 +10,23 @@ from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
+from integration.conftest import (
+    auth_headers_for,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from tomori.api.v1 import tickets
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_ticket import FaultTicket
-from tomori.services.ticket_service import cancel_ticket_flow
+from tomori.services.tickets.service import cancel_ticket_flow
 
 
 async def _make_ticket(client: AsyncClient, headers: dict[str, str]) -> int:
     points = await client.get("/api/v1/lighting-points", headers=headers)
     assert points.status_code == 200, points.text
-    point = next(p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001")
+    point = next(
+        p for p in points.json()["items"] if p["point_code"] == "SL-ZZ-JS-0001"
+    )
     response = await client.post(
         "/api/v1/tickets",
         headers={**headers, "Idempotency-Key": new_idem_key("task184-create")},
@@ -40,7 +46,9 @@ async def test_double_cancel_joins_rollback_and_releases_row_lock(
 ) -> None:
     headers = await auth_headers_for(api_client, "admin")
     ticket_id = await _make_ticket(api_client, headers)
-    operation_headers = await ticket_operation_headers(api_client, headers, ticket_id, "cancel")
+    operation_headers = await ticket_operation_headers(
+        api_client, headers, ticket_id, "cancel"
+    )
     key = operation_headers["Idempotency-Key"]
     path = f"/api/v1/tickets/{ticket_id}/cancel"
     handler_written = asyncio.Event()
@@ -98,7 +106,9 @@ async def test_double_cancel_joins_rollback_and_releases_row_lock(
                 assert waiter_pid != writer_pid
                 contender = asyncio.create_task(
                     waiting.execute(
-                        select(FaultTicket.id).where(FaultTicket.id == ticket_id).with_for_update()
+                        select(FaultTicket.id)
+                        .where(FaultTicket.id == ticket_id)
+                        .with_for_update()
                     )
                 )
                 try:
@@ -130,7 +140,9 @@ async def test_double_cancel_joins_rollback_and_releases_row_lock(
             assert ticket is not None and ticket.status == "PENDING_DISPATCH"
             assert ticket.cancel_reason is None
             assert (
-                await check.scalar(select(AuditLog.id).where(AuditLog.idempotency_key == key))
+                await check.scalar(
+                    select(AuditLog.id).where(AuditLog.idempotency_key == key)
+                )
                 is None
             )
             assert (
@@ -159,7 +171,9 @@ async def test_ordinary_idempotent_cancel_success(
 ) -> None:
     headers = await auth_headers_for(api_client, "admin")
     ticket_id = await _make_ticket(api_client, headers)
-    operation_headers = await ticket_operation_headers(api_client, headers, ticket_id, "cancel")
+    operation_headers = await ticket_operation_headers(
+        api_client, headers, ticket_id, "cancel"
+    )
     key = operation_headers["Idempotency-Key"]
     path = f"/api/v1/tickets/{ticket_id}/cancel"
     response = await api_client.post(

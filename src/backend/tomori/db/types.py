@@ -1,3 +1,5 @@
+"""带时区的 PostgreSQL 时间戳类型和 UTC 时间工具。"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -46,8 +48,7 @@ class TZDateTime(TypeDecorator[datetime]):
 def ensure_utc(dt: datetime | None = None) -> datetime:
     """归一时区感知 UTC：传 `None` 返回当前 UTC，naive datetime 抛 `ValueError`。
 
-    由 `state_machine`/`sla`/`ticket_service`/`rework`/`dispatch`/`notifier`/`sla_scanner`
-    七处共用一份实现（`task-213` 收敛 `_ensure_utc` 私有拷贝）。
+    供业务服务和后台任务共用。
     """
     if dt is None:
         return datetime.now(UTC)

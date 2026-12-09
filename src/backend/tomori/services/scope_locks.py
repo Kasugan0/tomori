@@ -40,11 +40,15 @@ def _transaction(session: AsyncSession) -> SessionTransaction:
         or not session.is_active
         or session.in_nested_transaction()
     ):
-        raise RuntimeError("an active outer transaction without a savepoint is required")
+        raise RuntimeError(
+            "an active outer transaction without a savepoint is required"
+        )
     return transaction
 
 
-def _normalize(requests: Iterable[tuple[ScopeKey, LockMode]]) -> dict[ScopeKey, LockMode]:
+def _normalize(
+    requests: Iterable[tuple[ScopeKey, LockMode]],
+) -> dict[ScopeKey, LockMode]:
     result: dict[ScopeKey, LockMode] = {}
     for key, mode in requests:
         if (
@@ -92,7 +96,9 @@ class ScopeLocks:
             or not self._connection.in_transaction()
             or self._connection.in_nested_transaction()
         ):
-            raise RuntimeError("scope locks require the original connection outer transaction")
+            raise RuntimeError(
+                "scope locks require the original connection outer transaction"
+            )
 
     def require(self, key: ScopeKey, mode: LockMode = "shared") -> None:
         self.require_session(self._session)
@@ -115,7 +121,8 @@ class ScopeLocks:
                 ScopeAuthorization.scope_type == scope,
                 ScopeAuthorization.is_active.is_(True),
                 ScopeAuthorization.valid_from <= now,
-                (ScopeAuthorization.valid_to.is_(None)) | (ScopeAuthorization.valid_to > now),
+                (ScopeAuthorization.valid_to.is_(None))
+                | (ScopeAuthorization.valid_to > now),
             )
             .execution_options(populate_existing=True)
         )
@@ -152,13 +159,19 @@ async def acquire_scope_locks(
             raise RuntimeError("an active connection outer transaction is required")
         _batches[transaction] = True
         locks = ScopeLocks(
-            session, transaction, connection, connection_transaction, MappingProxyType(keys)
+            session,
+            transaction,
+            connection,
+            connection_transaction,
+            MappingProxyType(keys),
         )
         for (account, region, scope), mode in keys.items():
             key = (account, region, scope)
             locks.require(key, mode)
             function = (
-                "pg_advisory_xact_lock" if mode == "exclusive" else "pg_advisory_xact_lock_shared"
+                "pg_advisory_xact_lock"
+                if mode == "exclusive"
+                else "pg_advisory_xact_lock_shared"
             )
             await session.execute(
                 text(f"SELECT {function}(hashtextextended(:lock_name, 0))"),

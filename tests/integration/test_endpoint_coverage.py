@@ -1,12 +1,20 @@
-"""P0-1 endpoint coverage gap tests: PATCH / DELETE / POST assertions (real PG17, no mocked DB).
-
-Notable deviations discovered while writing (verified against source, reported to Lead):
-- `POINT_HAS_ACTIVE_TICKET` is `422` (`services/exceptions.py:70`), not `403` as Lead's
-  task text said — asserted as `422` per the error contract (§6.8(e) intent-vs-contract).
-- 原 `P3-1` 盲区「`evidences` 无终态守卫」已由 `task-141` 在 `ticket_service.py`
-  补 `_TERMINAL_TICKET_STATUSES`（`CLOSED`/`CANCELLED` → `422 INVALID_STATE_TRANSITION`）
-  修复；ADMIN 在 CLOSED 工单上的回归位于 `test_fullfix_backend_ticket_api.py`。
-"""
+(
+    """P0-1 endpoint coverage gap tests: PATCH """
+    """/ DELETE / POST assertions (real PG17, n"""
+    """o mocked DB).\n\nNotable deviations discov"""
+    """ered while writing (verified against sou"""
+    """rce, reported to Lead):\n- `POINT_HAS_ACT"""
+    """IVE_TICKET` is `422` (`services/exceptio"""
+    """ns.py:70`), not `403` as Lead's\n  task t"""
+    """ext said — asserted as `422` per the err"""
+    """or contract (§6.8(e) intent-vs-contract)"""
+    """.\n- 原 `P3-1` 盲区「`evidences` 无终态守卫」已由 `ta"""
+    """sk-141` 在 `ticket_service.py`\n  补 `_TERM"""
+    """INAL_TICKET_STATUSES`（`CLOSED`/`CANCELLE"""
+    """D` → `422 INVALID_STATE_TRANSITION`）\n  修"""
+    """复；ADMIN 在 CLOSED 工单上的回归位于 `test_fullfix_"""
+    """backend_ticket_api.py`。\n"""
+)
 
 from __future__ import annotations
 
@@ -36,15 +44,21 @@ def _err(resp: Any) -> dict[str, Any]:
     return err
 
 
-async def test_patch_lighting_point_region_switch_with_active_ticket_returns_422_contract(
+async def test_move_lighting_point_with_active_ticket_returns_422(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """Contract anchor: PATCH point to a new region while it has an ACTIVE ticket -> 422."""
+    (
+        """Contract anchor: PATCH point to a new re"""
+        """gion while it has an ACTIVE ticket -> 42"""
+        """2."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     js_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     zd_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-ZD-0001")
 
@@ -79,7 +93,8 @@ async def test_patch_lighting_point_region_switch_with_active_ticket_returns_422
     )
     assert r_ticket.status_code == 201, r_ticket.text
 
-    # 4) Contract anchor: switching region_id with ACTIVE ticket -> 422 POINT_HAS_ACTIVE_TICKET
+    # 4) Contract anchor: switching region_id with ACTIVE ticket -> 422
+    # POINT_HAS_ACTIVE_TICKET
     r_anchor = await api_client.patch(
         f"/api/v1/lighting-points/{js_pt['id']}",
         json={"region_id": zd_pt["region_id"]},
@@ -106,7 +121,9 @@ async def test_patch_facility_asset_403_404_and_field_update(
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    assets = (await api_client.get("/api/v1/facility-assets", headers=admin_hdr)).json()["items"]
+    assets = (
+        await api_client.get("/api/v1/facility-assets", headers=admin_hdr)
+    ).json()["items"]
     asset = assets[0]
 
     r_forbidden = await api_client.patch(
@@ -178,7 +195,9 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
     tech1_hdr = await auth_headers_for(api_client, "tech1")
     tech2_hdr = await auth_headers_for(api_client, "tech2")
 
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     r_t = await api_client.post(
         "/api/v1/tickets",
@@ -192,7 +211,9 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
     )
     tid = int(r_t.json()["id"])
     cands = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     cand = next(c for c in cands if c["username"] == "tech1")
     r_d = await api_client.post(
@@ -221,7 +242,9 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
                 "ppe_worn": True,
             },
             "safety_note": "六件套齐全",
-            "arrived_at": (now - __import__("datetime").timedelta(minutes=30)).isoformat(),
+            "arrived_at": (
+                now - __import__("datetime").timedelta(minutes=30)
+            ).isoformat(),
             "repair_summary": "初修完成待验收",
             "materials": [
                 {
@@ -237,7 +260,9 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
     )
 
     rps = (
-        await api_client.get(f"/api/v1/repair-processes?ticket_id={tid}", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/repair-processes?ticket_id={tid}", headers=admin_hdr
+        )
     ).json()["items"]
     assert len(rps) == 1
     rp_id = rps[0]["id"]
@@ -269,7 +294,8 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
     assert r_404.status_code == 404
     assert _err(r_404)["code"] == "RESOURCE_NOT_FOUND"
 
-    # Drive ticket back to IN_REPAIR: reject acceptance -> REWORK -> re-dispatch -> accept
+    # Drive ticket back to IN_REPAIR: reject acceptance -> REWORK -> re-dispatch ->
+    # accept
     r_rej = await api_client.post(
         f"/api/v1/tickets/{tid}/acceptance",
         json={"decision": "REJECTED", "comment": "照度不达标返修"},
@@ -277,7 +303,9 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
     )
     assert r_rej.status_code == 200
     cands2 = (
-        await api_client.get(f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/tickets/{tid}/dispatch-candidates", headers=admin_hdr
+        )
     ).json()["candidates"]
     cand2 = next(c for c in cands2 if c["username"] == "tech1")
     r_d2 = await api_client.post(
@@ -299,7 +327,9 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
     assert ticket.status_code == 200, ticket.text
     assert ticket.json()["status"] == "IN_REPAIR"
 
-    before = await api_client.get(f"/api/v1/repair-processes/{rp_id}", headers=admin_hdr)
+    before = await api_client.get(
+        f"/api/v1/repair-processes/{rp_id}", headers=admin_hdr
+    )
     assert before.status_code == 200, before.text
     assert before.json()["repair_summary"] == "初修完成待验收"
     assert [m["material_code"] for m in before.json()["materials"]] == ["MAT-OLD-1"]
@@ -342,7 +372,11 @@ async def test_patch_repair_process_rejects_invalid_state_and_accepted_history(
 async def test_patch_ticket_draft_fields_404_422_and_facility_asset_validation(
     api_client: AsyncClient,
 ) -> None:
-    """PATCH /tickets/{id} on AI draft: fields update, invalid asset 422, non-draft 422, 404."""
+    (
+        """PATCH /tickets/{id} on AI draft: fields """
+        """update, invalid asset 422, non-draft 422"""
+        """, 404."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
@@ -353,8 +387,11 @@ async def test_patch_ticket_draft_fields_404_422_and_facility_asset_validation(
     assert r_404.status_code == 404
     assert _err(r_404)["code"] == "RESOURCE_NOT_FOUND"
 
-    # Build an AI_CANDIDATE_PENDING draft via the real ai-candidates path (baseline occluded)
-    lp_items = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    # Build an AI_CANDIDATE_PENDING draft via the real ai-candidates path (baseline
+    # occluded)
+    lp_items = (
+        await api_client.get("/api/v1/lighting-points", headers=admin_hdr)
+    ).json()["items"]
     js_pt = next(p for p in lp_items if p["point_code"] == "SL-ZZ-JS-0001")
     occ = __import__("io").BytesIO()
     from PIL import Image, ImageDraw
@@ -374,7 +411,8 @@ async def test_patch_ticket_draft_fields_404_422_and_facility_asset_validation(
     draft = r_ai.json()["ticket"]
     assert draft["status"] == "AI_CANDIDATE_PENDING"
 
-    # 403: cross-region inspector (inspector1 has INSPECT on ZZ-JS only; ZD ticket region differs)
+    # 403: cross-region inspector (inspector1 has INSPECT on ZZ-JS only; ZD ticket
+    # region differs)
     # Use admin-created ticket on ZD point to probe inspector scope enforcement
     zd_pt = next(p for p in lp_items if p["point_code"] == "SL-ZZ-ZD-0001")
     r_zd = await api_client.post(
@@ -394,7 +432,9 @@ async def test_patch_ticket_draft_fields_404_422_and_facility_asset_validation(
     assert _err(r_cross)["code"] == "FORBIDDEN_REGION_SCOPE"
 
     # 422 VALIDATION_ERROR: facility_asset_id points to an asset on a DIFFERENT point
-    fa_items = (await api_client.get("/api/v1/facility-assets", headers=admin_hdr)).json()["items"]
+    fa_items = (
+        await api_client.get("/api/v1/facility-assets", headers=admin_hdr)
+    ).json()["items"]
     other_pt_asset = next(a for a in fa_items if a["lighting_point_id"] != js_pt["id"])
     r_bad_asset = await api_client.patch(
         f"/api/v1/tickets/{draft['id']}",
@@ -420,12 +460,15 @@ async def test_patch_ticket_draft_fields_404_422_and_facility_asset_validation(
     assert updated["description"] == "夜间发现灯具被树枝遮挡，现场修剪需求"
     assert updated["status"] == "AI_CANDIDATE_PENDING"
 
-    # 422 INVALID_STATE_TRANSITION: confirm first, then PATCH -> must reject non-draft state
+    # 422 INVALID_STATE_TRANSITION: confirm first, then PATCH -> must reject non-draft
+    # state
     ticket_id = int(draft["id"])
     r_confirm = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=build_confirm_payload(r_ai.json()["evidences"]),
-        headers=await ticket_operation_headers(api_client, insp_hdr, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, ticket_id, "confirm"
+        ),
     )
     assert r_confirm.status_code == 200, r_confirm.text
     r_notdraft = await api_client.patch(
@@ -440,7 +483,11 @@ async def test_patch_ticket_draft_fields_404_422_and_facility_asset_validation(
 async def test_delete_scope_authorization_soft_404_403_and_deactivate(
     api_client: AsyncClient,
 ) -> None:
-    """DELETE /scope-authorizations/{id}: soft delete -> 200 + is_active=false; 404 repeat; 403."""
+    (
+        """DELETE /scope-authorizations/{id}: soft """
+        """delete -> 200 + is_active=false; 404 rep"""
+        """eat; 403."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
@@ -449,7 +496,9 @@ async def test_delete_scope_authorization_soft_404_403_and_deactivate(
     regions = (await api_client.get("/api/v1/regions", headers=admin_hdr)).json()
     zd_region = next(r for r in regions if r["region_code"] == "ZZ-ZD-01")
     scopes = (
-        await api_client.get("/api/v1/scope-authorizations?page_size=100", headers=admin_hdr)
+        await api_client.get(
+            "/api/v1/scope-authorizations?page_size=100", headers=admin_hdr
+        )
     ).json()["items"]
     target = next(
         s
@@ -471,14 +520,17 @@ async def test_delete_scope_authorization_soft_404_403_and_deactivate(
     assert r_del.status_code == 200, r_del.text
     assert r_del.json()["is_active"] is False
 
-    # Repeat DELETE on already-inactive scope -> row still exists -> 200 idempotent soft delete
+    # Repeat DELETE on already-inactive scope -> row still exists -> 200 idempotent soft
+    # delete
     r_repeat = await api_client.delete(
         f"/api/v1/scope-authorizations/{target['id']}", headers=admin_hdr
     )
     assert r_repeat.status_code == 200
     assert r_repeat.json()["is_active"] is False
 
-    r_404 = await api_client.delete("/api/v1/scope-authorizations/999999", headers=admin_hdr)
+    r_404 = await api_client.delete(
+        "/api/v1/scope-authorizations/999999", headers=admin_hdr
+    )
     assert r_404.status_code == 404
     assert _err(r_404)["code"] == "RESOURCE_NOT_FOUND"
 
@@ -487,11 +539,17 @@ async def test_create_business_rule_version_bump_deactivates_old_and_invalid_pay
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """POST /business-rules: version increments, old active row deactivated; bad payload -> 422."""
+    (
+        """POST /business-rules: version increments"""
+        """, old active row deactivated; bad payloa"""
+        """d -> 422."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
 
-    rules = (await api_client.get("/api/v1/business-rules", headers=admin_hdr)).json()["items"]
+    rules = (await api_client.get("/api/v1/business-rules", headers=admin_hdr)).json()[
+        "items"
+    ]
     rule_code = rules[0]["rule_code"]
 
     r_forbidden = await api_client.post(
@@ -533,7 +591,9 @@ async def test_create_business_rule_version_bump_deactivates_old_and_invalid_pay
         from tomori.models.business_rule import BusinessRule
 
         rows = (
-            await s.scalars(select(BusinessRule).where(BusinessRule.rule_code == rule_code))
+            await s.scalars(
+                select(BusinessRule).where(BusinessRule.rule_code == rule_code)
+            )
         ).all()
         active = [r for r in rows if r.is_active]
         assert len(active) == 1
@@ -547,7 +607,11 @@ async def test_create_scope_authorization_replaces_existing_active_and_404s(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
 ) -> None:
-    """POST /scope-authorizations: stop-old-grant-new; 404 missing account/region; 403 non-admin."""
+    (
+        """POST /scope-authorizations: stop-old-gra"""
+        """nt-new; 404 missing account/region; 403 """
+        """non-admin."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     accs = (await api_client.get("/api/v1/accounts", headers=admin_hdr)).json()["items"]
@@ -604,7 +668,9 @@ async def test_create_scope_authorization_replaces_existing_active_and_404s(
     )
     assert r_new.status_code == 201, r_new.text
     new_scope = r_new.json()
-    assert r_new.headers["location"] == f"/api/v1/scope-authorizations/{new_scope['id']}"
+    assert (
+        r_new.headers["location"] == f"/api/v1/scope-authorizations/{new_scope['id']}"
+    )
     assert new_scope["is_active"] is True
 
     # Grant the SAME (account, region, scope_type) again -> old must deactivate
@@ -619,7 +685,10 @@ async def test_create_scope_authorization_replaces_existing_active_and_404s(
         headers=admin_hdr,
     )
     assert r_new2.status_code == 201, r_new2.text
-    assert r_new2.headers["location"] == f"/api/v1/scope-authorizations/{r_new2.json()['id']}"
+    assert (
+        r_new2.headers["location"]
+        == f"/api/v1/scope-authorizations/{r_new2.json()['id']}"
+    )
     assert r_new2.json()["id"] != new_scope["id"]
 
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
@@ -643,12 +712,18 @@ async def test_create_scope_authorization_replaces_existing_active_and_404s(
 async def test_create_region_facility_asset_accounts_and_409_404_403(
     api_client: AsyncClient,
 ) -> None:
-    """POST /regions /facility-assets /accounts: 201 + Location; 422 dup code; 404 bad parent."""
+    (
+        """POST /regions /facility-assets /accounts"""
+        """: 201 + Location; 422 dup code; 404 bad """
+        """parent."""
+    )
     admin_hdr = await auth_headers_for(api_client, "admin")
     insp_hdr = await auth_headers_for(api_client, "inspector1")
     regions = (await api_client.get("/api/v1/regions", headers=admin_hdr)).json()
     js_region = next(r for r in regions if r["region_code"] == "ZZ-JS-01")
-    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()["items"]
+    pts = (await api_client.get("/api/v1/lighting-points", headers=admin_hdr)).json()[
+        "items"
+    ]
     js_pt = next(p for p in pts if p["point_code"] == "SL-ZZ-JS-0001")
     uid = uuid.uuid4().hex[:10]
 
@@ -872,7 +947,9 @@ async def _create_inspector_notification(engine: AsyncEngine) -> int:
     from tomori.services.state_machine import create_notification_task
 
     async with AsyncSession(engine) as session, session.begin():
-        inspector = await session.scalar(select(Account).where(Account.username == "inspector1"))
+        inspector = await session.scalar(
+            select(Account).where(Account.username == "inspector1")
+        )
         assert inspector is not None
         notification = create_notification_task(
             session,
@@ -905,7 +982,9 @@ async def test_mark_notification_read_owner_only_403_and_404(
         assert before.is_read is False and before.read_at is None
 
     request_id = uuid.uuid4()
-    denied = await api_client.post(path, headers={**tech1_hdr, "X-Request-Id": str(request_id)})
+    denied = await api_client.post(
+        path, headers={**tech1_hdr, "X-Request-Id": str(request_id)}
+    )
     assert denied.status_code == 403, denied.text
     error = _err(denied)
     assert error["code"] == "FORBIDDEN_ROLE"
@@ -914,7 +993,9 @@ async def test_mark_notification_read_owner_only_403_and_404(
     async with AsyncSession(async_engine) as session:
         assert (await session.execute(snapshot)).one() == before
         audit = (
-            await session.scalars(select(AuditLog).where(AuditLog.request_id == request_id))
+            await session.scalars(
+                select(AuditLog).where(AuditLog.request_id == request_id)
+            )
         ).one()
         assert audit.action == "FORBIDDEN_ACCESS_DENIED"
         assert (audit.resource_type, audit.resource_id) == ("NOTIFICATION", nid)

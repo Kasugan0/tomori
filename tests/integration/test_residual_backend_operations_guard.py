@@ -11,10 +11,16 @@ from httpx import AsyncClient, Response
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from integration.conftest import auth_headers_for, new_idem_key, ticket_operation_headers
+from integration.conftest import (
+    auth_headers_for,
+    new_idem_key,
+    ticket_operation_headers,
+)
 from integration.test_api_state_machine import _create_manual_ticket, _dispatch_to_tech1
 from integration.test_fullfix_backend_operations import _task
-from integration.test_residual_backend_acceptance_role import _prepare_pending_acceptance_ticket
+from integration.test_residual_backend_acceptance_role import (
+    _prepare_pending_acceptance_ticket,
+)
 from integration.test_task184_actor_guard_concurrency import _wait_for_advisory_waiter
 from tomori.api import deps, operation_fence
 from tomori.api.v1 import operations
@@ -56,7 +62,9 @@ async def _snapshot(engine: AsyncEngine) -> tuple[tuple[Any, ...], ...]:
         ).all()
         counts: list[int] = []
         for model in (AcceptanceRecord, ReworkOrder, AuditLog):
-            counts.append(int(await session.scalar(select(func.count()).select_from(model)) or 0))
+            counts.append(
+                int(await session.scalar(select(func.count()).select_from(model)) or 0)
+            )
     return (tuple(tickets), tuple(notifications), tuple(counts))
 
 
@@ -163,11 +171,15 @@ async def test_operations_reject_revoked_actor_before_writing(
         return await original_scan(*args, **kwargs)
 
     monkeypatch.setattr(deps, "get_account_role_code", pause_after_role)
-    guard_module = operation_fence if operation in {"acceptance", "review"} else operations
+    guard_module = (
+        operation_fence if operation in {"acceptance", "review"} else operations
+    )
     monkeypatch.setattr(guard_module, "guard_actor_write", tracked_guard)
     monkeypatch.setattr(AsyncSession, "scalar", tracked_scalar)
     monkeypatch.setattr(operations, "run_sla_scan", tracked_scan)
-    request_task = asyncio.create_task(api_client.post(path, headers=headers, json=payload))
+    request_task = asyncio.create_task(
+        api_client.post(path, headers=headers, json=payload)
+    )
     try:
         await asyncio.wait_for(entered.wait(), 15)
         assert events == []
@@ -227,7 +239,9 @@ async def test_operations_serialize_with_logout(
     original_execute = AsyncSession.execute
     original_commit = AsyncSession.commit
 
-    async def execute(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def execute(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         current = asyncio.current_task()
         parameters = args[0] if args else kwargs.get("params")
         if (
@@ -263,7 +277,9 @@ async def test_operations_serialize_with_logout(
         await asyncio.wait_for(entered.wait(), 15)
         requests.append(asyncio.create_task(request(second)))
         await asyncio.wait_for(captured.wait(), 15)
-        await _wait_for_advisory_waiter(async_engine, pids[requests[0]], pids[requests[1]])
+        await _wait_for_advisory_waiter(
+            async_engine, pids[requests[0]], pids[requests[1]]
+        )
         release.set()
         responses = await asyncio.wait_for(asyncio.gather(*requests), 15)
     finally:
@@ -274,7 +290,9 @@ async def test_operations_serialize_with_logout(
         await asyncio.gather(*requests, return_exceptions=True)
 
     assert responses[0].status_code == 200, responses[0].text
-    assert responses[1].status_code == (200 if second == "logout" else 401), responses[1].text
+    assert responses[1].status_code == (200 if second == "logout" else 401), responses[
+        1
+    ].text
     if second == "write":
         assert responses[1].json()["error"]["code"] == "TOKEN_INVALID"
     async with AsyncSession(async_engine) as session:

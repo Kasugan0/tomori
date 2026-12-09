@@ -1,23 +1,30 @@
-"""Candidate-decision persistence regression for `POST /tickets/{id}/confirm` (task-25).
-
-FR-13: 巡查员逐条确认/修改/剔除 AI 候选（改判 FLICKERING/ELECTRIC_HAZARD 须附 manual_note）。
-
-覆盖范围（全部走真实 ASGI + `tomori_test` + OpenCV 基线推理，无 mock）：
-- 混合候选：剔除 A（OCCLUDED）确认 B（FIXTURE_DAMAGED），最终 fault_type 必须来自
-  被保留决策、且不得等于被剔除候选的类型；
-- timeline 审计：`TICKET_CONFIRMED` 的 `business_snapshot_json.candidate_decisions`
-  逐条落库（evidence_id/candidate_id/decision/fault_type/manual_note），详情时间线可读；
-- 完整性守卫：重复 / 遗漏 / 跨票 / 未知候选 / 全剔除 -> 422 且草稿原子不变；
-- 旧草稿为空候选或只确认无故障类型的参考候选时不得被确认；
-- 同名跨图：不同证据各自产出 `cand-001`，决策键必须是 `(evidence_id, candidate_id)`；
-- `modified` 决策的 fault_type 依据（`FLICKERING`/`ELECTRIC_HAZARD` 强制 manual_note，
-  最终类型落入视觉禁产类型时 report_source 翻转为 MANUAL_INSPECT）；
-- 幂等：`request_payload_hash` 规范化 SHA-256 落库、原样重放、载荷不一致拒绝；
-- 活跃类型冲突：顺序预查和并发唯一索引兜底均返回 409，草稿及审计回滚。
-
-合成图（经本地 `baseline.detect + mapping.build_result` 验证确定性输出）：
-绿块 -> `streetlight_occluded`(OCCLUDED)；高频棋盘 -> `streetlight_damaged`(FIXTURE_DAMAGED)。
-"""
+(
+    """Candidate-decision persistence regressio"""
+    """n for `POST /tickets/{id}/confirm` (task"""
+    """-25).\n\nFR-13: 巡查员逐条确认/修改/剔除 AI 候选（改判 FLI"""
+    """CKERING/ELECTRIC_HAZARD 须附 manual_note）。"""
+    """\n\n覆盖范围（全部走真实 ASGI + `tomori_test` + Open"""
+    """CV 基线推理，无 mock）：\n- 混合候选：剔除 A（OCCLUDED）确认"""
+    """ B（FIXTURE_DAMAGED），最终 fault_type 必须来自\n """
+    """ 被保留决策、且不得等于被剔除候选的类型；\n- timeline 审计：`TIC"""
+    """KET_CONFIRMED` 的 `business_snapshot_json"""
+    """.candidate_decisions`\n  逐条落库（evidence_id"""
+    """/candidate_id/decision/fault_type/manual"""
+    """_note），详情时间线可读；\n- 完整性守卫：重复 / 遗漏 / 跨票 / 未"""
+    """知候选 / 全剔除 -> 422 且草稿原子不变；\n- 旧草稿为空候选或只确认无"""
+    """故障类型的参考候选时不得被确认；\n- 同名跨图：不同证据各自产出 `cand-0"""
+    """01`，决策键必须是 `(evidence_id, candidate_id)`"""
+    """；\n- `modified` 决策的 fault_type 依据（`FLICKE"""
+    """RING`/`ELECTRIC_HAZARD` 强制 manual_note，\n"""
+    """  最终类型落入视觉禁产类型时 report_source 翻转为 MANUAL"""
+    """_INSPECT）；\n- 幂等：`request_payload_hash` 规"""
+    """范化 SHA-256 落库、原样重放、载荷不一致拒绝；\n- 活跃类型冲突：顺序预"""
+    """查和并发唯一索引兜底均返回 409，草稿及审计回滚。\n\n合成图（经本地 `bas"""
+    """eline.detect + mapping.build_result` 验证确"""
+    """定性输出）：\n绿块 -> `streetlight_occluded`(OCCL"""
+    """UDED)；高频棋盘 -> `streetlight_damaged`(FIXT"""
+    """URE_DAMAGED)。\n"""
+)
 
 from __future__ import annotations
 
@@ -87,7 +94,9 @@ def _mixed_fault_png() -> bytes:
 
 
 async def _point_id(client: AsyncClient, headers: dict[str, str], code: str) -> int:
-    items = (await client.get("/api/v1/lighting-points", headers=headers)).json()["items"]
+    items = (await client.get("/api/v1/lighting-points", headers=headers)).json()[
+        "items"
+    ]
     return int(next(p for p in items if p["point_code"] == code)["id"])
 
 
@@ -99,7 +108,9 @@ async def _new_ai_draft(
     images: list[bytes],
 ) -> dict[str, Any]:
     """走真实 `POST /tickets/ai-candidates` 建 `AI_CANDIDATE_PENDING` 草稿。"""
-    files = [("files", (f"scan_{i}.png", blob, "image/png")) for i, blob in enumerate(images)]
+    files = [
+        ("files", (f"scan_{i}.png", blob, "image/png")) for i, blob in enumerate(images)
+    ]
     r = await client.post(
         "/api/v1/tickets/ai-candidates",
         data={"lighting_point_id": str(point_id), "scene_lighting_hint": "night"},
@@ -112,7 +123,9 @@ async def _new_ai_draft(
     return body
 
 
-def _fault_candidates(evidences: list[dict[str, Any]]) -> dict[tuple[int, str], dict[str, Any]]:
+def _fault_candidates(
+    evidences: list[dict[str, Any]],
+) -> dict[tuple[int, str], dict[str, Any]]:
     """`(evidence_id, candidate_id)` -> 候选载荷，与服务端决策键同构。"""
     return {
         (int(ev["id"]), str(c["candidate_id"])): c
@@ -161,7 +174,9 @@ async def _audit_rows(engine: AsyncEngine, ticket_id: int) -> list[AuditLog]:
     async with AsyncSession(engine, expire_on_commit=False) as s:
         rows = (
             await s.scalars(
-                select(AuditLog).where(AuditLog.ticket_id == ticket_id).order_by(AuditLog.id)
+                select(AuditLog)
+                .where(AuditLog.ticket_id == ticket_id)
+                .order_by(AuditLog.id)
             )
         ).all()
     return list(rows)
@@ -215,12 +230,18 @@ async def test_mixed_candidates_reject_a_confirm_b_final_type_not_a(
         "OCCLUDED",
         "FIXTURE_DAMAGED",
     }
-    occ_key = next(k for k, c in cands.items() if c["candidate_fault_type"] == "OCCLUDED")
-    dmg_key = next(k for k, c in cands.items() if c["candidate_fault_type"] == "FIXTURE_DAMAGED")
+    occ_key = next(
+        k for k, c in cands.items() if c["candidate_fault_type"] == "OCCLUDED"
+    )
+    dmg_key = next(
+        k for k, c in cands.items() if c["candidate_fault_type"] == "FIXTURE_DAMAGED"
+    )
     # 并列最高置信度时 cand-001（OCCLUDED）胜出成为草稿初判类型
     assert draft["fault_type"] == "OCCLUDED"
 
-    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    confirm_headers = await ticket_operation_headers(
+        api_client, insp_hdr, draft["id"], "confirm"
+    )
     decisions = [
         _decision(occ_key[0], occ_key[1], "rejected"),
         _decision(dmg_key[0], dmg_key[1], "confirmed"),
@@ -231,7 +252,11 @@ async def test_mixed_candidates_reject_a_confirm_b_final_type_not_a(
         api_client,
         confirm_headers,
         draft["id"],
-        {"fault_type": "OCCLUDED", "safety_flag": False, "candidate_decisions": decisions},
+        {
+            "fault_type": "OCCLUDED",
+            "safety_flag": False,
+            "candidate_decisions": decisions,
+        },
     )
     assert r_bad_type.status_code == 422
     err = r_bad_type.json()["error"]
@@ -286,10 +311,16 @@ async def test_timeline_audit_persists_each_candidate_decision(
     )
     draft = body["ticket"]
     cands = _fault_candidates(body["evidences"])
-    occ_key = next(k for k, c in cands.items() if c["candidate_fault_type"] == "OCCLUDED")
-    dmg_key = next(k for k, c in cands.items() if c["candidate_fault_type"] == "FIXTURE_DAMAGED")
+    occ_key = next(
+        k for k, c in cands.items() if c["candidate_fault_type"] == "OCCLUDED"
+    )
+    dmg_key = next(
+        k for k, c in cands.items() if c["candidate_fault_type"] == "FIXTURE_DAMAGED"
+    )
 
-    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    confirm_headers = await ticket_operation_headers(
+        api_client, insp_hdr, draft["id"], "confirm"
+    )
     key = confirm_headers["Idempotency-Key"]
     decisions = [
         _decision(occ_key[0], occ_key[1], "rejected"),
@@ -308,7 +339,9 @@ async def test_timeline_audit_persists_each_candidate_decision(
     assert r_ok.status_code == 200, r_ok.text
 
     rows = await _audit_rows(async_engine, draft["id"])
-    conf = [a for a in rows if a.action == "TICKET_CONFIRMED" and a.idempotency_key == key]
+    conf = [
+        a for a in rows if a.action == "TICKET_CONFIRMED" and a.idempotency_key == key
+    ]
     assert len(conf) == 1
     snapshot = conf[0].business_snapshot_json or {}
     assert snapshot["from_status"] == "AI_CANDIDATE_PENDING"
@@ -336,13 +369,19 @@ async def test_timeline_audit_persists_each_candidate_decision(
     graded = [a for a in rows if a.action == "TICKET_GRADED"]
     assert len(graded) == 1
     assert graded[0].idempotency_key is None  # 附带审计行不占幂等唯一索引
-    assert (graded[0].business_snapshot_json or {})["inputs"]["fault_type"] == ("FIXTURE_DAMAGED")
+    assert (graded[0].business_snapshot_json or {})["inputs"]["fault_type"] == (
+        "FIXTURE_DAMAGED"
+    )
 
     # GET /tickets/{id} 详情时间线暴露同一逐条快照
-    detail = (await api_client.get(f"/api/v1/tickets/{draft['id']}", headers=insp_hdr)).json()
+    detail = (
+        await api_client.get(f"/api/v1/tickets/{draft['id']}", headers=insp_hdr)
+    ).json()
     timeline_conf = [e for e in detail["timeline"] if e["action"] == "TICKET_CONFIRMED"]
     assert len(timeline_conf) == 1
-    assert (timeline_conf[0]["business_snapshot_json"] or {})["candidate_decisions"] == (persisted)
+    assert (timeline_conf[0]["business_snapshot_json"] or {})[
+        "candidate_decisions"
+    ] == (persisted)
     assert any(e["action"] == "TICKET_GRADED" for e in detail["timeline"])
 
     # 同事务通知任务落库（I8）
@@ -682,7 +721,9 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
         {
             "fault_type": "FLICKERING",
             "safety_flag": False,
-            "candidate_decisions": [_decision(ev_id, cand_id, "modified", fault_type="FLICKERING")],
+            "candidate_decisions": [
+                _decision(ev_id, cand_id, "modified", fault_type="FLICKERING")
+            ],
         },
     )
     assert r_no_note.status_code == 422
@@ -690,7 +731,10 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     assert r_no_note.json()["error"]["details"]["errors"] == [
         {
             "loc": ["body", "candidate_decisions", "0"],
-            "msg": "Value error, 改判为 FLICKERING 或 ELECTRIC_HAZARD 时必须填写 manual_note",
+            "msg": (
+                "Value error, 改判为 FLICKERING 或 ELECTRIC_HAZARD 时必须填写 "
+                "manual_note"
+            ),
             "type": "value_error",
         }
     ]
@@ -703,7 +747,9 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     ):
         r_bad = await _confirm(
             api_client,
-            await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
+            await ticket_operation_headers(
+                api_client, insp_hdr, draft["id"], "confirm"
+            ),
             draft["id"],
             {
                 "fault_type": "OCCLUDED",
@@ -730,7 +776,9 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
         {
             "fault_type": "OCCLUDED",
             "safety_flag": False,
-            "candidate_decisions": [_decision(ev_id, cand_id, "modified", fault_type="OTHER")],
+            "candidate_decisions": [
+                _decision(ev_id, cand_id, "modified", fault_type="OTHER")
+            ],
         },
     )
     assert r_wrong_type.status_code == 422
@@ -740,7 +788,9 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
 
     # AI 草稿不继承点位资产：先经 PATCH /tickets/{id} 合法关联 JS-0001 的 HIGH 资产
     assets = (
-        await api_client.get(f"/api/v1/facility-assets?lighting_point_id={pt1}", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/facility-assets?lighting_point_id={pt1}", headers=admin_hdr
+        )
     ).json()
     high_asset = next(
         a
@@ -762,14 +812,18 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
         {
             "fault_type": "OTHER",
             "safety_flag": False,
-            "candidate_decisions": [_decision(ev_id, cand_id, "modified", fault_type="OTHER")],
+            "candidate_decisions": [
+                _decision(ev_id, cand_id, "modified", fault_type="OTHER")
+            ],
         },
     )
     assert r_mod.status_code == 200, r_mod.text
     updated = r_mod.json()
     assert updated["fault_type"] == "OTHER"
     assert updated["report_source"] == "AI_CANDIDATE"  # OTHER 非禁产类型，来源不变
-    assert updated["priority"] == "P2"  # JS-0001 关联 HIGH 资产 -> R2（与 fault_type 无关）
+    assert (
+        updated["priority"] == "P2"
+    )  # JS-0001 关联 HIGH 资产 -> R2（与 fault_type 无关）
 
     rows = await _audit_rows(async_engine, draft["id"])
     conf = next(a for a in rows if a.action == "TICKET_CONFIRMED")
@@ -787,7 +841,9 @@ async def test_modified_decision_fault_type_basis_and_manual_note_guards(
     draft2 = body2["ticket"]
     (key2,) = _fault_candidates(body2["evidences"]).keys()
     assets2 = (
-        await api_client.get(f"/api/v1/facility-assets?lighting_point_id={pt2}", headers=admin_hdr)
+        await api_client.get(
+            f"/api/v1/facility-assets?lighting_point_id={pt2}", headers=admin_hdr
+        )
     ).json()
     crit_asset = next(
         a
@@ -859,7 +915,9 @@ async def test_confirm_idempotency_replay_and_payload_hash_persisted(
     payload = build_confirm_payload(body["evidences"])
     path = f"/api/v1/tickets/{draft['id']}/confirm"
 
-    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    confirm_headers = await ticket_operation_headers(
+        api_client, insp_hdr, draft["id"], "confirm"
+    )
     key = confirm_headers["Idempotency-Key"]
 
     # 缺幂等键 -> 400
@@ -884,7 +942,9 @@ async def test_confirm_idempotency_replay_and_payload_hash_persisted(
         TicketConfirmIn.model_validate(payload).model_dump(mode="json")
     )
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
-        rows = (await s.scalars(select(AuditLog).where(AuditLog.idempotency_key == key))).all()
+        rows = (
+            await s.scalars(select(AuditLog).where(AuditLog.idempotency_key == key))
+        ).all()
     assert len(rows) == 1
     row = rows[0]
     assert row.action == "TICKET_CONFIRMED"
@@ -910,7 +970,9 @@ async def test_confirm_idempotency_replay_and_payload_hash_persisted(
     r_again = await api_client.post(
         path,
         json=payload,
-        headers=await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, insp_hdr, draft["id"], "confirm"
+        ),
     )
     assert r_again.status_code == 422
     assert r_again.json()["error"]["code"] == "INVALID_STATE_TRANSITION"
@@ -953,7 +1015,9 @@ async def test_confirm_rollback_on_active_type_collision(
     (only_key,) = _fault_candidates(body["evidences"]).keys()
     assert draft["fault_type"] == "OCCLUDED"
 
-    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    confirm_headers = await ticket_operation_headers(
+        api_client, insp_hdr, draft["id"], "confirm"
+    )
     key = confirm_headers["Idempotency-Key"]
     r_conflict = await _confirm(
         api_client,
@@ -976,7 +1040,13 @@ async def test_confirm_rollback_on_active_type_collision(
     await _assert_draft_untouched(async_engine, draft["id"])
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         leaked = int(
-            (await s.scalar(select(func.count(AuditLog.id)).where(AuditLog.idempotency_key == key)))
+            (
+                await s.scalar(
+                    select(func.count(AuditLog.id)).where(
+                        AuditLog.idempotency_key == key
+                    )
+                )
+            )
             or 0
         )
     assert leaked == 0
@@ -1021,7 +1091,9 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
     )
     draft = body["ticket"]
     (only_key,) = _fault_candidates(body["evidences"]).keys()
-    confirm_headers = await ticket_operation_headers(api_client, insp_hdr, draft["id"], "confirm")
+    confirm_headers = await ticket_operation_headers(
+        api_client, insp_hdr, draft["id"], "confirm"
+    )
     key = confirm_headers["Idempotency-Key"]
 
     # T1：未提交插入占住 (point, OTHER) 活跃唯一位，独占期间不提交
@@ -1038,8 +1110,12 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
 
     asgi_app.dependency_overrides[get_session] = capture_session
     try:
-        insp = await holder.scalar(select(Account).where(Account.username == "inspector1"))
-        point = await holder.scalar(select(LightingPoint).where(LightingPoint.id == pt_id))
+        insp = await holder.scalar(
+            select(Account).where(Account.username == "inspector1")
+        )
+        point = await holder.scalar(
+            select(LightingPoint).where(LightingPoint.id == pt_id)
+        )
         assert insp is not None and point is not None
         holder.add(
             FaultTicket(
@@ -1070,7 +1146,9 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
                     "fault_type": "OTHER",
                     "safety_flag": False,
                     "candidate_decisions": [
-                        _decision(only_key[0], only_key[1], "modified", fault_type="OTHER")
+                        _decision(
+                            only_key[0], only_key[1], "modified", fault_type="OTHER"
+                        )
                     ],
                 },
             )
@@ -1112,7 +1190,13 @@ async def test_confirm_savepoint_fallback_on_concurrent_unique_violation(
     await _assert_draft_untouched(async_engine, draft["id"])
     async with AsyncSession(async_engine, expire_on_commit=False) as s:
         leaked = int(
-            (await s.scalar(select(func.count(AuditLog.id)).where(AuditLog.idempotency_key == key)))
+            (
+                await s.scalar(
+                    select(func.count(AuditLog.id)).where(
+                        AuditLog.idempotency_key == key
+                    )
+                )
+            )
             or 0
         )
     assert leaked == 0
@@ -1152,7 +1236,8 @@ async def test_legacy_draft_without_fault_candidates_cannot_confirm(
         )
         s.add(legacy)
         await s.flush()
-        # 遗留形态 1：ai_result_json 为 SQL NULL（必须 null()，None 会落成 'null'::jsonb）
+        # 遗留形态 1：ai_result_json 为 SQL NULL（必须 null()，None 会落成
+        # 'null'::jsonb）
         s.add(
             FaultEvidence(
                 ticket_id=legacy.id,
@@ -1238,13 +1323,17 @@ async def test_legacy_draft_without_fault_candidates_cannot_confirm(
         await s.flush()
         evidences = list(
             (
-                await s.scalars(select(FaultEvidence).where(FaultEvidence.ticket_id == legacy.id))
+                await s.scalars(
+                    select(FaultEvidence).where(FaultEvidence.ticket_id == legacy.id)
+                )
             ).all()
         )
         selected = next(
             e
             for e in evidences
-            if e.storage_path.endswith("ev_nonfault.png" if reference_only else "ev_null.png")
+            if e.storage_path.endswith(
+                "ev_nonfault.png" if reference_only else "ev_null.png"
+            )
         )
         for evidence in evidences:
             if evidence.id != selected.id:
@@ -1269,5 +1358,7 @@ async def test_legacy_draft_without_fault_candidates_cannot_confirm(
     assert r.status_code == 422
     err = r.json()["error"]
     assert err["code"] == "VALIDATION_ERROR"
-    assert err["details"]["field"] == ("fault_type" if reference_only else "candidate_decisions")
+    assert err["details"]["field"] == (
+        "fault_type" if reference_only else "candidate_decisions"
+    )
     await _assert_draft_untouched(async_engine, legacy_id)

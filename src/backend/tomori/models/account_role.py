@@ -1,8 +1,22 @@
+"""映射账号与角色的绑定记录。
+
+每条绑定都引用账号和角色，账号唯一约束使每个账号最多拥有一条绑定。
+记录还保存授予时间和可选的授予人。删除账号会移除其绑定，删除授予人
+会清空授予人引用，已被绑定的角色受外键保护。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, ForeignKey, Index, SmallInteger, UniqueConstraint, text
+from sqlalchemy import (
+    BigInteger,
+    ForeignKey,
+    Index,
+    SmallInteger,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from tomori.db.base import Base

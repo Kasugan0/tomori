@@ -125,10 +125,14 @@ async def _business_snapshot(engine: AsyncEngine, ticket_id: int) -> tuple[Any, 
     base = await _snapshot(engine, ticket_id)
     async with AsyncSession(engine) as session:
         repairs = (
-            await session.execute(select(RepairProcess.__table__).order_by(RepairProcess.id))
+            await session.execute(
+                select(RepairProcess.__table__).order_by(RepairProcess.id)
+            )
         ).all()
         materials = (
-            await session.execute(select(MaterialUsage.__table__).order_by(MaterialUsage.id))
+            await session.execute(
+                select(MaterialUsage.__table__).order_by(MaterialUsage.id)
+            )
         ).all()
         audits = (
             await session.execute(
@@ -155,7 +159,9 @@ async def test_dispatch_rejects_actor_revoked_after_authentication(
         api_client, async_engine, operation
     )
     if operation == "reassign":
-        headers = await ticket_operation_headers(api_client, headers, ticket_id, "reassign")
+        headers = await ticket_operation_headers(
+            api_client, headers, ticket_id, "reassign"
+        )
     else:
         headers = {**headers, "Idempotency-Key": new_idem_key("dispatch-actor")}
     actor_name = "admin" if operation == "reassign" else "tech1"
@@ -217,7 +223,9 @@ async def test_dispatch_actor_lock_serializes_disable(
     pids: dict[asyncio.Task[Any], int] = {}
     original_execute, original_commit = AsyncSession.execute, AsyncSession.commit
 
-    async def capture(session: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+    async def capture(
+        session: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         task = asyncio.current_task()
         parameters = args[0] if args else kwargs.get("params")
         if (
@@ -246,7 +254,9 @@ async def test_dispatch_actor_lock_serializes_disable(
     async def request(kind: str) -> Response:
         if kind == "disable":
             return await api_client.patch(
-                f"/api/v1/accounts/{actor_id}", headers=admin, json={"status": "DISABLED"}
+                f"/api/v1/accounts/{actor_id}",
+                headers=admin,
+                json={"status": "DISABLED"},
             )
         return await api_client.request(method, path, headers=headers, json=payload)
 
@@ -254,7 +264,9 @@ async def test_dispatch_actor_lock_serializes_disable(
     tasks.append(asyncio.create_task(request(first)))
     try:
         await asyncio.wait_for(entered.wait(), 15)
-        tasks.append(asyncio.create_task(request("write" if first == "disable" else "disable")))
+        tasks.append(
+            asyncio.create_task(request("write" if first == "disable" else "disable"))
+        )
         await asyncio.wait_for(captured.wait(), 15)
         await _wait_for_advisory_waiter(async_engine, pids[tasks[0]], pids[tasks[1]])
         release.set()
@@ -266,7 +278,9 @@ async def test_dispatch_actor_lock_serializes_disable(
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
     assert responses[0].status_code == 200, responses[0].text
-    assert responses[1].status_code == (401 if first == "disable" else 200), responses[1].text
+    assert responses[1].status_code == (401 if first == "disable" else 200), responses[
+        1
+    ].text
     if first == "disable":
         assert responses[1].json()["error"]["code"] == "TOKEN_INVALID"
         assert await _business_snapshot(async_engine, ticket_id) == before

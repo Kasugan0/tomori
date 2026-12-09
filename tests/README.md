@@ -48,15 +48,15 @@ uv run --project src/backend --no-sync playwright install chromium
 > - 共享集成夹具要求显式设置 `TEST_DATABASE_URL`（库名为 `tomori_test`）、与其原文完全相同的 `TEST_DATABASE_CONFIRM_URL`、`TEST_DATABASE_DISPOSABLE=1`、`TEST_DATABASE_INSTANCE_TOKEN`。没有默认 DSN；普通 pytest 导入和收集不连接数据库，使用数据库夹具时校验并连接，再将目标写入测试进程环境。
 > - 调用方必须自建、核验并独占临时实例，禁止指向含业务数据或共享环境的库。护栏要求字面回环 IP、显式端口、非空用户名；URL 禁止字面 `?`、`#`，且 `PGHOSTADDR`、`PGSERVICE`、`PGSERVICEFILE`、`PGOPTIONS` 必须为空或未设置。特殊凭据字符须正确百分号编码。
 > - provisioner 在自己新建且已核验身份的临时库上，预先将 `COMMENT ON DATABASE` 的完整文本设为强随机生成的 64 位小写十六进制 token，并通过相应 `INSTANCE_TOKEN` 传入；测试不会创建或覆盖标记。护栏只读查询并核对当前库名、用户名、非空服务端地址及标记。此机制不能证明实例独占、非克隆或防恶意仿造，也不能排除连接间竞态；库名与回环地址本身不能证明资源归属。
-> - 应用 Web `lifespan`（`src/backend/tomori/main.py`）保持纯净，不承担任何演示账号灌库；迁移与演示数据由一次性 CLI（`tomori init-db` / `tomori seed-demo`，`src/backend/tomori/cli.py`）及测试夹具显式管理。
-> - 数据库夹具迁移至 Alembic `head` 后，对模型元数据列出的 **19 张业务表** 执行 `TRUNCATE TABLE ... RESTART IDENTITY CASCADE`，其中包括 `operation_epoch` 与 `ticket_operation_fences`。`alembic_version` 不在清理列表中。随后在同一事务内先写入 `id=1` 和新随机 UUID 的操作纪元，再写入 3 个基础角色与 5 条 v1 `business_rules`。演示数据由对应夹具按需播种。[集成重置](integration/conftest.py#L323) · [E2E 重置](integration/e2e/conftest.py#L160)
->   - `tests/integration/conftest.py`（`asgi_app`）：用例前后均 TRUNCATE 并重建基线；当非生产环境且 `SEED_DEMO=true` 时，在独立事务中显式调用 `seed_demo_data()` 提交演示基线；
+> - 应用 Web `lifespan`（`src/backend/tomori/main.py`）保持纯净，不承担任何演示账号灌库；迁移与演示数据由一次性 CLI（`tomori init-db`，`src/backend/tomori/cli.py`）及测试夹具显式管理。
+> - 数据库夹具迁移至 Alembic `head` 后，对模型元数据列出的 **19 张应用表** 执行 `TRUNCATE TABLE ... RESTART IDENTITY CASCADE`，其中包括 `operation_epoch` 与 `ticket_operation_fences`。`alembic_version` 不在清理列表中。随后在同一事务内先写入 `id=1` 和新随机 UUID 的操作纪元，再写入 3 个基础角色与 5 条 v1 `business_rules`。演示数据由对应夹具按需播种。[集成重置](integration/conftest.py#L351) · [E2E 重置](integration/e2e/conftest.py#L180)
+>   - `tests/integration/conftest.py`（`asgi_app`）：用例前后均 TRUNCATE 并重建基线；当非生产环境且 `SEED_DEMO=true` 时，在独立事务中显式调用 `seed_demo_data(..., include_scenarios=False)`，以 SQL 的内部 `base` 档写入账号和基础档案，初始工单为空；
 >   - `tests/integration/conftest.py`（`real_commit_session`）：用例结束后 TRUNCATE 并重建基线；
->   - `tests/integration/e2e/conftest.py`（`e2e_baseline`）：会话启动前通过子进程执行 `tomori init-db`（`SEED_DEMO=false`）、TRUNCATE 重建规则并显式执行 `tomori seed-demo`；会话结束后再次 TRUNCATE 重建规则。
+>   - `tests/integration/e2e/conftest.py`（`e2e_baseline`）：会话启动前通过子进程执行 `tomori init-db`（`SEED_DEMO=false`）、TRUNCATE 重建基线，再以 `SEED_DEMO=true` 执行同一个 `tomori init-db`；测试环境未显式指定档位时只写入基础档案；会话结束后再次 TRUNCATE 重建规则。
 > - E2E 要求 `E2E_DATABASE_URL`（驱动为 `postgresql+psycopg`）、原文相同的 `E2E_CONFIRM_URL`、`E2E_DISPOSABLE=1` 和 `E2E_INSTANCE_TOKEN`；不提供默认地址，库名不能为 `tomori_dev`。E2E 夹具将同一目标传给子进程；纯 E2E 不要求 `TEST_DATABASE_*`。普通 pytest 收集不连接，但 `run_split.py` 会在收集子进程启动前验证 E2E 数据库。
 > - E2E 夹具复用父级 `tests/integration/conftest.py` 提供的跨平台数据库文件锁（`integration.e2e.guard.interprocess_file_lock`），用于串行化对 `tomori_test` 的迁移与 TRUNCATE，避免并发死锁。
 
-测试默认登录凭据由 `tests/integration/conftest.py` 从 `Settings` 动态读取（`DEMO_ADMIN_PASSWORD`、`DEMO_INSPECTOR_PASSWORD`、`DEMO_TECHNICIAN_PASSWORD` 与本地开发数据库口令统一在顶层默认配置文件 [`config/application.example.yml`](../config/application.example.yml) 声明；应用运行时与集成测试默认凭据均从配置模板读取，不嵌入这些模板默认凭据；单元测试可保留公开占位串或弱口令作为负向拒绝样例，部分集成夹具与用例亦使用独立于模板的测试专用构造密钥或口令；与 `src/backend/tomori/services/auth.py:seed_demo_data()` 一致，不同于 `src/database/seed.sql` 中的纯 SQL 演示口令）。
+测试登录使用 `Settings` 中的 `DEMO_ADMIN_PASSWORD`、`DEMO_INSPECTOR_PASSWORD` 和 `DEMO_TECHNICIAN_PASSWORD`。同一份[演示 SQL](../src/database/seed.sql)在 CLI 和测试夹具中接收这些配置生成的角色口令散列。复现含图片的完整模拟工单须在专用演示库运行 `SEED_DEMO=true uv run --project src/backend tomori init-db --profile rich`；普通集成夹具使用空工单基线。[配置模板](../config/application.example.yml) · [演示场景](../docs/05-数据设计.md#演示图片与模拟工单)
 
 ## 4. 运行测试命令
 
@@ -91,6 +91,7 @@ pnpm --dir src/frontend test:cov
 - `tests/integration/test_migration_table_guard_regression.py` 不使用 `tomori_test`，仅在显式提供独立临时 PostgreSQL 容器的 `MIGRATION_GUARD_DSN`、`MIGRATION_GUARD_CONTAINER_ID`、`MIGRATION_GUARD_TOKEN`（且端口非 `25432`）时执行；未设置时自动 `skip`。
 - `tests/integration/test_task147_seed_sql.py` 仅在设置 `TASK147_SEED_DSN`（`127.0.0.1`、显式端口且非 `25432`、库名匹配 `task147_seed_<32 位小写十六进制>`）时执行；未设置时自动 `skip`。还须设置 `TASK147_SEED_DISPOSABLE=1`、与 DSN 原文相同的 `TASK147_SEED_CONFIRM_URL` 及 `TASK147_SEED_INSTANCE_TOKEN`，并由 provisioner 预置标记。
 - `tests/integration/test_task147_migration_0005.py` 仅在设置 `TASK147_MIGRATION_OPT_IN=1` 与 `TASK147_MIGRATION_DATABASE_URL`（`postgresql+psycopg`、字面回环 IP、显式端口、库名匹配 `task147_migration_<UUID4 32 位小写十六进制>`）时执行。还须设置 `TASK147_MIGRATION_DISPOSABLE=1`、与 URL 原文相同的 `TASK147_MIGRATION_CONFIRM_URL` 及 `TASK147_MIGRATION_INSTANCE_TOKEN`，并由 provisioner 预置标记。
+- [同会话建表播种与规则降级专项](integration/test_fullfix_deploy_migration_seed.py)使用 `TASK166_OPT_IN=1`。按 `active`、`inactive`、`seed` 分别准备库名为 `task166_<用途>_<UUID4 的 32 位小写十六进制>` 的独立空库；各用途使用 `TASK166_ACTIVE`、`TASK166_INACTIVE` 或 `TASK166_SEED` 前缀，设置 `_URL`、`_CONFIRM_URL`、`_DISPOSABLE=1` 和 `_INSTANCE_TOKEN`，并预置对应标记。
 - [杆号迁移专项](integration/test_task184_pole_migration.py)和[完工约束迁移专项](integration/test_task184_completion_integrity.py)使用 `TASK184_MIGRATION_OPT_IN=1`、`TASK184_MIGRATION_DATABASE_URL`、`TASK184_MIGRATION_DISPOSABLE=1`、`TASK184_MIGRATION_CONFIRM_URL` 与 `TASK184_MIGRATION_INSTANCE_TOKEN`。URL 采用 `postgresql+psycopg`、字面回环 IP、显式端口，库名为 `task184_migration_<UUID4 32 位小写十六进制>`。每个迁移节点从各自已标记的专用空库开始，例如 `tests/integration/test_task184_completion_integrity.py::test_production_0010_history_roundtrip_constraints_and_lock_rollback`。该文件的业务 API 测试使用普通 `TEST_DATABASE_*` 夹具。
 
 ### 4.2 完整 E2E 测试（`tests/integration/e2e/run_split.py`）

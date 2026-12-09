@@ -28,14 +28,23 @@ from tomori.api.v1 import auth
 from tomori.models.audit_log import AuditLog
 from tomori.models.fault_evidence import FaultEvidence
 from tomori.models.fault_ticket import FaultTicket
-from tomori.services import ticket_service
-from tomori.services.media import validate_and_normalize_image
+from tomori.services.media_io.images import validate_and_normalize_image
 from tomori.services.media_journal import FileJournal
-from tomori.services.scope_locks import LockMode, ScopeKey, ScopeLocks, acquire_scope_locks
+from tomori.services.scope_locks import (
+    LockMode,
+    ScopeKey,
+    ScopeLocks,
+    acquire_scope_locks,
+)
+from tomori.services.tickets import service as ticket_service
+from tomori.services.tickets.ai import _run_vision_on_file
+from tomori.services.tickets.evidence import _lock_upload_files
 from tomori.workers.sla_scanner import cleanup_orphan_uploads_once
 
 AI_URL = "/api/v1/tickets/ai-candidates"
-UPLOAD_LOCK = text("SELECT pg_advisory_xact_lock(hashtextextended('tomori:upload-files', 0))")
+UPLOAD_LOCK = text(
+    "SELECT pg_advisory_xact_lock(hashtextextended('tomori:upload-files', 0))"
+)
 
 
 @dataclass(frozen=True)
@@ -48,7 +57,9 @@ class _Media:
 
     async def assert_preserved(self) -> None:
         assert await asyncio.to_thread(self.original.read_bytes) == self.original_bytes
-        assert await asyncio.to_thread(self.annotated.read_bytes) == self.annotated_bytes
+        assert (
+            await asyncio.to_thread(self.annotated.read_bytes) == self.annotated_bytes
+        )
 
 
 async def _pid(session: AsyncSession) -> int:
@@ -57,7 +68,9 @@ async def _pid(session: AsyncSession) -> int:
     return pid
 
 
-async def _wait_for_blocker(observer: AsyncSession, *, holder: int, waiter: int) -> None:
+async def _wait_for_blocker(
+    observer: AsyncSession, *, holder: int, waiter: int
+) -> None:
     assert holder != waiter
     blocked = text(
         "SELECT EXISTS (SELECT 1 FROM pg_locks AS waiting JOIN pg_locks AS holding "
@@ -72,8 +85,12 @@ async def _wait_for_blocker(observer: AsyncSession, *, holder: int, waiter: int)
             await asyncio.sleep(0.02)
 
 
-@pytest.mark.parametrize("fault", [True, False], ids=["positive-point", "zero-region-only"])
-@pytest.mark.parametrize("ai_first", [True, False], ids=["ai-commits-first", "revoke-first"])
+@pytest.mark.parametrize(
+    "fault", [True, False], ids=["positive-point", "zero-region-only"]
+)
+@pytest.mark.parametrize(
+    "ai_first", [True, False], ids=["ai-commits-first", "revoke-first"]
+)
 async def test_ai_media_gc_during_scope_revocation(
     api_client: AsyncClient,
     async_engine: AsyncEngine,
@@ -88,7 +105,9 @@ async def test_ai_media_gc_during_scope_revocation(
     scope_id = await _scope(async_engine, "inspector1", "INSPECT")
     revoke_url = f"/api/v1/scope-authorizations/{scope_id}"
     target = (
-        {"lighting_point_id": str(point["id"])} if fault else {"region_id": str(point["region_id"])}
+        {"lighting_point_id": str(point["id"])}
+        if fault
+        else {"region_id": str(point["region_id"])}
     )
     image = make_occluded_fault_png() if fault else make_night_normal_lit_png()
     expected_original = validate_and_normalize_image(
@@ -109,8 +128,8 @@ async def test_ai_media_gc_during_scope_revocation(
     inferred_media: asyncio.Future[_Media] = loop.create_future()
     at_commit = asyncio.Event()
     release_ai = asyncio.Event()
-    lock_upload = ticket_service._lock_upload_files
-    run_vision = ticket_service._run_vision_on_file
+    lock_upload = _lock_upload_files
+    run_vision = _run_vision_on_file
     commit = FileJournal.commit
 
     async def capture_upload_pid(session: AsyncSession) -> None:
@@ -136,19 +155,26 @@ async def test_ai_media_gc_during_scope_revocation(
         assert is_baseline
         candidates = payload["candidates"]
         assert candidates
-        fault_count = sum(candidate["is_fault_candidate"] is True for candidate in candidates)
+        fault_count = sum(
+            candidate["is_fault_candidate"] is True for candidate in candidates
+        )
         if fault:
             assert fault_count > 0
         else:
             assert fault_count == 0
-            assert any(candidate["visual_signal_state"] == "NORMAL_LIT" for candidate in candidates)
+            assert any(
+                candidate["visual_signal_state"] == "NORMAL_LIT"
+                for candidate in candidates
+            )
         assert annotated is not None
         assert full_path != annotated
         assert annotated == upload_dir / "vision" / f"{analysis_id}_annotated.jpg"
         original_bytes = await asyncio.to_thread(full_path.read_bytes)
         annotated_bytes = await asyncio.to_thread(annotated.read_bytes)
         assert original_bytes == expected_original
-        assert annotated_bytes.startswith(b"\xff\xd8\xff") and annotated_bytes.endswith(b"\xff\xd9")
+        assert annotated_bytes.startswith(b"\xff\xd8\xff") and annotated_bytes.endswith(
+            b"\xff\xd9"
+        )
         assert original_bytes != annotated_bytes
         inferred_media.set_result(
             _Media(full_path, original_bytes, annotated, annotated_bytes, analysis_id)
@@ -187,7 +213,11 @@ async def test_ai_media_gc_during_scope_revocation(
         upload = tasks.create_task(
             api_client.post(
                 AI_URL,
-                headers={**inspector, "Idempotency-Key": idem_key, "X-Request-ID": str(request_id)},
+                headers={
+                    **inspector,
+                    "Idempotency-Key": idem_key,
+                    "X-Request-ID": str(request_id),
+                },
                 data={**target, "scene_lighting_hint": "night"},
                 files={"files": ("inspection.png", image, "image/png")},
             )
@@ -233,7 +263,9 @@ async def test_ai_media_gc_during_scope_revocation(
             evidences = (await observer.scalars(select(FaultEvidence))).all()
             tickets = (await observer.scalars(select(FaultTicket))).all()
             audits = (
-                await observer.scalars(select(AuditLog).where(AuditLog.request_id == request_id))
+                await observer.scalars(
+                    select(AuditLog).where(AuditLog.request_id == request_id)
+                )
             ).all()
         if ai_first:
             assert response.status_code == (201 if fault else 200), response.text
@@ -242,7 +274,8 @@ async def test_ai_media_gc_during_scope_revocation(
             assert len(body["evidences"]) == 1
             assert body["evidences"][0]["id"] == evidence.id
             assert (
-                evidence.storage_path == media.original.relative_to(isolated_upload_dir).as_posix()
+                evidence.storage_path
+                == media.original.relative_to(isolated_upload_dir).as_posix()
             )
             assert str(evidence.analysis_id) == media.analysis_id
             assert evidence.sha256 == hashlib.sha256(media.original_bytes).hexdigest()
@@ -253,10 +286,14 @@ async def test_ai_media_gc_during_scope_revocation(
             else:
                 assert not tickets
                 assert evidence.ticket_id is None and body["ticket"] is None
-            (success,) = [audit for audit in audits if audit.action == "AI_CANDIDATE_GENERATED"]
+            (success,) = [
+                audit for audit in audits if audit.action == "AI_CANDIDATE_GENERATED"
+            ]
             assert success.idempotency_key == idem_key
             assert success.response_status == response.status_code
-            assert not any(audit.action == "FORBIDDEN_ACCESS_DENIED" for audit in audits)
+            assert not any(
+                audit.action == "FORBIDDEN_ACCESS_DENIED" for audit in audits
+            )
         else:
             assert response.status_code == 403, response.text
             assert response.json()["error"]["code"] == "FORBIDDEN_REGION_SCOPE"
@@ -266,13 +303,17 @@ async def test_ai_media_gc_during_scope_revocation(
             assert denied.response_status == 403
             assert denied.error_code == "FORBIDDEN_REGION_SCOPE"
             remaining = await asyncio.to_thread(
-                lambda: {path for path in isolated_upload_dir.rglob("*") if path.is_file()}
+                lambda: {
+                    path for path in isolated_upload_dir.rglob("*") if path.is_file()
+                }
             )
             assert remaining == {orphan}
 
         async with AsyncSession(async_engine) as gc, gc.begin():
             assert (
-                await cleanup_orphan_uploads_once(gc, upload_dir=isolated_upload_dir, now=gc_now)
+                await cleanup_orphan_uploads_once(
+                    gc, upload_dir=isolated_upload_dir, now=gc_now
+                )
                 == 1
             )
         assert not await asyncio.to_thread(orphan.exists)

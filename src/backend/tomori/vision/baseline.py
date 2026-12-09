@@ -62,7 +62,9 @@ def _highlight_mask(hsv: _U8, quality: ImageQuality) -> _U8:
     return cast(_U8, cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel))
 
 
-def _plausible_lamp_box(box: tuple[int, int, int, int], image_w: int, image_h: int) -> bool:
+def _plausible_lamp_box(
+    box: tuple[int, int, int, int], image_w: int, image_h: int
+) -> bool:
     """形态学先验过滤：排除过大的天空/地面块与极端细长条。"""
     x1, y1, x2, y2 = box
     w, h = x2 - x1, y2 - y1
@@ -75,7 +77,9 @@ def _plausible_lamp_box(box: tuple[int, int, int, int], image_w: int, image_h: i
     return aspect <= 6.0  # 排除电线、栏杆等细长目标
 
 
-def detect(bgr: _U8, quality: ImageQuality, gray: _U8 | None = None) -> list[RawDetection]:
+def detect(
+    bgr: _U8, quality: ImageQuality, gray: _U8 | None = None
+) -> list[RawDetection]:
     """真实检测：返回按物理证据分类的候选列表。空列表是合法结果。"""
     hsv = cast(_U8, cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
     if gray is None:
@@ -147,7 +151,9 @@ def _detect_occluded(
     gray: _U8 | None = None,
 ) -> list[RawDetection]:
     """遮挡候选：高绿植占比的区域。真实来自 HSV 色相分布。"""
-    lower = np.array([config.FOLIAGE_HUE_MIN, config.FOLIAGE_SAT_MIN, config.FOLIAGE_VAL_MIN])
+    lower = np.array(
+        [config.FOLIAGE_HUE_MIN, config.FOLIAGE_SAT_MIN, config.FOLIAGE_VAL_MIN]
+    )
     upper = np.array([config.FOLIAGE_HUE_MAX, 255, 255])
     foliage = cv2.inRange(hsv, lower, upper)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
@@ -179,7 +185,11 @@ def _detect_occluded(
                 box=box,
                 raw_class="streetlight_occluded",
                 detector_confidence=round(
-                    min(config.BASELINE_CONFIDENCE_CAP, 0.35 + metrics.green_foliage_ratio), 2
+                    min(
+                        config.BASELINE_CONFIDENCE_CAP,
+                        0.35 + metrics.green_foliage_ratio,
+                    ),
+                    2,
                 ),
                 metrics=metrics,
             )
@@ -228,7 +238,11 @@ def _detect_damaged(
                 box=box,
                 raw_class="streetlight_damaged",
                 detector_confidence=round(
-                    min(config.BASELINE_CONFIDENCE_CAP, 0.30 + metrics.edge_density * 2.0), 2
+                    min(
+                        config.BASELINE_CONFIDENCE_CAP,
+                        0.30 + metrics.edge_density * 2.0,
+                    ),
+                    2,
                 ),
                 metrics=metrics,
             )
@@ -237,7 +251,9 @@ def _detect_damaged(
 
 
 def _overlaps_any(box: tuple[int, int, int, int], existing: list[RawDetection]) -> bool:
-    return any(_overlap_ratio(box, det.box) >= config.OCCLUSION_OVERLAP_MIN for det in existing)
+    return any(
+        _overlap_ratio(box, det.box) >= config.OCCLUSION_OVERLAP_MIN for det in existing
+    )
 
 
 def _overlap_ratio(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:

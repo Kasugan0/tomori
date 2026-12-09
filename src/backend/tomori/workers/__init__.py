@@ -1,8 +1,4 @@
-"""后台异步工作协程包（SLA 超时扫描 + AI 候选 TTL 清理 + 通知队列投递重试）。
-
-采用惰性重导出以保持 `tomori.workers.notifier` 与 `tomori.workers.sla_scanner`
-在同批次并发构建期间相互独立可测；静态类型检查通过 `TYPE_CHECKING` 完整覆盖。
-"""
+"""按需导出通知投递、SLA 扫描与上传清理的工作协程。"""
 
 from __future__ import annotations
 
@@ -53,22 +49,6 @@ __all__ = [
     "sla_scanner_loop",
 ]
 
-_NOTIFIER_EXPORTS = frozenset(
-    {
-        "DEFAULT_NOTIFIER_BATCH_SIZE",
-        "DEFAULT_NOTIFIER_INTERVAL_SECONDS",
-        "PROCESSING_TIMEOUT_MINUTES",
-        "WORKER_PROCESSING_TIMEOUT_ERROR",
-        "ChannelDispatcher",
-        "DeliveryResult",
-        "compute_backoff_seconds",
-        "default_channel_dispatcher",
-        "notifier_loop",
-        "process_due_notifications_once",
-        "recover_stuck_processing_tasks",
-    }
-)
-
 _SLA_SCANNER_EXPORTS = frozenset(
     {
         "DEFAULT_AI_CANDIDATE_TTL_HOURS",
@@ -83,12 +63,12 @@ _SLA_SCANNER_EXPORTS = frozenset(
 
 
 def __getattr__(name: str) -> Any:
-    if name in _NOTIFIER_EXPORTS:
-        from tomori.workers import notifier
-
-        return getattr(notifier, name)
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     if name in _SLA_SCANNER_EXPORTS:
         from tomori.workers import sla_scanner
 
         return getattr(sla_scanner, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from tomori.workers import notifier
+
+    return getattr(notifier, name)

@@ -37,7 +37,9 @@ async def test_old_session_response_does_not_affect_new_login(
                 [a_user, a_secret],
             )
 
-            token_a = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            token_a = await page.evaluate(
+                "sessionStorage.getItem('tomori_access_token')"
+            )
             assert token_a
 
             async def intercept(route: Route) -> None:
@@ -78,7 +80,9 @@ async def test_old_session_response_does_not_affect_new_login(
             }""",
                 [b_user, b_secret],
             )
-            token_b = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            token_b = await page.evaluate(
+                "sessionStorage.getItem('tomori_access_token')"
+            )
             assert token_b and token_a != token_b
             release.set()
             await asyncio.wait_for(delivered.wait(), 10)
@@ -86,12 +90,15 @@ async def test_old_session_response_does_not_affect_new_login(
                 "status": "rejected",
                 "message": "STALE_SESSION",
             }
-            state = await page.evaluate("""async () => {
+            state = await page.evaluate(
+                """async () => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
               const auth = useAuthStore(pinia);
-              return {token: auth.token, username: auth.account?.username, path: location.pathname};
-            }""")
+              return {token: auth.token, username: """
+                """auth.account?.username, path: location.pathname};
+            }"""
+            )
             assert state == {"token": token_b, "username": b_user, "path": "/dashboard"}
             assert await page.get_by_text("旧会话注入错误").count() == 0
         finally:
@@ -149,7 +156,9 @@ async def test_concurrent_logins_preserve_newer_account(frontend_url: str) -> No
             }""",
                 list(DEMO_CREDENTIALS["admin"]),
             )
-            token_b = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            token_b = await page.evaluate(
+                "sessionStorage.getItem('tomori_access_token')"
+            )
             assert token_b
             release.set()
             await asyncio.wait_for(delivered.wait(), 10)
@@ -157,12 +166,15 @@ async def test_concurrent_logins_preserve_newer_account(frontend_url: str) -> No
                 "status": "rejected",
                 "message": "STALE_SESSION",
             }
-            state = await page.evaluate("""async () => {
+            state = await page.evaluate(
+                """async () => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
               const auth = useAuthStore(pinia);
-              return {token: auth.token, username: auth.account?.username, path: location.pathname};
-            }""")
+              return {token: auth.token, username: """
+                """auth.account?.username, path: location.pathname};
+            }"""
+            )
             assert state == {
                 "token": token_b,
                 "username": DEMO_CREDENTIALS["admin"][0],
@@ -191,7 +203,9 @@ async def test_old_logout_response_cannot_clear_new_login(frontend_url: str) -> 
                 list(DEMO_CREDENTIALS["inspector1"]),
             )
 
-            token_a = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            token_a = await page.evaluate(
+                "sessionStorage.getItem('tomori_access_token')"
+            )
             assert token_a
 
             async def intercept(route: Route) -> None:
@@ -229,7 +243,9 @@ async def test_old_logout_response_cannot_clear_new_login(frontend_url: str) -> 
             }""",
                 list(DEMO_CREDENTIALS["admin"]),
             )
-            token_b = await page.evaluate("sessionStorage.getItem('tomori_access_token')")
+            token_b = await page.evaluate(
+                "sessionStorage.getItem('tomori_access_token')"
+            )
             assert token_b
             release.set()
             await asyncio.wait_for(delivered.wait(), 10)
@@ -237,12 +253,15 @@ async def test_old_logout_response_cannot_clear_new_login(frontend_url: str) -> 
                 "status": "rejected",
                 "message": "STALE_SESSION",
             }
-            state = await page.evaluate("""async () => {
+            state = await page.evaluate(
+                """async () => {
               const {useAuthStore} = await import('/src/stores/auth.ts');
               const {pinia} = await import('/src/stores/pinia.ts');
               const auth = useAuthStore(pinia);
-              return {token: auth.token, username: auth.account?.username, path: location.pathname};
-            }""")
+              return {token: auth.token, username: """
+                """auth.account?.username, path: location.pathname};
+            }"""
+            )
             assert state == {
                 "token": token_b,
                 "username": DEMO_CREDENTIALS["admin"][0],

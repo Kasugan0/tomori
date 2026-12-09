@@ -100,15 +100,24 @@ EXPECTED_PARTIAL_PLAIN_INDEXES: frozenset[str] = frozenset(
 def test_conftest_rejects_tomori_dev_and_sqlite() -> None:
     """Safety guard must strictly reject `tomori_dev` and any SQLite URL."""
     with pytest.raises(RuntimeError, match="tomori_test"):
-        validate_test_database_url("postgresql+psycopg://tomori:pwd@127.0.0.1:25432/tomori_dev")
+        validate_test_database_url(
+            "postgresql+psycopg://tomori:pwd@127.0.0.1:25432/tomori_dev"
+        )
     with pytest.raises(RuntimeError, match="PostgreSQL"):
         validate_test_database_url("sqlite+aiosqlite:///:memory:")
 
 
 async def test_connected_to_isolated_tomori_test_pg17(db_session: AsyncSession) -> None:
-    """Confirm tests execute against real PostgreSQL 17 on `tomori_test`, never `tomori_dev`."""
-    current_db = (await db_session.execute(text("SELECT current_database()"))).scalar_one()
-    server_version = (await db_session.execute(text("SHOW server_version"))).scalar_one()
+    (
+        """Confirm tests execute against real PostgreSQL 17 on `tomori_test`, """
+        """never `tomori_dev`."""
+    )
+    current_db = (
+        await db_session.execute(text("SELECT current_database()"))
+    ).scalar_one()
+    server_version = (
+        await db_session.execute(text("SHOW server_version"))
+    ).scalar_one()
     assert current_db == "tomori_test"
     assert str(server_version).startswith("17.")
 
@@ -198,7 +207,8 @@ async def test_scope_authorization_constraint_semantics(
     )
     assert definition == (
         "CREATE UNIQUE INDEX uq_scope_authorizations_account_region_type "
-        "ON public.scope_authorizations USING btree (account_id, region_id, scope_type) "
+        "ON public.scope_authorizations USING btree (account_id, region_id, "
+        "scope_type) "
         "WHERE (is_active = true)"
     )
 
@@ -277,7 +287,10 @@ async def test_23_unique_and_38_plain_indexes(db_session: AsyncSession) -> None:
 async def test_54_timestamptz_zero_timestamp_without_tz(
     db_session: AsyncSession,
 ) -> None:
-    """MUT-14 defense: all 54 timestamp columns use `timestamptz`, 0 `timestamp without tz`."""
+    (
+        """MUT-14 defense: all 54 timestamp columns use `timestamptz`, 0 """
+        """`timestamp without tz`."""
+    )
     rows = (
         await db_session.execute(
             text(
@@ -300,7 +313,9 @@ async def test_54_timestamptz_zero_timestamp_without_tz(
 async def test_seeded_roles_and_business_rules_v1(db_session: AsyncSession) -> None:
     """Verify `0001` roles (3) and `0004_business_rules_seed` active v1 rules (5)."""
     role_codes = set(
-        (await db_session.execute(text("SELECT code FROM roles ORDER BY code"))).scalars()
+        (
+            await db_session.execute(text("SELECT code FROM roles ORDER BY code"))
+        ).scalars()
     )
     assert role_codes == {"ADMIN", "INSPECTOR", "TECHNICIAN"}
 
@@ -316,7 +331,9 @@ async def test_seeded_roles_and_business_rules_v1(db_session: AsyncSession) -> N
             )
         )
     ).all()
-    by_code = {str(code): (int(ver), bool(active), val) for code, ver, active, val in rule_rows}
+    by_code = {
+        str(code): (int(ver), bool(active), val) for code, ver, active, val in rule_rows
+    }
     assert set(by_code) == {
         "ai_candidate_ttl_hours",
         "dispatch_scoring_weights",
@@ -353,7 +370,10 @@ async def test_seeded_roles_and_business_rules_v1(db_session: AsyncSession) -> N
 
 
 def test_alembic_check_zero_model_drift(migrated_test_db: str) -> None:
-    """Execute `uv run --project src/backend alembic -c src/backend/alembic.ini check`."""
+    (
+        """Execute `uv run --project src/backend alembic -c src/backend/alembic.ini """
+        """check`."""
+    )
     env = os.environ.copy()
     env["DATABASE_URL"] = migrated_test_db
     env.setdefault(
@@ -379,7 +399,9 @@ def test_alembic_check_zero_model_drift(migrated_test_db: str) -> None:
         check=False,
     )
     combined = f"{proc.stdout}\n{proc.stderr}"
-    assert proc.returncode == 0, f"alembic check failed (rc={proc.returncode}):\n{combined}"
+    assert proc.returncode == 0, (
+        f"alembic check failed (rc={proc.returncode}):\n{combined}"
+    )
     assert "No new upgrade operations detected." in combined
 
 
@@ -400,7 +422,8 @@ async def observe_real_commit_cleanup(async_engine: AsyncEngine) -> AsyncIterato
                 (
                     await conn.execute(
                         text(
-                            "SELECT rule_code, version, rule_value, description, is_active "
+                            "SELECT rule_code, version, rule_value, description, "
+                            "is_active "
                             "FROM business_rules ORDER BY rule_code, version"
                         )
                     )
@@ -415,7 +438,10 @@ async def observe_real_commit_cleanup(async_engine: AsyncEngine) -> AsyncIterato
                 await conn.execute(text("SELECT id, epoch::text FROM operation_epoch"))
             ).one()
             assert epoch_id == 1
-            assert await conn.scalar(text("SELECT count(*) FROM ticket_operation_fences")) == 0
+            assert (
+                await conn.scalar(text("SELECT count(*) FROM ticket_operation_fences"))
+                == 0
+            )
             return roles, rules, version, UUID(epoch)
 
     roles, rules, version, epoch = await snapshot()
@@ -443,21 +469,27 @@ async def test_mode_b_real_commit_truncates_and_reseeds_preserving_alembic(
     await session.execute(text("UPDATE roles SET name = 'cleanup test'"))
     await session.execute(
         text(
-            "INSERT INTO business_rules (rule_code, version, rule_value, description, is_active) "
+            "INSERT INTO business_rules (rule_code, version, rule_value, "
+            "description, is_active) "
             "SELECT rule_code, 2, rule_value, description, false FROM business_rules"
         )
     )
     await session.execute(
         text(
-            "INSERT INTO ticket_operation_fences (epoch, owner_account_id, ticket_id, generation) "
+            "INSERT INTO ticket_operation_fences (epoch, owner_account_id, "
+            "ticket_id, generation) "
             "SELECT epoch, 1, 1, 7 FROM operation_epoch WHERE id = 1"
         )
     )
     await session.commit()
 
     async with async_engine.connect() as conn:
-        roles = await conn.scalar(text("SELECT count(*) FROM roles WHERE name = 'cleanup test'"))
-        rules = await conn.scalar(text("SELECT count(*) FROM business_rules WHERE version = 2"))
+        roles = await conn.scalar(
+            text("SELECT count(*) FROM roles WHERE name = 'cleanup test'")
+        )
+        rules = await conn.scalar(
+            text("SELECT count(*) FROM business_rules WHERE version = 2")
+        )
         fence = (
             await conn.execute(text("SELECT generation FROM ticket_operation_fences"))
         ).scalar_one()

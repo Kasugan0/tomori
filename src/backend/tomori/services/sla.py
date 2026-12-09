@@ -2,8 +2,10 @@
 
 严格遵循 `docs/DESIGN.md` §3.3 与 `docs/API.md` §2.5 / §9.1 / §9.2：
 - 唯一法定时限 = 48 小时（2880 分钟），自 `T_discover` (`confirmed_at`) 起算；
-- `response_deadline_at` 在现行基线下默认 `None`（仅配置正整数 `response_minutes` 时计算）；
-- `P4`「观察」同等受 48h 约束，不得免除（`MUT-17`）；`regrade` / 改派不顺延 `repair_deadline_at`；
+- `response_deadline_at` 在现行基线下默认 `None`（仅配置正整数 `response_minutes`
+时计算）；
+- `P4`「观察」同等受 48h 约束，不得免除（`MUT-17`）；`regrade` / 改派不顺延
+`repair_deadline_at`；
 - `run_sla_scan` 三段处理：
   1) 响应阶段超时标记（`is_sla_overdue=false` 幂等守卫，`DISPATCH_RESPONSE_TIMEOUT`
      通知 + `SLA_TIMEOUT_MARKED` 审计）；
@@ -11,7 +13,8 @@
      `DISPATCHED` / `IN_REPAIR` / `MANUAL_REVIEW`，允许响应超时升级为维修超时，
      `REPAIR_SLA_TIMEOUT` 通知区域 ADMIN 与在途维修员 + `SLA_TIMEOUT_MARKED` 审计）；
   3) 派工接单超 `accept_deadline_at` 防死锁回收（`state_machine.transition_dispatch` 置
-     `TIMEOUT_REASSIGNED` + `state_machine.transition_ticket` 推回 `PENDING_DISPATCH`）。
+     `TIMEOUT_REASSIGNED` + `state_machine.transition_ticket` 推回
+     `PENDING_DISPATCH`）。
 - 严禁依赖 `fastapi`，所有时间戳统一采用 tz-aware `datetime.now(UTC)`。
 """
 
@@ -20,9 +23,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta
-from typing import Any, Final
+from typing import Any, Final, Literal
 
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomori.db.types import ensure_utc
@@ -74,7 +77,8 @@ def compute_deadlines(
     confirmed_at: datetime,
     sla_policy: Mapping[str, Any] | None = None,
 ) -> tuple[datetime | None, datetime]:
-    """根据 `sla_policy` 计算 `(response_deadline_at, repair_deadline_at)`（全等级统一适用）。"""
+    """根据 `sla_policy` 计算 `(response_deadline_at,
+    repair_deadline_at)`（全等级统一适用）。"""
     base_time = ensure_utc(confirmed_at)
     policy = sla_policy if sla_policy is not None else DEFAULT_SLA_POLICY
 
@@ -84,7 +88,10 @@ def compute_deadlines(
             INVALID_RULE_PAYLOAD,
             "sla_policy.statutory_deadline_hours 必须为整数 48；"
             "请由运维创建并启用新的 48 小时 SLA 规则后重试。",
-            {"statutory_deadline_hours": raw_hours, "expected_statutory_deadline_hours": 48},
+            {
+                "statutory_deadline_hours": raw_hours,
+                "expected_statutory_deadline_hours": 48,
+            },
         )
 
     response_minutes = policy.get("response_minutes")
@@ -111,7 +118,8 @@ def compute_accept_deadline(
     repair_deadline_at: datetime,
     sla_policy: Mapping[str, Any] | None = None,
 ) -> datetime:
-    """计算派工接单防死锁时限（`response_minutes=null` 时取所属票 `repair_deadline_at`）。"""
+    """计算派工接单防死锁时限（`response_minutes=null` 时取所属票
+    `repair_deadline_at`）。"""
     disp_utc = ensure_utc(dispatched_at)
     repair_utc = ensure_utc(repair_deadline_at)
     policy = sla_policy if sla_policy is not None else DEFAULT_SLA_POLICY
@@ -142,18 +150,15 @@ async def run_sla_scan(
     request_id: str | uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> dict[str, int]:
-    """执行三段幂等 SLA 扫描；marked_overdue 统计阶段标记次数。
+    """执行三段幂等 SLA 扫描，并由调用者提交事务。
 
-    跳过的锁定行在后续扫描重试，持续锁竞争下不保证公平性或处理时限。
+    marked_overdue 统计阶段标记次数，同一张票可先后计入响应和维修阶段。
+    跳过的锁定行在后续扫描重试，持续锁竞争下处理时限可能延长。
     """
     current_time = ensure_utc(now)
     scan_request_id = request_id if request_id is not None else uuid.uuid4()
-    marked_overdue = 0
-    timeout_reassigned = 0
-    notifications_created = 0
 
-    # 段 1：响应阶段超时（现行郑州基线下 response_deadline_at 为 NULL，零命中；保留兼容）
-    resp_stmt = (
+    response_query = (
         select(FaultTicket)
         .where(
             FaultTicket.status.in_(_RESPONSE_OVERDUE_STATUSES),
@@ -165,91 +170,96 @@ async def run_sla_scan(
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
     )
-    resp_tickets = list((await session.scalars(resp_stmt)).all())
-    for ticket in resp_tickets:
-        ticket.is_sla_overdue = True
-        ticket.overdue_stage = "RESPONSE"
-        ticket.overdue_marked_at = current_time
-        marked_overdue += 1
+    response_count, response_notifications = await _mark_overdue(
+        session,
+        response_query,
+        "RESPONSE",
+        current_time,
+        actor_account_id,
+        scan_request_id,
+    )
 
-        admin_ids = await list_region_admin_ids(session, ticket.region_id, now=current_time)
-        tasks = enqueue_notifications(
-            session,
-            admin_ids,
-            "DISPATCH_RESPONSE_TIMEOUT",
-            f"工单 {ticket.ticket_no} 响应阶段超时",
-            f"工单 {ticket.ticket_no} 已超过响应截止时间，请及时关注。",
-            related_ticket_id=ticket.id,
-            payload_json={
-                "ticket_id": ticket.id,
-                "overdue_stage": "RESPONSE",
-                "deep_link": ticket_deep_link(ticket.id),
-            },
-        )
-        notifications_created += len(tasks)
-        session.add(
-            build_audit_entry(
-                action="SLA_TIMEOUT_MARKED",
-                resource_type="FAULT_TICKET",
-                resource_id=ticket.id,
-                ticket_id=ticket.id,
-                actor_account_id=actor_account_id,
-                path="/api/v1/sla/scan",
-                request_id=scan_request_id,
-                snapshot={
-                    "ticket_no": ticket.ticket_no,
-                    "status": ticket.status,
-                    "priority": ticket.priority,
-                    "overdue_stage": "RESPONSE",
-                    "response_deadline_at": ticket.response_deadline_at,
-                },
-            )
-        )
-    if resp_tickets:
-        await session.flush()
-
-    # 段 2：法定 48h 维修养护/督促超时（含 MANUAL_REVIEW、含 P4 观察 —— MUT-15 / MUT-17 守卫）
-    repair_stmt = (
+    repair_query = (
         select(FaultTicket)
         .where(
             FaultTicket.status.in_(_REPAIR_OVERDUE_STATUSES),
             FaultTicket.repair_deadline_at.is_not(None),
             FaultTicket.repair_deadline_at < current_time,
-            (FaultTicket.is_sla_overdue.is_(False) | (FaultTicket.overdue_stage == "RESPONSE")),
+            (
+                FaultTicket.is_sla_overdue.is_(False)
+                | (FaultTicket.overdue_stage == "RESPONSE")
+            ),
         )
         .order_by(FaultTicket.id.asc())
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
     )
-    repair_tickets = list((await session.scalars(repair_stmt)).all())
-    for ticket in repair_tickets:
-        ticket.is_sla_overdue = True
-        ticket.overdue_stage = "REPAIR"
-        ticket.overdue_marked_at = current_time
-        marked_overdue += 1
+    repair_count, repair_notifications = await _mark_overdue(
+        session, repair_query, "REPAIR", current_time, actor_account_id, scan_request_id
+    )
+    timeout_count, timeout_notifications = await _reclaim_expired_dispatches(
+        session, current_time, actor_account_id, scan_request_id
+    )
+    await session.flush()
+    return {
+        "marked_overdue": response_count + repair_count,
+        "timeout_reassigned": timeout_count,
+        "notifications_created": response_notifications
+        + repair_notifications
+        + timeout_notifications,
+    }
 
-        admin_ids = await list_region_admin_ids(session, ticket.region_id, now=current_time)
-        active_dispatch = await session.scalar(
-            select(DispatchRecord).where(
-                DispatchRecord.ticket_id == ticket.id,
-                DispatchRecord.status.in_(("PENDING_ACCEPT", "ACCEPTED")),
-            )
+
+async def _mark_overdue(
+    session: AsyncSession,
+    query: Select[tuple[FaultTicket]],
+    stage: Literal["RESPONSE", "REPAIR"],
+    current_time: datetime,
+    actor_account_id: int | None,
+    request_id: str | uuid.UUID,
+) -> tuple[int, int]:
+    tickets = (await session.scalars(query)).all()
+    notifications_created = 0
+    for ticket in tickets:
+        ticket.is_sla_overdue = True
+        ticket.overdue_stage = stage
+        ticket.overdue_marked_at = current_time
+
+        recipients = await list_region_admin_ids(
+            session, ticket.region_id, now=current_time
         )
-        recipients = list(admin_ids)
-        if active_dispatch is not None:
-            recipients.append(active_dispatch.technician_account_id)
+        active_dispatch_id = None
+        if stage == "REPAIR":
+            active_dispatch = await session.scalar(
+                select(DispatchRecord).where(
+                    DispatchRecord.ticket_id == ticket.id,
+                    DispatchRecord.status.in_(("PENDING_ACCEPT", "ACCEPTED")),
+                )
+            )
+            if active_dispatch is not None:
+                recipients = [*recipients, active_dispatch.technician_account_id]
+                active_dispatch_id = active_dispatch.id
+            event = "REPAIR_SLA_TIMEOUT"
+            title = f"工单 {ticket.ticket_no} 超过维修期限"
+            message = f"工单 {ticket.ticket_no} 已超过维修期限，请尽快处理。"
+            deadline = {"repair_deadline_at": ticket.repair_deadline_at}
+        else:
+            event = "DISPATCH_RESPONSE_TIMEOUT"
+            title = f"工单 {ticket.ticket_no} 响应阶段超时"
+            message = f"工单 {ticket.ticket_no} 已超过响应截止时间，请及时关注。"
+            deadline = {"response_deadline_at": ticket.response_deadline_at}
 
         tasks = enqueue_notifications(
             session,
             recipients,
-            "REPAIR_SLA_TIMEOUT",
-            f"工单 {ticket.ticket_no} 超过维修期限",
-            f"工单 {ticket.ticket_no} 已超过维修期限，请尽快处理。",
+            event,
+            title,
+            message,
             related_ticket_id=ticket.id,
-            related_dispatch_id=active_dispatch.id if active_dispatch else None,
+            related_dispatch_id=active_dispatch_id,
             payload_json={
                 "ticket_id": ticket.id,
-                "overdue_stage": "REPAIR",
+                "overdue_stage": stage,
                 "deep_link": ticket_deep_link(ticket.id),
             },
         )
@@ -262,22 +272,29 @@ async def run_sla_scan(
                 ticket_id=ticket.id,
                 actor_account_id=actor_account_id,
                 path="/api/v1/sla/scan",
-                request_id=scan_request_id,
+                request_id=request_id,
                 snapshot={
                     "ticket_no": ticket.ticket_no,
                     "status": ticket.status,
                     "priority": ticket.priority,
-                    "overdue_stage": "REPAIR",
-                    "repair_deadline_at": ticket.repair_deadline_at,
+                    "overdue_stage": stage,
+                    **deadline,
                 },
             )
         )
-    if repair_tickets:
+    if tickets:
         await session.flush()
+    return len(tickets), notifications_created
 
-    # 段 3：派工接单超时防死锁回收（PENDING_ACCEPT -> TIMEOUT_REASSIGNED + 票推回 PENDING_DISPATCH）
-    # 锁序与业务路径统一为 ticket -> dispatch：先无锁取候选 ID，
-    # 逐条先锁工单再锁派工并复核谓词（ticket_id 为不可变外键，可安全先读）
+
+async def _reclaim_expired_dispatches(
+    session: AsyncSession,
+    current_time: datetime,
+    actor_account_id: int | None,
+    scan_request_id: str | uuid.UUID,
+) -> tuple[int, int]:
+    timeout_reassigned = 0
+    notifications_created = 0
     timeout_dispatch_ids = list(
         (
             await session.scalars(
@@ -291,33 +308,11 @@ async def run_sla_scan(
         ).all()
     )
     for disp_id in timeout_dispatch_ids:
-        probe = await session.scalar(
-            select(DispatchRecord.ticket_id).where(DispatchRecord.id == disp_id)
-        )
-        if probe is None:
+        locked = await _lock_expired_dispatch(session, disp_id, current_time)
+        if locked is None:
             continue
-        disp_ticket = await session.scalar(
-            select(FaultTicket)
-            .where(FaultTicket.id == probe)
-            .with_for_update(skip_locked=True)
-            .execution_options(populate_existing=True)
-        )
-        if disp_ticket is None:
-            continue
-        disp = await session.scalar(
-            select(DispatchRecord)
-            .where(DispatchRecord.id == disp_id)
-            .with_for_update(skip_locked=True)
-            .execution_options(populate_existing=True)
-        )
-        if (
-            disp is None
-            or disp.ticket_id != probe
-            or disp.status != "PENDING_ACCEPT"
-            or ensure_utc(disp.accept_deadline_at) >= current_time
-        ):
-            continue
-        ticket_is_dispatched = disp_ticket is not None and disp_ticket.status == "DISPATCHED"
+        disp_ticket, disp = locked
+        ticket_is_dispatched = disp_ticket.status == "DISPATCHED"
 
         await transition_dispatch(
             session,
@@ -329,7 +324,7 @@ async def run_sla_scan(
             now=current_time,
             request_id=scan_request_id,
             audit_meta={"path": "/api/v1/sla/scan"},
-            persist_audit=not ticket_is_dispatched,
+            persist_audit=True,
         )
         timeout_reassigned += 1
 
@@ -349,14 +344,17 @@ async def run_sla_scan(
                     action="DISPATCH_TIMEOUT_REASSIGNED",
                     now=current_time,
                     request_id=scan_request_id,
-                    persist_audit=False,
+                    audit_meta={"path": "/api/v1/sla/scan"},
+                    persist_audit=True,
                 )
 
-        if ticket_is_dispatched and disp_ticket is not None:
+        if ticket_is_dispatched:
             admin_ids = await list_region_admin_ids(
                 session, disp_ticket.region_id, now=current_time
             )
-            unique_recipients = list(dict.fromkeys([*admin_ids, disp.technician_account_id]))
+            unique_recipients = list(
+                dict.fromkeys([*admin_ids, disp.technician_account_id])
+            )
             await transition_ticket(
                 session,
                 disp_ticket,
@@ -375,9 +373,37 @@ async def run_sla_scan(
             )
             notifications_created += len(unique_recipients)
 
-    await session.flush()
-    return {
-        "marked_overdue": marked_overdue,
-        "timeout_reassigned": timeout_reassigned,
-        "notifications_created": notifications_created,
-    }
+    return timeout_reassigned, notifications_created
+
+
+async def _lock_expired_dispatch(
+    session: AsyncSession, dispatch_id: int, current_time: datetime
+) -> tuple[FaultTicket, DispatchRecord] | None:
+    """按工单、派工顺序跳过锁定行，并在持锁后复核到期条件。"""
+    probe = await session.scalar(
+        select(DispatchRecord.ticket_id).where(DispatchRecord.id == dispatch_id)
+    )
+    if probe is None:
+        return None
+    disp_ticket = await session.scalar(
+        select(FaultTicket)
+        .where(FaultTicket.id == probe)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    if disp_ticket is None:
+        return None
+    disp = await session.scalar(
+        select(DispatchRecord)
+        .where(DispatchRecord.id == dispatch_id)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        disp is None
+        or disp.ticket_id != probe
+        or disp.status != "PENDING_ACCEPT"
+        or ensure_utc(disp.accept_deadline_at) >= current_time
+    ):
+        return None
+    return disp_ticket, disp

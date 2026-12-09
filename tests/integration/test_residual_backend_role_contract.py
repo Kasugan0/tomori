@@ -20,7 +20,7 @@ from tomori.models.maintenance_region import MaintenanceRegion
 from tomori.models.scope_authorization import ScopeAuthorization
 from tomori.schemas.ticket import TicketConfirmIn
 from tomori.services.exceptions import AppError
-from tomori.services.ticket_service import confirm_ticket_flow
+from tomori.services.tickets.lifecycle import confirm_ticket_flow
 
 
 async def _snapshot(engine: AsyncEngine, ticket_id: int) -> tuple[Any, ...]:
@@ -38,7 +38,9 @@ async def _snapshot(engine: AsyncEngine, ticket_id: int) -> tuple[Any, ...]:
         successes = frozenset(
             row.id
             for row in (
-                await session.scalars(select(AuditLog).where(AuditLog.ticket_id == ticket_id))
+                await session.scalars(
+                    select(AuditLog).where(AuditLog.ticket_id == ticket_id)
+                )
             ).all()
             if row.response_status is not None and 200 <= row.response_status < 300
         )
@@ -58,7 +60,9 @@ async def _scope(engine: AsyncEngine, username: str, scope_type: str) -> int:
         scope = await session.scalar(
             select(ScopeAuthorization)
             .join(Account, Account.id == ScopeAuthorization.account_id)
-            .join(MaintenanceRegion, MaintenanceRegion.id == ScopeAuthorization.region_id)
+            .join(
+                MaintenanceRegion, MaintenanceRegion.id == ScopeAuthorization.region_id
+            )
             .where(
                 Account.username == username,
                 ScopeAuthorization.scope_type == scope_type,
@@ -76,7 +80,9 @@ async def test_confirm_requires_inspector_and_region(
     inspector, ticket_id, payload = await _draft(api_client)
     admin_login = await login_user(api_client, "admin")
     admin = {"Authorization": f"Bearer {admin_login['access_token']}"}
-    fence = await api_client.get(f"/api/v1/tickets/{ticket_id}/operation-fence", headers=inspector)
+    fence = await api_client.get(
+        f"/api/v1/tickets/{ticket_id}/operation-fence", headers=inspector
+    )
     assert fence.status_code == 200, fence.text
     snapshot = fence.json()
     before = await _snapshot(async_engine, ticket_id)
@@ -147,12 +153,16 @@ async def test_confirm_requires_inspector_and_region(
     confirmed = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers=await ticket_operation_headers(api_client, inspector, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, inspector, ticket_id, "confirm"
+        ),
     )
     assert confirmed.status_code == 200, confirmed.text
     async with AsyncSession(async_engine) as session:
         ticket = await session.get(FaultTicket, ticket_id)
-        actor = await session.scalar(select(Account).where(Account.username == "inspector1"))
+        actor = await session.scalar(
+            select(Account).where(Account.username == "inspector1")
+        )
         assert ticket is not None and actor is not None
         assert ticket.status == "PENDING_DISPATCH"
         assert ticket.confirmed_by_inspector is True
@@ -166,7 +176,9 @@ async def test_dispatch_requires_manage_scope(
     confirmed = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/confirm",
         json=payload,
-        headers=await ticket_operation_headers(api_client, inspector, ticket_id, "confirm"),
+        headers=await ticket_operation_headers(
+            api_client, inspector, ticket_id, "confirm"
+        ),
     )
     assert confirmed.status_code == 200, confirmed.text
     admin = await auth_headers_for(api_client, "admin")
@@ -174,7 +186,9 @@ async def test_dispatch_requires_manage_scope(
         f"/api/v1/tickets/{ticket_id}/dispatch-candidates", headers=admin
     )
     assert candidates.status_code == 200, candidates.text
-    candidate = next(c for c in candidates.json()["candidates"] if c["username"] == "tech1")
+    candidate = next(
+        c for c in candidates.json()["candidates"] if c["username"] == "tech1"
+    )
     dispatch_payload = {
         "technician_account_id": candidate["account_id"],
         "scope_authorization_id": candidate["scope_authorization_id"],
@@ -188,7 +202,9 @@ async def test_dispatch_requires_manage_scope(
     denied = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/dispatch",
         json=dispatch_payload,
-        headers=await ticket_operation_headers(api_client, admin, ticket_id, "dispatch"),
+        headers=await ticket_operation_headers(
+            api_client, admin, ticket_id, "dispatch"
+        ),
     )
     assert denied.status_code == 403, denied.text
     assert denied.json()["error"]["code"] == "FORBIDDEN_REGION_SCOPE"
@@ -201,7 +217,9 @@ async def test_dispatch_requires_manage_scope(
     dispatched = await api_client.post(
         f"/api/v1/tickets/{ticket_id}/dispatch",
         json=dispatch_payload,
-        headers=await ticket_operation_headers(api_client, admin, ticket_id, "dispatch"),
+        headers=await ticket_operation_headers(
+            api_client, admin, ticket_id, "dispatch"
+        ),
     )
     assert dispatched.status_code == 201, dispatched.text
     async with AsyncSession(async_engine) as session:

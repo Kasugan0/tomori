@@ -1,12 +1,17 @@
 """Run the browser sync, async, and seed suites in isolated processes.
 
 Usage:
-  uv run --no-sync --project src/backend python tests/integration/e2e/run_split.py --log-dir logs
-  uv run --no-sync --project src/backend python tests/integration/e2e/run_split.py --guard-status
-  uv run --no-sync --project src/backend python tests/integration/e2e/run_split.py --claim-lock
-  uv run --no-sync --project src/backend python tests/integration/e2e/run_split.py --release-lock
+  uv run --no-sync --project src/backend python\
+ tests/integration/e2e/run_split.py --log-dir logs
+  uv run --no-sync --project src/backend python\
+ tests/integration/e2e/run_split.py --guard-status
+  uv run --no-sync --project src/backend python\
+ tests/integration/e2e/run_split.py --claim-lock
+  uv run --no-sync --project src/backend python\
+ tests/integration/e2e/run_split.py --release-lock
 
-Each test process has a separate baseline, logs, screenshots, and pure-Python 4-port E2E lease.
+Each test process has a separate baseline, logs, screenshots, and\
+ pure-Python 4-port E2E lease.
 """
 
 from __future__ import annotations
@@ -74,7 +79,9 @@ class Collection:
             name = item.nodeid
             obj = getattr(item, "obj", None)
             is_async = isinstance(item, PytestAsyncioFunction)
-            is_coroutine = inspect.iscoroutinefunction(inspect.unwrap(obj)) if obj else False
+            is_coroutine = (
+                inspect.iscoroutinefunction(inspect.unwrap(obj)) if obj else False
+            )
             if is_async != is_coroutine:
                 self.errors.append(f"ambiguous async classification: {name}")
             if name in self.items:
@@ -119,7 +126,9 @@ def _child(mode: str, log_dir: Path, expected: dict[str, str] | None) -> int:
     status = int(pytest.main(args, plugins=[collection]))
     if mode == "collect":
         (log_dir / "collection.json").write_text(
-            json.dumps({"items": collection.items, "errors": collection.errors}, indent=2),
+            json.dumps(
+                {"items": collection.items, "errors": collection.errors}, indent=2
+            ),
             encoding="utf-8",
         )
     return status if not collection.errors else 2
@@ -127,9 +136,13 @@ def _child(mode: str, log_dir: Path, expected: dict[str, str] | None) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Split E2E runner (sync, async, seed) with 4-port and tomori_test guard",
+        description=(
+            "Split E2E runner (sync, async, seed) with 4-port and tomori_test guard"
+        ),
     )
-    parser.add_argument("--log-dir", type=Path, help="New directory for split E2E logs/artifacts")
+    parser.add_argument(
+        "--log-dir", type=Path, help="New directory for split E2E logs/artifacts"
+    )
     parser.add_argument("--child", choices=("collect", "run"))
     parser.add_argument("--manifest", type=Path)
 
@@ -137,7 +150,10 @@ def build_parser() -> argparse.ArgumentParser:
     guard_group.add_argument(
         "--guard-status",
         action="store_true",
-        help="Inspect E2E lock metadata, 4 E2E ports (18142/15174/18143/15175), and tomori_test DB",
+        help=(
+            "Inspect E2E lock metadata, 4 E2E ports (18142/15174/18143/15175), and "
+            "tomori_test DB"
+        ),
     )
     guard_group.add_argument(
         "--claim-lock",
@@ -149,7 +165,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Verify 4 E2E ports stopped and release residual .team/runtime/e2e.lock",
     )
-    parser.add_argument("--owner", default=None, help="Lease owner name for --claim/--release-lock")
+    parser.add_argument(
+        "--owner", default=None, help="Lease owner name for --claim/--release-lock"
+    )
     parser.add_argument(
         "--force",
         action="store_true",
@@ -182,18 +200,25 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     if args.log_dir is None:
         parser.error(
-            "--log-dir is required unless --guard-status/--claim-lock/--release-lock is set"
+            "--log-dir is required unless "
+            "--guard-status/--claim-lock/--release-lock is set"
         )
 
     if version("pytest-asyncio") != SUPPORTED_PYTEST_ASYNCIO:
-        raise RuntimeError("Unsupported pytest-asyncio version; review collection classification")
+        raise RuntimeError(
+            "Unsupported pytest-asyncio version; review collection classification"
+        )
     log_dir = args.log_dir.resolve()
     if not args.child:
         log_dir.mkdir(parents=True, exist_ok=False)
     else:
         log_dir.mkdir(parents=True, exist_ok=True)
     if args.child:
-        expected = json.loads(args.manifest.read_text(encoding="utf-8")) if args.manifest else None
+        expected = (
+            json.loads(args.manifest.read_text(encoding="utf-8"))
+            if args.manifest
+            else None
+        )
         return child(args.child, log_dir, expected)
 
     database_url = e2e_guard.resolve_e2e_database_url()
@@ -214,10 +239,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
     if collected.returncode != 0:
         print(f"collection exit={collected.returncode}; see {log_dir / 'collect.log'}")
         return collected.returncode
-    manifest: dict[str, Any] = json.loads((log_dir / "collection.json").read_text(encoding="utf-8"))
+    manifest: dict[str, Any] = json.loads(
+        (log_dir / "collection.json").read_text(encoding="utf-8")
+    )
     items: dict[str, str] = manifest["items"]
     kinds = ("sync", "async", "seed")
-    groups = {kind: [name for name, value in items.items() if value == kind] for kind in kinds}
+    groups = {
+        kind: [name for name, value in items.items() if value == kind] for kind in kinds
+    }
     partitions = [set(groups[kind]) for kind in kinds]
     if (
         manifest["errors"]
@@ -235,13 +264,19 @@ def _main(argv: Sequence[str] | None = None) -> int:
         group_dir.mkdir(parents=True, exist_ok=True)
         group_manifest = group_dir / "manifest.json"
         group_manifest.write_text(
-            json.dumps({name: kind for name in groups[kind]}, indent=2), encoding="utf-8"
+            json.dumps(dict.fromkeys(groups[kind], kind), indent=2), encoding="utf-8"
         )
-        state: dict[str, int | str | None] = {"claim": None, "pytest": None, "release": None}
+        state: dict[str, int | str | None] = {
+            "claim": None,
+            "pytest": None,
+            "release": None,
+        }
         exits[kind] = state
 
         def save_state() -> None:
-            (log_dir / "exit-codes.json").write_text(json.dumps(exits, indent=2), encoding="utf-8")
+            (log_dir / "exit-codes.json").write_text(
+                json.dumps(exits, indent=2), encoding="utf-8"
+            )
 
         with (group_dir / "guard.log").open("w", encoding="utf-8") as guard:
             try:
@@ -269,7 +304,10 @@ def _main(argv: Sequence[str] | None = None) -> int:
                             str(group_manifest),
                         ],
                         cwd=ROOT,
-                        env={**env, "TOMORI_E2E_SEED_GROUP": "1" if kind == "seed" else "0"},
+                        env={
+                            **env,
+                            "TOMORI_E2E_SEED_GROUP": "1" if kind == "seed" else "0",
+                        },
                         stdout=output,
                         stderr=subprocess.STDOUT,
                         timeout=GROUP_TIMEOUT,

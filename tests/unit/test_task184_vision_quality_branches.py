@@ -11,10 +11,16 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from tomori.vision.dataset_prep import DatasetPrepConfig, DatasetSourceSpec, prepare_dataset
+from tomori.vision.dataset_prep import (
+    DatasetPrepConfig,
+    DatasetSourceSpec,
+    prepare_dataset,
+)
 
 
-def test_damaged_lamp_iou_and_center_are_independent(tmp_path: Path, monkeypatch: Any) -> None:
+def test_damaged_lamp_iou_and_center_are_independent(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     source = tmp_path / "source"
     (source / "train" / "images").mkdir(parents=True)
     (source / "train" / "labels").mkdir(parents=True)
@@ -30,7 +36,9 @@ def test_damaged_lamp_iou_and_center_are_independent(tmp_path: Path, monkeypatch
         **{f"support_{i}": [0.5, 0.5, 0.4, 0.4] for i in range(3)},
     }
     for index, stem in enumerate(lamps):
-        pixels = np.random.default_rng(index).integers(0, 256, (256, 256, 3), dtype=np.uint8)
+        pixels = np.random.default_rng(index).integers(
+            0, 256, (256, 256, 3), dtype=np.uint8
+        )
         Image.fromarray(pixels).save(source / "train" / "images" / f"{stem}.jpg")
         (source / "train" / "labels" / f"{stem}.txt").write_text(
             "0 0.2 0.2 0.1 0.1\n1 0.8 0.2 0.1 0.1\n2 0.5 0.5 0.4 0.4\n",
@@ -64,9 +72,16 @@ def test_damaged_lamp_iou_and_center_are_independent(tmp_path: Path, monkeypatch
     assert stats["damaged_dropped_nonlamp_images"] == 1
 
     labels = list((result.output_dir / "labels").rglob("*.txt"))
-    for stem, expected in (("iou_only", True), ("center_only", True), ("neither", False)):
+    for stem, expected in (
+        ("iou_only", True),
+        ("center_only", True),
+        ("neither", False),
+    ):
         matches = [path for path in labels if stem in path.stem]
         assert len(matches) == 1
-        classes = [line.split()[0] for line in matches[0].read_text(encoding="utf-8").splitlines()]
+        classes = [
+            line.split()[0]
+            for line in matches[0].read_text(encoding="utf-8").splitlines()
+        ]
         assert "0" in classes and "1" in classes
         assert ("2" in classes) is expected

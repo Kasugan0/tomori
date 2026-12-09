@@ -1,3 +1,11 @@
+"""映射照明点位的故障单及其上报、确认、分级和处置状态。
+
+工单编号唯一，同一点位的同类故障最多有一张尚未关闭或取消的故障单，且 AI 候选
+来源不得为闪烁或电气隐患类型。未经巡检员确认的故障单只能处于候选待确认或已取消
+状态，确认后必须记录巡检员账号和确认时间；人工复核、取消、关闭及 SLA 逾期标记均须
+与对应原因或时间戳字段保持一致。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -54,7 +62,9 @@ class FaultTicket(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     priority: Mapped[str | None] = mapped_column(String(4), nullable=True)
     grading_score: Mapped[Decimal | None] = mapped_column(Numeric(6, 2), nullable=True)
-    grading_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    grading_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
     reporter_account_id: Mapped[int] = mapped_column(
         BigInteger,
         ForeignKey("accounts.id", ondelete="RESTRICT"),
@@ -72,10 +82,18 @@ class FaultTicket(Base):
         nullable=True,
     )
     confirmed_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
-    ai_suggestion_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
-    ai_max_confidence: Mapped[Decimal | None] = mapped_column(Numeric(4, 3), nullable=True)
-    response_deadline_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
-    repair_deadline_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    ai_suggestion_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    ai_max_confidence: Mapped[Decimal | None] = mapped_column(
+        Numeric(4, 3), nullable=True
+    )
+    response_deadline_at: Mapped[datetime | None] = mapped_column(
+        TZDateTime, nullable=True
+    )
+    repair_deadline_at: Mapped[datetime | None] = mapped_column(
+        TZDateTime, nullable=True
+    )
     is_sla_overdue: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -83,7 +101,9 @@ class FaultTicket(Base):
         server_default=text("false"),
     )
     overdue_stage: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    overdue_marked_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    overdue_marked_at: Mapped[datetime | None] = mapped_column(
+        TZDateTime, nullable=True
+    )
     rework_count: Mapped[int] = mapped_column(
         SmallInteger,
         nullable=False,
@@ -125,7 +145,8 @@ class FaultTicket(Base):
         ),
         CheckConstraint(
             "fault_type IN "
-            "('LAMP_OUT', 'FIXTURE_DAMAGED', 'OCCLUDED', 'ELECTRIC_HAZARD', 'FLICKERING', 'OTHER')",
+            "('LAMP_OUT', 'FIXTURE_DAMAGED', 'OCCLUDED', "
+            "'ELECTRIC_HAZARD', 'FLICKERING', 'OTHER')",
             name="fault_type_enum",
         ),
         CheckConstraint(
@@ -149,7 +170,8 @@ class FaultTicket(Base):
             name="grading_score_range",
         ),
         CheckConstraint(
-            "ai_max_confidence IS NULL OR (ai_max_confidence >= 0 AND ai_max_confidence <= 1)",
+            "ai_max_confidence IS NULL OR (ai_max_confidence >= 0 "
+            "AND ai_max_confidence <= 1)",
             name="ai_max_confidence_range",
         ),
         CheckConstraint(
@@ -227,14 +249,18 @@ class FaultTicket(Base):
             "region_id",
             "priority",
             "created_at",
-            postgresql_where=text("status IN ('PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH')"),
+            postgresql_where=text(
+                "status IN ('PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH')"
+            ),
         ),
         Index(
             "ix_fault_tickets_sla_scan",
             "is_sla_overdue",
             "response_deadline_at",
             "repair_deadline_at",
-            postgresql_where=text("status NOT IN ('CLOSED', 'CANCELLED', 'AI_CANDIDATE_PENDING')"),
+            postgresql_where=text(
+                "status NOT IN ('CLOSED', 'CANCELLED', 'AI_CANDIDATE_PENDING')"
+            ),
         ),
         Index(
             "ix_fault_tickets_manual_review",

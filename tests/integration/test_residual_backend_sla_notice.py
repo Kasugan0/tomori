@@ -57,7 +57,9 @@ async def test_repair_notice_matches_current_deadline(
         assert audit.request_id == canonical_audit_request_id("sla-request-test")
         assert audit.business_snapshot_json["raw_request_id"] == "sla-request-test"
         assert audit.business_snapshot_json["overdue_stage"] == "REPAIR"
-        assert audit.business_snapshot_json["repair_deadline_at"] == deadline.isoformat()
+        assert (
+            audit.business_snapshot_json["repair_deadline_at"] == deadline.isoformat()
+        )
 
 
 @pytest.mark.parametrize("hours", [12, 72, 0, -1, True, False, 48.0, "48", None])
@@ -85,5 +87,7 @@ def test_compute_deadlines_preserves_defaults_and_response_extension(
     response, repair = compute_deadlines(confirmed_at, policy)
     assert repair == confirmed_at + timedelta(hours=48)
     assert response == (
-        None if response_minutes is None else confirmed_at + timedelta(minutes=response_minutes)
+        None
+        if response_minutes is None
+        else confirmed_at + timedelta(minutes=response_minutes)
     )

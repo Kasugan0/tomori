@@ -1,3 +1,11 @@
+"""映射故障单的历次派工、接单和完工记录。
+
+每张故障单最多有一条待接单或已接单的派工记录，已接单或完工须记录接单时间，
+拒单须提供原因和拒单时间。状态为 COMPLETED 当且仅当 `completed_at` 和
+`completed_repair_id` 非空，且所关联维修过程须同属该派工、故障单与维修人员并
+通过电气安全检查。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -27,7 +35,9 @@ class DispatchRecord(Base):
 
     __tablename__ = "dispatch_records"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement="ignore_fk")
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement="ignore_fk"
+    )
     ticket_id: Mapped[int] = mapped_column(
         BigInteger,
         ForeignKey("fault_tickets.id", ondelete="RESTRICT"),
@@ -61,7 +71,9 @@ class DispatchRecord(Base):
         default="PENDING_ACCEPT",
         server_default=text("'PENDING_ACCEPT'"),
     )
-    recommend_score: Mapped[Decimal | None] = mapped_column(Numeric(6, 4), nullable=True)
+    recommend_score: Mapped[Decimal | None] = mapped_column(
+        Numeric(6, 4), nullable=True
+    )
     candidate_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB,
         nullable=True,
@@ -136,11 +148,13 @@ class DispatchRecord(Base):
             name="recommend_score_range",
         ),
         CheckConstraint(
-            "status <> 'REJECTED' OR (reject_reason IS NOT NULL AND rejected_at IS NOT NULL)",
+            "status <> 'REJECTED' OR (reject_reason IS NOT NULL "
+            "AND rejected_at IS NOT NULL)",
             name="reject_reason_required",
         ),
         CheckConstraint(
-            "status NOT IN ('ESCALATED','TIMEOUT_REASSIGNED') OR escalated_at IS NOT NULL",
+            "status NOT IN ('ESCALATED','TIMEOUT_REASSIGNED') "
+            "OR escalated_at IS NOT NULL",
             name="escalate_reason_required",
         ),
         CheckConstraint(

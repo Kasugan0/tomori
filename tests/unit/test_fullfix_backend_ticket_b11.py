@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tomori.api import idempotency
 from tomori.api.v1 import tickets
 from tomori.models.account import Account
-from tomori.services import ticket_service
 from tomori.services.exceptions import (
     FORBIDDEN_REGION_SCOPE,
     TOO_MANY_FILES,
@@ -20,6 +19,7 @@ from tomori.services.exceptions import (
     AppError,
 )
 from tomori.services.media_journal import FileJournal, JournalState
+from tomori.services.tickets import service as ticket_service
 
 
 class Session:
@@ -35,7 +35,9 @@ class Session:
         self.acquire_scope_locks = AsyncMock(
             return_value=SimpleNamespace(valid_scope=self.valid_scope)
         )
-        self.deny_scope = AsyncMock(side_effect=AppError(FORBIDDEN_REGION_SCOPE, "无区域权限"))
+        self.deny_scope = AsyncMock(
+            side_effect=AppError(FORBIDDEN_REGION_SCOPE, "无区域权限")
+        )
         self.flush = AsyncMock()
         self.added: list[Any] = []
 
@@ -61,16 +63,24 @@ def setup_flow(
     dict[str, Any],
 ]:
     session = Session()
-    monkeypatch.setattr(ticket_service, "acquire_scope_locks", session.acquire_scope_locks)
+    monkeypatch.setattr(
+        ticket_service, "acquire_scope_locks", session.acquire_scope_locks
+    )
     journal = FileJournal()
-    media = SimpleNamespace(mime="image/jpeg", size_bytes=4, sha256="a" * 64, width=1, height=1)
+    media = SimpleNamespace(
+        mime="image/jpeg", size_bytes=4, sha256="a" * 64, width=1, height=1
+    )
     saved = tmp_path / "inspection.jpg"
     payload = {"candidates": candidates}
     analysis_id = str(uuid4())
-    monkeypatch.setattr(ticket_service, "_validate_media_batch", Mock(return_value=[media]))
+    monkeypatch.setattr(
+        ticket_service, "_validate_media_batch", Mock(return_value=[media])
+    )
     monkeypatch.setattr(ticket_service, "_lock_upload_files", AsyncMock())
 
-    def save_batch(validated: Any, *, upload_dir: Any, now: Any, journal: FileJournal) -> list[str]:
+    def save_batch(
+        validated: Any, *, upload_dir: Any, now: Any, journal: FileJournal
+    ) -> list[str]:
         saved.write_bytes(b"test media")
         journal.track_created(saved, saved.stat())
         return [saved.name]
@@ -218,7 +228,9 @@ def test_asset_only_uses_its_point_and_region_with_two_authorized_regions(
     authorized.assert_not_awaited()
 
 
-def test_asset_region_conflict_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_asset_region_conflict_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     session, operation, create_ticket, _, scope, _, _ = setup_flow(
         monkeypatch, tmp_path, [], asset_id=50, region_id=7
     )
@@ -305,7 +317,9 @@ def test_zero_candidate_audit_uses_resolved_region(
 def test_zero_candidate_rechecks_scope_after_actor_guard(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, granted: bool
 ) -> None:
-    session, operation, create_ticket, _, scope, _, _ = setup_flow(monkeypatch, tmp_path, [])
+    session, operation, create_ticket, _, scope, _, _ = setup_flow(
+        monkeypatch, tmp_path, []
+    )
     key = (42, 7, "INSPECT")
     order = Mock()
     order.attach_mock(scope, "scope")
@@ -392,7 +406,8 @@ def test_zero_candidate_mock_session_adds_audit_and_evidence_before_commit(
     assert session.scalar.await_count == 2
     assert "pg_try_advisory_xact_lock" in str(session.scalar.await_args_list[0].args[0])
     assert (
-        session.scalar.await_args_list[1].args[0].get_final_froms()[0].name == "maintenance_regions"
+        session.scalar.await_args_list[1].args[0].get_final_froms()[0].name
+        == "maintenance_regions"
     )
     assert lookup.await_count == 2
     assert all(item.args[0] is session for item in lookup.await_args_list)
@@ -413,10 +428,21 @@ def test_ai_service_enforces_configured_file_count(
         "validate_and_normalize_image",
         Mock(side_effect=[SimpleNamespace(sha256="a"), SimpleNamespace(sha256="b")]),
     )
-    files: list[tuple[bytes, str | None, str | None]] = [(b"data", "a.jpg", "image/jpeg")] * 2
-    assert len(ticket_service._validate_media_batch(files, min_count=1, max_upload_bytes=1024)) == 2
+    files: list[tuple[bytes, str | None, str | None]] = [
+        (b"data", "a.jpg", "image/jpeg")
+    ] * 2
+    assert (
+        len(
+            ticket_service._validate_media_batch(
+                files, min_count=1, max_upload_bytes=1024
+            )
+        )
+        == 2
+    )
     with pytest.raises(AppError) as caught:
-        ticket_service._validate_media_batch(files + files[:1], min_count=1, max_upload_bytes=1024)
+        ticket_service._validate_media_batch(
+            files + files[:1], min_count=1, max_upload_bytes=1024
+        )
     assert caught.value.code == TOO_MANY_FILES
 
 
@@ -442,7 +468,9 @@ def test_ai_endpoint_enforces_configured_file_count(
     )
     monkeypatch.setattr(tickets, "_reject_oversized_body", Mock())
     monkeypatch.setattr(tickets, "reject_stream_fields", Mock())
-    monkeypatch.setattr(tickets, "_read_capped_file", AsyncMock(side_effect=AcceptedCount))
+    monkeypatch.setattr(
+        tickets, "_read_capped_file", AsyncMock(side_effect=AcceptedCount)
+    )
 
     def request(count: int) -> Any:
         context = MagicMock()

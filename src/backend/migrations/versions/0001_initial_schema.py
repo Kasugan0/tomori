@@ -31,10 +31,16 @@ def upgrade() -> None:
         sa.Column("region_code", sa.String(length=32), nullable=False),
         sa.Column("name", sa.String(length=128), nullable=False),
         sa.Column("parent_region_id", sa.BigInteger(), nullable=True),
-        sa.Column("level", sa.SmallInteger(), server_default=sa.text("3"), nullable=False),
-        sa.Column("boundary_geojson", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column(
+            "level", sa.SmallInteger(), server_default=sa.text("3"), nullable=False
+        ),
+        sa.Column(
+            "boundary_geojson", postgresql.JSONB(astext_type=sa.Text()), nullable=True
+        ),
         sa.Column("description", sa.String(length=512), nullable=True),
-        sa.Column("is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
+        sa.Column(
+            "is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False
+        ),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -105,13 +111,16 @@ def upgrade() -> None:
                 "code": "INSPECTOR",
                 "name": "巡查员",
                 "description": (
-                    "点位巡查、静态图片上传与 AI 候选确认、人工报障、误报撤销、维修后验收"
+                    "点位巡查、静态图片上传与 AI 候选确认、"
+                    "人工报障、误报撤销、维修后验收"
                 ),
             },
             {
                 "code": "TECHNICIAN",
                 "name": "维修人员",
-                "description": "接单/拒单、到场、电气安全检查、维修与耗材登记、完成提交",
+                "description": (
+                    "接单/拒单、到场、电气安全检查、维修与耗材登记、完成提交"
+                ),
             },
         ],
     )
@@ -133,7 +142,9 @@ def upgrade() -> None:
         sa.Column("longitude", sa.Numeric(precision=10, scale=7), nullable=False),
         sa.Column("latitude", sa.Numeric(precision=10, scale=7), nullable=False),
         sa.Column("install_height_m", sa.Numeric(precision=5, scale=2), nullable=True),
-        sa.Column("lamp_count", sa.SmallInteger(), server_default=sa.text("1"), nullable=False),
+        sa.Column(
+            "lamp_count", sa.SmallInteger(), server_default=sa.text("1"), nullable=False
+        ),
         sa.Column(
             "power_supply_type",
             sa.String(length=16),
@@ -233,7 +244,9 @@ def upgrade() -> None:
             server_default=sa.text("3"),
             nullable=False,
         ),
-        sa.Column("token_version", sa.Integer(), server_default=sa.text("1"), nullable=False),
+        sa.Column(
+            "token_version", sa.Integer(), server_default=sa.text("1"), nullable=False
+        ),
         sa.Column("manager_account_id", sa.BigInteger(), nullable=True),
         sa.Column("last_login_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
@@ -308,7 +321,9 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id", name="pk_account_roles"),
         sa.UniqueConstraint("account_id", name="uq_account_roles_account_id"),
-        sa.UniqueConstraint("account_id", "role_id", name="uq_account_roles_account_id_role_id"),
+        sa.UniqueConstraint(
+            "account_id", "role_id", name="uq_account_roles_account_id_role_id"
+        ),
     )
     op.create_index(
         "ix_account_roles_role_id",
@@ -324,7 +339,9 @@ def upgrade() -> None:
         sa.Column("account_id", sa.BigInteger(), nullable=False),
         sa.Column("region_id", sa.BigInteger(), nullable=False),
         sa.Column("scope_type", sa.String(length=16), nullable=False),
-        sa.Column("is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
+        sa.Column(
+            "is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False
+        ),
         sa.Column(
             "valid_from",
             sa.DateTime(timezone=True),
@@ -387,9 +404,13 @@ def upgrade() -> None:
         sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
         sa.Column("rule_code", sa.String(length=64), nullable=False),
         sa.Column("version", sa.Integer(), server_default=sa.text("1"), nullable=False),
-        sa.Column("rule_value", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
+        sa.Column(
+            "rule_value", postgresql.JSONB(astext_type=sa.Text()), nullable=False
+        ),
         sa.Column("description", sa.String(length=512), nullable=True),
-        sa.Column("is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
+        sa.Column(
+            "is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False
+        ),
         sa.Column(
             "effective_from",
             sa.DateTime(timezone=True),
@@ -418,7 +439,9 @@ def upgrade() -> None:
             ondelete="SET NULL",
         ),
         sa.PrimaryKeyConstraint("id", name="pk_business_rules"),
-        sa.UniqueConstraint("rule_code", "version", name="uq_business_rules_code_version"),
+        sa.UniqueConstraint(
+            "rule_code", "version", name="uq_business_rules_code_version"
+        ),
     )
 
     # 8. facility_assets (⑩)
@@ -458,7 +481,8 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.CheckConstraint(
-            "asset_type IN ('LUMINAIRE', 'POLE', 'BRACKET', 'CONTROL_BOX', 'CABLE', 'OTHER')",
+            "asset_type IN "
+            "('LUMINAIRE', 'POLE', 'BRACKET', 'CONTROL_BOX', 'CABLE', 'OTHER')",
             name=conv("ck_facility_assets_asset_type_enum"),
         ),
         sa.CheckConstraint(
@@ -504,7 +528,11 @@ def upgrade() -> None:
         sa.Column("status", sa.String(length=32), nullable=False),
         sa.Column("priority", sa.String(length=4), nullable=True),
         sa.Column("grading_score", sa.Numeric(precision=6, scale=2), nullable=True),
-        sa.Column("grading_snapshot_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column(
+            "grading_snapshot_json",
+            postgresql.JSONB(astext_type=sa.Text()),
+            nullable=True,
+        ),
         sa.Column("reporter_account_id", sa.BigInteger(), nullable=False),
         sa.Column(
             "confirmed_by_inspector",
@@ -514,7 +542,9 @@ def upgrade() -> None:
         ),
         sa.Column("confirmed_by_inspector_id", sa.BigInteger(), nullable=True),
         sa.Column("confirmed_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("ai_suggestion_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column(
+            "ai_suggestion_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True
+        ),
         sa.Column("ai_max_confidence", sa.Numeric(precision=4, scale=3), nullable=True),
         sa.Column("response_deadline_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("repair_deadline_at", sa.DateTime(timezone=True), nullable=True),
@@ -526,7 +556,12 @@ def upgrade() -> None:
         ),
         sa.Column("overdue_stage", sa.String(length=16), nullable=True),
         sa.Column("overdue_marked_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("rework_count", sa.SmallInteger(), server_default=sa.text("0"), nullable=False),
+        sa.Column(
+            "rework_count",
+            sa.SmallInteger(),
+            server_default=sa.text("0"),
+            nullable=False,
+        ),
         sa.Column(
             "dispatch_reject_count",
             sa.SmallInteger(),
@@ -580,7 +615,8 @@ def upgrade() -> None:
             name=conv("ck_fault_tickets_grading_score_range"),
         ),
         sa.CheckConstraint(
-            "ai_max_confidence IS NULL OR (ai_max_confidence >= 0 AND ai_max_confidence <= 1)",
+            "ai_max_confidence IS NULL "
+            "OR (ai_max_confidence >= 0 AND ai_max_confidence <= 1)",
             name=conv("ck_fault_tickets_ai_max_confidence_range"),
         ),
         sa.CheckConstraint(
@@ -617,7 +653,8 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "(is_sla_overdue = TRUE AND overdue_stage IS NOT NULL "
             "AND overdue_marked_at IS NOT NULL) "
-            "OR (is_sla_overdue = FALSE AND overdue_stage IS NULL AND overdue_marked_at IS NULL)",
+            "OR (is_sla_overdue = FALSE AND overdue_stage IS NULL "
+            "AND overdue_marked_at IS NULL)",
             name=conv("ck_fault_tickets_overdue_consistent"),
         ),
         sa.CheckConstraint(
@@ -695,7 +732,9 @@ def upgrade() -> None:
         sa.Column("sha256", sa.CHAR(length=64), nullable=False),
         sa.Column("image_width", sa.Integer(), nullable=False),
         sa.Column("image_height", sa.Integer(), nullable=False),
-        sa.Column("ai_result_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column(
+            "ai_result_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True
+        ),
         sa.Column(
             "ai_is_baseline_mode",
             sa.Boolean(),
@@ -711,8 +750,8 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.CheckConstraint(
-            "evidence_type IN "
-            "('INSPECTION_PHOTO', 'ANNOTATED_PHOTO', 'REPAIR_PHOTO', 'ACCEPTANCE_PHOTO')",
+            "evidence_type IN ('INSPECTION_PHOTO', 'ANNOTATED_PHOTO', "
+            "'REPAIR_PHOTO', 'ACCEPTANCE_PHOTO')",
             name=conv("ck_fault_evidences_evidence_type_enum"),
         ),
         sa.CheckConstraint(
@@ -740,13 +779,15 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "ai_is_baseline_mode = FALSE "
             "OR ai_result_json IS NULL "
-            "OR coalesce((ai_result_json->>'max_fused_confidence')::numeric, 0) <= 0.65",
+            "OR coalesce((ai_result_json->>'max_fused_confidence')::numeric, 0) "
+            "<= 0.65",
             name=conv("ck_fault_evidences_baseline_confidence_cap"),
         ),
         sa.CheckConstraint(
             "ai_result_json IS NULL "
             "OR ((ai_result_json->>'requires_inspector_confirmation')::boolean IS TRUE "
-            "AND (ai_result_json->>'replaces_electrical_safety_check')::boolean IS FALSE)",
+            "AND (ai_result_json->>'replaces_electrical_safety_check')::boolean "
+            "IS FALSE)",
             name=conv("ck_fault_evidences_ai_safety_flags_required"),
         ),
         sa.ForeignKeyConstraint(
@@ -833,11 +874,13 @@ def upgrade() -> None:
             name=conv("ck_dispatch_records_recommend_score_range"),
         ),
         sa.CheckConstraint(
-            "status <> 'REJECTED' OR (reject_reason IS NOT NULL AND rejected_at IS NOT NULL)",
+            "status <> 'REJECTED' "
+            "OR (reject_reason IS NOT NULL AND rejected_at IS NOT NULL)",
             name=conv("ck_dispatch_records_reject_reason_required"),
         ),
         sa.CheckConstraint(
-            "status NOT IN ('ESCALATED', 'TIMEOUT_REASSIGNED') OR escalated_at IS NOT NULL",
+            "status NOT IN ('ESCALATED', 'TIMEOUT_REASSIGNED') "
+            "OR escalated_at IS NOT NULL",
             name=conv("ck_dispatch_records_escalate_reason_required"),
         ),
         sa.CheckConstraint(
@@ -967,7 +1010,9 @@ def upgrade() -> None:
             ondelete="RESTRICT",
         ),
         sa.PrimaryKeyConstraint("id", name="pk_repair_processes"),
-        sa.UniqueConstraint("dispatch_record_id", name="uq_repair_processes_dispatch_record_id"),
+        sa.UniqueConstraint(
+            "dispatch_record_id", name="uq_repair_processes_dispatch_record_id"
+        ),
     )
     op.create_index(
         "ix_repair_processes_ticket_id",
@@ -1059,8 +1104,12 @@ def upgrade() -> None:
             server_default=sa.text("false"),
             nullable=False,
         ),
-        sa.Column("manual_review_decided_by_account_id", sa.BigInteger(), nullable=True),
-        sa.Column("manual_review_decided_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column(
+            "manual_review_decided_by_account_id", sa.BigInteger(), nullable=True
+        ),
+        sa.Column(
+            "manual_review_decided_at", sa.DateTime(timezone=True), nullable=True
+        ),
         sa.Column("manual_review_decision", sa.String(length=32), nullable=True),
         sa.Column("manual_review_note", sa.String(length=512), nullable=True),
         sa.Column("closed_at", sa.DateTime(timezone=True), nullable=True),
@@ -1123,7 +1172,9 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id", name="pk_rework_orders"),
         sa.UniqueConstraint("rework_no", name="uq_rework_orders_rework_no"),
-        sa.UniqueConstraint("ticket_id", "round_no", name="uq_rework_orders_ticket_round"),
+        sa.UniqueConstraint(
+            "ticket_id", "round_no", name="uq_rework_orders_ticket_round"
+        ),
     )
     op.create_index(
         "ix_rework_orders_status_created",
@@ -1165,7 +1216,8 @@ def upgrade() -> None:
             name=conv("ck_acceptance_records_decision_enum"),
         ),
         sa.CheckConstraint(
-            "decision <> 'REJECTED' OR (comment IS NOT NULL AND length(btrim(comment)) > 0)",
+            "decision <> 'REJECTED' "
+            "OR (comment IS NOT NULL AND length(btrim(comment)) > 0)",
             name=conv("ck_acceptance_records_reject_comment_required"),
         ),
         sa.CheckConstraint(
@@ -1197,7 +1249,9 @@ def upgrade() -> None:
             ondelete="RESTRICT",
         ),
         sa.PrimaryKeyConstraint("id", name="pk_acceptance_records"),
-        sa.UniqueConstraint("repair_process_id", name="uq_acceptance_records_repair_process_id"),
+        sa.UniqueConstraint(
+            "repair_process_id", name="uq_acceptance_records_repair_process_id"
+        ),
     )
     op.create_index(
         "ix_acceptance_records_ticket_id",
@@ -1226,7 +1280,9 @@ def upgrade() -> None:
         sa.Column("ticket_id", sa.BigInteger(), nullable=True),
         sa.Column("method", sa.String(length=8), nullable=False),
         sa.Column("path", sa.String(length=256), nullable=False),
-        sa.Column("request_payload", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column(
+            "request_payload", postgresql.JSONB(astext_type=sa.Text()), nullable=True
+        ),
         sa.Column("request_payload_hash", sa.CHAR(length=64), nullable=True),
         sa.Column("idempotency_key", sa.String(length=128), nullable=True),
         sa.Column("response_status", sa.SmallInteger(), nullable=False),
@@ -1236,7 +1292,9 @@ def upgrade() -> None:
             postgresql.JSONB(astext_type=sa.Text()),
             nullable=True,
         ),
-        sa.Column("response_body_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column(
+            "response_body_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True
+        ),
         sa.Column("client_ip", postgresql.INET(), nullable=True),
         sa.Column("user_agent", sa.String(length=256), nullable=True),
         sa.Column(
@@ -1314,7 +1372,9 @@ def upgrade() -> None:
         ),
         sa.Column("title", sa.String(length=128), nullable=False),
         sa.Column("body", sa.Text(), nullable=False),
-        sa.Column("payload_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column(
+            "payload_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True
+        ),
         sa.Column("related_ticket_id", sa.BigInteger(), nullable=True),
         sa.Column("related_dispatch_id", sa.BigInteger(), nullable=True),
         sa.Column(
@@ -1323,12 +1383,24 @@ def upgrade() -> None:
             server_default=sa.text("'PENDING'"),
             nullable=False,
         ),
-        sa.Column("attempt_count", sa.SmallInteger(), server_default=sa.text("0"), nullable=False),
-        sa.Column("max_attempts", sa.SmallInteger(), server_default=sa.text("3"), nullable=False),
+        sa.Column(
+            "attempt_count",
+            sa.SmallInteger(),
+            server_default=sa.text("0"),
+            nullable=False,
+        ),
+        sa.Column(
+            "max_attempts",
+            sa.SmallInteger(),
+            server_default=sa.text("3"),
+            nullable=False,
+        ),
         sa.Column("next_retry_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("last_error", sa.String(length=512), nullable=True),
         sa.Column("sent_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("is_read", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column(
+            "is_read", sa.Boolean(), server_default=sa.text("false"), nullable=False
+        ),
         sa.Column("read_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("acknowledged_by_account_id", sa.BigInteger(), nullable=True),
         sa.Column("acknowledged_at", sa.DateTime(timezone=True), nullable=True),
@@ -1353,7 +1425,8 @@ def upgrade() -> None:
             name=conv("ck_notification_tasks_channel_enum"),
         ),
         sa.CheckConstraint(
-            "attempt_count >= 0 AND max_attempts >= 1 AND attempt_count <= max_attempts",
+            "attempt_count >= 0 AND max_attempts >= 1 "
+            "AND attempt_count <= max_attempts",
             name=conv("ck_notification_tasks_attempts_non_negative"),
         ),
         sa.CheckConstraint(
@@ -1411,7 +1484,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Delete seeded roles and drop all 17 tables in reverse physical order 17..1."""
     # 17. notification_tasks
-    op.drop_index("ix_notification_tasks_related_ticket_id", table_name="notification_tasks")
+    op.drop_index(
+        "ix_notification_tasks_related_ticket_id", table_name="notification_tasks"
+    )
     op.drop_table("notification_tasks")
 
     # 16. audit_logs
@@ -1464,7 +1539,9 @@ def downgrade() -> None:
     op.drop_table("business_rules")
 
     # 6. scope_authorizations
-    op.drop_index("ix_scope_authorizations_region_type_active", table_name="scope_authorizations")
+    op.drop_index(
+        "ix_scope_authorizations_region_type_active", table_name="scope_authorizations"
+    )
     op.drop_table("scope_authorizations")
 
     # 5. account_roles
@@ -1480,9 +1557,13 @@ def downgrade() -> None:
     op.drop_table("lighting_points")
 
     # 2. roles (delete seeded rows before dropping table)
-    op.execute(sa.text("DELETE FROM roles WHERE code IN ('ADMIN', 'INSPECTOR', 'TECHNICIAN')"))
+    op.execute(
+        sa.text("DELETE FROM roles WHERE code IN ('ADMIN', 'INSPECTOR', 'TECHNICIAN')")
+    )
     op.drop_table("roles")
 
     # 1. maintenance_regions
-    op.drop_index("ix_maintenance_regions_parent_region_id", table_name="maintenance_regions")
+    op.drop_index(
+        "ix_maintenance_regions_parent_region_id", table_name="maintenance_regions"
+    )
     op.drop_table("maintenance_regions")
