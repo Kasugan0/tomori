@@ -103,6 +103,18 @@ describe('authenticated evidence image', () => {
     wrapper.unmount()
   })
 
+  it('hides image overlays when image decoding fails', async () => {
+    const wrapper = mount(AuthImage, {
+      props: { src: 'data:image/png;base64,AA==' },
+      slots: { default: '<div class="overlay">检测框</div>' },
+    })
+    wrappers.push(wrapper)
+    expect(wrapper.find('.overlay').exists()).toBe(true)
+    await wrapper.get('img').trigger('error')
+    expect(wrapper.find('.overlay').exists()).toBe(false)
+    expect(wrapper.text()).toContain('暂无图像或无权访问')
+  })
+
   it('renders an inline data image without a network request', async () => {
     const request = vi.fn()
     apiClient.defaults.adapter = request

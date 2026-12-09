@@ -82,7 +82,8 @@ const draftLocked = computed(() => {
     ticketsStore.staleTicketIds.includes(id) || ticketsStore.writingTicketIds.includes(id) ||
     ticketsStore.checkingOperationIds.includes(id))
 })
-const draftActionsLocked = computed(() => draftLocked.value || ticketsStore.operationStorageError)
+const analysisRecoveryLocked = computed(() => Boolean(store.pendingAnalysis) || store.analysisRecoveryAfterRefresh)
+const draftActionsLocked = computed(() => draftLocked.value || ticketsStore.operationStorageError || analysisRecoveryLocked.value)
 const staleDraftId = computed(() => {
   const id = store.draftTicket?.id
   return id != null && ticketsStore.staleTicketIds.includes(id) ? id : null
@@ -102,6 +103,7 @@ const showAnnotatedImage = ref(false)
 const submitting = ref(false)
 const submittedSuccess = ref(false)
 const assetSyncInProgress = ref(false)
+const validatingFiles = ref(0)
 let assetRequest = 0
 let fileRequest = 0
 let pointRequest = 0
@@ -298,17 +300,20 @@ const requiresManualNote = computed<boolean>(() =>
 const canAnalyze = computed<boolean>(
   () =>
     !draftActionsLocked.value &&
+    !store.draftTicket &&
     Boolean(store.lightingPointId) &&
     store.files.length >= 1 &&
     uploadLimits.canUpload &&
     Boolean(effectiveLimits.value && store.files.length <= effectiveLimits.value.maxFiles && store.files.every(file => file.size <= effectiveLimits.value!.maxBytes)) &&
     !store.photoError &&
+    !store.manualSubmissionPending &&
+    !validatingFiles.value &&
     !store.analyzeInProgress &&
     !analyzeSubmit.value.isSubmitting.value,
 )
 
 const canSubmit = computed<boolean>(() => {
-  if (draftActionsLocked.value || submitting.value || store.manualSubmissionPending || assetSyncInProgress.value) return false
+  if (draftActionsLocked.value || submitting.value || store.manualSubmissionPending || store.analyzeInProgress || assetSyncInProgress.value) return false
   if (!store.lightingPointId) return false
   if (store.files.length && (!uploadLimits.canUpload || !effectiveLimits.value || store.files.length > effectiveLimits.value.maxFiles || store.files.some(file => file.size > effectiveLimits.value!.maxBytes))) return false
   if (store.hasQualityFail) return false
@@ -364,6 +369,8 @@ watch(
     analyzeSubmit.value.resetKey()
   },
 )
+
+watch(() => authStore.account?.id, () => { store.restoreAnalysisRecovery() }, { immediate: true, flush: 'sync' })
 
 onMounted(async () => {
   if (!uploadLimits.canUpload) void loadUploadLimits()
@@ -447,14 +454,22 @@ async function handleAssetChange(assetId: number | string | null | undefined): P
   const pointId = store.lightingPointId
   const isCurrent = () => request === assetRequest && session === authStore.sessionGeneration && pointId === store.lightingPointId && store.draftTicket?.id === draft.id && store.hasAnalyzed && !store.manualMode
   assetSyncInProgress.value = true
+  store.assetUpdatePending = true
+  if (!ticketsStore.staleTicketIds.includes(draft.id)) ticketsStore.staleTicketIds.push(draft.id)
   try {
     const updated = await patchTicketApi(draft.id, { facility_asset_id: numericId })
     if (!isCurrent()) return
     store.draftTicket = updated
     store.facilityAssetId = numericId
+    ticketsStore.staleTicketIds = ticketsStore.staleTicketIds.filter(id => id !== draft.id)
   } catch {
-    if (isCurrent()) store.facilityAssetId = draft.facility_asset_id
+    if (isCurrent()) {
+      store.facilityAssetId = draft.facility_asset_id
+      if (!ticketsStore.staleTicketIds.includes(draft.id)) ticketsStore.staleTicketIds.push(draft.id)
+      Message.error('资产更新结果尚未确认，请刷新工单详情')
+    }
   } finally {
+    if (session === authStore.sessionGeneration) store.assetUpdatePending = false
     if (request === assetRequest) assetSyncInProgress.value = false
   }
 }
@@ -462,41 +477,75 @@ async function handleAssetChange(assetId: number | string | null | undefined): P
 async function handleFileChange(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const limits = effectiveLimits.value
-  if (draftActionsLocked.value || !uploadLimits.canUpload || !limits) return
+  if (draftActionsLocked.value || store.draftTicket || store.analyzeInProgress || !uploadLimits.canUpload || !limits) return
   const rawList = input.files ? Array.from(input.files) : []
   const request = ++fileRequest
   const isCurrent = captureContext()
   const point = pointRevision
   store.clearPhotoError()
-  analyzeSubmit.value.resetKey()
 
-  const limitError = rawList.length > limits.maxFiles
-    ? { code: 'TOO_MANY_FILES', message: `最多上传 ${limits.maxFiles} 张图片` }
+  const limitError: Awaited<ReturnType<typeof validateStaticImageFiles>> | null = rawList.length > limits.maxFiles
+    ? { valid: false, code: 'TOO_MANY_FILES', message: `最多上传 ${limits.maxFiles} 张图片` }
     : rawList.some(file => file.size > limits.maxBytes)
-      ? { code: 'IMAGE_SIZE_EXCEEDED', message: `单张图片不能超过 ${formatFileSize(limits.maxBytes)}` }
+      ? { valid: false, code: 'IMAGE_SIZE_EXCEEDED', message: `单张图片不能超过 ${formatFileSize(limits.maxBytes)}` }
       : null
-  const check = limitError ? { valid: false, ...limitError } : await validateStaticImageFiles(rawList)
-  if (draftActionsLocked.value || !isCurrent() || request !== fileRequest || point !== pointRevision || !uploadLimits.canUpload || limits.maxFiles !== effectiveLimits.value?.maxFiles || limits.maxBytes !== effectiveLimits.value?.maxBytes) return
+  validatingFiles.value++
+  let check: Awaited<ReturnType<typeof validateStaticImageFiles>>
+  try {
+    check = limitError ?? await validateStaticImageFiles(rawList)
+  } finally {
+    validatingFiles.value--
+  }
+  if (draftActionsLocked.value || store.draftTicket || store.analyzeInProgress || !isCurrent() || request !== fileRequest || point !== pointRevision || !uploadLimits.canUpload || limits.maxFiles !== effectiveLimits.value?.maxFiles || limits.maxBytes !== effectiveLimits.value?.maxBytes) return
   if (!check.valid) {
     store.setPhotoError(check.code ?? 'UNSUPPORTED_IMAGE_FORMAT', check.message || '图片校验未通过')
-    store.setFiles([])
     input.value = ''
     return
   }
 
+  const revision = contextRevision
+  if (store.hasAnalyzed) {
+    const confirmed = await confirmAction({ title: '更换图片确认', content: '更换图片将清除本页分析结果和候选处置；服务端已有草稿仍然存在。确认更换？', okText: '清除本页结果并更换', cancelText: '取消' })
+    if (!confirmed || !isCurrent() || request !== fileRequest || point !== pointRevision || revision !== contextRevision || draftActionsLocked.value || store.analyzeInProgress) {
+      input.value = ''
+      return
+    }
+  }
   store.clearPhotoError()
   store.setFiles(rawList)
 }
 
-function removeSelectedFile(idx: number): void {
-  if (draftActionsLocked.value) return
-  fileRequest++
+async function removeSelectedFile(idx: number): Promise<void> {
+  if (draftActionsLocked.value || store.draftTicket || store.analyzeInProgress) return
+  const request = ++fileRequest
+  const isCurrent = captureContext()
+  const revision = contextRevision
+  if (store.hasAnalyzed) {
+    const confirmed = await confirmAction({ title: '移除图片确认', content: '移除图片将清除本页分析结果和候选处置；服务端已有草稿仍然存在。确认移除？', okText: '清除本页结果并移除', cancelText: '取消' })
+    if (!confirmed || !isCurrent() || request !== fileRequest || revision !== contextRevision || draftActionsLocked.value || store.analyzeInProgress) return
+  }
   store.removeFile(idx)
   store.clearPhotoError()
   if (fileInputRef.value) {
     fileInputRef.value.value = ''
   }
   analyzeSubmit.value.resetKey()
+}
+
+async function retryAnalysis(): Promise<void> {
+  if (!store.pendingAnalysis || store.analyzeInProgress) return
+  try {
+    await store.analyze(store.pendingAnalysis.key)
+  } catch {
+    // The store retains the original operation when its result remains unknown.
+  }
+}
+
+async function abandonAnalysis(): Promise<void> {
+  if (store.analyzeInProgress) return
+  const isCurrent = captureContext()
+  const confirmed = await confirmAction({ title: '停止恢复分析', content: '服务端仍可能创建草稿或仍在处理。请先到工单列表核对；停止恢复后无法保证不会产生重复工单。确认停止恢复？', okText: '确认停止恢复', cancelText: '继续恢复' })
+  if (confirmed && isCurrent() && !store.analyzeInProgress) store.abandonAnalysisRecovery()
 }
 
 async function handleAnalyze(): Promise<void> {
@@ -695,7 +744,7 @@ function reconcileFencedDraft(ticketId: number, error: unknown): void {
 
 async function refreshDraft(): Promise<void> {
   const ticketId = staleDraftId.value
-  if (ticketId === null || ticketsStore.loadingDetail || ticketsStore.checkingOperationIds.includes(ticketId)) return
+  if (ticketId === null || store.assetUpdatePending || ticketsStore.loadingDetail || ticketsStore.checkingOperationIds.includes(ticketId)) return
   const isCurrent = captureContext()
   try {
     const detail = await ticketsStore.fetchDetail(ticketId)
@@ -770,6 +819,14 @@ async function handleSubmit(): Promise<void> {
       </div>
     </div>
 
+    <div v-if="analysisRecoveryLocked" class="notice-box notice-box--info inspection-section" role="alert" data-testid="inspection-analysis-recovery">
+      <p v-if="store.analyzeInProgress">分析请求正在处理，请稍候。</p>
+      <p v-else-if="store.pendingAnalysis">上次分析结果尚未确定。请重试原请求，以找回服务端结果。</p>
+      <p v-else>页面刷新后原照片无法恢复。服务端可能已有草稿，请先到工单列表核对。</p>
+      <a-button v-if="store.pendingAnalysis" data-testid="inspection-analysis-retry" :disabled="store.analyzeInProgress" @click="retryAnalysis">重试原分析</a-button>
+      <a-button data-testid="inspection-analysis-abandon" :disabled="store.analyzeInProgress" @click="abandonAnalysis">停止恢复</a-button>
+      <router-link to="/tickets">查看工单列表</router-link>
+    </div>
     <a-alert v-if="ticketsStore.operationStorageError" type="error" class="inspection-section">
       无法读取或更新待核对的工单操作，已暂停巡查写入。请检查浏览器的会话存储设置。
     </a-alert>
@@ -782,7 +839,7 @@ async function handleSubmit(): Promise<void> {
     />
     <a-alert v-if="staleDraftId !== null" type="warning" class="inspection-section">
       继续操作前，请刷新工单 #{{ staleDraftId }} 的详情。
-      <a-button size="small" :loading="ticketsStore.loadingDetail" :disabled="ticketsStore.checkingOperationIds.includes(staleDraftId)" @click="refreshDraft">刷新工单详情</a-button>
+      <a-button size="small" :loading="ticketsStore.loadingDetail" :disabled="store.assetUpdatePending || ticketsStore.checkingOperationIds.includes(staleDraftId)" @click="refreshDraft">刷新工单详情</a-button>
     </a-alert>
     <div
       v-if="confirmIntent"
@@ -832,7 +889,7 @@ async function handleSubmit(): Promise<void> {
 
         <label>
           <div class="field-label">巡查光照提示</div>
-          <a-select v-model="store.sceneLightingHint">
+          <a-select v-model="store.sceneLightingHint" :disabled="store.analyzeInProgress">
             <a-option v-for="opt in SCENE_LIGHTING_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option>
           </a-select>
         </label>
@@ -850,6 +907,7 @@ async function handleSubmit(): Promise<void> {
         未选择照明点位时上传控件已禁用，请先选择照明点位。
       </p>
 
+      <p v-if="store.draftTicket" class="hint-text">已生成工单草稿，请先完成该草稿的处置；草稿关联的图片不能更换或移除。</p>
       <div class="upload-action-row">
         <input
           ref="fileInputRef"
@@ -859,7 +917,7 @@ async function handleSubmit(): Promise<void> {
           aria-label="上传巡查静态图片"
           class="photo-file-input"
           data-testid="inspection-photo-input"
-          :disabled="!store.lightingPointId || !uploadLimits.canUpload"
+          :disabled="!store.lightingPointId || !uploadLimits.canUpload || store.analyzeInProgress || Boolean(store.draftTicket)"
           @change="handleFileChange"
         />
 
@@ -892,7 +950,7 @@ async function handleSubmit(): Promise<void> {
       <div v-if="store.files.length > 0" class="file-chips">
         <div v-for="(file, idx) in store.files" :key="`${file.name}-${idx}`" class="file-chip">
           <span class="file-chip-name">{{ idx + 1 }}. {{ file.name }}（{{ formatFileSize(file.size) }}）</span>
-          <a-button type="text" status="danger" size="small" :aria-label="`移除第 ${idx + 1} 张图片 ${file.name}`" @click="removeSelectedFile(idx)">移除</a-button>
+          <a-button type="text" status="danger" size="small" :disabled="store.analyzeInProgress || Boolean(store.draftTicket)" :aria-label="`移除第 ${idx + 1} 张图片 ${file.name}`" @click="removeSelectedFile(idx)">移除</a-button>
         </div>
       </div>
 

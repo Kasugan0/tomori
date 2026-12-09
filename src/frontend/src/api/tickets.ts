@@ -157,8 +157,12 @@ export async function createManualTicketMultipartApi(
 
 export async function listTicketsApi(
   params?: TicketListParams,
+  skipGlobalErrorBanner = false,
 ): Promise<PaginatedResponse<FaultTicketOut>> {
-  const { data } = await apiClient.get<PaginatedResponse<FaultTicketOut>>('/tickets', { params })
+  const { data } = await apiClient.get<PaginatedResponse<FaultTicketOut>>('/tickets', {
+    params,
+    ...(skipGlobalErrorBanner ? { metaFlags: { skipGlobalErrorBanner: true } } : {}),
+  })
   return data
 }
 

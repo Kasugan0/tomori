@@ -23,6 +23,8 @@ interface SummaryCard {
 
 const bannerStore = useErrorBannerStore()
 const loading = ref(true)
+const loadFailed = ref(false)
+let summaryRequest = 0
 const slaScanning = ref(false)
 const lastSlaScan = ref<SlaScanResponseOut | null>(null)
 const recentTickets = ref<FaultTicketOut[]>([])
@@ -55,19 +57,22 @@ function deadlineText(ticket: FaultTicketOut): string {
 }
 
 async function loadSummary(): Promise<void> {
+  const request = ++summaryRequest
   loading.value = true
+  loadFailed.value = false
   try {
     const [pendingDispatch, reworkPending, inRepair, pendingAcceptance, manualReview, slaOverdue, closed, deadLetters, recentRes] = await Promise.all([
-      listTicketsApi({ status: 'PENDING_DISPATCH', page: 1, page_size: 1 }),
-      listReworkOrdersApi({ status: 'PENDING_DISPATCH', page: 1, page_size: 1 }),
-      listTicketsApi({ status: 'IN_REPAIR', page: 1, page_size: 1 }),
-      listTicketsApi({ status: 'PENDING_ACCEPTANCE', page: 1, page_size: 1 }),
-      listTicketsApi({ status: 'MANUAL_REVIEW', page: 1, page_size: 1 }),
-      listTicketsApi({ is_sla_overdue: true, page: 1, page_size: 1 }),
-      listTicketsApi({ status: 'CLOSED', page: 1, page_size: 1 }),
-      listDeadLetterNotificationsApi({ page: 1, page_size: 1 }),
-      listTicketsApi({ page: 1, page_size: 6 }),
+      listTicketsApi({ status: 'PENDING_DISPATCH', page: 1, page_size: 1 }, true),
+      listReworkOrdersApi({ status: 'PENDING_DISPATCH', page: 1, page_size: 1 }, true),
+      listTicketsApi({ status: 'IN_REPAIR', page: 1, page_size: 1 }, true),
+      listTicketsApi({ status: 'PENDING_ACCEPTANCE', page: 1, page_size: 1 }, true),
+      listTicketsApi({ status: 'MANUAL_REVIEW', page: 1, page_size: 1 }, true),
+      listTicketsApi({ is_sla_overdue: true, page: 1, page_size: 1 }, true),
+      listTicketsApi({ status: 'CLOSED', page: 1, page_size: 1 }, true),
+      listDeadLetterNotificationsApi({ page: 1, page_size: 1 }, true),
+      listTicketsApi({ page: 1, page_size: 6 }, true),
     ])
+    if (request !== summaryRequest) return
     counts.value = {
       pendingDispatch: pendingDispatch.total,
       reworkPending: reworkPending.total,
@@ -80,9 +85,9 @@ async function loadSummary(): Promise<void> {
     }
     recentTickets.value = recentRes.items
   } catch {
-    // 全局错误横幅已在响应拦截器呈现
+    if (request === summaryRequest) loadFailed.value = true
   } finally {
-    loading.value = false
+    if (request === summaryRequest) loading.value = false
   }
 }
 
@@ -129,71 +134,75 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
       @close="lastSlaScan = null"
     />
 
-    <section aria-labelledby="urgent-heading" class="summary-block">
-      <div class="block-head">
-        <h2 id="urgent-heading">优先处置</h2>
-        <span>需要派单、跟进超时或人工复核</span>
-      </div>
-      <div class="urgent-grid">
-        <router-link v-for="card in urgentCards" :key="card.key" :to="card.target" class="summary-card is-urgent" :class="`tone-${card.tone}`" :data-testid="`dashboard-summary-card-${card.key}`">
-          <a-card class="summary-card-inner" :bordered="false">
-            <div class="summary-head">
-              <span class="summary-label">{{ card.label }}</span>
-              <span class="summary-go">查看</span>
-            </div>
-            <div class="summary-value">{{ loading ? '—' : card.value }}</div>
-            <div class="summary-hint">{{ card.hint }}</div>
-          </a-card>
-        </router-link>
-      </div>
-    </section>
-
-    <section aria-labelledby="flow-heading" class="summary-block">
-      <div class="block-head">
-        <h2 id="flow-heading">在途与归档</h2>
-        <span>现场处理、验收闭环与站内通知状态</span>
-      </div>
-      <div class="flow-grid">
-        <router-link v-for="card in flowCards" :key="card.key" :to="card.target" class="summary-card" :class="`tone-${card.tone}`" :data-testid="`dashboard-summary-card-${card.key}`">
-          <a-card class="summary-card-inner" :bordered="false">
-            <div class="summary-head">
-              <span class="summary-label">{{ card.label }}</span>
-              <span class="summary-go">查看</span>
-            </div>
-            <div class="summary-value is-compact">{{ loading ? '—' : card.value }}</div>
-            <div class="summary-hint">{{ card.hint }}</div>
-          </a-card>
-        </router-link>
-      </div>
-    </section>
-
-    <a-card class="recent-panel">
-      <div class="panel-head">
-        <div>
-          <h2>近期工单动态</h2>
-          <p>按最新创建顺序显示最近 6 张工单。</p>
+    <p v-if="loadFailed" role="alert">看板数据加载失败，请刷新重试。</p>
+    <p v-else-if="loading">看板数据加载中…</p>
+    <template v-else>
+      <section aria-labelledby="urgent-heading" class="summary-block">
+        <div class="block-head">
+          <h2 id="urgent-heading">优先处置</h2>
+          <span>需要派单、跟进超时或人工复核</span>
         </div>
-        <router-link to="/tickets" class="panel-link">查看全部工单</router-link>
-      </div>
-      <a-table :data="recentTickets" :loading="loading" :pagination="false" row-key="id" size="medium" :scroll="{ x: 840 }">
-        <template #columns>
-          <a-table-column title="工单与故障">
-            <template #cell="{ record }">
-              <div class="primary-cell">
-                <router-link :to="`/tickets/${record.id}`" class="ticket-link">{{ record.ticket_no }}</router-link>
-                <div class="ticket-title">{{ record.title }}</div>
-                <div class="ticket-meta">{{ FAULT_TYPE_LABELS[(record as FaultTicketOut).fault_type] || record.fault_type }}</div>
+        <div class="urgent-grid">
+          <router-link v-for="card in urgentCards" :key="card.key" :to="card.target" class="summary-card is-urgent" :class="`tone-${card.tone}`" :data-testid="`dashboard-summary-card-${card.key}`">
+            <a-card class="summary-card-inner" :bordered="false">
+              <div class="summary-head">
+                <span class="summary-label">{{ card.label }}</span>
+                <span class="summary-go">查看</span>
               </div>
-            </template>
-          </a-table-column>
-          <a-table-column title="优先级"><template #cell="{ record }"><PriorityTag :priority="record.priority" /></template></a-table-column>
-          <a-table-column title="当前状态"><template #cell="{ record }"><div class="status-cell"><StatusTag :status="record.status" kind="ticket" /><a-tag v-if="record.is_sla_overdue" color="red" size="small">已超时</a-tag></div></template></a-table-column>
-          <a-table-column title="维修截止时间"><template #cell="{ record }">{{ deadlineText(record as FaultTicketOut) }}</template></a-table-column>
-          <a-table-column title="创建时间"><template #cell="{ record }">{{ formatDateTime(record.created_at) }}</template></a-table-column>
-        </template>
-        <template #empty>暂无工单记录。</template>
-      </a-table>
-    </a-card>
+              <div class="summary-value">{{ card.value }}</div>
+              <div class="summary-hint">{{ card.hint }}</div>
+            </a-card>
+          </router-link>
+        </div>
+      </section>
+
+      <section aria-labelledby="flow-heading" class="summary-block">
+        <div class="block-head">
+          <h2 id="flow-heading">在途与归档</h2>
+          <span>现场处理、验收闭环与站内通知状态</span>
+        </div>
+        <div class="flow-grid">
+          <router-link v-for="card in flowCards" :key="card.key" :to="card.target" class="summary-card" :class="`tone-${card.tone}`" :data-testid="`dashboard-summary-card-${card.key}`">
+            <a-card class="summary-card-inner" :bordered="false">
+              <div class="summary-head">
+                <span class="summary-label">{{ card.label }}</span>
+                <span class="summary-go">查看</span>
+              </div>
+              <div class="summary-value is-compact">{{ card.value }}</div>
+              <div class="summary-hint">{{ card.hint }}</div>
+            </a-card>
+          </router-link>
+        </div>
+      </section>
+
+      <a-card class="recent-panel">
+        <div class="panel-head">
+          <div>
+            <h2>近期工单动态</h2>
+            <p>按最新创建顺序显示最近 6 张工单。</p>
+          </div>
+          <router-link to="/tickets" class="panel-link">查看全部工单</router-link>
+        </div>
+        <a-table :data="recentTickets" :loading="loading" :pagination="false" row-key="id" size="medium" :scroll="{ x: 840 }">
+          <template #columns>
+            <a-table-column title="工单与故障">
+              <template #cell="{ record }">
+                <div class="primary-cell">
+                  <router-link :to="`/tickets/${record.id}`" class="ticket-link">{{ record.ticket_no }}</router-link>
+                  <div class="ticket-title">{{ record.title }}</div>
+                  <div class="ticket-meta">{{ FAULT_TYPE_LABELS[(record as FaultTicketOut).fault_type] || record.fault_type }}</div>
+                </div>
+              </template>
+            </a-table-column>
+            <a-table-column title="优先级"><template #cell="{ record }"><PriorityTag :priority="record.priority" /></template></a-table-column>
+            <a-table-column title="当前状态"><template #cell="{ record }"><div class="status-cell"><StatusTag :status="record.status" kind="ticket" /><a-tag v-if="record.is_sla_overdue" color="red" size="small">已超时</a-tag></div></template></a-table-column>
+            <a-table-column title="维修截止时间"><template #cell="{ record }">{{ deadlineText(record as FaultTicketOut) }}</template></a-table-column>
+            <a-table-column title="创建时间"><template #cell="{ record }">{{ formatDateTime(record.created_at) }}</template></a-table-column>
+          </template>
+          <template #empty>暂无工单记录。</template>
+        </a-table>
+      </a-card>
+    </template>
 
     <details class="tomori-card rule-notes">
       <summary>时限与闭环规则说明</summary>

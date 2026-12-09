@@ -137,6 +137,40 @@ describe('lighting point administration', () => {
     wrapper.unmount()
   })
 
+  it('keeps the displayed page and rows together when a page request fails, then allows retry', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let fail = true
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/lighting-points' && config.method === 'get' && config.params.page === 2 && fail) {
+        queries.push({ ...config.params })
+        const response: AxiosResponse = { data: { error: { code: 'INTERNAL_ERROR', message: '分页失败' } }, status: 500, statusText: 'Error', headers: new AxiosHeaders(), config }
+        throw new AxiosError('failed', undefined, config, undefined, response)
+      }
+      const response = await next(config)
+      if (config.url === '/lighting-points' && config.method === 'get') {
+        response.data.total = 41
+        if (config.params.page === 2) response.data.items = [{ ...point, id: 3, point_code: 'P-3' }]
+      }
+      return response
+    }
+    const wrapper = await openPoints()
+    const pageItem = (number: string) => wrapper.findAll('li.arco-pagination-item').find(item => item.text() === number)!
+    await pageItem('2').trigger('click')
+    await flushPromises()
+    expect(queries.at(-1)).toMatchObject({ page: 2 })
+    expect(pageItem('1').classes()).toContain('arco-pagination-item-active')
+    expect(wrapper.find('[data-testid="point-row-P-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="point-row-P-3"]').exists()).toBe(false)
+    fail = false
+    await pageItem('2').trigger('click')
+    await flushPromises()
+    expect(pageItem('2').classes()).toContain('arco-pagination-item-active')
+    expect(wrapper.find('[data-testid="point-row-P-2"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="point-row-P-3"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it.each([['灯头数量', ''], ['灯头数量', '1.5'], ['经度', ''], ['纬度', '']] as const)('does not save invalid %s value %s', async (name, value) => {
     const wrapper = await openPoints()
     await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')

@@ -51,7 +51,7 @@ beforeEach(() => {
     let data: unknown = ticket
     if (url === '/regions') data = [{ id: 1, name: '东区', is_active: true }]
     if (url === '/tickets') {
-      const items = config.params.status === 'PENDING_DISPATCH' ? [ticket] : []
+      const items = [ticket]
       data = { items, total: items.length, page: 1, page_size: 100 }
     }
     if (url === '/tickets/5/dispatch-candidates' && config.method === 'get') {

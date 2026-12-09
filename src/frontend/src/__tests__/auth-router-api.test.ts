@@ -127,6 +127,20 @@ describe('auth session races', () => {
     expect(sessionStorage.getItem('tomori_access_token')).toBeNull()
   })
 
+  it('clears the partial session when profile loading fails after login', async () => {
+    const auth = useAuthStore(pinia)
+    const operation = auth.login('alice', 'secret')
+    const rejected = expect(operation).rejects.toMatchObject({ httpStatus: 503 })
+    reply(await nextRequest('/auth/login'), { access_token: 'new-token', account: account('ADMIN') })
+    reply(await nextRequest('/auth/me'), {}, 503)
+    await rejected
+    expect(auth.isAuthenticated).toBe(false)
+    expect(auth.account).toBeNull()
+    expect(auth.roleCode).toBeNull()
+    expect(auth.meLoaded).toBe(false)
+    expect(sessionStorage.getItem('tomori_access_token')).toBeNull()
+  })
+
   it('uses an empty scope when the profile response omits authorizations', async () => {
     const auth = useAuthStore(pinia)
     auth.token = 'token'

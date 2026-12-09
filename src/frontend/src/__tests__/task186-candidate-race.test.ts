@@ -119,7 +119,7 @@ beforeEach(() => {
     } else if (url === '/regions') {
       data = [{ id: 1, name: '东区', is_active: true }]
     } else if (url === '/tickets') {
-      const items = config.params.status === 'PENDING_DISPATCH' ? [ticket(5), ticket(6)] : []
+      const items = [ticket(5), ticket(6)]
       data = { items, total: items.length, page: 1, page_size: 100 }
     } else if (url === '/health') {
       data = { upload_limits: { max_file_bytes: 15728640, max_files: 10, ai_request_timeout_ms: 690000 } }

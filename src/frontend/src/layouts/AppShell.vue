@@ -6,6 +6,7 @@ import { changePasswordApi } from '@/api/auth'
 import GlobalErrorBanner from '@/components/GlobalErrorBanner.vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
 import { useIsDesktop } from '@/shared/breakpoints'
+import { isApiError } from '@/shared/api'
 import { ROLE_LABELS, SCOPE_TYPE_LABELS } from '@/shared/enums'
 import type { RoleCode } from '@/shared/types'
 import { useAuthStore } from '@/stores/auth'
@@ -71,7 +72,7 @@ const visibleMobilePrimaryNav = computed(() => {
 const regionSummary = computed(() => {
   if (!authStore.scopeAuthorizations.length) return authStore.roleCode === 'ADMIN' ? '全区域管理员' : '暂无区域授权'
   const active = authStore.scopeAuthorizations.filter((s) => s.is_active)
-  return active.length ? active.map((s) => `${s.region_name || s.region_code || `区域#${s.region_id}`}(${s.scope_type})`).join('、') : '暂无有效授权'
+  return active.length ? active.map((s) => `${s.region_name || s.region_code || `区域#${s.region_id}`}(${SCOPE_TYPE_LABELS[s.scope_type]})`).join('、') : '暂无有效授权'
 })
 
 function isActive(path: string): boolean { return route.path === path || route.path.startsWith(`${path}/`) }
@@ -80,7 +81,17 @@ function handleModalError(error: unknown): void {
   console.error('打开弹窗失败', error)
   Message.error('弹窗打开失败，请重试')
 }
-async function handleLogout(): Promise<void> { mobileMoreOpen.value = false; bannerStore.clear(); await authStore.logout(); await router.replace('/login') }
+async function handleLogout(): Promise<void> {
+  mobileMoreOpen.value = false
+  bannerStore.clear()
+  try {
+    await authStore.logout()
+  } catch {
+    if (authStore.isAuthenticated) return
+    Message.warning('退出请求失败，已清除本地登录状态')
+  }
+  if (!authStore.isAuthenticated) await router.replace('/login')
+}
 async function handleChangePassword(): Promise<void> {
   if (!oldSecret.value || !newSecret.value) return
   changingPassword.value = true
@@ -91,6 +102,14 @@ async function handleChangePassword(): Promise<void> {
     Message.success('密码已修改，请重新登录')
     authStore.clearSession()
     await router.replace('/login')
+  } catch (error) {
+    if (isApiError(error) && error.httpStatus === 401 && ['TOKEN_INVALID', 'TOKEN_EXPIRED', 'TOKEN_MISSING'].includes(error.error.code)) {
+      authStore.clearSession()
+      await router.replace('/login')
+      Message.error(error.error.message || '登录已过期，请重新登录')
+    } else {
+      Message.error(isApiError(error) ? (error.error.message || '修改密码失败，请重试') : '修改密码失败，请重试')
+    }
   } finally { changingPassword.value = false }
 }
 </script>

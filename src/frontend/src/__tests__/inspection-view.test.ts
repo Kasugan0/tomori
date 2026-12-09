@@ -399,21 +399,23 @@ describe('inspection reporting', () => {
     expect(patch).toEqual({ facility_asset_id: 8 })
     expect(useInspectionStore(pinia).facilityAssetId).toBe(8)
     expect(useInspectionStore(pinia).draftTicket?.facility_asset_id).toBe(8)
-    const asset = wrapper.findAll('label').find(item => item.text().startsWith('关联设施资产（可选）'))!
-    expect(asset.get('.arco-select').text()).toContain('A-8')
+    const findAsset = () => wrapper.findAll('label').find(item => item.text().startsWith('关联设施资产（可选）'))!
+    expect(findAsset().get('.arco-select').text()).toContain('A-8')
     await pickField(wrapper, '关联设施资产（可选）', 'A-9 · 灯杆')
+    await flushPromises()
     expect(patch).toEqual({ facility_asset_id: 9 })
     expect(useInspectionStore(pinia).facilityAssetId).toBe(9)
     expect(useInspectionStore(pinia).draftTicket?.facility_asset_id).toBe(9)
-    expect(asset.get('.arco-select').text()).toContain('A-9')
-    await asset.get('.arco-select-view-clear-btn').trigger('click')
+    expect(findAsset().get('.arco-select').text()).toContain('A-9')
+    await findAsset().get('.arco-select-view-clear-btn').trigger('click')
     await flushPromises()
     expect(patch).toEqual({ facility_asset_id: null })
     expect(useInspectionStore(pinia).facilityAssetId).toBeNull()
     expect(useInspectionStore(pinia).draftTicket?.facility_asset_id).toBeNull()
-    expect(asset.get('.arco-select').text()).not.toContain('A-8')
-    expect(asset.get('.arco-select').text()).not.toContain('A-9')
-    expect(asset.get('input').attributes('placeholder')).toBe('未选择（按点位与故障类型分级）')
+    const clearedAsset = findAsset()
+    expect(clearedAsset.get('.arco-select').text()).not.toContain('A-8')
+    expect(clearedAsset.get('.arco-select').text()).not.toContain('A-9')
+    expect(clearedAsset.get('input').attributes('placeholder')).toBe('未选择（按点位与故障类型分级）')
     wrapper.unmount()
   })
 
@@ -443,9 +445,8 @@ describe('inspection reporting', () => {
     expect(patch).toEqual({ facility_asset_id: 8 })
     expect(useInspectionStore(pinia).facilityAssetId).toBeNull()
     expect(useInspectionStore(pinia).draftTicket?.facility_asset_id).toBeNull()
-    const asset = wrapper.findAll('label').find(item => item.text().startsWith('关联设施资产（可选）'))!
-    expect(asset.get('.arco-select').text()).not.toContain('A-8')
-    expect(wrapper.find('[data-testid="inspection-candidate-item-0"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('继续操作前，请刷新工单 #5 的详情')
+    expect(wrapper.find('[data-testid="inspection-candidate-item-0"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -487,7 +488,7 @@ describe('inspection reporting', () => {
     wrapper.unmount()
   })
 
-  it.each([['point', 'resolve'], ['point', 'reject'], ['session', 'resolve'], ['session', 'reject'], ['unmount', 'resolve'], ['unmount', 'reject']] as const)('ignores a late asset PATCH after %s change (%s)', async (boundary, outcome) => {
+  it.each([['session', 'resolve'], ['session', 'reject'], ['unmount', 'resolve'], ['unmount', 'reject']] as const)('ignores a late asset PATCH after %s change (%s)', async (boundary, outcome) => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
@@ -516,10 +517,8 @@ describe('inspection reporting', () => {
     await flushPromises()
     await pickField(wrapper, '关联设施资产（可选）', 'A-8 · 灯具')
     expect(patch).toEqual({ facility_asset_id: 8 })
-    if (boundary === 'point') {
-      await pick(wrapper, '[data-testid="inspection-pole-select"]', 'P-3 · 桥头灯')
-      await confirmDialog('更换点位确认', '清除本页结果并更换')
-    } else if (boundary === 'session') useAuthStore(pinia).clearSession()
+    expect(useInspectionStore(pinia).assetUpdatePending).toBe(true)
+    if (boundary === 'session') useAuthStore(pinia).clearSession()
     else wrapper.unmount()
     const before = { point: useInspectionStore(pinia).lightingPointId, draft: useInspectionStore(pinia).draftTicket, asset: useInspectionStore(pinia).facilityAssetId }
     finish()
@@ -527,12 +526,12 @@ describe('inspection reporting', () => {
     expect(useInspectionStore(pinia).lightingPointId).toBe(before.point)
     expect(useInspectionStore(pinia).draftTicket).toBe(before.draft)
     expect(useInspectionStore(pinia).facilityAssetId).toBe(before.asset)
-    if (boundary === 'point') {
-      expect(before.point).toBe(3)
-      expect(before.draft).toBeNull()
-      expect(wrapper.text()).not.toContain('迟到错误')
-    }
-    if (boundary !== 'unmount') wrapper.unmount()
+    if (boundary === 'unmount') {
+      const reopened = await openInspection()
+      expect(reopened.wrapper.text()).toContain('继续操作前，请刷新工单 #5 的详情')
+      expect(reopened.wrapper.find('[data-testid="inspection-submit-btn"]').exists()).toBe(false)
+      reopened.wrapper.unmount()
+    } else wrapper.unmount()
   })
 
   it('allows rejecting a candidate and requires an explanation for a flicker reclassification', async () => {

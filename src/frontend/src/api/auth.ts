@@ -87,7 +87,9 @@ export async function fetchMeApi(): Promise<AuthMeOut> {
 }
 
 export async function changePasswordApi(payload: ChangePasswordPayload): Promise<void> {
-  await apiClient.post('/auth/change-password', payload)
+  await apiClient.post('/auth/change-password', payload, {
+    metaFlags: { skipAuthRedirect: true, skipGlobalErrorBanner: true },
+  })
 }
 
 export async function listAccountsApi(

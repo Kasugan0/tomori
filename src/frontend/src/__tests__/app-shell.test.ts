@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { AxiosHeaders } from 'axios'
+import { AxiosError, AxiosHeaders } from 'axios'
 import ArcoVue from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -109,6 +109,58 @@ describe('application shell', () => {
     expect(dialog.find('input[placeholder="请输入原密码"]').exists()).toBe(true)
   })
 
+  it('preserves the session and shows the error for an incorrect old secret', async () => {
+    apiClient.defaults.adapter = async config => {
+      const response = { data: { error: { code: 'INVALID_CREDENTIALS', message: '原密码错误' } }, status: 401, statusText: 'Unauthorized', headers: new AxiosHeaders(), config }
+      throw new AxiosError('unauthorized', undefined, config, undefined, response)
+    }
+    const { wrapper, router } = await openShell()
+    await wrapper.findAll('button').find(button => button.text() === '修改密码')!.trigger('click')
+    await wrapper.get('input[placeholder="请输入原密码"]').setValue('wrong-secret')
+    await wrapper.get('input[placeholder="请输入新密码"]').setValue('new-secret-123')
+    await wrapper.findAll('button').find(button => button.text() === '确认修改')!.trigger('click')
+    await flushPromises()
+    expect(useAuthStore(pinia).token).toBe('token')
+    expect(router.currentRoute.value.path).toBe('/tickets')
+    expect(wrapper.find('input[placeholder="请输入原密码"]').exists()).toBe(true)
+    expect(document.body.textContent).toContain('原密码错误')
+  })
+
+  it.each(['TOKEN_INVALID', 'TOKEN_EXPIRED'])('clears the session when changing the secret returns %s', async code => {
+    apiClient.defaults.adapter = async config => {
+      const response = { data: { error: { code, message: '登录已失效' } }, status: 401, statusText: 'Unauthorized', headers: new AxiosHeaders(), config }
+      throw new AxiosError('unauthorized', undefined, config, undefined, response)
+    }
+    const { wrapper, router } = await openShell()
+    await wrapper.findAll('button').find(button => button.text() === '修改密码')!.trigger('click')
+    await wrapper.get('input[placeholder="请输入原密码"]').setValue('old-secret')
+    await wrapper.get('input[placeholder="请输入新密码"]').setValue('new-secret-123')
+    await wrapper.findAll('button').find(button => button.text() === '确认修改')!.trigger('click')
+    await flushPromises()
+    expect(useAuthStore(pinia).token).toBeNull()
+    expect(router.currentRoute.value.path).toBe('/login')
+    expect(document.body.textContent).toContain('登录已失效')
+  })
+
+  it('navigates to login after a failed logout clears local credentials', async () => {
+    apiClient.defaults.adapter = async config => {
+      const response = { data: {}, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config }
+      throw new AxiosError('unavailable', undefined, config, undefined, response)
+    }
+    const { wrapper, router } = await openShell()
+    await wrapper.get('[data-testid="auth-logout-btn"]').trigger('click')
+    await flushPromises()
+    expect(useAuthStore(pinia).token).toBeNull()
+    expect(router.currentRoute.value.path).toBe('/login')
+    expect(document.body.textContent).toContain('退出请求失败')
+  })
+
+  it('shows localized scope permissions', async () => {
+    useAuthStore(pinia).scopeAuthorizations = [{ id: 5, account_id: 2, region_id: 1, region_name: '东区', scope_type: 'REPAIR', is_active: true, valid_from: '2026-01-01', valid_to: null, granted_by_account_id: null, remark: null, created_at: '2026-01-01' }]
+    const { wrapper } = await openShell()
+    expect(wrapper.get('[data-testid="shell-user-regions"]').text()).toContain('维修接单权')
+  })
+
   it('reports when all assigned regions are inactive', async () => {
     useAuthStore(pinia).scopeAuthorizations = [{ id: 5, account_id: 2, region_id: 1, region_name: '东区', scope_type: 'REPAIR', is_active: false, valid_from: '2026-01-01', valid_to: null, granted_by_account_id: null, remark: null, created_at: '2026-01-01' }]
     const { wrapper } = await openShell()
@@ -178,7 +230,7 @@ describe('application shell', () => {
     expect(useAuthStore(pinia).token).toBe('token')
     rejectChange(new Error('change failed'))
     await flushPromises()
-    expect(errorHandler).toHaveBeenCalled()
+    expect(errorHandler).not.toHaveBeenCalled()
     expect(useAuthStore(pinia).token).toBe('token')
     expect(router.currentRoute.value.path).toBe('/tickets')
     expect((wrapper.get('input[placeholder="请输入原密码"]').element as HTMLInputElement).value).toBe('old-test-password')

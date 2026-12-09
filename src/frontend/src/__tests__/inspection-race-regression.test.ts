@@ -10,6 +10,8 @@ import { useMetadataStore } from '@/stores/metadata'
 import { validateStaticImageFiles } from '@/shared/upload'
 import { useUploadLimitsStore } from '@/shared/uploadLimits'
 import { confirmAction } from '@/shared/confirm'
+import * as ticketApi from '@/api/tickets'
+import type { AiCandidatesResponseOut, FaultTicketOut } from '@/shared/types'
 
 vi.mock('@/shared/upload', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/shared/upload')>(),
@@ -43,8 +45,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
-  useInspectionStore(pinia).reset()
   useAuthStore(pinia).clearSession()
+  useInspectionStore(pinia).reset()
 })
 
 async function openView() {
@@ -66,6 +68,104 @@ function selectFile(wrapper: ReturnType<typeof mount>, file: File) {
 }
 
 describe('inspection asynchronous context', () => {
+  it('blocks photo changes while an analysis is pending', async () => {
+    const store = useInspectionStore(pinia)
+    const response = deferred<AiCandidatesResponseOut>()
+    vi.spyOn(ticketApi, 'analyzeAiCandidatesApi').mockReturnValueOnce(response.promise)
+    store.setFiles([new File(['old'], 'old.png')])
+    const pending = store.analyze('key')
+    expect(() => store.setFiles([new File(['new'], 'new.png')])).toThrow('ANALYSIS_RESULT_UNKNOWN')
+    await expect(store.submitConfirmedOrManual()).rejects.toThrow('ANALYSIS_RESULT_UNKNOWN')
+    response.resolve({ ticket: { id: 7 } as FaultTicketOut, evidences: [] })
+    await pending
+    expect(store.draftTicket?.id).toBe(7)
+    expect(store.hasAnalyzed).toBe(true)
+    expect(store.analyzeInProgress).toBe(false)
+  })
+
+  it('retries the same analysis snapshot and key after the view is remounted', async () => {
+    const store = useInspectionStore(pinia)
+    const photo = new File(['old'], 'old.png')
+    store.setFiles([photo])
+    const api = vi.spyOn(ticketApi, 'analyzeAiCandidatesApi')
+      .mockRejectedValueOnce({ httpStatus: 503, error: { code: 'SERVICE_UNAVAILABLE' } })
+      .mockRejectedValueOnce({ httpStatus: 403, error: { code: 'FORBIDDEN_ROLE' } })
+      .mockResolvedValueOnce({ ticket: { id: 7 } as FaultTicketOut, evidences: [] })
+    const firstView = await openView()
+    await expect(store.analyze('original-key')).rejects.toBeTruthy()
+    expect(() => store.removeFile(0)).toThrow('ANALYSIS_RESULT_UNKNOWN')
+    firstView.wrapper.unmount()
+    const { wrapper } = await openView()
+    expect(wrapper.get('[data-testid="inspection-analysis-recovery"]').text()).toContain('结果尚未确定')
+    await wrapper.get('[data-testid="inspection-analysis-retry"]').trigger('click')
+    await flushPromises()
+    expect(store.pendingAnalysis).not.toBeNull()
+    await wrapper.get('[data-testid="inspection-analysis-retry"]').trigger('click')
+    await flushPromises()
+    expect(api).toHaveBeenCalledTimes(3)
+    expect(api.mock.calls[2]?.[1]).toBe('original-key')
+    expect(api.mock.calls[2]?.[0]).toEqual(api.mock.calls[0]?.[0])
+    expect(api.mock.calls[1]?.[1]).toBe('original-key')
+    expect(api.mock.calls[1]?.[0]).toEqual(api.mock.calls[0]?.[0])
+    expect(api.mock.calls[1]?.[0].lighting_point_id).toBe(2)
+    expect(store.draftTicket?.id).toBe(7)
+    expect(store.pendingAnalysis).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('shows an explicit recovery path when a pending marker survives a refresh', async () => {
+    const auth = useAuthStore(pinia)
+    auth.account = { id: 123 } as NonNullable<typeof auth.account>
+    sessionStorage.setItem('inspection-analysis-pending:123', 'pending')
+    const { wrapper } = await openView()
+    expect(wrapper.get('[data-testid="inspection-analysis-recovery"]').text()).toContain('页面刷新后原照片无法恢复')
+    vi.mocked(confirmAction).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    await wrapper.get('[data-testid="inspection-analysis-abandon"]').trigger('click')
+    await flushPromises()
+    expect(sessionStorage.getItem('inspection-analysis-pending:123')).toBe('pending')
+    await wrapper.get('[data-testid="inspection-analysis-abandon"]').trigger('click')
+    await flushPromises()
+    expect(sessionStorage.getItem('inspection-analysis-pending:123')).toBeNull()
+    expect(wrapper.find('[data-testid="inspection-analysis-recovery"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('blocks photo changes while a server draft exists', async () => {
+    const store = useInspectionStore(pinia)
+    store.setFiles([new File(['old'], 'old.png')])
+    store.draftTicket = { id: 7 } as FaultTicketOut
+    store.hasAnalyzed = true
+    const { wrapper } = await openView()
+    expect((wrapper.get('[data-testid="inspection-photo-input"]').element as HTMLInputElement).disabled).toBe(true)
+    expect(() => store.removeFile(0)).toThrow('ANALYSIS_DRAFT_EXISTS')
+    expect(store.files[0]?.name).toBe('old.png')
+    expect(store.draftTicket?.id).toBe(7)
+    wrapper.unmount()
+  })
+
+  it('retains analysis on cancellation or invalid selection and clears it on confirmed removal', async () => {
+    const store = useInspectionStore(pinia)
+    store.setFiles([new File(['old'], 'old.png')])
+    store.hasAnalyzed = true
+    const { wrapper } = await openView()
+    vi.mocked(validateStaticImageFiles).mockResolvedValueOnce({ valid: false, code: 'UNSUPPORTED_IMAGE_FORMAT', message: 'invalid' })
+    await selectFile(wrapper, new File(['bad'], 'bad.png'))
+    await flushPromises()
+    expect(store.files[0]?.name).toBe('old.png')
+    expect(store.hasAnalyzed).toBe(true)
+    vi.mocked(confirmAction).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    await wrapper.get('[aria-label="移除第 1 张图片 old.png"]').trigger('click')
+    await flushPromises()
+    expect(store.hasAnalyzed).toBe(true)
+    expect(store.files).toHaveLength(1)
+    await wrapper.get('[aria-label="移除第 1 张图片 old.png"]').trigger('click')
+    await flushPromises()
+    expect(store.files).toHaveLength(0)
+    expect(store.draftTicket).toBeNull()
+    expect(store.hasAnalyzed).toBe(false)
+    wrapper.unmount()
+  })
+
   it('blocks selection on a health error and allows retry', async () => {
     const limits = useUploadLimitsStore(pinia)
     limits.status = 'idle'

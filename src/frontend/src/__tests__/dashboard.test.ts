@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ArcoVue from '@arco-design/web-vue'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { AxiosHeaders } from 'axios'
+import { AxiosError, AxiosHeaders } from 'axios'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import DashboardView from '@/views/admin/DashboardView.vue'
 import { apiClient } from '@/shared/api'
 import { pinia } from '@/stores/pinia'
+import { useErrorBannerStore } from '@/stores/errorBanner'
 
 const originalAdapter = apiClient.defaults.adapter
 enableAutoUnmount(afterEach)
@@ -50,6 +51,82 @@ describe('administrator dashboard', () => {
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tickets/5')
     wrapper.unmount()
+  })
+
+  it('hides metrics and recent tickets after a failed load or refresh', async () => {
+    let fail = true
+    apiClient.defaults.adapter = async config => {
+      if (fail && config.url === '/rework-orders') throw new AxiosError('network error', undefined, config)
+      const items = config.url === '/tickets' && config.params?.page_size === 6
+        ? [{ id: 5, ticket_no: 'T-5', title: '路灯故障', fault_type: 'LAMP_OUT', priority: 'P2', status: 'IN_REPAIR', is_sla_overdue: false, created_at: '2026-01-01' }]
+        : []
+      return { data: { items, total: 7, page: 1, page_size: 1 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/dashboard', component: DashboardView },
+      { path: '/dispatch', component: { template: '<div />' } },
+      { path: '/tickets', component: { template: '<div />' } },
+      { path: '/tickets/:id', component: { template: '<div />' } },
+      { path: '/notifications', component: { template: '<div />' } },
+    ] })
+    await router.push('/dashboard')
+    await router.isReady()
+    const wrapper = mount(DashboardView, { global: { plugins: [pinia, router, ArcoVue] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('看板数据加载失败')
+    expect(wrapper.find('.summary-value').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('暂无工单记录')
+    fail = false
+    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('T-5')
+    expect(wrapper.get('.summary-value').text()).toBe('14')
+    fail = true
+    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('看板数据加载失败')
+    expect(wrapper.find('.summary-value').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('T-5')
+  })
+
+  it('ignores late errors from an older failed batch after a successful refresh', async () => {
+    let batch = 0
+    let rejectLate!: () => void
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/rework-orders') batch++
+      if (batch === 0 && config.params?.status === 'PENDING_DISPATCH') {
+        return await new Promise((_resolve, reject) => {
+          rejectLate = () => reject(new AxiosError('late failure', undefined, config, undefined, {
+            data: {}, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config,
+          }))
+        })
+      }
+      if (batch === 1 && config.url === '/rework-orders') {
+        throw new AxiosError('first failure', undefined, config, undefined, {
+          data: {}, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config,
+        })
+      }
+      return { data: { items: [], total: 2, page: 1, page_size: 1 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/dashboard', component: DashboardView },
+      { path: '/dispatch', component: { template: '<div />' } },
+      { path: '/tickets', component: { template: '<div />' } },
+      { path: '/notifications', component: { template: '<div />' } },
+    ] })
+    await router.push('/dashboard')
+    await router.isReady()
+    const wrapper = mount(DashboardView, { global: { plugins: [pinia, router, ArcoVue] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('看板数据加载失败')
+    expect(useErrorBannerStore(pinia).banner).toBeNull()
+    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.summary-value').text()).toBe('4')
+    rejectLate()
+    await flushPromises()
+    expect(useErrorBannerStore(pinia).banner).toBeNull()
+    expect(wrapper.get('.summary-value').text()).toBe('4')
   })
 
   it('calculates cards from separate ticket, rework and notification responses', async () => {

@@ -109,6 +109,36 @@ describe('facility asset administration', () => {
     wrapper.unmount()
   })
 
+  it('keeps the displayed page and rows when a page request fails, then retries it', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let fail = true
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/facility-assets' && config.params.page === 2 && fail) {
+        fail = false
+        throw new AxiosError('network error', 'ERR_NETWORK', config)
+      }
+      const response = await next(config)
+      if (config.url === '/facility-assets') {
+        response.data.total = 41
+        response.data.items = config.params.page === 2 ? [{ ...asset, id: 5, name: '第二页' }] : [asset]
+      }
+      return response
+    }
+    const wrapper = await openAssets()
+    const pageItem = (number: string) => wrapper.findAll('li.arco-pagination-item').find(item => item.text() === number)!
+    await pageItem('2').trigger('click')
+    await flushPromises()
+    expect(pageItem('1').classes()).toContain('arco-pagination-item-active')
+    expect(wrapper.find('[data-testid="asset-row-4"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="asset-row-5"]').exists()).toBe(false)
+    await pageItem('2').trigger('click')
+    await flushPromises()
+    expect(pageItem('2').classes()).toContain('arco-pagination-item-active')
+    expect(wrapper.find('[data-testid="asset-row-5"]').exists()).toBe(true)
+    expect(queries.at(-1)).toMatchObject({ page: 2 })
+  })
+
   it('retains an unspecified rated power when an asset is edited', async () => {
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')

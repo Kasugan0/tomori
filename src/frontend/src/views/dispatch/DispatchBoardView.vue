@@ -10,7 +10,6 @@ import StatusTag from '@/components/StatusTag.vue'
 import TicketOperationRecovery from '@/components/TicketOperationRecovery.vue'
 import { useTicketActions } from '@/features/tickets/actions'
 import { apiClient, isApiError } from '@/shared/api'
-import { fetchAllPages } from '@/shared/pagination'
 import {
   FAULT_TYPE_LABELS,
   getNotEligibleReasonText,
@@ -239,35 +238,11 @@ async function loadQueue(): Promise<void> {
       keyword: filters.value.keyword.trim() || undefined,
     }
 
-    const fetchPage = async (status: TicketStatus, page: number, pageSize: number) => {
-      const { data } = await apiClient.get<PaginatedResponse<FaultTicketOut>>('/tickets', {
-        params: { ...commonParams, status, page, page_size: pageSize },
-        metaFlags: { skipGlobalErrorBanner: true },
-      })
-      return data
-    }
-    let items: FaultTicketOut[] = []
-    if (status) {
-      const fetched = await fetchAllPages((page, pageSize) =>
-        fetchPage(status, page, pageSize),
-      )
-      items = fetched.filter((t) => QUEUE_STATUSES.includes(t.status))
-    } else {
-      const responses = await Promise.all(
-        QUEUE_STATUSES.map((st) =>
-          fetchAllPages((page, pageSize) =>
-            fetchPage(st, page, pageSize),
-          ),
-        ),
-      )
-      const dedup = new Map<number, FaultTicketOut>()
-      for (const fetched of responses) {
-        for (const item of fetched) {
-          dedup.set(item.id, item)
-        }
-      }
-      items = Array.from(dedup.values())
-    }
+    const { data } = await apiClient.get<PaginatedResponse<FaultTicketOut>>('/tickets', {
+      params: { ...commonParams, status, dispatch_snapshot: true },
+      metaFlags: { skipGlobalErrorBanner: true },
+    })
+    const items = data.items
 
     if (request !== queueRequest) return
     queue.value = sortQueue(items)
@@ -517,7 +492,7 @@ onMounted(async () => {
       <div>
         <h2 class="tomori-page-title">区域派单调度台</h2>
         <div class="page-sub">
-          筛选并选择工单，核对区域和截止时间后，选择有授权的维修人员。
+          筛选并选择工单，核对区域和截止时间后，选择有授权的维修人员。队列最多显示 1000 条，超过时请按区域、状态或关键词缩小筛选范围。
         </div>
       </div>
       <a-button
@@ -660,9 +635,9 @@ onMounted(async () => {
               本区域当前没有可用维修员
             </div>
 
-            <label style="display: block; margin-bottom: 10px">
-              <div class="field-label">选择维修人员（含不合格项 reason 展示）</div>
-              <a-select v-model="selectedTechAccountId" placeholder="选择区域维修人员" data-testid="dispatch-assignee-select">
+            <div style="display: block; margin-bottom: 10px">
+              <div id="dispatch-assignee-label" class="field-label">选择维修人员（含不合格项 reason 展示）</div>
+              <a-select v-model="selectedTechAccountId" aria-labelledby="dispatch-assignee-label" placeholder="选择区域维修人员" data-testid="dispatch-assignee-select">
                 <a-option
                   v-for="(item, idx) in candidatesData.candidates"
                   :key="`cand-${item.account_id}`"
@@ -708,7 +683,7 @@ onMounted(async () => {
                   </div>
                 </a-option>
               </a-select>
-            </label>
+            </div>
 
             <div v-if="candidatesData.excluded.length > 0" class="excluded-box">
               <div style="font-weight: 600; margin-bottom: 4px">已排除人员及原因：</div>

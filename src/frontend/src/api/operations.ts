@@ -71,9 +71,10 @@ export async function listReworkOrdersApi(params?: {
   requires_manual_review?: boolean
   page?: number
   page_size?: number
-}): Promise<PaginatedResponse<ReworkOrderOut>> {
+}, skipGlobalErrorBanner = false): Promise<PaginatedResponse<ReworkOrderOut>> {
   const { data } = await apiClient.get<PaginatedResponse<ReworkOrderOut>>('/rework-orders', {
     params,
+    ...(skipGlobalErrorBanner ? { metaFlags: { skipGlobalErrorBanner: true } } : {}),
   })
   return data
 }
@@ -125,7 +126,7 @@ export async function listNotificationsApi(
 ): Promise<PaginatedResponse<NotificationTaskOut>> {
   const { data } = await apiClient.get<PaginatedResponse<NotificationTaskOut>>('/notifications', {
     params,
-    metaFlags: { skipGlobalErrorBanner },
+    ...(skipGlobalErrorBanner ? { metaFlags: { skipGlobalErrorBanner: true } } : {}),
   })
   return data
 }
@@ -144,7 +145,10 @@ export async function listDeadLetterNotificationsApi(
 ): Promise<PaginatedResponse<NotificationTaskOut>> {
   const { data } = await apiClient.get<PaginatedResponse<NotificationTaskOut>>(
     '/notifications/dead-letters',
-    { params, metaFlags: { skipGlobalErrorBanner } },
+    {
+      params,
+      ...(skipGlobalErrorBanner ? { metaFlags: { skipGlobalErrorBanner: true } } : {}),
+    },
   )
   return data
 }

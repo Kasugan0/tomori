@@ -65,7 +65,6 @@ const form = ref({
 let loadSequence = 0
 
 async function load(targetPage = page.value): Promise<void> {
-  page.value = targetPage
   const sequence = ++loadSequence
   loading.value = true
   try {
@@ -82,9 +81,9 @@ async function load(targetPage = page.value): Promise<void> {
       const lastPage = Math.max(1, Math.ceil(res.total / params.page_size))
       if (params.page > lastPage) {
         params.page = lastPage
-        page.value = lastPage
         continue
       }
+      page.value = params.page
       points.value = res.items
       total.value = res.total
       break
@@ -308,7 +307,7 @@ onMounted(async () => {
         </a-table>
       </div>
       <div v-if="total > pageSize" class="admin-pagination">
-        <a-pagination v-model:current="page" :page-size="pageSize" :total="total" show-total @change="(p: number) => load(p)" />
+        <a-pagination :current="page" :page-size="pageSize" :total="total" show-total @change="(p: number) => load(p)" />
       </div>
     </section>
 

@@ -126,7 +126,7 @@ onUnmounted(() => {
     <div v-else class="auth-image-placeholder">
       {{ loadFailed ? '暂无图像或无权访问' : '无图像' }}
     </div>
-    <slot />
+    <slot v-if="objectUrl && !loading && !loadFailed" />
   </div>
 </template>
 

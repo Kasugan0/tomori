@@ -61,6 +61,7 @@ export const useInspectionStore = defineStore('inspection', () => {
   const photoError = ref<{ code: string; message: string } | null>(null)
   const visionFallback = ref<{ code: string; message: string } | null>(null)
   const analyzeInProgress = ref(false)
+  const assetUpdatePending = ref(false)
   const hasAnalyzed = ref(false)
 
   const auth = useAuthStore()
@@ -71,6 +72,20 @@ export const useInspectionStore = defineStore('inspection', () => {
   const completedManualTickets = new Map<string, FaultTicketOut>()
   const manualSubmissionPending = ref(false)
   const lastConsumedManualTicketId = ref<number | null>(null)
+  const pendingAnalysis = ref<{ key: string; params: Parameters<typeof analyzeAiCandidatesApi>[0]; unknown: boolean } | null>(null)
+  const analysisRecoveryAfterRefresh = ref(false)
+  const analysisMarkerKey = () => auth.account?.id == null ? null : `inspection-analysis-pending:${auth.account.id}`
+
+  function restoreAnalysisRecovery(): void {
+    const key = analysisMarkerKey()
+    analysisRecoveryAfterRefresh.value = Boolean(key && sessionStorage.getItem(key)) && !pendingAnalysis.value
+  }
+
+  function clearAnalysisMarker(): void {
+    const key = analysisMarkerKey()
+    if (key) sessionStorage.removeItem(key)
+    analysisRecoveryAfterRefresh.value = false
+  }
 
   watch([
     lightingPointId, facilityAssetId, faultType, title, description, manualNote, safetyFlag,
@@ -82,6 +97,9 @@ export const useInspectionStore = defineStore('inspection', () => {
     completedManualTickets.clear()
     manualSubmissionPending.value = false
     lastConsumedManualTicketId.value = null
+    pendingAnalysis.value = null
+    analysisRecoveryAfterRefresh.value = false
+    assetUpdatePending.value = false
     reset()
     lightingPointId.value = null
     regionId.value = null
@@ -166,11 +184,16 @@ export const useInspectionStore = defineStore('inspection', () => {
   )
 
   function setFiles(nextFiles: File[]): void {
-    files.value = nextFiles
+    if (files.value.length === nextFiles.length && files.value.every((file, index) => file === nextFiles[index])) return
+    if (pendingAnalysis.value || analysisRecoveryAfterRefresh.value) throw new Error('ANALYSIS_RESULT_UNKNOWN')
+    if (draftTicket.value) throw new Error('ANALYSIS_DRAFT_EXISTS')
+    discardAnalysis()
+    files.value = [...nextFiles]
   }
 
   function removeFile(idx: number): void {
-    files.value = files.value.filter((_, i) => i !== idx)
+    if (idx < 0 || idx >= files.value.length) return
+    setFiles(files.value.filter((_, i) => i !== idx))
   }
 
   function clearPhotoError(): void {
@@ -220,29 +243,47 @@ export const useInspectionStore = defineStore('inspection', () => {
 
   async function analyze(idempotencyKey: string, onReplay?: () => void): Promise<AiCandidatesResponseOut> {
     const session = auth.sessionGeneration
+    if (analyzeInProgress.value || analysisRecoveryAfterRefresh.value) throw new Error('ANALYSIS_RESULT_UNKNOWN')
+    if (!pendingAnalysis.value) {
+      const markerKey = analysisMarkerKey()
+      if (markerKey) sessionStorage.setItem(markerKey, 'pending')
+      pendingAnalysis.value = {
+        key: idempotencyKey,
+        unknown: false,
+        params: {
+          files: [...files.value],
+          lighting_point_id: lightingPointId.value ?? undefined,
+          region_id: regionId.value ?? undefined,
+          facility_asset_id: facilityAssetId.value ?? undefined,
+          scene_lighting_hint: sceneLightingHint.value,
+        },
+      }
+    }
+    const intent = pendingAnalysis.value
     const request = ++analysisSequence
     analyzeInProgress.value = true
     visionFallback.value = null
     photoError.value = null
     try {
       const res = await analyzeAiCandidatesApi(
-        {
-          files: files.value,
-          lighting_point_id: lightingPointId.value ?? undefined,
-          region_id: regionId.value ?? undefined,
-          facility_asset_id: facilityAssetId.value ?? undefined,
-          scene_lighting_hint: sceneLightingHint.value,
-        },
-        idempotencyKey,
+        intent.params,
+        intent.key,
         () => { if (session === auth.sessionGeneration && request === analysisSequence) onReplay?.() },
       )
       if (session !== auth.sessionGeneration || request !== analysisSequence) throw new Error('STALE_ANALYSIS')
       applyAnalysisResponse(res)
+      clearAnalysisMarker()
+      pendingAnalysis.value = null
       return res
     } catch (err) {
       if (session === auth.sessionGeneration && request === analysisSequence && isApiError(err)) {
         const code = err.error.code
-        if (err.httpStatus === 503 && (code === 'VISION_DISABLED' || code === 'VISION_TIMEOUT' || code === 'VISION_INFERENCE_FAILED')) {
+        if (!intent.unknown && ((err.httpStatus < 500 && err.httpStatus !== 408 && code !== 'IDEMPOTENCY_REQUEST_IN_PROGRESS') ||
+          ['VISION_DISABLED', 'VISION_TIMEOUT', 'VISION_INFERENCE_FAILED'].includes(code))) {
+          clearAnalysisMarker()
+          pendingAnalysis.value = null
+        }
+        if (!pendingAnalysis.value && err.httpStatus === 503 && (code === 'VISION_DISABLED' || code === 'VISION_TIMEOUT' || code === 'VISION_INFERENCE_FAILED')) {
           visionFallback.value = {
             code,
             message: err.error.message || '智能识别当前不可用，请切换手动填报',
@@ -262,6 +303,7 @@ export const useInspectionStore = defineStore('inspection', () => {
           }
         }
       }
+      if (session === auth.sessionGeneration && request === analysisSequence && pendingAnalysis.value === intent) intent.unknown = true
       throw err
     } finally {
       if (session === auth.sessionGeneration && request === analysisSequence) analyzeInProgress.value = false
@@ -284,6 +326,8 @@ export const useInspectionStore = defineStore('inspection', () => {
     idempotencyKey?: string,
     onReplay?: () => void,
   ): Promise<FaultTicketOut> {
+    if (pendingAnalysis.value || analysisRecoveryAfterRefresh.value || analyzeInProgress.value) throw new Error('ANALYSIS_RESULT_UNKNOWN')
+    if (assetUpdatePending.value) throw new Error('ASSET_UPDATE_PENDING')
     if (draftTicket.value && manualMode.value && (tickets.ticketIntents[draftTicket.value.id] || tickets.recoverableOperations[draftTicket.value.id])) {
       throw new Error('TICKET_INTENT_PENDING')
     }
@@ -425,7 +469,14 @@ export const useInspectionStore = defineStore('inspection', () => {
 
   // 草稿与候选绑定分析时的点位：更换点位必须显式作废分析产物
   // （保留已选图片与填报内容，便于直接重新分析或转人工报障）。
+  function abandonAnalysisRecovery(): void {
+    if (analyzeInProgress.value) throw new Error('ANALYSIS_IN_PROGRESS')
+    clearAnalysisMarker()
+    pendingAnalysis.value = null
+  }
+
   function discardAnalysis(): void {
+    if (pendingAnalysis.value || analysisRecoveryAfterRefresh.value) throw new Error('ANALYSIS_RESULT_UNKNOWN')
     analysisSequence++
     analyzeInProgress.value = false
     evidences.value = []
@@ -437,6 +488,7 @@ export const useInspectionStore = defineStore('inspection', () => {
   }
 
   function reset(): void {
+    if (pendingAnalysis.value || analysisRecoveryAfterRefresh.value) throw new Error('ANALYSIS_RESULT_UNKNOWN')
     analysisSequence++
     analyzeInProgress.value = false
     files.value = []
@@ -479,6 +531,11 @@ export const useInspectionStore = defineStore('inspection', () => {
     photoError,
     visionFallback,
     analyzeInProgress,
+    assetUpdatePending,
+    pendingAnalysis,
+    analysisRecoveryAfterRefresh,
+    restoreAnalysisRecovery,
+    abandonAnalysisRecovery,
     hasAnalyzed,
     flattenedCandidates,
     faultCandidates,

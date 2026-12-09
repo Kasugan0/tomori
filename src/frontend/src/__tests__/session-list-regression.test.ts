@@ -124,18 +124,23 @@ it('sends null when confirming a draft with its description cleared', async () =
   }, expect.any(Function))
 })
 
-it('invalidates an analysis when discarded without changing a newer loading state', async () => {
+it('blocks discarding an unknown analysis result, then invalidates it after settling', async () => {
   const store = useInspectionStore()
   const first = deferred<AiCandidatesResponseOut>()
   const second = deferred<AiCandidatesResponseOut>()
   vi.mocked(ticketsApi.analyzeAiCandidatesApi).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
   const old = store.analyze('old')
-  store.discardAnalysis()
-  const current = store.analyze('new')
+  // While the original request outcome is unknown, discarding must not drop the
+  // snapshot or allow a conflicting replacement request.
+  expect(() => store.discardAnalysis()).toThrow('ANALYSIS_RESULT_UNKNOWN')
   first.resolve({ ticket: ticket(1), evidences: [] })
-  await expect(old).rejects.toThrow('STALE_ANALYSIS')
-  expect(store.analyzeInProgress).toBe(true)
+  await old
+  expect(store.draftTicket?.id).toBe(1)
+  expect(store.analyzeInProgress).toBe(false)
+  // A known result may be discarded; a newer analysis then loads normally.
+  store.discardAnalysis()
   expect(store.draftTicket).toBeNull()
+  const current = store.analyze('new')
   second.resolve({ ticket: ticket(2), evidences: [] })
   await current
   expect(store.draftTicket?.id).toBe(2)

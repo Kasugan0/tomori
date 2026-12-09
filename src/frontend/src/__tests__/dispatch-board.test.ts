@@ -91,7 +91,7 @@ beforeEach(() => {
     const second = { ...ticket, id: 6, ticket_no: 'T-6', title: '桥头故障', priority: 'P1', region_name: null, is_sla_overdue: true }
     if (url === '/tickets/6') data = second
     if (url === '/tickets') {
-      const items = config.params.status === status ? (multipleTickets ? [ticket, second] : [ticket]) : []
+      const items = !config.params.status || config.params.status === status ? (multipleTickets ? [ticket, second] : [ticket]) : []
       data = { items, total: items.length, page: 1, page_size: 100 }
     }
     if (url.endsWith('/dispatch-candidates')) data = { candidates: emptyCandidates ? [] : [{ account_id: 7, username: 'tech', full_name: '维修员', scope_authorization_id: 11, active_dispatch_count: 0, max_active_dispatch: 5, recommend_score: 0.9 }], excluded: [{ account_id: 9, username: 'busy', full_name: '满载人员', reason: 'MAX_ACTIVE_DISPATCH', active_dispatch_count: 5, max_active_dispatch: 5 }] }
@@ -120,10 +120,12 @@ async function openBoard(initialRoute = '/dispatch') {
 }
 
 async function choose(wrapper: ReturnType<typeof mount>, labelText: string, optionText: string) {
-  const label = wrapper.findAll('label').find(item => item.text().startsWith(labelText))!
+  const label = labelText === '选择维修人员'
+    ? wrapper.get('[data-testid="dispatch-assignee-select"]').element.parentElement
+    : wrapper.findAll('label').find(item => item.text().startsWith(labelText))?.element
   expect(label).toBeDefined()
-  expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
-  await label.get('.arco-select').trigger('click')
+  const field = wrapper.findAll('label, div').find(item => item.element === label)!
+  await field.get('.arco-select').trigger('click')
   await flushPromises()
   const option = Array.from(document.querySelectorAll<HTMLElement>('.arco-select-option')).find(item => item.textContent?.includes(optionText) && !item.closest('[style*="display: none"]'))
   expect(option).toBeDefined()
@@ -224,9 +226,8 @@ describe('dispatch board', () => {
     expect(priority.get('input').attributes('placeholder')).toBe('全部优先级')
     expect(state.get('input').attributes('placeholder')).toBe('全部调度态')
     const resetCalls = calls.filter(call => call.url === '/tickets').slice(beforeReset)
-    expect(resetCalls.length).toBeGreaterThan(1)
-    for (const call of resetCalls) expect(call.params).toMatchObject({ region_id: undefined, priority: undefined })
-    expect(resetCalls.map(call => call.params?.status)).toEqual(expect.arrayContaining(['PENDING_DISPATCH', 'MANUAL_REVIEW']))
+    expect(resetCalls).toHaveLength(1)
+    expect(resetCalls[0].params).toMatchObject({ region_id: undefined, priority: undefined, status: undefined, dispatch_snapshot: true })
     wrapper.unmount()
   })
 
@@ -242,10 +243,7 @@ describe('dispatch board', () => {
     apiClient.defaults.adapter = async config => {
       const response = await fixtureAdapter(config)
       if (config.url !== '/tickets' || config.params.keyword !== '原筛选') return response
-      if (config.params.page === 1) {
-        await firstPage
-        return { ...response, data: { ...response.data, total: 101 } }
-      }
+      await firstPage
       return { ...response, data: { ...response.data, items: [{ id: 99, ticket_no: 'T-99', status, priority: 'P2' }] } }
     }
 
@@ -254,7 +252,7 @@ describe('dispatch board', () => {
       await button('刷新队列').trigger('click')
       await flushPromises()
       expect(calls.filter(call => call.url === '/tickets' && call.params?.keyword === '原筛选')
-        .map(call => [call.params?.page, call.params?.status])).toEqual([[1, 'PENDING_DISPATCH']])
+        .map(call => [call.params?.dispatch_snapshot, call.params?.status])).toEqual([[true, 'PENDING_DISPATCH']])
 
       await button('重置').trigger('click')
       await flushPromises()
@@ -265,7 +263,7 @@ describe('dispatch board', () => {
     }
 
     expect(calls.filter(call => call.url === '/tickets' && call.params?.keyword === '原筛选')
-      .map(call => [call.params?.page, call.params?.status])).toEqual([[1, 'PENDING_DISPATCH'], [2, 'PENDING_DISPATCH']])
+      .map(call => [call.params?.dispatch_snapshot, call.params?.status])).toEqual([[true, 'PENDING_DISPATCH']])
     expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
     expect(wrapper.find('[data-testid="dispatch-queue-row-T-99"]').exists()).toBe(false)
   })
@@ -316,7 +314,7 @@ describe('dispatch board', () => {
     wrapper.unmount()
   })
 
-  it('keeps the old queue when a later page fails and restores dispatch after retry', async () => {
+  it('keeps the old queue stale on snapshot overflow and restores dispatch after retry', async () => {
     const wrapper = await openBoard()
     await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
@@ -331,14 +329,13 @@ describe('dispatch board', () => {
     apiClient.defaults.adapter = async config => {
       const response = await next(config)
       if (config.url !== '/tickets') return response
-      if (config.params.page === 2 && failSecondPage) {
-        const errorResponse: AxiosResponse = { data: { error: { code: 'SERVICE_UNAVAILABLE', message: '队列不可用' } }, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config }
-        throw new AxiosError('unavailable', undefined, config, undefined, errorResponse)
+      if (failSecondPage) {
+        const errorResponse: AxiosResponse = { data: { error: { code: 'VALIDATION_ERROR', message: '派工队列超过 1000 条，请缩小筛选范围' } }, status: 422, statusText: 'Unprocessable Entity', headers: new AxiosHeaders(), config }
+        throw new AxiosError('overflow', undefined, config, undefined, errorResponse)
       }
       const ticket = response.data.items[0]
-      const items = config.params.page === 1
-        ? [ticket, ...Array.from({ length: 99 }, (_, index) => ({ ...ticket, id: index + 99, ticket_no: `T-${index + 99}` }))]
-        : [{ ...ticket, id: 198, ticket_no: 'T-198' }]
+      if (!ticket) return response
+      const items = [ticket, ...Array.from({ length: 100 }, (_, index) => ({ ...ticket, id: index + 99, ticket_no: `T-${index + 99}` }))]
       return { ...response, data: { ...response.data, items, total: 101, page: config.params.page } }
     }
 
@@ -346,12 +343,12 @@ describe('dispatch board', () => {
     await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
     await flushPromises()
     expect(calls.slice(beforeRefresh).filter(call => call.url === '/tickets')
-      .map(call => [call.params?.page, call.params?.status])).toEqual([[1, 'PENDING_DISPATCH'], [2, 'PENDING_DISPATCH']])
+      .map(call => [call.params?.dispatch_snapshot, call.params?.status])).toEqual([[true, 'PENDING_DISPATCH']])
     expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
     expect(wrapper.findAll('[data-testid^="dispatch-queue-row-"]').map(row => row.attributes('data-testid')))
       .toEqual(['dispatch-queue-row-T-5'])
     expect(wrapper.text()).toContain('列表或工单详情需要刷新。请重新加载后再操作。')
-    expect(useErrorBannerStore(pinia).banner?.code).toBe('SERVICE_UNAVAILABLE')
+    expect(useErrorBannerStore(pinia).banner).toMatchObject({ code: 'VALIDATION_ERROR', message: '派工队列超过 1000 条，请缩小筛选范围' })
     expect(submit.element.disabled).toBe(true)
     submit.element.click()
     expect(calls.filter(call => call.url === '/tickets/5/dispatch' && call.method === 'post')).toEqual([])
@@ -361,7 +358,7 @@ describe('dispatch board', () => {
     await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
     await flushPromises()
     expect(calls.slice(beforeRetry).filter(call => call.url === '/tickets')
-      .map(call => [call.params?.page, call.params?.status])).toEqual([[1, 'PENDING_DISPATCH'], [2, 'PENDING_DISPATCH']])
+      .map(call => [call.params?.dispatch_snapshot, call.params?.status])).toEqual([[true, 'PENDING_DISPATCH']])
     expect(wrapper.find('[data-testid="dispatch-queue-row-T-99"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="dispatch-queue-row-T-198"]').exists()).toBe(true)
     expect(wrapper.text()).not.toContain('列表或工单详情需要刷新。请重新加载后再操作。')
@@ -539,7 +536,7 @@ describe('dispatch board', () => {
           { ...base, id: 6, ticket_no: 'T-6', priority: null, repair_deadline_at: '2099-01-01T00:00:00Z' },
           { ...base, id: 7, ticket_no: 'T-7', priority: null, repair_deadline_at: null },
         ]
-        const items = config.params.status === 'PENDING_DISPATCH' ? (reversed ? [...sorted].reverse() : sorted) : []
+        const items = reversed ? [...sorted].reverse() : sorted
         response.data = { items, total: items.length, page: 1, page_size: 100 }
       }
       return response
@@ -629,11 +626,11 @@ describe('dispatch board', () => {
       const response = await next(config)
       if (config.url === '/tickets') {
         const base = { title: '待派单', fault_type: 'LAMP_OUT', region_id: 1, lighting_point_id: 2, created_at: '2026-01-01T00:00:00Z' }
-        const items = config.params.status === 'REWORK_PENDING_DISPATCH'
-          ? [{ ...base, id: 8, ticket_no: 'T-8', status: 'REWORK_PENDING_DISPATCH', priority: 'P3' }]
-          : config.params.status === 'PENDING_DISPATCH'
-            ? [{ ...base, id: 5, ticket_no: 'T-5', status: 'PENDING_DISPATCH', priority: 'P1', repair_deadline_at: '2099-06-01T00:00:00Z' }, { ...base, id: 6, ticket_no: 'T-6', status: 'PENDING_DISPATCH', priority: 'P1', repair_deadline_at: '2099-01-01T00:00:00Z' }]
-            : []
+        const items = [
+          { ...base, id: 8, ticket_no: 'T-8', status: 'REWORK_PENDING_DISPATCH', priority: 'P3' },
+          { ...base, id: 5, ticket_no: 'T-5', status: 'PENDING_DISPATCH', priority: 'P1', repair_deadline_at: '2099-06-01T00:00:00Z' },
+          { ...base, id: 6, ticket_no: 'T-6', status: 'PENDING_DISPATCH', priority: 'P1', repair_deadline_at: '2099-01-01T00:00:00Z' },
+        ]
         response.data = { items, total: items.length, page: 1, page_size: 100 }
       }
       return response

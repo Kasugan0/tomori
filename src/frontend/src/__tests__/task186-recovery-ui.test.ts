@@ -89,7 +89,7 @@ beforeEach(() => {
       if (attempt.key !== attempts[0].key || JSON.stringify(attempt.body) !== JSON.stringify(attempts[0].body)) throw new Error('Not an idempotent replay')
       data = { id: 12, ticket_id: 5, ticket_status: 'DISPATCHED', ticket_priority: 'P2' }
     } else if (url === '/tickets') {
-      const items = config.params.status === 'PENDING_DISPATCH' ? [ticket(5), ticket(6)] : []
+      const items = [ticket(5), ticket(6)]
       data = { items, total: items.length, page: 1, page_size: 100 }
     } else if (url === '/tickets/5') {
       detailReads++
