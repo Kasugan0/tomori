@@ -113,7 +113,7 @@ describe('lighting point administration', () => {
       expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
     }
     await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
-    for (const name of ['所属区域', '道路等级（故障分级关键输入）', '点位状态']) {
+    for (const name of ['所属区域', '道路等级', '点位状态']) {
       const label = field(wrapper, name, true)
       expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
     }
@@ -206,10 +206,10 @@ describe('lighting point administration', () => {
     const wrapper = await openPoints()
     await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
     await choose(wrapper, '所属区域', '西区', true)
-    await choose(wrapper, '道路等级（故障分级关键输入）', '主干道 (MAIN)', true)
+    await choose(wrapper, '道路等级', '主干道', true)
     await choose(wrapper, '点位状态', '暂停', true)
     await wrapper.get('input[type="number"][min="1"]').setValue('2')
-    await choose(wrapper, '供电方式（纯属性，无控制能力）', '太阳能', true)
+    await choose(wrapper, '供电方式', '太阳能', true)
     await field(wrapper, '经度', true).get('input').setValue('114.31')
     await field(wrapper, '纬度', true).get('input').setValue('30.51')
     await wrapper.get('.dialog-grid textarea').setValue('重新核验位置')
@@ -229,7 +229,7 @@ describe('lighting point administration', () => {
     const wrapper = await openPoints()
     expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('G-2')
     await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
-    const input = field(wrapper, '杆号（可选）', true).get('input')
+    const input = field(wrapper, '杆号', true).get('input')
     expect((input.element as HTMLInputElement).value).toBe('G-2')
     await input.setValue('  G-3  ')
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
@@ -237,7 +237,7 @@ describe('lighting point administration', () => {
     expect(writes.at(-1)).toMatchObject({ body: { pole_number: 'G-3' } })
     expect(wrapper.get('[data-testid="point-row-P-2"]').text()).toContain('G-3')
     await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
-    await field(wrapper, '杆号（可选）', true).get('input').setValue('   ')
+    await field(wrapper, '杆号', true).get('input').setValue('   ')
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
     await flushPromises()
     expect(writes.at(-1)).toMatchObject({ body: { pole_number: null } })
@@ -248,7 +248,7 @@ describe('lighting point administration', () => {
   it('rejects a pole number longer than 64 characters', async () => {
     const wrapper = await openPoints()
     await wrapper.get('[data-testid="point-row-P-2"] button').trigger('click')
-    await field(wrapper, '杆号（可选）', true).get('input').setValue('杆'.repeat(65))
+    await field(wrapper, '杆号', true).get('input').setValue('杆'.repeat(65))
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
     expect(writes).toEqual([])
     wrapper.unmount()
@@ -331,7 +331,7 @@ describe('lighting point administration', () => {
     await wrapper.get('input[placeholder="如 SL-WH-HGY-00187"]').setValue('P-3')
     await wrapper.get('input[placeholder="如 雄楚大道 K3+250 左侧第 7 杆"]').setValue('新灯杆')
     await wrapper.get('input[placeholder="如 雄楚大道"]').setValue('东路')
-    await field(wrapper, '杆号（可选）', true).get('input').setValue(' 新杆号 ')
+    await field(wrapper, '杆号', true).get('input').setValue(' 新杆号 ')
     await wrapper.get('input[type="number"][step="0.1"]').setValue('9.5')
     const priorQueries = queries.length
     await save.trigger('click')

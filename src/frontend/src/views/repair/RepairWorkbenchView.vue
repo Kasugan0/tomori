@@ -125,7 +125,7 @@ onMounted(() => {
         :type="activeTab === tab.key ? 'primary' : 'text'"
         @click="activeTab = tab.key"
       >
-        {{ tab.label }} ({{ countForTab(tab.key) }})
+        {{ tab.label }} {{ countForTab(tab.key) }}
       </a-button>
     </div>
     <div id="workbench-panel" role="tabpanel" :aria-labelledby="`workbench-tab-${activeTab}`">

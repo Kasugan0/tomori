@@ -90,10 +90,10 @@ async function handleSubmit(): Promise<void> {
         </a-alert>
         <a-form :model="{ username, secret }" layout="vertical" @submit-success="handleSubmit">
           <a-form-item field="username" label="用户名">
-            <a-input v-model="username" :input-attrs="{ autocomplete: 'username', 'data-testid': 'auth-username-input' }" placeholder="请输入账号名" :disabled="submitting" size="large" />
+            <a-input v-model="username" :input-attrs="{ autocomplete: 'username', 'data-testid': 'auth-username-input' }" :disabled="submitting" size="large" />
           </a-form-item>
           <a-form-item field="secret" label="密码">
-            <a-input-password v-model="secret" :input-attrs="{ autocomplete: 'current-password', 'data-testid': 'auth-password-input' }" placeholder="请输入密码" :disabled="submitting" size="large" />
+            <a-input-password v-model="secret" :input-attrs="{ autocomplete: 'current-password', 'data-testid': 'auth-password-input' }" :disabled="submitting" size="large" />
           </a-form-item>
           <a-button html-type="submit" type="primary" long size="large" data-testid="auth-login-submit" :disabled="!canSubmit" :loading="submitting">{{ submitting ? '登录中...' : '登录' }}</a-button>
         </a-form>

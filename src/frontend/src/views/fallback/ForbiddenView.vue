@@ -9,7 +9,7 @@ const router = useRouter()
 const authStore = useAuthStore()
 
 const roleDisplay = computed<string>(() =>
-  authStore.roleCode ? `${ROLE_LABELS[authStore.roleCode]} (${authStore.roleCode})` : '未登录',
+  authStore.roleCode ? ROLE_LABELS[authStore.roleCode] : '未登录',
 )
 
 const fromPath = computed<string>(() => {

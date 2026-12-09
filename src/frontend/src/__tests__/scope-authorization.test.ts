@@ -120,7 +120,7 @@ describe('scope authorization', () => {
       expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
     }
     await wrapper.findAll('button').find(button => button.text() === '新增区域授权')!.trigger('click')
-    for (const name of ['被授权账号', '运维区域', '授权类型 (scope_type)']) {
+    for (const name of ['被授权账号', '运维区域', '授权类型']) {
       const label = field(wrapper, name, true)
       expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
     }
@@ -188,7 +188,7 @@ describe('scope authorization', () => {
     }
     const wrapper = await openScopes()
     await wrapper.findAll('button').find(button => button.text() === '新增区域授权')!.trigger('click')
-    await choose(wrapper, '被授权账号', '巡查员 (inspector · 巡查员)', true)
+    await choose(wrapper, '被授权账号', '巡查员 · 巡查员', true)
     await wrapper.findAll('button').find(button => button.text() === '确认授予')!.trigger('click')
     await flushPromises()
     expect(useErrorBannerStore(pinia).banner).toMatchObject({ httpStatus: 409, message: '授权已存在' })
@@ -200,9 +200,9 @@ describe('scope authorization', () => {
 
   it('filters authorizations by account, region, type and inactive state, then resets', async () => {
     const wrapper = await openScopes()
-    await choose(wrapper, '授权账号', '巡查员 (inspector)')
+    await choose(wrapper, '授权账号', '巡查员')
     await choose(wrapper, '区域范围', '东区')
-    await choose(wrapper, '授权类型', '巡查/验收权 (INSPECT)')
+    await choose(wrapper, '授权类型', '巡查/验收权')
     await choose(wrapper, '启用状态', '仅已停用')
     await wrapper.findAll('button').find(button => button.text() === '查询')!.trigger('click')
     await flushPromises()
@@ -254,9 +254,9 @@ describe('scope authorization', () => {
   it.each([['8', 'REPAIR'], ['9', 'MANAGE']] as const)('uses the account role to select %s authorization', async (id, expectedScope) => {
     const wrapper = await openScopes()
     await wrapper.findAll('button').find(button => button.text() === '新增区域授权')!.trigger('click')
-    await choose(wrapper, '被授权账号', id === '8' ? '维修员 (technician · 维修人员)' : '管理员 (admin · 运维管理员)', true)
-    expect(field(wrapper, '授权类型 (scope_type)', true).text()).toContain(expectedScope)
-    await wrapper.get('input[placeholder="可选"]').setValue('值班授权')
+    await choose(wrapper, '被授权账号', id === '8' ? '维修员 · 维修人员' : '管理员 · 运维管理员', true)
+    expect(field(wrapper, '授权类型', true).text()).toContain({ 'REPAIR': '维修接单权', 'MANAGE': '派工管理权' }[expectedScope as 'REPAIR' | 'MANAGE'])
+    await field(wrapper, '备注', true).get('input').setValue('值班授权')
     await wrapper.findAll('button').find(button => button.text() === '确认授予')!.trigger('click')
     await flushPromises()
     expect(writes[0]).toMatchObject({ body: { account_id: Number(id), region_id: 1, scope_type: expectedScope, remark: '值班授权', valid_to: null } })
@@ -271,8 +271,8 @@ describe('scope authorization', () => {
     const save = wrapper.findAll('button').find(button => button.text() === '确认授予')!
     await save.trigger('click')
     expect(writes).toHaveLength(0)
-    await choose(wrapper, '被授权账号', '巡查员 (inspector · 巡查员)', true)
-    expect(field(wrapper, '授权类型 (scope_type)', true).text()).toContain('INSPECT')
+    await choose(wrapper, '被授权账号', '巡查员 · 巡查员', true)
+    expect(field(wrapper, '授权类型', true).text()).toContain('巡查/验收权')
     const dates = wrapper.findAll('input[type="datetime-local"]')
     await dates[0].setValue('2026-01-02T10:00')
     await dates[1].setValue('2026-01-01T10:00')

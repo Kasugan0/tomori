@@ -11,6 +11,7 @@ import { patchTicketApi } from '@/api/tickets'
 import type { TicketOperationKind } from '@/api/ticketOperation'
 import { isApiError } from '@/shared/api'
 import {
+  CANDIDATE_DECISION_LABELS,
   FAULT_TYPE_LABELS,
   MANUAL_NOTE_REQUIRED_FAULT_TYPES,
   PRIORITY_META,
@@ -22,6 +23,8 @@ import type {
   FaultType,
   FaultTicketOut,
   LightingPointOut,
+  QualityGrade,
+  RawClass,
   SceneLightingHint,
 } from '@/shared/types'
 import { MAX_UPLOAD_FILES, MAX_UPLOAD_SIZE_BYTES, validateStaticImageFiles } from '@/shared/upload'
@@ -32,20 +35,37 @@ import { useMetadataStore } from '@/stores/metadata'
 import { useTicketsStore } from '@/stores/tickets'
 
 const DISCLAIMER_TEXT =
-  'AI 仅生成静态巡查照片故障候选，必须经巡查员人工确认后方可生成工单；严禁替代现场断电与电气安全检查，且不连接任何远程灯控设备。'
+  'AI 生成故障候选，由巡查员逐条确认后提交工单。'
 
-const SCENE_LIGHTING_OPTIONS: ReadonlyArray<{ value: SceneLightingHint; label: string }> = [
-  { value: 'auto', label: '自动测光 (auto)' },
-  { value: 'night', label: '夜间 (night)' },
-  { value: 'twilight', label: '黄昏/黎明 (twilight)' },
-  { value: 'day', label: '白天 (day)' },
-]
+const SCENE_LIGHTING_TEXT: Record<SceneLightingHint, string> = {
+  auto: '自动测光',
+  night: '夜间',
+  twilight: '黄昏/黎明',
+  day: '白天',
+}
+
+const SCENE_LIGHTING_OPTIONS: ReadonlyArray<{ value: SceneLightingHint; label: string }> = (
+  Object.keys(SCENE_LIGHTING_TEXT) as SceneLightingHint[]
+).map((value) => ({ value, label: SCENE_LIGHTING_TEXT[value] }))
+
+const QUALITY_GRADE_TEXT: Record<QualityGrade, string> = {
+  pass: '合格',
+  warn: '待复核',
+  fail: '不合格',
+}
+
+const RAW_CLASS_TEXT: Record<RawClass, string> = {
+  streetlight_on: '亮灯',
+  streetlight_off: '灭灯',
+  streetlight_damaged: '灯具破损',
+  streetlight_occluded: '遮挡',
+}
 
 const FAULT_TYPE_OPTIONS: ReadonlyArray<{ value: FaultType; label: string }> = (
   Object.keys(FAULT_TYPE_LABELS) as FaultType[]
 ).map((code) => ({
   value: code,
-  label: `${FAULT_TYPE_LABELS[code]} (${code})`,
+  label: FAULT_TYPE_LABELS[code],
 }))
 
 const router = useRouter()
@@ -57,6 +77,19 @@ const confirmIntent = computed(() => {
   const ticketId = store.draftTicket?.id
   const intent = ticketId == null ? undefined : ticketsStore.ticketIntents[ticketId]
   return intent?.kind === 'confirm' && intent.sessionGeneration === authStore.sessionGeneration ? intent : null
+})
+const confirmIntentSummary = computed<string[]>(() => {
+  const payload = confirmIntent.value?.payload
+  if (!payload) return []
+  const empty = (value: string | null | undefined) => value || '未填写'
+  const lines = [
+    `故障类型：${FAULT_TYPE_LABELS[payload.fault_type]}；优先级覆盖：${payload.priority_override ? PRIORITY_META[payload.priority_override].label : '未覆盖'}；安全标记：${payload.safety_flag ? '是' : '否'}`,
+    `标题：${empty(payload.title)}；描述：${empty(payload.description)}；人工说明：${empty(payload.manual_note)}`,
+  ]
+  for (const item of payload.candidate_decisions) {
+    lines.push(`证据 ID：${item.evidence_id}；候选 ID：${item.candidate_id}；处置：${CANDIDATE_DECISION_LABELS[item.decision]}；故障类型：${item.fault_type ? FAULT_TYPE_LABELS[item.fault_type] : '未改判'}；人工说明：${empty(item.manual_note)}`)
+  }
+  return lines
 })
 const pendingConfirmIds = computed(() => Object.values(ticketsStore.recoverableOperations)
   .filter((operation) => operation.kind === 'confirm' && operation.owner === String(authStore.account?.id))
@@ -262,15 +295,7 @@ const visibleCandidateCards = computed<FlattenedCandidateItem[]>(() => {
   return store.flattenedCandidates.filter((item) => item.candidate.is_fault_candidate)
 })
 
-const disclaimerText = computed<string>(() => {
-  for (const ev of store.evidences) {
-    const res = ev.ai_result_json ?? ev
-    if (res.disclaimer && res.disclaimer.trim().length > 0) {
-      return res.disclaimer
-    }
-  }
-  return DISCLAIMER_TEXT
-})
+const disclaimerText = DISCLAIMER_TEXT
 
 const qualityFailSummary = computed<string | null>(() => {
   const messages: string[] = []
@@ -279,7 +304,7 @@ const qualityFailSummary = computed<string | null>(() => {
     const quality = res.image_quality
     if (quality?.quality_grade === 'fail') {
       const warnText = quality.warnings?.length ? quality.warnings.join('；') : '画面过暗、过曝或模糊'
-      messages.push(`第 ${idx + 1} 张质量不合格（${warnText}）`)
+      messages.push(`第 ${idx + 1} 张质量不合格 · ${warnText}`)
     }
   })
   return messages.length > 0 ? `${messages.join('；')}，请删除或重新拍摄合格图片后再确认` : null
@@ -293,8 +318,12 @@ const activePhotoError = computed<{ code: string; message: string } | null>(() =
   return null
 })
 
+const activeFaultType = computed<FaultType>(() =>
+  store.manualMode ? store.faultType : store.selectedMainFaultType ?? 'OTHER',
+)
+
 const requiresManualNote = computed<boolean>(() =>
-  MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(store.manualMode ? store.faultType : store.selectedMainFaultType ?? 'OTHER'),
+  MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(activeFaultType.value),
 )
 
 const canAnalyze = computed<boolean>(
@@ -328,22 +357,22 @@ const submitGateHint = computed<string>(() => {
   if (!store.lightingPointId) return '请先选择照明点位'
   if (store.files.length && (!uploadLimits.canUpload || !effectiveLimits.value)) return '请先获取图片上传限制'
   if (store.files.length && effectiveLimits.value && (store.files.length > effectiveLimits.value.maxFiles || store.files.some(file => file.size > effectiveLimits.value!.maxBytes))) return `图片最多 ${effectiveLimits.value.maxFiles} 张，单张不超过 ${formatFileSize(effectiveLimits.value.maxBytes)}，请重新选择`
-  if (store.hasQualityFail) return '存在图像质量不合格（fail）的巡查照片，请重新上传后再提交'
+  if (store.hasQualityFail) return '存在图像质量不合格的巡查照片，请重新上传后再提交'
   if (store.manualMode && store.draftTicket && store.referenceCandidates.some((item) => item.decision !== 'pending')) {
-    return '已有参考候选处置，请切回 AI 草稿提交以保存，或重新分析后人工报障'
+    return '已有参考候选处置，请切回 AI 候选确认模式提交草稿，或重新分析后再人工报障'
   }
   if (requiresManualNote.value && store.manualNote.trim().length === 0) {
-    return '当前故障类型为「闪烁 / 电气安全隐患」，请先填写人工判定依据'
+    return `当前故障类型为「${FAULT_TYPE_LABELS[activeFaultType.value]}」，请先填写人工判定依据`
   }
   if (!store.manualMode) {
-    if (!store.hasAnalyzed) return '请先完成 AI 智能分析（或切换手动填报模式）'
+    if (!store.hasAnalyzed) return '请先完成 AI 智能分析，或切换手动填报模式'
     if (!store.draftTicket) return '本次识别未生成故障单，如现场确有异常请切换手动填报模式'
     if (!allowsTicketAction('confirm', store.draftTicket)) return '确认草稿需要该工单区域的有效巡查授权'
     if (store.allFaultCandidatesRejected && store.retainedFaultTypes.length === 0) {
       return '已剔除全部故障候选，请重新分析、人工报障，或将参考候选改判为故障'
     }
     if (!store.allFaultCandidatesDisposed) {
-      return `请逐条处置全部 AI 故障候选（已处置 ${store.faultDisposedCount} / ${store.faultCandidates.length}）`
+      return `请逐条处置全部 AI 故障候选，已处置 ${store.faultDisposedCount} / ${store.faultCandidates.length}`
     }
     if (!store.selectedMainFaultType || !store.retainedFaultTypes.includes(store.selectedMainFaultType)) {
       return '请选择保留候选中的工单主故障类型'
@@ -544,7 +573,7 @@ async function retryAnalysis(): Promise<void> {
 async function abandonAnalysis(): Promise<void> {
   if (store.analyzeInProgress) return
   const isCurrent = captureContext()
-  const confirmed = await confirmAction({ title: '停止恢复分析', content: '服务端仍可能创建草稿或仍在处理。请先到工单列表核对；停止恢复后无法保证不会产生重复工单。确认停止恢复？', okText: '确认停止恢复', cancelText: '继续恢复' })
+  const confirmed = await confirmAction({ title: '停止恢复分析', content: '服务端仍可能创建草稿或仍在处理，请先到工单列表核对；停止恢复后可能产生重复工单。确认停止恢复？', okText: '确认停止恢复', cancelText: '继续恢复' })
   if (confirmed && isCurrent() && !store.analyzeInProgress) store.abandonAnalysisRecovery()
 }
 
@@ -589,7 +618,7 @@ function getReferenceTagLabel(item: FlattenedCandidateItem): string {
 
 function getCandidateDisplayTitle(item: FlattenedCandidateItem): string {
   if (item.decision === 'modified' && item.editedFaultType) {
-    return `${FAULT_TYPE_LABELS[item.editedFaultType]}（已人工改判）`
+    return `${FAULT_TYPE_LABELS[item.editedFaultType]} · 已改判`
   }
   if (item.candidate.candidate_fault_type) {
     return FAULT_TYPE_LABELS[item.candidate.candidate_fault_type]
@@ -600,7 +629,7 @@ function getCandidateDisplayTitle(item: FlattenedCandidateItem): string {
   if (item.candidate.visual_signal_state === 'DAYTIME_UNPOWERED_EXPECTED') {
     return '白天正常灭灯'
   }
-  return item.candidate.raw_class
+  return RAW_CLASS_TEXT[item.candidate.raw_class]
 }
 
 function getDecisionTagLabel(item: FlattenedCandidateItem): string {
@@ -608,11 +637,11 @@ function getDecisionTagLabel(item: FlattenedCandidateItem): string {
     case 'confirmed':
       return '已确认故障'
     case 'modified':
-      return `已人工改判：${item.editedFaultType ? FAULT_TYPE_LABELS[item.editedFaultType] : ''}`
+      return `已改判：${item.editedFaultType ? FAULT_TYPE_LABELS[item.editedFaultType] : ''}`
     case 'rejected':
       return '已剔除'
     default:
-      return item.candidate.is_fault_candidate ? '待巡查员确认' : '正常参照（不生成故障）'
+      return item.candidate.is_fault_candidate ? '待巡查员确认' : '正常参照 · 不生成故障'
   }
 }
 
@@ -656,7 +685,7 @@ function saveEditCandidate(): void {
   if (draftActionsLocked.value || !editingItem.value) return
   const trimmedNote = editNote.value.trim()
   if (MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(editFaultType.value) && !trimmedNote) {
-    Message.warning('此候选改判为闪烁或电气安全隐患时必须填写改判说明')
+    Message.warning('改判为闪烁或电气安全隐患时需填写改判说明')
     return
   }
   store.decideCandidate(
@@ -679,7 +708,7 @@ async function rejectCandidate(item: FlattenedCandidateItem): Promise<void> {
   if (draftActionsLocked.value || store.hasQualityFail) return
   const isCurrent = captureContext()
   const revision = contextRevision
-  const confirmed = await confirmAction({ title: '剔除候选确认', content: `确认剔除候选 #${item.flatIndex + 1}（${getCandidateDisplayTitle(item)}，置信度 ${formatConfidence(item.candidate.fused_confidence)}）？`, okText: '确认剔除', cancelText: '取消' })
+  const confirmed = await confirmAction({ title: '剔除候选确认', content: `确认剔除候选 #${item.flatIndex + 1}「${getCandidateDisplayTitle(item)}」，置信度 ${formatConfidence(item.candidate.fused_confidence)}？`, okText: '确认剔除', cancelText: '取消' })
   if (confirmed && isCurrent() && revision === contextRevision && !store.hasQualityFail && !draftActionsLocked.value) {
     store.decideCandidate(item.evidenceId, item.candidate.candidate_id, 'rejected')
   }
@@ -771,8 +800,8 @@ async function handleSubmit(): Promise<void> {
   const confirmed = await confirmAction({
     title: '提交故障工单确认',
     content: store.manualMode
-      ? `将提交 1 个点位人工报障单（${pointDisplay}，附 ${photoCount} 张静态图片，故障类型：${FAULT_TYPE_LABELS[store.faultType]}），确认提交？`
-      : `将提交 1 个故障点位（${pointDisplay}，附 ${photoCount} 张静态图），处置故障候选 ${store.faultCandidates.length} 条（确认 ${confirmedCount} / 修改 ${modifiedCount} / 剔除 ${rejectedCount}）。确认提交并进入待派工？`,
+      ? `将提交 1 个点位人工报障单：${pointDisplay}，附 ${photoCount} 张静态图片，故障类型：${FAULT_TYPE_LABELS[store.faultType]}，确认提交？`
+      : `将提交 1 个故障点位：${pointDisplay}，附 ${photoCount} 张静态图；处置故障候选 ${store.faultCandidates.length} 条，确认 ${confirmedCount} / 修改 ${modifiedCount} / 剔除 ${rejectedCount}。确认提交并进入待派工？`,
     okText: '确认提交', cancelText: '再核对一下',
   })
   if (!confirmed || !isCurrent() || revision !== contextRevision || !canSubmit.value) return
@@ -789,7 +818,7 @@ async function handleSubmit(): Promise<void> {
     submittedSuccess.value = true
     Message.success(
       replayed
-        ? `工单 ${created.ticket_no} 已存在（幂等重放）`
+        ? `工单 ${created.ticket_no} 已存在，本次为幂等重放`
         : `工单 ${created.ticket_no} 已提交`,
     )
     if (!manual) store.reset()
@@ -808,8 +837,6 @@ async function handleSubmit(): Promise<void> {
       <div><h1 class="tomori-page-title">巡查报障与静态图 AI 候选确认</h1><p class="page-sub">选择现场点位，核对影像候选，再填写故障详情并提交。</p></div>
       <div class="header-actions">
         <a-button
-          
-          
           data-testid="inspection-manual-mode-toggle"
           :disabled="draftActionsLocked"
           @click="store.manualMode = !store.manualMode"
@@ -850,7 +877,9 @@ async function handleSubmit(): Promise<void> {
       <p v-if="confirmIntent.phase === 'unknown'">上次确认请求的结果尚未确定，可查询结果或重试原请求。</p>
       <p v-else>确认请求正在处理，请稍候。</p>
       <p>工单 #{{ confirmIntent.ticketId }} 的原请求内容：</p>
-      <pre data-testid="inspection-confirm-payload">{{ JSON.stringify(confirmIntent.payload, null, 2) }}</pre>
+      <div data-testid="inspection-confirm-payload">
+        <div v-for="(line, index) in confirmIntentSummary" :key="index">{{ line }}</div>
+      </div>
       <a-button
         data-testid="inspection-confirm-retry"
         type="primary"
@@ -870,8 +899,8 @@ async function handleSubmit(): Promise<void> {
       <div class="section-head"><span class="step-index">01</span><div><h2 class="section-heading">选择照明点位</h2><p>确认故障位置，并按需要关联设施资产。</p></div></div>
       <div class="form-grid">
         <label>
-          <div class="field-label">照明点位（必填）</div>
-          <a-select :model-value="store.lightingPointId ?? undefined" :disabled="store.analyzeInProgress" placeholder="请选择授权区域内的照明点位" allow-search data-testid="inspection-pole-select" @change="(value) => handlePointChange(typeof value === 'number' ? value : null)">
+          <div class="field-label">照明点位</div>
+          <a-select :model-value="store.lightingPointId ?? undefined" :disabled="store.analyzeInProgress" placeholder="请选择照明点位" allow-search data-testid="inspection-pole-select" @change="(value) => handlePointChange(typeof value === 'number' ? value : null)">
             <a-option v-for="pt in visiblePoints" :key="pt.id" :value="pt.id" :data-testid="`inspection-pole-option-${pt.point_code}`">{{ pt.point_code }} · {{ pt.name }}</a-option>
           </a-select>
           <div v-if="selectedPoint" class="hint-text" style="margin-top: 6px">
@@ -881,8 +910,8 @@ async function handleSubmit(): Promise<void> {
         </label>
 
         <label>
-          <div class="field-label">关联设施资产（可选）</div>
-          <a-select :model-value="store.facilityAssetId ?? ''" placeholder="未选择（按点位与故障类型分级）" allow-clear allow-search :disabled="!store.lightingPointId || store.analyzeInProgress || assetSyncInProgress" @change="(value) => handleAssetChange(typeof value === 'number' ? value : null)">
+          <div class="field-label">关联设施资产</div>
+          <a-select :model-value="store.facilityAssetId ?? ''" placeholder="未选择，将按点位与故障类型分级" allow-clear allow-search :disabled="!store.lightingPointId || store.analyzeInProgress || assetSyncInProgress" @change="(value) => handleAssetChange(typeof value === 'number' ? value : null)">
             <a-option v-for="asset in pointAssets" :key="asset.id" :value="asset.id">{{ asset.asset_code }} · {{ asset.name }}</a-option>
           </a-select>
         </label>
@@ -896,7 +925,7 @@ async function handleSubmit(): Promise<void> {
       </div>
     </a-card>
 
-    <!-- Step 2 & 3: Static Photo Batch Upload (1..10, <= 15 MiB) & AI Analyze -->
+    <!-- Step 2: 静态巡查图片批量上传与 AI 分析 -->
     <a-card v-if="!draftActionsLocked" class="inspection-section">
       <div class="section-head"><span class="step-index">02</span><div><h2 class="section-heading">上传巡查图片并分析</h2><p v-if="uploadLimits.canUpload && effectiveLimits">可选择 1–{{ effectiveLimits.maxFiles }} 张静态图片，单张不超过 {{ formatFileSize(effectiveLimits.maxBytes) }}。</p><p v-else-if="uploadLimits.status !== 'error'">正在获取图片上传限制。</p></div></div>
       <div v-if="uploadLimits.status === 'error'" role="alert">
@@ -922,13 +951,12 @@ async function handleSubmit(): Promise<void> {
         />
 
         <a-button
-          
           type="primary"
           data-testid="inspection-ai-analyze-btn"
           :disabled="!canAnalyze"
           @click="handleAnalyze"
         >
-          {{ store.analyzeInProgress ? '分析中...' : effectiveLimits ? `开始智能分析（已选 ${store.files.length}/${effectiveLimits.maxFiles} 张）` : '开始智能分析' }}
+          {{ store.analyzeInProgress ? '分析中...' : effectiveLimits ? `开始智能分析 · 已选 ${store.files.length}/${effectiveLimits.maxFiles} 张` : '开始智能分析' }}
         </a-button>
 
         <span data-testid="inspection-ai-status" class="hint-text">
@@ -936,20 +964,20 @@ async function handleSubmit(): Promise<void> {
             正在分析 {{ store.files.length }} 张静态巡查图片，请稍候...
           </template>
           <template v-else-if="store.visionFallback">
-            视觉识别暂不可用（{{ store.visionFallback.code }}），已开启人工报障模式
+            视觉识别暂不可用，已开启人工报障模式
           </template>
           <template v-else-if="store.hasAnalyzed">
             已完成 {{ store.evidences.length }} 张图分析：故障候选 {{ store.faultCandidates.length }} 条，参照框 {{ store.referenceCandidates.length }} 条
           </template>
           <template v-else>
-            仅支持静态 JPEG / PNG / WebP（≤ 40 MP），严禁视频或实时流
+            支持静态 JPEG / PNG / WebP，单张不超过 40 MP
           </template>
         </span>
       </div>
 
       <div v-if="store.files.length > 0" class="file-chips">
         <div v-for="(file, idx) in store.files" :key="`${file.name}-${idx}`" class="file-chip">
-          <span class="file-chip-name">{{ idx + 1 }}. {{ file.name }}（{{ formatFileSize(file.size) }}）</span>
+          <span class="file-chip-name">{{ idx + 1 }}. {{ file.name }} · {{ formatFileSize(file.size) }}</span>
           <a-button type="text" status="danger" size="small" :disabled="store.analyzeInProgress || Boolean(store.draftTicket)" :aria-label="`移除第 ${idx + 1} 张图片 ${file.name}`" @click="removeSelectedFile(idx)">移除</a-button>
         </div>
       </div>
@@ -958,7 +986,7 @@ async function handleSubmit(): Promise<void> {
         v-if="activePhotoError"
         data-testid="inspection-photo-error"
         :data-code="activePhotoError.code"
-        :title="`${activePhotoError.code}: ${activePhotoError.message}`"
+        :title="activePhotoError.message"
         type="error"
         :closable="false"
         show-icon
@@ -970,21 +998,21 @@ async function handleSubmit(): Promise<void> {
         data-testid="inspection-vision-disabled"
         :data-code="store.visionFallback.code"
         data-fallback-action="MANUAL_REPORT"
-        :title="`${store.visionFallback.code}：${store.visionFallback.message}`"
+        :title="store.visionFallback.message"
         type="info"
         :closable="false"
         show-icon
         style="margin-top: 10px"
       >
         <div>
-          兜底动作：<code>data-fallback-action="MANUAL_REPORT"</code> — 已为您开启人工报障模式，请直接在下方填写故障类型与现场描述后提交（已选图片将随工单上传）。
+          已开启人工报障模式，请填写故障类型与现场描述后提交，已选图片将随工单上传。
         </div>
       </a-alert>
 
       <a-alert
         v-if="store.hasBaselineMode"
         data-testid="inspection-baseline-banner"
-        title="当前为基线兜底推理模式（baseline_pretrained_opencv），融合置信度已封顶 ≤ 0.65，严禁自动勾选，必须由巡查员逐条人工复核。"
+        title="当前为基线识别模式，请逐条复核。"
         type="warning"
         :closable="false"
         show-icon
@@ -992,7 +1020,7 @@ async function handleSubmit(): Promise<void> {
       />
     </a-card>
 
-    <!-- Step 4: Disclaimers + Multi-image Overlay + Candidate Cards -->
+    <!-- Step 3: 免责说明 + 多图叠加 + 候选卡片 -->
     <a-card v-if="!draftActionsLocked" class="inspection-section">
       <div class="section-head"><span class="step-index">03</span><div><h2 class="section-heading">核对影像与候选</h2><p>查看图片标记，对故障候选逐条确认、修改或剔除。</p></div></div>
 
@@ -1009,12 +1037,12 @@ async function handleSubmit(): Promise<void> {
         data-testid="inspection-ai-requires-confirmation"
         class="confirm-notice-bar"
       >
-        本结果仅为 AI 候选，须由巡查员逐条确认后方可生成工单；AI 识别不能替代现场断电与电气安全检查。
+        请逐条确认故障候选。现场维修前须断电并完成电气安全检查。
       </div>
 
       <!-- Reference box toggle & disposition progress -->
       <div v-if="store.hasAnalyzed" class="toolbar-row">
-        <a-checkbox v-model="store.showReferenceBoxes">显示夜间亮灯/白天灭灯参照框 (is_fault_candidate=false，共 {{ store.referenceCandidates.length }} 条)</a-checkbox>
+        <a-checkbox v-model="store.showReferenceBoxes">显示夜间亮灯/白天灭灯参照框 · 共 {{ store.referenceCandidates.length }} 条</a-checkbox>
 
         <span class="hint-text">
           故障候选处置进度：<strong>{{ store.faultDisposedCount }} / {{ store.faultCandidates.length }}</strong>
@@ -1034,7 +1062,7 @@ async function handleSubmit(): Promise<void> {
         data-testid="inspection-no-ticket-notice"
         class="notice-box notice-box--info"
       >
-        本次识别（共 {{ store.evidences.length }} 张）未发现故障候选，巡查影像已归档（未建故障单）
+        本次识别共 {{ store.evidences.length }} 张，未发现故障候选，巡查影像已归档，未建故障单
       </div>
 
       <!-- Multi-image Evidence Switcher & Interactive bbox_norm Viewer -->
@@ -1043,8 +1071,6 @@ async function handleSubmit(): Promise<void> {
           <a-button
             v-for="(ev, idx) in store.evidences"
             :key="ev.id || idx"
-            
-            
             :type="activeEvidenceIndex === idx ? 'primary' : 'secondary'"
             @click="activeEvidenceIndex = idx"
           >
@@ -1054,11 +1080,11 @@ async function handleSubmit(): Promise<void> {
 
         <div class="evidence-meta-bar">
           <span v-if="activeEvidenceResult?.image_quality" class="hint-text">
-            图像质量：<strong>{{ activeEvidenceResult.image_quality.quality_grade }}</strong> ·
-            场景光照：<strong>{{ activeEvidenceResult.image_quality.scene_lighting }}</strong> ·
+            图像质量：<strong>{{ QUALITY_GRADE_TEXT[activeEvidenceResult.image_quality.quality_grade] }}</strong> ·
+            场景光照：<strong>{{ SCENE_LIGHTING_TEXT[activeEvidenceResult.image_quality.scene_lighting] }}</strong> ·
             分辨率：{{ activeImageWidth }}×{{ activeImageHeight }}
           </span>
-          <a-checkbox v-model="showAnnotatedImage" :disabled="!activeAnnotatedUrl">查看后端标注图 (annotated_image_url)</a-checkbox>
+          <a-checkbox v-model="showAnnotatedImage" :disabled="!activeAnnotatedUrl">查看后端标注图</a-checkbox>
         </div>
 
         <a-alert
@@ -1150,11 +1176,11 @@ async function handleSubmit(): Promise<void> {
           <p class="candidate-summary">{{ item.candidate.diagnostic_summary }}</p>
 
           <div class="candidate-severity-row">
-            <span class="severity-hint-label">AI 建议严重度：</span>
+            <span class="severity-hint-label">AI 建议优先级：</span>
             <a-tag v-if="item.candidate.suggested_severity_hint !== 'none'" :color="item.candidate.suggested_severity_hint === 'P1' ? 'red' : item.candidate.suggested_severity_hint === 'P2' ? 'orange' : item.candidate.suggested_severity_hint === 'P3' ? 'arcoblue' : 'gray'" size="small">
-              {{ item.candidate.suggested_severity_hint }} {{ PRIORITY_META[item.candidate.suggested_severity_hint].label }}
+              {{ PRIORITY_META[item.candidate.suggested_severity_hint].label }}
             </a-tag>
-            <a-tag v-else color="gray" size="small">无建议（参照/非故障）</a-tag>
+            <a-tag v-else color="gray" size="small">无建议 · 参照/非故障</a-tag>
           </div>
 
           <a-alert
@@ -1170,18 +1196,15 @@ async function handleSubmit(): Promise<void> {
 
           <div class="candidate-actions">
             <a-button
-              
               type="primary"
               :data-testid="`inspection-candidate-confirm-${item.flatIndex}`"
               :disabled="!item.candidate.is_fault_candidate || store.hasQualityFail"
-              :title="item.candidate.is_fault_candidate ? '确认为故障' : '正常参照框不可直接确认成故障，请使用修改或剔除'"
+              :title="item.candidate.is_fault_candidate ? '确认为故障' : '正常参照框请使用修改或剔除'"
               @click="confirmCandidate(item)"
             >
               确认故障
             </a-button>
             <a-button
-              
-              
               :data-testid="`inspection-candidate-edit-${item.flatIndex}`"
               :disabled="store.hasQualityFail"
               @click="openEditCandidate(item)"
@@ -1189,7 +1212,6 @@ async function handleSubmit(): Promise<void> {
               修改判定
             </a-button>
             <a-button
-              
               status="danger"
               :data-testid="`inspection-candidate-reject-${item.flatIndex}`"
               :disabled="store.hasQualityFail"
@@ -1202,43 +1224,42 @@ async function handleSubmit(): Promise<void> {
       </div>
     </a-card>
 
-    <!-- Step 5: Fault Form & Hard-Gated Submit -->
+    <!-- Step 4: 填写故障详情并提交 -->
     <a-card v-if="!draftActionsLocked" class="inspection-section">
       <div class="section-head"><span class="step-index">04</span><div><h2 class="section-heading">填写故障详情并提交</h2><p>记录现场情况与人工判断依据，核对后提交工单。</p></div></div>
       <div class="form-grid">
         <label>
-          <div class="field-label">{{ store.manualMode ? '故障类型' : '工单主故障类型（从保留候选中选择）' }}</div>
+          <div class="field-label">{{ store.manualMode ? '故障类型' : '工单主故障类型 · 从保留候选中选择' }}</div>
           <a-select v-if="store.manualMode" v-model="store.faultType" data-testid="inspection-fault-type-select"><a-option v-for="opt in FAULT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select>
           <a-select v-else :model-value="store.selectedMainFaultType ?? undefined" data-testid="inspection-fault-type-select" @change="(value) => { store.selectedMainFaultType = typeof value === 'string' ? value as FaultType : null }"><a-option v-for="type in store.retainedFaultTypes" :key="type" :value="type">{{ FAULT_TYPE_LABELS[type] }}</a-option></a-select>
         </label>
 
-        <label><div class="field-label">工单标题（可选）</div><a-input v-model="store.title" placeholder="工单标题（可选）" /></label>
+        <label><div class="field-label">工单标题</div><a-input v-model="store.title" placeholder="请输入工单标题" /></label>
       </div>
 
       <label style="display: block; margin-top: 12px">
         <div class="field-label">现场情况描述</div>
-        <a-textarea v-model="store.description" :textarea-attrs="{ 'data-testid': 'inspection-fault-desc-input' }" placeholder="现场情况描述" />
+        <a-textarea v-model="store.description" :textarea-attrs="{ 'data-testid': 'inspection-fault-desc-input' }" placeholder="请输入现场情况描述" />
       </label>
 
       <div v-if="requiresManualNote" style="margin-top: 12px">
         <label>
           <div class="field-label" style="color: var(--tomori-danger)">
-            人工判定依据（闪烁 / 电气安全隐患必填）
+            人工判定依据
           </div>
-          <a-textarea v-model="store.manualNote" :textarea-attrs="{ 'data-testid': 'inspection-manual-note-input' }" placeholder="请填写人工判定依据（闪烁/电气隐患必填）" />
+          <a-textarea v-model="store.manualNote" :textarea-attrs="{ 'data-testid': 'inspection-manual-note-input' }" placeholder="请输入人工判定依据" />
         </label>
         <div v-if="store.manualNote.trim().length === 0" class="tomori-field-error">
-          AI 严禁自动判定闪烁或电气安全隐患，请先填写现场人工判定依据
+          闪烁或电气安全隐患需先填写人工判定依据
         </div>
       </div>
 
       <div style="margin-top: 12px">
-        <a-checkbox v-model="store.safetyFlag">标记存在紧急公共安全风险（safety_flag，触发 P1 特急分级）</a-checkbox>
+        <a-checkbox v-model="store.safetyFlag">标记存在紧急公共安全风险，触发特急分级</a-checkbox>
       </div>
 
       <div class="submit-row">
         <a-button
-          
           type="primary" status="success"
           data-testid="inspection-submit-btn"
           :disabled="!canSubmit"
@@ -1266,12 +1287,12 @@ async function handleSubmit(): Promise<void> {
               class="hint-text"
               style="margin-top: 4px; color: var(--tomori-warning)"
             >
-              改判为闪烁或电气隐患时必须在下方填写该候选的人工判定依据
+              改判为闪烁或电气隐患时需填写该候选的改判说明
             </div>
           </label>
           <label>
-            <div class="field-label">改判说明（可选）</div>
-            <a-textarea v-model="editNote" :textarea-attrs="{ maxlength: 512 }" placeholder="可填写修改理由或现场人工依据" />
+            <div class="field-label">改判说明</div>
+            <a-textarea v-model="editNote" :textarea-attrs="{ maxlength: 512 }" placeholder="请输入改判说明" />
           </label>
         </div>
       </template>
@@ -1288,7 +1309,6 @@ async function handleSubmit(): Promise<void> {
   min-width: 0;
 }
 .inspection-section { margin-bottom: 16px; }
-.notice-box pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .page-sub { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
 .workflow-overview { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding: 16px 20px; margin: 0 0 16px; background: var(--tomori-surface); border: 1px solid var(--tomori-border); border-radius: 6px; }

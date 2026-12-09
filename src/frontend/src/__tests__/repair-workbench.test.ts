@@ -196,7 +196,7 @@ describe('repair workbench', () => {
     expect(maxActive).toBe(5)
     expect(wrapper.findAll('.dispatch-card')).toHaveLength(601)
     expect(wrapper.findAll('.dispatch-card')[0].attributes('data-testid')).toBe('repair-row-601')
-    expect(wrapper.findAll('[role="tab"]').map(tab => tab.text())).toEqual(['全部派工 (601)', '待接单 (1)', '维修中 (300)', '已完工 (300)'])
+    expect(wrapper.findAll('[role="tab"]').map(tab => tab.text())).toEqual(['全部派工 601', '待接单 1', '维修中 300', '已完工 300'])
     await wrapper.findAll('[role="tab"]')[1].trigger('click')
     expect(wrapper.findAll('.dispatch-card').map(row => row.attributes('data-testid'))).toEqual(['repair-row-601'])
   })

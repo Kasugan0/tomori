@@ -239,13 +239,6 @@ onMounted(async () => {
           <a-button @click="handleReset">重置</a-button>
         </div>
       </div>
-      <a-alert
-        type="info"
-        :closable="false"
-        show-icon
-        title="额定功率仅用于记录铭牌属性与备件信息，不用于能耗、负荷、电费计算或预测。"
-        class="admin-notice"
-      />
     </section>
 
     <section class="admin-panel admin-results" aria-labelledby="asset-results-title" :aria-busy="loading">
@@ -265,7 +258,7 @@ onMounted(async () => {
             <a-table-column title="所属点位"><template #cell="{ record }"><code>{{ record.point_code || `点位#${record.lighting_point_id}` }}</code></template></a-table-column>
             <a-table-column title="类型"><template #cell="{ record }">{{ ASSET_TYPE_LABELS[(record as FacilityAssetOut).asset_type] }}</template></a-table-column>
             <a-table-column title="型号"><template #cell="{ record }">{{ record.model_spec ?? '—' }}</template></a-table-column>
-            <a-table-column title="额定功率（仅铭牌）"><template #cell="{ record }">{{ record.rated_power_w != null ? `${record.rated_power_w} W` : '—' }}</template></a-table-column>
+            <a-table-column title="额定功率"><template #cell="{ record }">{{ record.rated_power_w != null ? `${record.rated_power_w} W` : '—' }}</template></a-table-column>
             <a-table-column title="重要度"><template #cell="{ record }"><a-tag size="small" :color="record.importance === 'CRITICAL' ? 'red' : record.importance === 'HIGH' ? 'orange' : 'gray'">{{ ASSET_IMPORTANCE_LABELS[(record as FacilityAssetOut).importance] }}</a-tag></template></a-table-column>
             <a-table-column title="状态"><template #cell="{ record }">{{ ASSET_STATUS_LABELS[(record as FacilityAssetOut).status] }}</template></a-table-column>
             <a-table-column title="操作"><template #cell="{ record }"><a-button size="small" @click="openEdit(record as FacilityAssetOut)">编辑</a-button></template></a-table-column>
@@ -280,16 +273,16 @@ onMounted(async () => {
 
     <AccessibleModal v-model:visible="dialogVisible" :title="editing ? '编辑设施资产' : '新增设施资产'" width="640px" :render-to-body="false" :mask-closable="!saving" :esc-to-close="!saving" :closable="!saving" @error="handleModalError">
       <template #default="{ popupContainer }">
-        <p class="admin-dialog-intro">资产编码与所属照明点位在创建后不可修改。额定功率仅记录铭牌值。</p>
+        <p class="admin-dialog-intro">资产编码与所属照明点位在创建后不可修改。</p>
         <div class="dialog-grid">
           <label><div class="field-label">资产编码</div><a-input v-model="form.asset_code" :disabled="Boolean(editing) || saving" placeholder="如 ASSET-LED-001" /></label>
           <label><div class="field-label">所属照明点位</div><a-select v-model="form.lighting_point_id" :popup-container="popupContainer" :disabled="Boolean(editing) || saving" allow-search><a-option v-for="p in metadataStore.points" :key="p.id" :value="p.id">{{ p.point_code }} · {{ p.name }}</a-option></a-select></label>
           <label><div class="field-label">资产类型</div><a-select v-model="form.asset_type" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in ASSET_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
           <label><div class="field-label">资产名称</div><a-input v-model="form.name" :disabled="saving" placeholder="如 150W LED 灯具" /></label>
           <label><div class="field-label">型号规格</div><a-input v-model="form.model_spec" :disabled="saving" placeholder="如 LED-150W-4000K" /></label>
-          <label><div class="field-label">额定功率 (W，仅铭牌，不做能耗预测)</div><a-input v-model="form.rated_power_w" :input-attrs="{ type: 'number', min: 0, step: 0.1 }" :disabled="saving" /></label>
-          <label><div class="field-label">重要度（分级关键输入）</div><a-select v-model="form.importance" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in ASSET_IMPORTANCE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
-          <label v-if="!editing"><div class="field-label">安装投运日期（可选）</div><a-input v-model="form.installed_at" :input-attrs="{ type: 'date' }" :disabled="saving" /></label>
+          <label><div class="field-label">额定功率（W）</div><a-input v-model="form.rated_power_w" :input-attrs="{ type: 'number', min: 0, step: 0.1 }" :disabled="saving" /></label>
+          <label><div class="field-label">重要度</div><a-select v-model="form.importance" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in ASSET_IMPORTANCE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
+          <label v-if="!editing"><div class="field-label">安装投运日期</div><a-input v-model="form.installed_at" :input-attrs="{ type: 'date' }" :disabled="saving" /></label>
           <label v-else><div class="field-label">资产状态</div><a-select v-model="form.status" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in ASSET_STATUS_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
           <label class="field-full"><div class="field-label">说明</div><a-textarea v-model="form.description" :disabled="saving" /></label>
         </div>

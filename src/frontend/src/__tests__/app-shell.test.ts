@@ -47,6 +47,12 @@ async function openShell() {
   return { wrapper, router }
 }
 
+function secretField(wrapper: ReturnType<typeof mount>, name: string) {
+  const label = wrapper.findAll('label').find(item => item.find('span').exists() && item.get('span').text() === name)
+  expect(label).toBeDefined()
+  return label!.get('input')
+}
+
 describe('application shell', () => {
   it('opens the real password modal and returns focus after cancellation', async () => {
     vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
@@ -80,8 +86,8 @@ describe('application shell', () => {
     await router.isReady()
     const wrapper = mount(AppShell, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false }, config: { errorHandler: () => {} } } })
     await wrapper.findAll('button').find(button => button.text() === '修改密码')!.trigger('click')
-    await wrapper.get('input[placeholder="请输入原密码"]').setValue('old-pass')
-    await wrapper.get('input[placeholder="请输入新密码"]').setValue('new-password')
+    await secretField(wrapper, '原密码').setValue('old-pass')
+    await secretField(wrapper, '新密码').setValue('new-password')
     const dialog = wrapper.get('[role="dialog"][aria-label="修改登录密码"]')
     const save = dialog.findAll('button').find(button => button.text() === '确认修改')!
     await save.trigger('click')
@@ -106,7 +112,8 @@ describe('application shell', () => {
     rejectChange(new Error('write failed'))
     await flushPromises()
     expect(useAuthStore(pinia).token).toBe('token')
-    expect(dialog.find('input[placeholder="请输入原密码"]').exists()).toBe(true)
+    const fieldLabel = dialog.findAll('label').find(item => item.find('span').exists() && item.get('span').text() === '原密码')
+    expect(fieldLabel?.element.querySelector('input')).not.toBeNull()
   })
 
   it('preserves the session and shows the error for an incorrect old secret', async () => {
@@ -116,13 +123,13 @@ describe('application shell', () => {
     }
     const { wrapper, router } = await openShell()
     await wrapper.findAll('button').find(button => button.text() === '修改密码')!.trigger('click')
-    await wrapper.get('input[placeholder="请输入原密码"]').setValue('wrong-secret')
-    await wrapper.get('input[placeholder="请输入新密码"]').setValue('new-secret-123')
+    await secretField(wrapper, '原密码').setValue('wrong-secret')
+    await secretField(wrapper, '新密码').setValue('new-secret-123')
     await wrapper.findAll('button').find(button => button.text() === '确认修改')!.trigger('click')
     await flushPromises()
     expect(useAuthStore(pinia).token).toBe('token')
     expect(router.currentRoute.value.path).toBe('/tickets')
-    expect(wrapper.find('input[placeholder="请输入原密码"]').exists()).toBe(true)
+    expect(wrapper.findAll('label').some(item => item.find('span').exists() && item.get('span').text() === '原密码' && item.find('input').exists())).toBe(true)
     expect(document.body.textContent).toContain('原密码错误')
   })
 
@@ -133,8 +140,8 @@ describe('application shell', () => {
     }
     const { wrapper, router } = await openShell()
     await wrapper.findAll('button').find(button => button.text() === '修改密码')!.trigger('click')
-    await wrapper.get('input[placeholder="请输入原密码"]').setValue('old-secret')
-    await wrapper.get('input[placeholder="请输入新密码"]').setValue('new-secret-123')
+    await secretField(wrapper, '原密码').setValue('old-secret')
+    await secretField(wrapper, '新密码').setValue('new-secret-123')
     await wrapper.findAll('button').find(button => button.text() === '确认修改')!.trigger('click')
     await flushPromises()
     expect(useAuthStore(pinia).token).toBeNull()
@@ -155,22 +162,16 @@ describe('application shell', () => {
     expect(document.body.textContent).toContain('退出请求失败')
   })
 
-  it('shows localized scope permissions', async () => {
+  it('does not render a scope summary line in the shell', async () => {
     useAuthStore(pinia).scopeAuthorizations = [{ id: 5, account_id: 2, region_id: 1, region_name: '东区', scope_type: 'REPAIR', is_active: true, valid_from: '2026-01-01', valid_to: null, granted_by_account_id: null, remark: null, created_at: '2026-01-01' }]
     const { wrapper } = await openShell()
-    expect(wrapper.get('[data-testid="shell-user-regions"]').text()).toContain('维修接单权')
-  })
-
-  it('reports when all assigned regions are inactive', async () => {
-    useAuthStore(pinia).scopeAuthorizations = [{ id: 5, account_id: 2, region_id: 1, region_name: '东区', scope_type: 'REPAIR', is_active: false, valid_from: '2026-01-01', valid_to: null, granted_by_account_id: null, remark: null, created_at: '2026-01-01' }]
-    const { wrapper } = await openShell()
-    expect(wrapper.get('[data-testid="shell-user-regions"]').text()).toBe('暂无有效授权')
+    expect(wrapper.find('[data-testid="shell-user-regions"]').exists()).toBe(false)
   })
 
   it('shows administrator access when no region restrictions are present', async () => {
     useAuthStore(pinia).roleCode = 'ADMIN'
     const { wrapper } = await openShell()
-    expect(wrapper.get('[data-testid="shell-user-regions"]').text()).toBe('全区域管理员')
+    expect(wrapper.find('[data-testid="shell-user-regions"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="nav-desktop-dispatch"]').exists()).toBe(true)
   })
 
@@ -205,8 +206,8 @@ describe('application shell', () => {
     await wrapper.findAll('button').find(button => button.text() === '修改密码')!.trigger('click')
     const submit = wrapper.findAll('button').find(button => button.text() === '确认修改')!
     expect(submit.attributes('disabled')).toBeDefined()
-    await wrapper.get('input[placeholder="请输入原密码"]').setValue('old-test-password')
-    await wrapper.get('input[placeholder="请输入新密码"]').setValue('new-test-password')
+    await secretField(wrapper, '原密码').setValue('old-test-password')
+    await secretField(wrapper, '新密码').setValue('new-test-password')
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
     await flushPromises()
@@ -222,8 +223,8 @@ describe('application shell', () => {
     const errorHandler = vi.fn()
     wrapper.vm.$.appContext.config.errorHandler = errorHandler
     await wrapper.findAll('button').find(button => button.text() === '修改密码')!.trigger('click')
-    await wrapper.get('input[placeholder="请输入原密码"]').setValue('old-test-password')
-    await wrapper.get('input[placeholder="请输入新密码"]').setValue('new-test-password')
+    await secretField(wrapper, '原密码').setValue('old-test-password')
+    await secretField(wrapper, '新密码').setValue('new-test-password')
     const submit = wrapper.findAll('button').find(button => button.text() === '确认修改')!
     await submit.trigger('click')
     expect(submit.attributes('disabled')).toBeDefined()
@@ -233,7 +234,7 @@ describe('application shell', () => {
     expect(errorHandler).not.toHaveBeenCalled()
     expect(useAuthStore(pinia).token).toBe('token')
     expect(router.currentRoute.value.path).toBe('/tickets')
-    expect((wrapper.get('input[placeholder="请输入原密码"]').element as HTMLInputElement).value).toBe('old-test-password')
+    expect((secretField(wrapper, '原密码').element as HTMLInputElement).value).toBe('old-test-password')
     expect(submit.attributes('disabled')).toBeUndefined()
   })
 

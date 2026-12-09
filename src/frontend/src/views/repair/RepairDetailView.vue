@@ -11,9 +11,11 @@ import PriorityTag from '@/components/PriorityTag.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { isApiError } from '@/shared/api'
 import {
+  DISPATCH_STATUS_META,
   FAULT_TYPE_LABELS,
   MATERIAL_UNITS,
   SAFETY_CHECKLIST_ITEMS,
+  TICKET_STATUS_META,
 } from '@/shared/enums'
 import {
   formatDateTime,
@@ -80,7 +82,7 @@ const rejectReason = ref('')
 // 到场打卡
 const arrivedAt = ref<string | null>(null)
 
-// 电气安全检查六件套（严禁默认勾选或批量全选）
+// 电气安全检查，须逐项手动勾选
 const electricalSafetyChecked = ref(false)
 const checklist = reactive<SafetyChecklistPayload>({
   power_isolated: false,
@@ -97,7 +99,7 @@ const rootCause = ref('')
 const repairSummary = ref('')
 const materials = ref<MaterialDraftRow[]>([])
 
-// 维修照片上传（1..10 张 <= 15 MiB）
+// 维修照片上传，1~10 张、单张不超过 15 MiB
 const pendingRepairFiles = ref<File[]>([])
 const repairPhotoError = ref<string | null>(null)
 const repairPhotoUploading = ref(false)
@@ -381,7 +383,7 @@ async function handleAccept(): Promise<void> {
     dispatch.value = res
     await refreshAfterAction(context)
     if (!isCurrent(context)) return
-    actionSuccessMessage.value = '接单成功，工单已进入维修中（IN_REPAIR）'
+    actionSuccessMessage.value = '接单成功，工单已进入维修中'
   } catch (err: unknown) {
     if (isCurrent(context)) handleIdempotentError(err, acceptSubmit)
   }
@@ -413,9 +415,9 @@ async function handleReject(): Promise<void> {
     await refreshAfterAction(context)
     if (!isCurrent(context)) return
     const status = res.ticket_status ?? (ticketDetail.value !== previousDetail ? ticketDetail.value?.status : undefined)
-    if (status === 'PENDING_DISPATCH') actionSuccessMessage.value = '已拒单（REJECTED），工单已退回待派工'
-    else if (status === 'MANUAL_REVIEW') actionSuccessMessage.value = '已拒单（REJECTED），工单已进入人工复核'
-    else actionSuccessMessage.value = '已拒单（REJECTED）'
+    if (status === 'PENDING_DISPATCH') actionSuccessMessage.value = '已拒单，工单已退回待派工'
+    else if (status === 'MANUAL_REVIEW') actionSuccessMessage.value = '已拒单，工单已进入人工复核'
+    else actionSuccessMessage.value = '已拒单'
   } catch (err: unknown) {
     if (isCurrent(context)) handleIdempotentError(err, rejectSubmit)
   }
@@ -571,7 +573,7 @@ async function handleComplete(): Promise<void> {
     const res = await submitter.run((key, onReplay) => dispatchesStore.complete(source.id, payload, key, onReplay))
 
     if (!isCurrent(context)) return
-    actionSuccessMessage.value = `维修完工已提交（派工状态：${res.dispatch.status}，工单状态：${res.ticket.status}）`
+    actionSuccessMessage.value = `维修完工已提交，派工状态：${DISPATCH_STATUS_META[res.dispatch.status].label}，工单状态：${TICKET_STATUS_META[res.ticket.status].label}`
   } catch (err: unknown) {
     if (!isCurrent(context)) return
     if (isApiError(err) && err.error.code === 'ELECTRICAL_SAFETY_CHECK_REQUIRED') {
@@ -604,7 +606,7 @@ async function handleEscalateSubmit(): Promise<void> {
     escalateReason.value = ''
     await refreshAfterAction(context)
     if (!isCurrent(context)) return
-    actionSuccessMessage.value = '已提交异常升级，工单已进入管理员人工复核（MANUAL_REVIEW）'
+    actionSuccessMessage.value = '已提交异常升级，工单已进入管理员人工复核'
   } catch {
     // 全局错误横幅处理
   } finally {
@@ -637,7 +639,7 @@ async function handleEscalateSubmit(): Promise<void> {
       {{ actionSuccessMessage }}
     </a-alert>
 
-    <a-card v-if="loading && !dispatch" class="state-box">正在加载维修任务（派工单 #{{ dispatchId }}）...</a-card>
+    <a-card v-if="loading && !dispatch" class="state-box">正在加载维修任务，派工单 #{{ dispatchId }}...</a-card>
 
     <a-card v-else-if="loadError" class="state-box">
       <div style="margin-bottom: 12px">{{ loadError }}</div>
@@ -680,7 +682,7 @@ async function handleEscalateSubmit(): Promise<void> {
               <span :class="{ 'overdue-text': isAcceptOverdue }">
                 {{ formatDateTime(dispatch.accept_deadline_at) }}
                 <span v-if="isAcceptOverdue && dispatch.accept_deadline_at">
-                  （{{ formatOverdueDuration(dispatch.accept_deadline_at) }}）
+                  · {{ formatOverdueDuration(dispatch.accept_deadline_at) }}
                 </span>
               </span>
             </div>
@@ -689,7 +691,7 @@ async function handleEscalateSubmit(): Promise<void> {
               <span :class="{ 'overdue-text': isRepairOverdue }">
                 {{ formatRepairDeadline(repairDeadline, dispatch.ticket_status ?? ticketDetail?.status) }}
                 <span v-if="isRepairOverdue && repairDeadline">
-                  （{{ formatOverdueDuration(repairDeadline) }}）
+                  · {{ formatOverdueDuration(repairDeadline) }}
                 </span>
               </span>
             </div>
@@ -703,7 +705,7 @@ async function handleEscalateSubmit(): Promise<void> {
             <h2>现场处置</h2>
             <p>依次完成到场登记、安全核验和维修记录，提交后进入验收。</p>
           </div>
-          <!-- 接单 / 拒单操作区（PENDING_ACCEPT） -->
+          <!-- 接单 / 拒单操作区 -->
           <a-card v-if="dispatch.status === 'PENDING_ACCEPT'">
             <h3 class="section-heading">待接单处置</h3>
             <div class="action-buttons-row">
@@ -728,7 +730,7 @@ async function handleEscalateSubmit(): Promise<void> {
             </div>
 
             <div v-if="rejectBoxVisible" class="reject-panel">
-              <label><span class="meta-label">拒单原因（至少 2 个字，必填）</span><a-textarea v-model="rejectReason" :textarea-attrs="{ 'data-testid': 'repair-reject-reason-input' }" placeholder="请填写拒单原因（必填）" /></label>
+              <label><span class="meta-label">拒单原因</span><a-textarea v-model="rejectReason" :textarea-attrs="{ 'data-testid': 'repair-reject-reason-input' }" placeholder="请填写拒单原因" /></label>
               <div
                 v-if="rejectReason.trim().length === 1"
                 class="tomori-field-error"
@@ -778,16 +780,16 @@ async function handleEscalateSubmit(): Promise<void> {
             </div>
           </a-card>
 
-          <!-- 电气安全检查六件套硬门禁 -->
+          <!-- 电气安全检查 -->
           <a-card data-testid="repair-safety-block" class="safety-card">
             <template #title>
               <h3 class="section-heading">
-                步骤 2：现场断电与电气安全检查确认（必填硬门禁）
+                步骤 2：现场断电与电气安全检查确认
               </h3>
             </template>
 
             <a-alert type="warning" :closable="false" show-icon style="margin-bottom: 14px">
-              AI 识别不能替代现场断电与电气安全检查，必须逐项人工确认
+              断电与电气安全检查须逐项确认
             </a-alert>
 
             <div class="safety-review-grid">
@@ -797,7 +799,7 @@ async function handleEscalateSubmit(): Promise<void> {
                   class="safety-master-row"
                   :class="{ 'is-missing-error': missingSafetyItems.includes('electrical_safety_checked') }"
                 >
-                  <a-checkbox v-model="electricalSafetyChecked" data-testid="repair-safety-checkbox" :disabled="!isAccepted"><strong>已完成现场断电隔离与安全准备（勾选后方可逐项核验下列 5 项）</strong></a-checkbox>
+                  <a-checkbox v-model="electricalSafetyChecked" data-testid="repair-safety-checkbox" :disabled="!isAccepted"><strong>已完成现场断电隔离与安全准备，勾选后方可逐项核验下列 5 项</strong></a-checkbox>
                 </div>
 
                 <!-- 5 项逐条核验 -->
@@ -818,7 +820,7 @@ async function handleEscalateSubmit(): Promise<void> {
                 class="safety-note-wrap"
                 :class="{ 'is-missing-error': missingSafetyItems.includes('safety_note') }"
               >
-                <label><span class="meta-label">现场断电与验电安全说明（必填）</span><a-textarea v-model="safetyNote" :textarea-attrs="{ 'data-testid': 'repair-safety-note-input' }" :disabled="!isAccepted" placeholder="现场断电与验电安全说明（必填）" /></label>
+                <label><span class="meta-label">现场断电与验电安全说明</span><a-textarea v-model="safetyNote" :textarea-attrs="{ 'data-testid': 'repair-safety-note-input' }" :disabled="!isAccepted" placeholder="请输入现场断电与验电安全说明" /></label>
               </div>
             </div>
           </a-card>
@@ -829,11 +831,11 @@ async function handleEscalateSubmit(): Promise<void> {
 
             <div class="repair-description-grid">
               <div class="form-field">
-                <label><span class="meta-label">故障根因（可选）</span><a-input v-model="rootCause" :input-attrs="{ 'data-testid': 'repair-root-cause-input' }" :disabled="!isAccepted" placeholder="故障根因（如：驱动电源烧毁）" /></label>
+                <label><span class="meta-label">故障根因</span><a-input v-model="rootCause" :input-attrs="{ 'data-testid': 'repair-root-cause-input' }" :disabled="!isAccepted" placeholder="请输入故障根因，如驱动电源烧毁" /></label>
               </div>
 
               <div class="form-field" style="margin-top: 12px">
-                <label><span class="meta-label">维修过程与处置描述（必填）</span><a-textarea v-model="repairSummary" :textarea-attrs="{ 'data-testid': 'repair-process-note-input' }" :disabled="!isAccepted" placeholder="维修过程与处置描述（必填）" /></label>
+                <label><span class="meta-label">维修过程与处置描述</span><a-textarea v-model="repairSummary" :textarea-attrs="{ 'data-testid': 'repair-process-note-input' }" :disabled="!isAccepted" placeholder="请输入维修过程与处置描述" /></label>
               </div>
             </div>
 
@@ -841,7 +843,7 @@ async function handleEscalateSubmit(): Promise<void> {
             <div class="materials-block">
               <div class="materials-head">
                 <span class="materials-title">
-                  耗材使用明细（数量必须 ≥ 0）
+                  耗材使用明细
                 </span>
                 <a-button
                   
@@ -856,7 +858,7 @@ async function handleEscalateSubmit(): Promise<void> {
               </div>
 
               <div v-if="hasDuplicateMaterialCodes" class="tomori-field-error">
-                同一维修单内的耗材编码（包括自动生成编码）不能重复
+                同一维修单内的耗材编码不能重复，含自动生成编码
               </div>
 
               <div v-if="materials.length === 0" class="cell-sub" style="margin-top: 6px">
@@ -866,15 +868,15 @@ async function handleEscalateSubmit(): Promise<void> {
               <div v-for="(mat, idx) in materials" :key="idx" class="material-row-card">
                 <div class="material-row-grid">
                   <div class="form-field">
-                    <label><span class="meta-label">耗材编码（可选）</span><a-input v-model="mat.material_code" :input-attrs="{ 'data-testid': `repair-material-code-${idx}` }" :disabled="!isAccepted" placeholder="编码(如 LED-DRV-150)" /></label>
+                    <label><span class="meta-label">耗材编码</span><a-input v-model="mat.material_code" :input-attrs="{ 'data-testid': `repair-material-code-${idx}` }" :disabled="!isAccepted" placeholder="请输入耗材编码" /></label>
                   </div>
 
                   <div class="form-field">
-                    <label><span class="meta-label">材料名称（必填）</span><a-input v-model="mat.material_name" :input-attrs="{ 'data-testid': `repair-material-name-${idx}` }" :disabled="!isAccepted" placeholder="材料名称" /></label>
+                    <label><span class="meta-label">材料名称</span><a-input v-model="mat.material_name" :input-attrs="{ 'data-testid': `repair-material-name-${idx}` }" :disabled="!isAccepted" placeholder="请输入材料名称" /></label>
                   </div>
 
                   <div class="form-field">
-                    <label><span class="meta-label">数量（≥ 0）</span><a-input :model-value="Number.isNaN(mat.quantity) ? '' : String(mat.quantity)" :input-attrs="{ type: 'number', min: 0, step: 0.01, 'data-testid': `repair-material-qty-${idx}` }" :disabled="!isAccepted" @input="(value: string) => { mat.quantity = value.trim() ? Number(value) : NaN }" /></label>
+                    <label><span class="meta-label">数量 ≥ 0</span><a-input :model-value="Number.isNaN(mat.quantity) ? '' : String(mat.quantity)" :input-attrs="{ type: 'number', min: 0, step: 0.01, 'data-testid': `repair-material-qty-${idx}` }" :disabled="!isAccepted" @input="(value: string) => { mat.quantity = value.trim() ? Number(value) : NaN }" /></label>
                   </div>
 
                   <div class="form-field">
@@ -902,7 +904,7 @@ async function handleEscalateSubmit(): Promise<void> {
 
             <!-- 维修后照片上传 -->
             <div class="upload-box">
-              <label for="repair-photo-file-input" class="meta-label">可选上传维修完工照片（静态 JPEG/PNG/WebP<span v-if="uploadLimits.limits">，最多 {{ uploadLimits.limits.max_files }} 张，单张 ≤ {{ formatFileSize(uploadLimits.limits.max_file_bytes) }}</span>）</label>
+              <label for="repair-photo-file-input" class="meta-label">维修完工照片：静态 JPEG/PNG/WebP<span v-if="uploadLimits.limits">，最多 {{ uploadLimits.limits.max_files }} 张，单张 ≤ {{ formatFileSize(uploadLimits.limits.max_file_bytes) }}</span></label>
               <div v-if="uploadLimits.status === 'loading' || uploadLimits.status === 'idle'" class="cell-sub">正在加载照片上传限制…</div>
               <div v-else-if="uploadLimits.status === 'error'" class="tomori-field-error">
                 照片上传限制加载失败，请重试
@@ -925,13 +927,13 @@ async function handleEscalateSubmit(): Promise<void> {
                   :disabled="!isAccepted || repairPhotoUploading || !uploadLimits.canUpload"
                   @click="handleManualUploadRepairPhotos"
                 >
-                  {{ repairPhotoUploading ? '上传中...' : `上传维修照片 (${pendingRepairFiles.length} 张)` }}
+                  {{ repairPhotoUploading ? '上传中...' : `上传 ${pendingRepairFiles.length} 张维修照片` }}
                 </a-button>
               </div>
               <div v-if="repairPhotoError" class="tomori-field-error">{{ repairPhotoError }}</div>
               <ul v-if="pendingRepairFiles.length > 0" class="pending-file-list">
                 <li v-for="(file, idx) in pendingRepairFiles" :key="`${file.name}-${idx}`" class="pending-file-item">
-                  <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
+                  <span>{{ file.name }} · {{ formatFileSize(file.size) }}</span>
                   <a-button
                     
                     
@@ -945,9 +947,9 @@ async function handleEscalateSubmit(): Promise<void> {
               </ul>
             </div>
 
-            <!-- 硬门禁提交与异常升级 -->
+            <!-- 提交完工与异常升级 -->
             <div v-if="completeDisabledReasons.length > 0 && isAccepted" class="gate-hints-box">
-              待满足以下门禁条件后方可提交完工：{{ completeDisabledReasons.join('；') }}
+              满足以下条件后方可提交完工：{{ completeDisabledReasons.join('；') }}
             </div>
 
             <div class="submit-footer-bar">
@@ -958,7 +960,7 @@ async function handleEscalateSubmit(): Promise<void> {
                 :disabled="!canSubmitComplete"
                 @click="handleComplete"
               >
-                {{ completeSubmit.isSubmitting.value ? '提交完工中...' : '提交维修完工（进入待验收）' }}
+                {{ completeSubmit.isSubmitting.value ? '提交完工中...' : '提交维修完工' }}
               </a-button>
               <a-button
                 
@@ -984,7 +986,7 @@ async function handleEscalateSubmit(): Promise<void> {
           </a-card>
           <!-- 已提交完工记录回显 -->
           <a-card v-if="existingProcess">
-            <h3 class="section-heading">本次完工记录（#{{ existingProcess.id }}）</h3>
+            <h3 class="section-heading">本次完工记录 #{{ existingProcess.id }}</h3>
             <div class="meta-grid">
               <div class="meta-item">
                 <span class="meta-label">到场时间</span>
@@ -992,7 +994,7 @@ async function handleEscalateSubmit(): Promise<void> {
               </div>
               <div class="meta-item">
                 <span class="meta-label">电气安全核验</span>
-                <span>{{ existingProcess.electrical_safety_checked ? '全部 6 件套已确认' : '未完成' }}</span>
+                <span>{{ existingProcess.electrical_safety_checked ? '已确认' : '未完成' }}</span>
               </div>
               <div class="meta-item">
                 <span class="meta-label">安全说明</span>
@@ -1012,12 +1014,12 @@ async function handleEscalateSubmit(): Promise<void> {
       </div>
 
       <!-- 异常升级弹窗 -->
-      <AccessibleModal v-model:visible="escalateDialogVisible" title="异常升级（转管理员人工复核）" width="440px" :render-to-body="false" :mask-closable="!escalateSubmitting" :esc-to-close="!escalateSubmitting" :closable="!escalateSubmitting" @error="handleModalError">
+      <AccessibleModal v-model:visible="escalateDialogVisible" title="异常升级" width="440px" :render-to-body="false" :mask-closable="!escalateSubmitting" :esc-to-close="!escalateSubmitting" :closable="!escalateSubmitting" @error="handleModalError">
         <a-alert type="warning" :closable="false" show-icon style="margin-bottom: 12px">
-          提交后本派工单将标记为 ESCALATED，工单进入 MANUAL_REVIEW 由管理员裁决。
+          提交后工单进入人工复核，由管理员裁决。
         </a-alert>
         <div class="form-field">
-          <label><span class="meta-label">异常升级原因（必填）</span><a-textarea v-model="escalateReason" :disabled="escalateSubmitting" placeholder="请说明无法安全作业、缺特种备件或需封路停电等具体原因" /></label>
+          <label><span class="meta-label">异常升级原因</span><a-textarea v-model="escalateReason" :disabled="escalateSubmitting" placeholder="请说明无法安全作业、缺特种备件或需封路停电等具体原因" /></label>
         </div>
         <template #footer>
           <a-button :disabled="escalateSubmitting" @click="escalateDialogVisible = false">取消</a-button>

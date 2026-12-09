@@ -220,7 +220,7 @@ async function handleSave(): Promise<void> {
   } catch (err: unknown) {
     if (isApiError(err)) {
       if (err.error.code === 'POINT_HAS_ACTIVE_TICKET') {
-        dialogError.value = '该点位存在活跃故障工单，暂不允许变更所属区域 (422 POINT_HAS_ACTIVE_TICKET)'
+        dialogError.value = '该点位存在活跃故障工单，暂不允许变更所属区域'
         Message.error('该点位存在活跃故障工单，禁止变更所属区域')
       } else if (err.error.message) {
         dialogError.value = err.error.message
@@ -313,20 +313,20 @@ onMounted(async () => {
 
     <AccessibleModal v-model:visible="dialogVisible" :title="editing ? '编辑照明点位' : '新增照明点位'" width="640px" :render-to-body="false" :mask-closable="!saving" :esc-to-close="!saving" :closable="!saving" @error="handleModalError">
       <template #default="{ popupContainer }">
-        <p class="admin-dialog-intro">道路等级用于故障分级；供电方式仅记录设施属性，不提供供电控制。</p>
+        <p class="admin-dialog-intro">道路等级用于故障分级。</p>
         <a-alert v-if="dialogError" type="error" :closable="false" show-icon class="dialog-error" :title="dialogError" />
         <div class="dialog-grid">
           <label><div class="field-label">点位编码</div><a-input v-model="form.point_code" :disabled="Boolean(editing) || saving" placeholder="如 SL-WH-HGY-00187" /></label>
-          <label><div class="field-label">杆号（可选）</div><a-input v-model="form.pole_number" :disabled="saving" placeholder="请输入杆号" /></label>
+          <label><div class="field-label">杆号</div><a-input v-model="form.pole_number" :disabled="saving" placeholder="请输入杆号" /></label>
           <label><div class="field-label">所属区域</div><a-select v-model="form.region_id" :popup-container="popupContainer" :disabled="saving"><a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }}</a-option></a-select></label>
           <label><div class="field-label">点位名称</div><a-input v-model="form.name" :disabled="saving" placeholder="如 雄楚大道 K3+250 左侧第 7 杆" /></label>
           <label><div class="field-label">道路名称</div><a-input v-model="form.road_name" :disabled="saving" placeholder="如 雄楚大道" /></label>
-          <label><div class="field-label">道路等级（故障分级关键输入）</div><a-select v-model="form.road_level" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in ROAD_LEVEL_LABELS" :key="code" :value="code">{{ label }} ({{ code }})</a-option></a-select></label>
+          <label><div class="field-label">道路等级</div><a-select v-model="form.road_level" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in ROAD_LEVEL_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
           <label><div class="field-label">灯头数量</div><a-input :model-value="Number.isNaN(form.lamp_count) ? '' : String(form.lamp_count)" :input-attrs="{ type: 'number', min: 1 }" :disabled="saving" @input="(value: string) => { form.lamp_count = numericInput(value) }" /></label>
           <label><div class="field-label">经度</div><a-input :model-value="Number.isNaN(form.longitude) ? '' : String(form.longitude)" :input-attrs="{ type: 'number', step: 0.0000001 }" :disabled="saving" @input="(value: string) => { form.longitude = numericInput(value) }" /></label>
           <label><div class="field-label">纬度</div><a-input :model-value="Number.isNaN(form.latitude) ? '' : String(form.latitude)" :input-attrs="{ type: 'number', step: 0.0000001 }" :disabled="saving" @input="(value: string) => { form.latitude = numericInput(value) }" /></label>
-          <label><div class="field-label">安装高度 (m，可选)</div><a-input v-model="form.install_height_m" :input-attrs="{ type: 'number', step: 0.1 }" :disabled="saving" /></label>
-          <label><div class="field-label">供电方式（纯属性，无控制能力）</div><a-select v-model="form.power_supply_type" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in POWER_SUPPLY_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
+          <label><div class="field-label">安装高度（m）</div><a-input v-model="form.install_height_m" :input-attrs="{ type: 'number', step: 0.1 }" :disabled="saving" /></label>
+          <label><div class="field-label">供电方式</div><a-select v-model="form.power_supply_type" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in POWER_SUPPLY_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
           <label v-if="editing"><div class="field-label">点位状态</div><a-select v-model="form.status" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in POINT_STATUS_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
           <label class="field-full"><div class="field-label">说明</div><a-textarea v-model="form.description" :disabled="saving" /></label>
         </div>

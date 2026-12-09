@@ -99,7 +99,7 @@ describe('dispatch session regression', () => {
     expect(wrapper.get('[data-testid="dispatch-confirm-btn"]').attributes('disabled')).toBeUndefined()
     await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
     expect(confirmAction).toHaveBeenCalledOnce()
-    expect(vi.mocked(confirmAction).mock.calls[0][0]).toMatchObject({ title: '确认派工', content: expect.stringContaining('旧维修员 (old)') })
+    expect(vi.mocked(confirmAction).mock.calls[0][0]).toMatchObject({ title: '确认派工', content: expect.stringContaining('旧维修员 · old') })
 
     const auth = useAuthStore(pinia)
     const generation = auth.sessionGeneration

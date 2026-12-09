@@ -408,7 +408,7 @@ describe('ticket detail asynchronous context', () => {
     const selector = '.acceptance-action-panel input[type="file"]'
     await selectFile(wrapper, selector, 'first.png')
     await flushPromises()
-    await wrapper.findAll('button').find(button => button.text() === '立即上传 (1 张)')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '立即上传 1 张')!.trigger('click')
     await flushPromises()
     await selectFile(wrapper, selector, 'second.png')
     await flushPromises()

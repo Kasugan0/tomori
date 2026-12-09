@@ -85,7 +85,7 @@ describe('facility asset administration', () => {
       expect(Array.from(input.labels ?? [])).toContain(label.element)
     }
     await wrapper.get('[data-testid="asset-row-4"] button').trigger('click')
-    for (const name of ['所属照明点位', '资产类型', '重要度（分级关键输入）', '资产状态']) {
+    for (const name of ['所属照明点位', '资产类型', '重要度', '资产状态']) {
       const label = field(wrapper, name, true)
       expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
     }
@@ -160,7 +160,7 @@ describe('facility asset administration', () => {
     const wrapper = await openAssets()
     await choose(wrapper, '照明点位', 'P-2 · 路口灯')
     await choose(wrapper, '资产类型', '线缆')
-    await choose(wrapper, '资产重要度', '重要 (HIGH)')
+    await choose(wrapper, '资产重要度', '重要')
     await wrapper.findAll('button').find(button => button.text() === '查询')!.trigger('click')
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ lighting_point_id: 2, asset_type: 'CABLE', importance: 'HIGH', page: 1 })
@@ -191,7 +191,7 @@ describe('facility asset administration', () => {
     const initialQueries = queries.length
     await wrapper.get('[data-testid="asset-row-4"] button').trigger('click')
     await choose(wrapper, '资产类型', '线缆', true)
-    await choose(wrapper, '重要度（分级关键输入）', '重要 (HIGH)', true)
+    await choose(wrapper, '重要度', '重要', true)
     await choose(wrapper, '资产状态', '故障中', true)
     await wrapper.get('input[placeholder="如 LED-150W-4000K"]').setValue('型号X')
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
@@ -200,7 +200,7 @@ describe('facility asset administration', () => {
     expect(queries).toHaveLength(initialQueries + 1)
     const row = wrapper.get('[data-testid="asset-row-4"]')
     expect(row.text()).toContain('线缆')
-    expect(row.text()).toContain('重要 (HIGH)')
+    expect(row.text()).toContain('重要')
     expect(row.text()).toContain('故障中')
     expect(row.text()).toContain('型号X')
     wrapper.unmount()

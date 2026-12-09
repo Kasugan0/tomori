@@ -227,7 +227,7 @@ describe('ticket list filters', () => {
     const wrapper = mount(TicketListView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue] } })
     await flushPromises()
     expect(requests[0]).toMatchObject({ priority: 'P2', is_sla_overdue: true })
-    expect(wrapper.get('[data-testid="workorder-row-T-7"]').text()).toContain('SLA 已标记超时')
+    expect(wrapper.get('[data-testid="workorder-row-T-7"]').text()).toContain('超时')
     expect(wrapper.findAll('[data-testid="workorder-row-T-7"]')).toHaveLength(1)
     expect(wrapper.get('[data-testid="workorder-row-T-7"]').classes()).toContain('workorder-mobile-card')
     let count = requests.length

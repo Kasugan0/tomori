@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import PriorityTag from '@/components/PriorityTag.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useIsDesktop } from '@/shared/breakpoints'
-import { FAULT_TYPE_LABELS, PRIORITY_META, TICKET_STATUS_META } from '@/shared/enums'
+import { FAULT_TYPE_LABELS, OVERDUE_STAGE_LABELS, PRIORITY_META, TICKET_STATUS_META } from '@/shared/enums'
 import {
   formatDateTime,
   formatOverdueDuration,
@@ -54,9 +54,7 @@ function parseBooleanQueryParam(val: unknown): '' | 'true' | 'false' {
 }
 
 function overdueLabel(stage: FaultTicketOut['overdue_stage']): string {
-  if (stage === 'RESPONSE') return 'SLA 已标记超时（响应）'
-  if (stage === 'REPAIR') return 'SLA 已标记超时（维修）'
-  return 'SLA 已标记超时'
+  return OVERDUE_STAGE_LABELS[stage ?? ''] ?? '已标记超时'
 }
 
 let requestSequence = 0

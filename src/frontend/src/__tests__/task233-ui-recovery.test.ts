@@ -24,7 +24,7 @@ const notice = '[data-testid="ticket-operation-notice"]'
 const abandon = '[data-testid="ticket-operation-abandon"]'
 const abandonDialogTitle = '弃用工单 #5 的操作？'
 const submit = '[data-testid="inspection-submit-btn"]'
-const titleInput = 'input[placeholder="工单标题（可选）"]'
+const titleInput = 'input[placeholder="请输入工单标题"]'
 const descriptionInput = '[data-testid="inspection-fault-desc-input"]'
 
 const roles = { 'inspect-a': 'INSPECTOR', 'inspect-b': 'INSPECTOR', 'admin-a': 'ADMIN' } as const satisfies Record<string, RoleCode>
@@ -195,7 +195,7 @@ function button(wrapper: VueWrapper, text: string) {
 
 async function login(wrapper: VueWrapper, user: User) {
   await wrapper.get('[data-testid="auth-username-input"]').setValue(user)
-  await wrapper.get('input[placeholder="请输入密码"]').setValue('test-credential')
+  await wrapper.get('input[data-testid="auth-password-input"]').setValue('test-credential')
   await wrapper.get('form').trigger('submit')
   await flushPromises()
 }

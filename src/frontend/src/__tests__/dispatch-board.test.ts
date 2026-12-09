@@ -177,8 +177,8 @@ describe('dispatch board', () => {
       : [])
     expect(open.element.disabled).toBe(!allowed)
     if (allowed) {
-      await choose(wrapper, '选择维修人员', '维修员 (tech)')
-      expect(wrapper.get('[data-testid="dispatch-assignee-select"]').text()).toContain('维修员 (tech)')
+      await choose(wrapper, '选择维修人员', '维修员 · tech')
+      expect(wrapper.get('[data-testid="dispatch-assignee-select"]').text()).toContain('维修员 · tech')
     } else {
       expect(wrapper.find('[data-testid="dispatch-assignee-select"]').exists()).toBe(false)
     }
@@ -206,7 +206,7 @@ describe('dispatch board', () => {
     const wrapper = await openBoard()
     await choose(wrapper, '区域', '东区')
     await choose(wrapper, '优先级', 'P1 特急')
-    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
+    await choose(wrapper, '调度状态', '待派工')
     const region = wrapper.findAll('label').find(label => label.text().startsWith('区域'))!
     const priority = wrapper.findAll('label').find(label => label.text().startsWith('优先级'))!
     const state = wrapper.findAll('label').find(label => label.text().startsWith('调度状态'))!
@@ -233,7 +233,7 @@ describe('dispatch board', () => {
 
   it('keeps the status for every page of an older queue request after resetting the filters', async () => {
     const wrapper = await openBoard()
-    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
+    await choose(wrapper, '调度状态', '待派工')
     await wrapper.get('input[placeholder="工单号 / 标题 / 点位"]').setValue('原筛选')
 
     let releaseFirstPage!: () => void
@@ -316,7 +316,7 @@ describe('dispatch board', () => {
 
   it('keeps the old queue stale on snapshot overflow and restores dispatch after retry', async () => {
     const wrapper = await openBoard()
-    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
+    await choose(wrapper, '调度状态', '待派工')
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
     const submit = wrapper.get<HTMLButtonElement>('[data-testid="dispatch-confirm-btn"]')
@@ -387,7 +387,7 @@ describe('dispatch board', () => {
       }
       return next(config)
     }
-    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
+    await choose(wrapper, '调度状态', '待派工')
     await wrapper.get('input[placeholder="工单号 / 标题 / 点位"]').setValue('旧筛选')
     try {
       await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
@@ -422,7 +422,7 @@ describe('dispatch board', () => {
     await flushPromises()
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
-    await choose(wrapper, '选择维修人员', '另一维修员 (alternate)')
+    await choose(wrapper, '选择维修人员', '另一维修员 · alternate')
     expect(wrapper.get('[data-testid="dispatch-assignee-select"]').text()).toContain('另一维修员')
     await wrapper.get('[data-testid="dispatch-queue-row-T-6"]').trigger('click')
     await flushPromises()
@@ -499,7 +499,7 @@ describe('dispatch board', () => {
     const wrapper = await openBoard()
     await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
     await flushPromises()
-    await choose(wrapper, '选择维修人员', '另一维修员 (alternate)')
+    await choose(wrapper, '选择维修人员', '另一维修员 · alternate')
     await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
     await respond('确认')
     expect(calls.filter(call => call.url === '/tickets/5/dispatch')).toHaveLength(1)
@@ -518,7 +518,7 @@ describe('dispatch board', () => {
       return response
     }
     const wrapper = await openBoard()
-    expect(wrapper.text()).toContain(available ? '东区 (#1)' : '区域 #1')
+    expect(wrapper.text()).toContain(available ? '东区 #1' : '区域 #1')
     expect(wrapper.text()).toContain('T-5')
     expect(calls.some(call => call.method !== 'get')).toBe(false)
     wrapper.unmount()
@@ -649,8 +649,8 @@ describe('dispatch board', () => {
   })
 
   it.each([
-    ['RESPONSE', '2026-01-01T11:45:00Z', '2026-01-01T13:00:00Z', 'SLA 超时 (RESPONSE) 已超时 15 分钟'],
-    ['REPAIR', '2026-01-01T11:45:00Z', '2026-01-01T10:30:00Z', 'SLA 超时 (REPAIR) 已超时 1 小时 30 分'],
+    ['RESPONSE', '2026-01-01T11:45:00Z', '2026-01-01T13:00:00Z', '响应超时 已超时 15 分钟'],
+    ['REPAIR', '2026-01-01T11:45:00Z', '2026-01-01T10:30:00Z', '维修超时 已超时 1 小时 30 分'],
   ])('F14 shows the exact overdue duration for the %s deadline', async (stage, responseDeadline, repairDeadline, expected) => {
     vi.spyOn(Date, 'now').mockReturnValue(new Date('2026-01-01T12:00:00Z').getTime())
     const next = apiClient.defaults.adapter
@@ -685,7 +685,7 @@ describe('dispatch board', () => {
     expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
     await choose(wrapper, '区域', '东区')
     await choose(wrapper, '优先级', 'P1 特急')
-    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
+    await choose(wrapper, '调度状态', '待派工')
     await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
     await flushPromises()
     expect(calls.filter(call => call.url === '/tickets').at(-1)?.params).toMatchObject({ region_id: 1, priority: 'P1', status: 'PENDING_DISPATCH' })

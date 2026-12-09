@@ -13,10 +13,18 @@ import StatusTag from '@/components/StatusTag.vue'
 import TicketOperationRecovery from '@/components/TicketOperationRecovery.vue'
 import { useTicketActions, type TicketAction } from '@/features/tickets/actions'
 import {
+  ACCEPTANCE_DECISION_LABELS,
+  AUDIT_ACTION_LABELS,
+  CANDIDATE_DECISION_LABELS,
+  DISPATCH_MODE_LABELS,
+  EVIDENCE_TYPE_LABELS,
   FAULT_TYPE_LABELS,
   getNotEligibleReasonText,
   MANUAL_NOTE_REQUIRED_FAULT_TYPES,
+  MATERIAL_UNIT_LABELS,
+  OVERDUE_STAGE_LABELS,
   PRIORITY_META,
+  REPORT_SOURCE_LABELS,
   REVIEW_RESOLUTION_LABELS,
   ROLE_LABELS,
   SAFETY_CHECKLIST_ITEMS,
@@ -105,19 +113,19 @@ const intentSummary = computed((): string[] => {
   const ids = (values: readonly number[] | undefined) => values?.join('、') || '无'
   switch (intent.kind) {
     case 'dispatch':
-      return [`维修员账号 ID：${intent.payload.technician_account_id}；授权 ID：${intent.payload.scope_authorization_id}`, `派工方式：${intent.payload.dispatch_mode ?? '未指定'}；备注：${empty(intent.payload.remark)}`]
+      return [`维修员账号编号：${intent.payload.technician_account_id}；授权编号：${intent.payload.scope_authorization_id}`, `派工方式：${intent.payload.dispatch_mode ? DISPATCH_MODE_LABELS[intent.payload.dispatch_mode] : '未指定'}；备注：${empty(intent.payload.remark)}`]
     case 'reassign':
-      return [`维修员账号 ID：${intent.payload.technician_account_id}；授权 ID：${intent.payload.scope_authorization_id}`, `升级改派：${intent.payload.escalate ? '是' : '否'}；原因：${intent.payload.reason}`]
+      return [`维修员账号编号：${intent.payload.technician_account_id}；授权编号：${intent.payload.scope_authorization_id}`, `升级改派：${intent.payload.escalate ? '是' : '否'}；原因：${intent.payload.reason}`]
     case 'acceptance':
-      return [`验收结论：${intent.payload.decision}；意见：${empty(intent.payload.comment)}`, `证据 ID：${ids(intent.payload.evidence_ids)}`]
+      return [`验收结论：${ACCEPTANCE_DECISION_LABELS[intent.payload.decision]}；意见：${empty(intent.payload.comment)}`, `证据编号：${ids(intent.payload.evidence_ids)}`]
     case 'cancel':
       return [`撤销原因：${intent.payload}`]
     case 'regrade':
-      return [`目标优先级：${intent.payload.priority}；原因：${intent.payload.reason}`]
+      return [`目标优先级：${PRIORITY_META[intent.payload.priority].label}；原因：${intent.payload.reason}`]
     case 'reviewResolve':
-      return [`裁决：${intent.payload.resolution}；原因：${intent.payload.reason}`, `督促时间：${empty(intent.payload.urged_at)}；督促单位：${empty(intent.payload.urged_unit)}；证据 ID：${ids(intent.payload.urge_evidence_ids)}`]
+      return [`裁决：${REVIEW_RESOLUTION_LABELS[intent.payload.resolution]}；原因：${intent.payload.reason}`, `督促时间：${empty(intent.payload.urged_at)}；督促单位：${empty(intent.payload.urged_unit)}；证据编号：${ids(intent.payload.urge_evidence_ids)}`]
     case 'confirm':
-      return [`故障类型：${intent.payload.fault_type}；优先级覆盖：${empty(intent.payload.priority_override)}；安全标记：${intent.payload.safety_flag ? '是' : '否'}`, `标题：${empty(intent.payload.title)}；描述：${empty(intent.payload.description)}；人工说明：${empty(intent.payload.manual_note)}`, ...intent.payload.candidate_decisions.map((item) => `证据 ID：${item.evidence_id}；候选 ID：${item.candidate_id}；处置：${item.decision}；故障类型：${empty(item.fault_type)}；人工说明：${empty(item.manual_note)}`)]
+      return [`故障类型：${FAULT_TYPE_LABELS[intent.payload.fault_type]}；优先级覆盖：${intent.payload.priority_override ? PRIORITY_META[intent.payload.priority_override].label : '未覆盖'}；安全标记：${intent.payload.safety_flag ? '是' : '否'}`, `标题：${empty(intent.payload.title)}；描述：${empty(intent.payload.description)}；人工说明：${empty(intent.payload.manual_note)}`, ...intent.payload.candidate_decisions.map((item) => `证据编号：${item.evidence_id}；候选编号：${item.candidate_id}；处置：${CANDIDATE_DECISION_LABELS[item.decision]}；故障类型：${item.fault_type ? FAULT_TYPE_LABELS[item.fault_type] : '未改判'}；人工说明：${empty(item.manual_note)}`)]
   }
   return unreachableIntent(intent)
 })
@@ -214,7 +222,7 @@ const resolveResolution = ref<ReviewResolution | null>(null)
 const resolveReason = ref('')
 const resolveReasonInputRef = ref<{ focus: () => void } | null>(null)
 
-// SPECIAL_CLOSE 督促留证（契约：urged_at 带时区 ISO、urged_unit ≤128、urge_evidence_ids ≥1）
+// SPECIAL_CLOSE 督促留证字段
 const resolveUrgedAt = ref('')
 const resolveUrgedUnit = ref('')
 const pendingUrgeFiles = ref<File[]>([])
@@ -247,7 +255,7 @@ const canSubmitResolve = computed(() => {
   return true
 })
 
-// 互斥纪律（与后端一致）：非 SPECIAL_CLOSE 时三字段必须缺省，切换即清空防残留提交
+// 互斥纪律：非 SPECIAL_CLOSE 时三字段必须缺省，切换即清空防残留提交
 watch(resolveResolution, (val) => {
   if (val !== 'SPECIAL_CLOSE') {
     clearUrgeFields()
@@ -520,7 +528,7 @@ async function handleCancelConfirm(): Promise<void> {
     await ticketsStore.cancel(expectedTicketId, reason)
     if (!isSameContext(generation, expectedTicketId)) return
     cancelReason.value = ''
-    actionSuccessMessage.value = '工单已撤销（CANCELLED），点位防重限制已释放'
+    actionSuccessMessage.value = '工单已撤销，点位防重限制已释放'
   } catch {
     // 全局错误横幅及共享恢复提示处理
   }
@@ -548,7 +556,7 @@ async function handleRegradeSubmit(): Promise<void> {
     if (!isSameContext(generation, expectedTicketId)) return
     regradeDialogVisible.value = false
     regradeReason.value = ''
-    actionSuccessMessage.value = `优先级已调整为 ${regradePriority.value}（维修截止时间不变）`
+    actionSuccessMessage.value = `优先级已调整为 ${PRIORITY_META[regradePriority.value].label}，维修截止时间不变`
   } catch {
     // 全局错误横幅及共享恢复提示处理
   }
@@ -605,7 +613,7 @@ async function handleDispatchSubmit(): Promise<void> {
     )
     if (!isSameContext(generation, expectedTicketId)) return
     dispatchDialogVisible.value = false
-    actionSuccessMessage.value = `已派工给 ${candidate.full_name}（${candidate.username}）`
+    actionSuccessMessage.value = `已派工给 ${candidate.full_name}，账号 ${candidate.username}`
   } catch {
     // 全局错误横幅及共享恢复提示处理
   }
@@ -685,7 +693,7 @@ async function handleReassignSubmit(): Promise<void> {
     if (!isSameContext(generation, expectedTicketId)) return
     reassignDialogVisible.value = false
     reassignReason.value = ''
-    actionSuccessMessage.value = `已改派给 ${candidate.full_name}（${candidate.username}）`
+    actionSuccessMessage.value = `已改派给 ${candidate.full_name}，账号 ${candidate.username}`
   } catch {
     // 全局错误横幅及共享恢复提示处理
   }
@@ -736,7 +744,7 @@ async function handleReviewResolve(): Promise<void> {
     }
     const payload: ReviewResolvePayload = { resolution: chosen, reason: reasonText }
     if (chosen === 'SPECIAL_CLOSE') {
-      // datetime-local 为本地时间，toISOString 输出带 Z 的 UTC，满足带时区契约（naive → 422）
+      // datetime-local 为本地时间，toISOString 输出带 Z 的 UTC，满足带时区契约
       payload.urged_at = new Date(urgedAtValue).toISOString()
       payload.urged_unit = urgedUnitValue
       payload.urge_evidence_ids = urgeIds
@@ -922,7 +930,7 @@ async function handleSubmitAcceptance(): Promise<void> {
     acceptDecision.value = null
     acceptComment.value = ''
     actionSuccessMessage.value =
-      decision === 'APPROVED' ? '验收已通过，工单已关闭（CLOSED）' : '已驳回返修'
+      decision === 'APPROVED' ? '验收已通过，工单已关闭' : '已驳回返修'
   } catch {
     // 全局错误横幅及共享恢复提示处理
   } finally {
@@ -1003,7 +1011,7 @@ async function handleSubmitAcceptance(): Promise<void> {
             <StatusTag :status="ticket.status" testid="workorder-detail-status" />
             <a-tag v-if="ticket.confirmed_by_inspector" data-testid="workorder-detail-confirmed-badge" color="green" size="small">巡查员已确认</a-tag>
             <a-tag v-if="ticket.is_sla_overdue" data-testid="workorder-sla-overdue-badge" :data-overdue-stage="ticket.overdue_stage" color="red" size="small">
-              SLA 已标记超时<span v-if="ticket.overdue_stage">（{{ ticket.overdue_stage === 'RESPONSE' ? '响应' : '维修' }}）</span>
+              SLA 已标记{{ ticket.overdue_stage ? OVERDUE_STAGE_LABELS[ticket.overdue_stage] ?? '超时' : '超时' }}
             </a-tag>
             <a-tag v-else-if="passedSlaDeadlineStage" data-testid="workorder-sla-deadline-passed" color="orange" size="small">
               {{ passedSlaDeadlineStage === 'RESPONSE' ? '响应' : '维修' }}截止时间已过
@@ -1039,7 +1047,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <span class="meta-label">照明点位</span>
                 <span class="meta-value">
                   {{ ticket.point_name || ticket.point_code || `点位 #${ticket.lighting_point_id}` }}
-                  <span v-if="ticket.point_code" class="cell-sub">（{{ ticket.point_code }}）</span>
+                  <span v-if="ticket.point_name && ticket.point_code" class="cell-sub"> · {{ ticket.point_code }}</span>
                 </span>
               </div>
               <div class="meta-cell">
@@ -1054,7 +1062,7 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
               <div class="meta-cell">
                 <span class="meta-label">报障来源</span>
-                <span class="meta-value">{{ ticket.report_source }}</span>
+                <span class="meta-value">{{ REPORT_SOURCE_LABELS[ticket.report_source] ?? ticket.report_source }}</span>
               </div>
               <div class="meta-cell">
                 <span class="meta-label">返修次数</span>
@@ -1106,17 +1114,17 @@ async function handleSubmitAcceptance(): Promise<void> {
         <div v-if="ticket.cancel_reason" class="status-note-box">
           <strong>撤销原因：</strong>{{ ticket.cancel_reason }}
           <span v-if="ticket.cancelled_at" class="cell-sub">
-            （{{ formatDateTime(ticket.cancelled_at) }}）
+            · {{ formatDateTime(ticket.cancelled_at) }}
           </span>
         </div>
 
-        <!-- 等待管理员人工复核通知（所有角色可见） -->
+        <!-- 等待管理员人工复核通知 -->
         <div
           v-if="currentManualReviewReason"
           data-testid="workorder-manual-review-notice"
           class="manual-review-banner"
         >
-          工单已进入「等待管理员人工复核」状态（{{ currentManualReviewReason }}）
+          工单已进入「等待管理员人工复核」状态 · {{ currentManualReviewReason }}
         </div>
       </a-card>
 
@@ -1126,12 +1134,12 @@ async function handleSubmitAcceptance(): Promise<void> {
             <h2>证据与现场处置</h2>
             <p>核对报障与维修影像，完成当前工单的现场处置。</p>
           </div>
-          <!-- AI 候选草稿人工确认 / 编辑（仅 AI_CANDIDATE_PENDING 且具备 confirm 权限） -->
+          <!-- AI 候选草稿人工确认 / 编辑 -->
           <a-card v-if="ticket.status === 'AI_CANDIDATE_PENDING' && canConfirmDraft">
             <h3 class="section-heading">AI 候选草稿人工确认与编辑</h3>
 
             <a-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
-              AI 候选仅作辅助提示，须由巡查员核对故障类型与现场情况后确认立单；确认后计算维修截止时间，以工单记录为准。
+              AI 候选需由巡查员核对故障类型与现场情况后确认立单，确认后开始计算维修截止时间。
             </a-alert>
 
             <div v-if="ticket.evidences.length > 0" class="draft-evidences-grid">
@@ -1143,7 +1151,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                   aspect-ratio="4 / 3"
                 />
                 <div v-if="ev.ai_is_baseline_mode" class="baseline-note">
-                  当前为基线视觉模式（confidence ≤ 0.65），请重点人工核对
+                  当前为基线视觉模式，置信度不高于 0.65，请重点人工核对
                 </div>
                 <div v-if="ev.ai_result_json" class="draft-ai-summary">
                   <div class="cell-sub">{{ ev.ai_result_json.disclaimer }}</div>
@@ -1152,7 +1160,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                     :key="cand.candidate_id"
                     class="draft-cand-row"
                   >
-                    <a-tag :color="cand.is_fault_candidate ? 'red' : 'gray'" size="small">{{ cand.is_fault_candidate ? (cand.candidate_fault_type ? FAULT_TYPE_LABELS[cand.candidate_fault_type] : cand.raw_class) : '正常参照' }}</a-tag>
+                    <a-tag :color="cand.is_fault_candidate ? 'red' : 'gray'" size="small">{{ cand.is_fault_candidate ? (cand.candidate_fault_type ? FAULT_TYPE_LABELS[cand.candidate_fault_type] : '故障候选') : '正常参照' }}</a-tag>
                     <span>置信度 {{ formatConfidence(cand.fused_confidence) }}</span>
                     <span class="cell-sub">{{ cand.diagnostic_summary }}</span>
                   </div>
@@ -1161,14 +1169,14 @@ async function handleSubmitAcceptance(): Promise<void> {
             </div>
 
             <div class="form-grid" style="margin-top: 12px">
-              <label class="form-field"><span class="filter-label">工单标题（必填）</span><a-input v-model="draftTitle" placeholder="请输入工单标题" /></label>
+              <label class="form-field"><span class="filter-label">工单标题</span><a-input v-model="draftTitle" placeholder="请输入工单标题" /></label>
 
               <label class="form-field"><span class="filter-label">故障类型</span><a-select v-model="draftFaultType"><a-option v-for="opt in faultTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select></label>
             </div>
 
             <label class="form-field" style="margin-top: 10px"><span class="filter-label">现场补充描述</span><a-textarea v-model="draftDescription" placeholder="可补充现场位置、灯杆状况等说明" /></label>
 
-            <label v-if="draftRequiresManualNote" class="form-field" style="margin-top: 10px"><span class="filter-label" style="color: var(--tomori-danger)">人工判定依据（改为「闪烁 / 电气安全隐患」时必填）</span><a-textarea v-model="draftManualNote" placeholder="请填写人工现场观察依据（必填）" /></label>
+            <label v-if="draftRequiresManualNote" class="form-field" style="margin-top: 10px"><span class="filter-label" style="color: var(--tomori-danger)">人工判定依据</span><a-textarea v-model="draftManualNote" placeholder="请输入人工现场观察依据" /></label>
 
             <p class="cell-sub">请先保存本页草稿修改，再进入巡查页逐条处置；未保存的修改不会带入。</p>
             <div class="form-actions-row">
@@ -1191,19 +1199,19 @@ async function handleSubmitAcceptance(): Promise<void> {
             </div>
           </a-card>
 
-          <!-- 巡查员验收与证据对照（H 组锚点） -->
+          <!-- 巡查员验收与证据对照 -->
           <a-card>
             <h3 class="section-heading">维修前后证据对照与验收</h3>
 
             <div data-testid="accept-evidence-compare" class="evidence-compare-grid">
               <div class="evidence-column">
-                <div class="evidence-col-title">巡查 / 报障前证据（INSPECTION_PHOTO / ANNOTATED_PHOTO）</div>
+                <div class="evidence-col-title">巡查 / 报障前证据</div>
                 <div v-if="preRepairEvidences.length === 0" class="evidence-empty">暂无巡查证据图</div>
                 <div v-else class="evidence-thumb-list">
                   <div v-for="ev in preRepairEvidences" :key="ev.id" class="evidence-thumb-card">
                     <AuthImage :evidence-id="ev.id" variant="raw" :alt="`巡查原图 #${ev.id}`" aspect-ratio="4 / 3" />
                     <div class="cell-sub" style="margin-top: 4px">
-                      {{ ev.evidence_type }} · #{{ ev.id }} · {{ formatDateTime(ev.created_at) }}
+                      {{ EVIDENCE_TYPE_LABELS[ev.evidence_type] ?? ev.evidence_type }} · #{{ ev.id }} · {{ formatDateTime(ev.created_at) }}
                     </div>
                     <AuthImage
                       v-if="ev.annotated_url"
@@ -1218,13 +1226,13 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
 
               <div class="evidence-column">
-                <div class="evidence-col-title">维修后 / 验收证据（REPAIR_PHOTO / ACCEPTANCE_PHOTO）</div>
+                <div class="evidence-col-title">维修后 / 验收证据</div>
                 <div v-if="postRepairEvidences.length === 0" class="evidence-empty">暂无维修后或验收照片</div>
                 <div v-else class="evidence-thumb-list">
                   <div v-for="ev in postRepairEvidences" :key="ev.id" class="evidence-thumb-card">
                     <AuthImage :evidence-id="ev.id" variant="raw" :alt="`维修验收图 #${ev.id}`" aspect-ratio="4 / 3" />
                     <div class="cell-sub" style="margin-top: 4px">
-                      {{ ev.evidence_type }} · #{{ ev.id }} · {{ formatDateTime(ev.created_at) }}
+                      {{ EVIDENCE_TYPE_LABELS[ev.evidence_type] ?? ev.evidence_type }} · #{{ ev.id }} · {{ formatDateTime(ev.created_at) }}
                     </div>
                   </div>
                 </div>
@@ -1237,7 +1245,7 @@ async function handleSubmitAcceptance(): Promise<void> {
 
               <!-- 可选 1..10 张验收附图上传 -->
               <div class="upload-box">
-                <label for="accept-photo-file-input" class="filter-label">可选上传验收照片（{{ uploadLimits.limits ? `最多 ${uploadLimits.limits.max_files} 张，单张不超过 ${formatFileSize(uploadLimits.limits.max_file_bytes)}` : '正在获取上传限制' }}）</label>
+                <label for="accept-photo-file-input" class="filter-label">上传验收照片 · {{ uploadLimits.limits ? `最多 ${uploadLimits.limits.max_files} 张，单张不超过 ${formatFileSize(uploadLimits.limits.max_file_bytes)}` : '正在获取上传限制' }}</label>
                 <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px">
                   <input
                     id="accept-photo-file-input"
@@ -1255,16 +1263,16 @@ async function handleSubmitAcceptance(): Promise<void> {
                     :disabled="acceptPhotoUploading || ticketWriteBlocked || acceptPreparing || !uploadLimits.canUpload"
                     @click="handleManualUploadAcceptPhotos"
                   >
-                    {{ acceptPhotoUploading ? '上传中...' : `立即上传 (${pendingAcceptFiles.length} 张)` }}
+                    {{ acceptPhotoUploading ? '上传中...' : `立即上传 ${pendingAcceptFiles.length} 张` }}
                   </a-button>
                 </div>
                 <div v-if="uploadedAcceptEvidenceIds.length > 0" class="hint-text" style="margin-top: 4px">
-                  本会话已上传待绑定验收照片 {{ uploadedAcceptEvidenceIds.length }} 张（页面刷新后暂存不保留；已上传文件在上方证据对照区查看，重新上传会新增附件）
+                  本会话已上传待绑定验收照片 {{ uploadedAcceptEvidenceIds.length }} 张 · 页面刷新后暂存不保留；已上传文件在上方证据对照区查看，重新上传会新增附件
                 </div>
                 <div v-if="acceptPhotoError" class="tomori-field-error">{{ acceptPhotoError }}</div>
                 <ul v-if="pendingAcceptFiles.length > 0" class="pending-file-list">
                   <li v-for="(file, idx) in pendingAcceptFiles" :key="`${file.name}-${idx}`" class="pending-file-item">
-                    <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
+                    <span>{{ file.name }} · {{ formatFileSize(file.size) }}</span>
                     <a-button :disabled="acceptPreparing" style="padding: 2px 8px; font-size: 12px" @click="removePendingAcceptFile(idx)">
                       移除
                     </a-button>
@@ -1281,7 +1289,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                   :type="acceptDecision === 'APPROVED' ? 'primary' : 'secondary'" status="success" :aria-pressed="acceptDecision === 'APPROVED'"
                   @click="selectAcceptDecision('APPROVED')"
                 >
-                  验收通过（APPROVED）
+                  验收通过
                 </a-button>
                 <a-button
                   
@@ -1291,7 +1299,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                   :type="acceptDecision === 'REJECTED' ? 'primary' : 'secondary'" status="danger" :aria-pressed="acceptDecision === 'REJECTED'"
                   @click="selectAcceptDecision('REJECTED')"
                 >
-                  驳回返修（REJECTED）
+                  驳回返修
                 </a-button>
               </div>
 
@@ -1305,7 +1313,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 通过后工单将关闭，不可再次返修
               </a-alert>
 
-              <label class="form-field" style="margin-top: 10px"><span class="filter-label">验收意见（驳回返修时必填）</span><a-textarea v-model="acceptComment" :disabled="acceptPreparing" :textarea-attrs="{ 'data-testid': 'accept-comment-input' }" placeholder="验收意见（驳回返修时必填）" /></label>
+              <label class="form-field" style="margin-top: 10px"><span class="filter-label">验收意见</span><a-textarea v-model="acceptComment" :disabled="acceptPreparing" :textarea-attrs="{ 'data-testid': 'accept-comment-input' }" placeholder="请输入验收意见" /></label>
 
               <div class="form-actions-row">
                 <a-button
@@ -1320,7 +1328,7 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
             </div>
 
-            <!-- 驳回后同事务生成的返修单即时回显（不依赖 canAcceptTicket，状态切换后仍可见） -->
+            <!-- 驳回后同事务生成的返修单即时回显 -->
             <a-alert
               v-if="lastReworkCreated"
               data-testid="acceptance-rework-created"
@@ -1331,13 +1339,13 @@ async function handleSubmitAcceptance(): Promise<void> {
               style="margin-top: 12px"
             >
               <template #title>
-                已生成第 {{ lastReworkCreated.round_no }} 轮返修单（{{ lastReworkCreated.rework_no }}）
+                已生成第 {{ lastReworkCreated.round_no }} 轮返修单 · {{ lastReworkCreated.rework_no }}
               </template>
               <div v-if="lastReworkCreated.requires_manual_review">
-                已超返修轮次阈值，工单已进入等待管理员复核态（MANUAL_REVIEW）
+                已超返修轮次阈值，工单已进入等待管理员复核
               </div>
               <div v-else>
-                已自动生成返修单，工单将重新进入派工（REWORK_PENDING_DISPATCH）
+                已自动生成返修单，工单将重新进入派工
               </div>
             </a-alert>
           </a-card>
@@ -1374,29 +1382,29 @@ async function handleSubmitAcceptance(): Promise<void> {
 
             <div class="review-resolve-panel">
               <div class="filter-label" style="margin-bottom: 8px">
-                复核裁决选项（仅 MANUAL_REVIEW 状态可提交，不提供默认选中，须显式选择）
+                复核裁决选项
               </div>
               <a-radio-group :model-value="resolveResolution ?? ''" class="radio-group-vertical" direction="vertical" name="review-resolution" :disabled="!canReviewResolve || resolvePreparing" @change="(value) => { resolveResolution = value ? value as ReviewResolution : null }">
                 <a-radio v-for="opt in resolutionOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-radio>
               </a-radio-group>
 
               <div class="form-field" style="margin-top: 10px">
-                <label><span class="filter-label">复核裁决理由（必填；选择 SPECIAL_CLOSE 时至少 10 个字）</span><a-textarea ref="resolveReasonInputRef" v-model="resolveReason" :textarea-attrs="{ 'data-testid': 'escalation-resolve-reason-input' }" :disabled="!canReviewResolve || resolvePreparing" placeholder="请填写人工复核裁决理由" /></label>
+                <label><span class="filter-label">复核裁决理由</span><a-textarea ref="resolveReasonInputRef" v-model="resolveReason" :textarea-attrs="{ 'data-testid': 'escalation-resolve-reason-input' }" :disabled="!canReviewResolve || resolvePreparing" placeholder="请输入复核裁决理由" /></label>
                 <div
                   v-if="resolveResolution === 'SPECIAL_CLOSE' && resolveReason.trim().length > 0 && resolveReason.trim().length < 10"
                   class="tomori-field-error"
                 >
-                  特批关闭结案（SPECIAL_CLOSE）理由不得少于 10 个字（当前 {{ resolveReason.trim().length }} 字）
+                  特批关闭结案理由不得少于 10 个字，当前 {{ resolveReason.trim().length }} 字
                 </div>
               </div>
 
               <div v-if="isSpecialClose" class="urge-fields-block">
-                <label class="form-field"><span class="filter-label">督促时间（必填；本地时间，提交时转为 UTC）</span><a-input v-model="resolveUrgedAt" :input-attrs="{ type: 'datetime-local', 'data-testid': 'escalation-urged-at-input' }" :disabled="!canReviewResolve || resolvePreparing" /></label>
+                <label class="form-field"><span class="filter-label">督促时间 · 本地时间</span><a-input v-model="resolveUrgedAt" :input-attrs="{ type: 'datetime-local', 'data-testid': 'escalation-urged-at-input' }" :disabled="!canReviewResolve || resolvePreparing" /></label>
 
-                <label class="form-field"><span class="filter-label">受督促单位（必填，不超过 128 字）</span><a-input v-model="resolveUrgedUnit" :input-attrs="{ maxlength: 128, 'data-testid': 'escalation-urged-unit-input' }" :disabled="!canReviewResolve || resolvePreparing" placeholder="填写受督促单位名称" /></label>
+                <label class="form-field"><span class="filter-label">受督促单位 · 不超过 128 字</span><a-input v-model="resolveUrgedUnit" :input-attrs="{ maxlength: 128, 'data-testid': 'escalation-urged-unit-input' }" :disabled="!canReviewResolve || resolvePreparing" placeholder="请输入受督促单位名称" /></label>
 
                 <div class="form-field">
-                  <label for="urge-evidence-file-input" class="filter-label">督促凭证附件（必填，{{ uploadLimits.limits ? `最多 ${uploadLimits.limits.max_files} 张，单张不超过 ${formatFileSize(uploadLimits.limits.max_file_bytes)}` : '正在获取上传限制' }}）</label>
+                  <label for="urge-evidence-file-input" class="filter-label">督促凭证附件 · {{ uploadLimits.limits ? `最多 ${uploadLimits.limits.max_files} 张，单张不超过 ${formatFileSize(uploadLimits.limits.max_file_bytes)}` : '正在获取上传限制' }}</label>
                   <input
                     id="urge-evidence-file-input"
                     ref="urgeFileInputRef"
@@ -1413,7 +1421,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                       :key="`urge-${file.name}-${idx}`"
                       class="pending-file-item"
                     >
-                      <span>{{ file.name }}（{{ formatFileSize(file.size) }}）</span>
+                      <span>{{ file.name }} · {{ formatFileSize(file.size) }}</span>
                       <a-button
                         
                         
@@ -1425,14 +1433,14 @@ async function handleSubmitAcceptance(): Promise<void> {
                     </li>
                   </ul>
                   <div v-if="uploadedUrgeEvidenceIds.length > 0" class="hint-text" style="margin-top: 4px">
-                    本会话已上传督促凭证 {{ uploadedUrgeEvidenceIds.length }} 份（页面刷新后暂存不保留；已上传文件在下方证据对照区查看，重新上传会新增附件）
+                    本会话已上传督促凭证 {{ uploadedUrgeEvidenceIds.length }} 份 · 页面刷新后暂存不保留；已上传文件在下方证据对照区查看，重新上传会新增附件
                   </div>
                   <div v-if="urgeEvidenceError" class="tomori-field-error">{{ urgeEvidenceError }}</div>
                   <div
                     v-else-if="uploadedUrgeEvidenceIds.length + pendingUrgeFiles.length === 0"
                     class="hint-text"
                   >
-                    未提供督促凭证时不可提交特批关闭；若页面曾刷新，本会话暂存不会保留，历史附件可在详情证据区查看，需要重新选择文件上传（会新增附件）
+                    未上传督促凭证不可提交特批关闭；页面刷新后需重新选择文件上传，会新增附件
                   </div>
                 </div>
               </div>
@@ -1451,7 +1459,7 @@ async function handleSubmitAcceptance(): Promise<void> {
             </div>
           </a-card>
 
-          <!-- 派工前撤销误报（保持 DOM 可见 + disabled，符合 §8.5 / R6） -->
+          <!-- 派工前撤销误报 -->
           <a-card>
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
               <h3 class="section-heading" style="margin: 0">派工前撤销误报</h3>
@@ -1466,9 +1474,9 @@ async function handleSubmitAcceptance(): Promise<void> {
               </a-button>
             </div>
             <div class="cell-sub" style="margin-top: 6px">
-              仅 AI_CANDIDATE_PENDING / PENDING_DISPATCH 状态允许撤销；巡查员可撤销本人报障，或撤销本区域已获有效巡查授权的 AI 草稿。返修待派工需由管理员走人工复核裁决。
+              仅「待确认候选」与「待派工」状态的工单允许撤销；巡查员可撤销本人报障，或撤销本区域已获有效巡查授权的 AI 草稿；返修待派工需由管理员人工复核裁决。
             </div>
-            <label class="form-field" style="margin-top: 10px"><span class="filter-label">撤销误报原因（必填）</span><a-textarea ref="cancelReasonInputRef" v-model="cancelReason" :textarea-attrs="{ 'data-testid': 'workorder-cancel-reason-input' }" :disabled="!canCancelTicket" placeholder="请填写撤销误报原因（必填）" /></label>
+            <label class="form-field" style="margin-top: 10px"><span class="filter-label">撤销误报原因</span><a-textarea ref="cancelReasonInputRef" v-model="cancelReason" :textarea-attrs="{ 'data-testid': 'workorder-cancel-reason-input' }" :disabled="!canCancelTicket" placeholder="请输入撤销误报原因" /></label>
             <div class="form-actions-row">
               <a-button
                 
@@ -1491,7 +1499,7 @@ async function handleSubmitAcceptance(): Promise<void> {
       <div class="detail-history-layout">
         <!-- 返修历史 -->
         <a-card>
-          <h3 class="section-heading">返修历史（{{ ticket.rework_orders.length }}）</h3>
+          <h3 class="section-heading">返修历史 · {{ ticket.rework_orders.length }}</h3>
           <div data-testid="rework-history-list" class="rework-history-list">
             <div v-if="ticket.rework_orders.length === 0" class="evidence-empty">
               暂无返修记录
@@ -1510,9 +1518,9 @@ async function handleSubmitAcceptance(): Promise<void> {
               </div>
               <div class="rework-item-reason">驳回原因：{{ rw.reject_reason }}</div>
               <div v-if="rw.manual_review_decision" class="cell-sub" style="margin-top: 4px">
-                复核结论：{{ rw.manual_review_decision }}
+                复核结论：{{ REVIEW_RESOLUTION_LABELS[rw.manual_review_decision] ?? rw.manual_review_decision }}
                 <span v-if="rw.manual_review_note"> · {{ rw.manual_review_note }}</span>
-                <span v-if="rw.manual_review_decided_at">（{{ formatDateTime(rw.manual_review_decided_at) }}）</span>
+                <span v-if="rw.manual_review_decided_at"> · {{ formatDateTime(rw.manual_review_decided_at) }}</span>
               </div>
             </div>
           </div>
@@ -1520,7 +1528,7 @@ async function handleSubmitAcceptance(): Promise<void> {
 
         <!-- 维修过程与安全检查记录汇总 -->
         <a-card>
-          <h3 class="section-heading">维修过程与耗材记录（{{ ticket.repair_processes.length }}）</h3>
+          <h3 class="section-heading">维修过程与耗材记录 · {{ ticket.repair_processes.length }}</h3>
           <div v-if="ticket.repair_processes.length === 0" class="evidence-empty">
             暂无维修完工记录
           </div>
@@ -1542,7 +1550,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <span>
                   {{
                     proc.materials
-                      .map((m) => `${m.material_name} (${m.material_code}) × ${m.quantity} ${m.unit}`)
+                      .map((m) => `${m.material_name} · ${m.material_code} × ${m.quantity} ${MATERIAL_UNIT_LABELS[m.unit] ?? m.unit}`)
                       .join('；')
                   }}
                 </span>
@@ -1556,7 +1564,7 @@ async function handleSubmitAcceptance(): Promise<void> {
           <h3 class="section-heading">派工与验收历史</h3>
           <div class="two-col-history">
             <div>
-              <h4 class="sub-heading">派工记录（{{ ticket.dispatches.length }}）</h4>
+              <h4 class="sub-heading">派工记录 · {{ ticket.dispatches.length }}</h4>
               <div v-if="ticket.dispatches.length === 0" class="evidence-empty">暂无派工记录</div>
               <div v-for="d in ticket.dispatches" :key="d.id" class="history-item">
                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
@@ -1578,12 +1586,12 @@ async function handleSubmitAcceptance(): Promise<void> {
             </div>
 
             <div>
-              <h4 class="sub-heading">验收记录（{{ ticket.acceptances.length }}）</h4>
+              <h4 class="sub-heading">验收记录 · {{ ticket.acceptances.length }}</h4>
               <div v-if="ticket.acceptances.length === 0" class="evidence-empty">暂无验收记录</div>
               <div v-for="acc in ticket.acceptances" :key="acc.id" class="history-item">
                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
                   <span>验收 #{{ acc.id }}</span>
-                  <a-tag :color="acc.decision === 'APPROVED' ? 'green' : 'red'" size="small">{{ acc.decision === 'APPROVED' ? '验收通过 (APPROVED)' : '驳回返修 (REJECTED)' }}</a-tag>
+                  <a-tag :color="acc.decision === 'APPROVED' ? 'green' : 'red'" size="small">{{ ACCEPTANCE_DECISION_LABELS[acc.decision] }}</a-tag>
                 </div>
                 <div class="cell-sub">时间：{{ formatDateTime(acc.accepted_at) }}</div>
                 <div v-if="acc.comment" class="cell-sub">意见：{{ acc.comment }}</div>
@@ -1594,18 +1602,18 @@ async function handleSubmitAcceptance(): Promise<void> {
 
         <!-- 操作审计时间线 -->
         <a-card>
-          <h3 class="section-heading">操作审计时间线（{{ ticket.timeline.length }}）</h3>
+          <h3 class="section-heading">操作审计时间线 · {{ ticket.timeline.length }}</h3>
           <div v-if="ticket.timeline.length === 0" class="evidence-empty">暂无审计记录</div>
           <div v-else class="timeline-list">
             <div v-for="entry in ticket.timeline" :key="entry.id" class="timeline-row">
               <div class="timeline-dot" />
               <div class="timeline-body">
                 <div class="timeline-head">
-                  <strong>{{ entry.action }}</strong>
+                  <strong>{{ AUDIT_ACTION_LABELS[entry.action] ?? entry.action }}</strong>
                   <span class="cell-sub">
-                    {{ entry.actor_username || 'SYSTEM' }}
+                    {{ entry.actor_username || '系统' }}
                     <span v-if="entry.actor_role_code">
-                      （{{ ROLE_LABELS[entry.actor_role_code] }}）
+                      · {{ ROLE_LABELS[entry.actor_role_code] }}
                     </span>
                   </span>
                   <span class="cell-sub">{{ formatDateTime(entry.created_at) }}</span>
@@ -1629,7 +1637,7 @@ async function handleSubmitAcceptance(): Promise<void> {
             郑州市令第 152 号规定 48 小时修复基线；本单以已记录的维修截止时间为准，调整优先级不会重置或顺延。
           </a-alert>
           <label class="form-field"><span class="filter-label">目标优先级</span><a-select v-model="regradePriority" :popup-container="popupContainer" :disabled="!canRegradeTicket"><a-option v-for="opt in priorityOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option></a-select></label>
-          <label class="form-field" style="margin-top: 12px"><span class="filter-label">调级原因（必填）</span><a-textarea v-model="regradeReason" :disabled="!canRegradeTicket" placeholder="请填写优先级调整理由" /></label>
+          <label class="form-field" style="margin-top: 12px"><span class="filter-label">调级原因</span><a-textarea v-model="regradeReason" :disabled="!canRegradeTicket" placeholder="请填写优先级调整理由" /></label>
         </template>
         <template #footer>
           <a-button :disabled="regradeSubmit.isSubmitting.value" @click="regradeDialogVisible = false">取消</a-button>
@@ -1658,11 +1666,11 @@ async function handleSubmitAcceptance(): Promise<void> {
           <template v-else>
             <label class="form-field"><span class="filter-label">选择维修员</span>
               <a-select :model-value="dispatchCandidateId ?? ''" :popup-container="popupContainer" :disabled="!canDispatchTicket" placeholder="请选择接单维修员" @change="(value) => { dispatchCandidateId = typeof value === 'number' ? value : null }">
-                <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} ({{ c.username }}) · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }} · 得分 {{ c.recommend_score.toFixed(2) }}</a-option>
-                <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} ({{ ex.username }}) · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
+                <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} · {{ c.username }} · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }} · 得分 {{ c.recommend_score.toFixed(2) }}</a-option>
+                <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} · {{ ex.username }} · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
               </a-select>
             </label>
-            <label class="form-field" style="margin-top: 12px"><span class="filter-label">派工备注（可选）</span><a-textarea v-model="dispatchRemark" :disabled="!canDispatchTicket" placeholder="可填写现场注意事项" /></label>
+            <label class="form-field" style="margin-top: 12px"><span class="filter-label">派工备注</span><a-textarea v-model="dispatchRemark" :disabled="!canDispatchTicket" placeholder="可填写现场注意事项" /></label>
           </template>
         </template>
         <template #footer>
@@ -1692,12 +1700,12 @@ async function handleSubmitAcceptance(): Promise<void> {
           <template v-else>
             <label class="form-field"><span class="filter-label">选择新接单维修员</span>
               <a-select :model-value="reassignCandidateId ?? ''" :popup-container="popupContainer" :disabled="!canReassignTicket" placeholder="请选择接单维修员" @change="(value) => { reassignCandidateId = typeof value === 'number' ? value : null }">
-                <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} ({{ c.username }}) · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }}</a-option>
-                <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} ({{ ex.username }}) · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
+                <a-option v-for="c in candidateList" :key="c.account_id" :value="c.account_id">{{ c.full_name }} · {{ c.username }} · 在途 {{ c.active_dispatch_count }}/{{ c.max_active_dispatch }}</a-option>
+                <a-option v-for="ex in excludedList" :key="`ex-${ex.account_id}`" :value="ex.account_id" disabled>{{ ex.full_name }} · {{ ex.username }} · {{ getNotEligibleReasonText(ex.reason) }}</a-option>
               </a-select>
             </label>
-            <a-checkbox v-model="reassignEscalate" :disabled="!canReassignTicket" style="margin-top: 12px">标记为超时/异常升级改派（旧派工置为 ESCALATED）</a-checkbox>
-            <label class="form-field" style="margin-top: 12px"><span class="filter-label">改派原因（必填）</span><a-textarea v-model="reassignReason" :disabled="!canReassignTicket" placeholder="请填写改派或超时升级改派原因" /></label>
+            <a-checkbox v-model="reassignEscalate" :disabled="!canReassignTicket" style="margin-top: 12px">标记为超时/异常升级改派</a-checkbox>
+            <label class="form-field" style="margin-top: 12px"><span class="filter-label">改派原因</span><a-textarea v-model="reassignReason" :disabled="!canReassignTicket" placeholder="请输入改派原因" /></label>
           </template>
         </template>
         <template #footer>

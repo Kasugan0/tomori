@@ -11,7 +11,7 @@ import {
   updateAccountApi,
 } from '@/api/auth'
 import { isApiError } from '@/shared/api'
-import { FAULT_TYPE_LABELS, ROLE_LABELS } from '@/shared/enums'
+import { ACCOUNT_STATUS_LABELS, FAULT_TYPE_LABELS, ROLE_LABELS } from '@/shared/enums'
 import { formatDateTime } from '@/shared/format'
 import type { AccountOut, AccountStatus, RoleCode, RoleOut } from '@/shared/types'
 import { useAuthStore } from '@/stores/auth'
@@ -224,7 +224,7 @@ async function handleResetPassword(): Promise<void> {
   saving.value = true
   try {
     await resetAccountPasswordApi(resetTarget.value.id, resetSecret.value)
-    Message.success(`已重置 ${resetTarget.value.username} 密码（旧 Token 已吊销）`)
+    Message.success(`已重置 ${resetTarget.value.username} 密码，旧 Token 已吊销`)
     resetDialogVisible.value = false
   } catch (err: unknown) {
     if (isApiError(err)) bannerStore.showFromApiError(err)
@@ -243,7 +243,7 @@ onMounted(() => {
   <div class="admin-page admin-page--accounts">
     <header class="admin-page-header">
       <div class="admin-heading">
-        <h2 class="tomori-page-title">账号与角色管理（一账号一角色）</h2>
+        <h2 class="tomori-page-title">账号与角色管理</h2>
         <p class="admin-page-description">管理人员资料、维修技能与在途派单上限，维护账号状态及登录凭证。</p>
       </div>
       <a-button type="primary" @click="openCreate">新建账号</a-button>
@@ -258,13 +258,13 @@ onMounted(() => {
         <label class="filter-field">
           <span class="filter-label">系统角色</span>
           <a-select :model-value="filters.role_code" allow-clear placeholder="全部角色" @change="(value) => { filters.role_code = value ? value as RoleCode : undefined }">
-            <a-option v-for="r in roleOptions" :key="r.code" :value="r.code">{{ r.name }} ({{ r.code }})</a-option>
+            <a-option v-for="r in roleOptions" :key="r.code" :value="r.code">{{ r.name }}</a-option>
           </a-select>
         </label>
         <label class="filter-field filter-field--compact">
           <span class="filter-label">账号状态</span>
           <a-select :model-value="filters.status" allow-clear placeholder="全部状态" @change="(value) => { filters.status = value ? value as AccountStatus : undefined }">
-            <a-option value="ACTIVE">ACTIVE</a-option><a-option value="DISABLED">DISABLED</a-option><a-option value="LOCKED">LOCKED</a-option>
+            <a-option v-for="(label, code) in ACCOUNT_STATUS_LABELS" :key="code" :value="code">{{ label }}</a-option>
           </a-select>
         </label>
         <div class="filter-field filter-field--wide">
@@ -280,7 +280,7 @@ onMounted(() => {
         <span class="filter-label">系统角色字典</span>
         <div class="admin-role-list">
           <div v-for="r in roles" :key="r.id" class="admin-role-item">
-            <strong>{{ r.name }}</strong><code class="admin-role-code">{{ r.code }}</code>
+            <strong>{{ r.name }}</strong>
             <p v-if="r.description">{{ r.description }}</p>
           </div>
         </div>
@@ -303,10 +303,10 @@ onMounted(() => {
             <a-table-column title="用户名"><template #cell="{ record }"><code>{{ record.username }}</code></template></a-table-column>
             <a-table-column title="姓名"><template #cell="{ record }">{{ record.full_name }} <a-tag v-if="record.id === authStore.account?.id" size="small" color="arcoblue">本人</a-tag></template></a-table-column>
             <a-table-column title="工号 / 手机"><template #cell="{ record }"><div class="cell-stack"><span>{{ record.employee_no || '—' }}</span><span class="cell-secondary numeric">{{ record.phone || '—' }}</span></div></template></a-table-column>
-            <a-table-column title="角色"><template #cell="{ record }"><a-tag size="small">{{ ROLE_LABELS[(record as AccountOut).role_code] }} ({{ record.role_code }})</a-tag></template></a-table-column>
+            <a-table-column title="角色"><template #cell="{ record }"><a-tag size="small">{{ ROLE_LABELS[(record as AccountOut).role_code] }}</a-tag></template></a-table-column>
             <a-table-column title="技能标签"><template #cell="{ record }">{{ record.skills.join(', ') || '—' }}</template></a-table-column>
             <a-table-column title="在途上限" data-index="max_active_dispatch" />
-            <a-table-column title="状态"><template #cell="{ record }"><a-tag size="small" :color="record.status === 'ACTIVE' ? 'green' : 'red'">{{ record.status }}</a-tag></template></a-table-column>
+            <a-table-column title="状态"><template #cell="{ record }"><a-tag size="small" :color="record.status === 'ACTIVE' ? 'green' : 'red'">{{ ACCOUNT_STATUS_LABELS[record.status] ?? record.status }}</a-tag></template></a-table-column>
             <a-table-column title="最近登录"><template #cell="{ record }">{{ formatDateTime(record.last_login_at) }}</template></a-table-column>
             <a-table-column title="操作"><template #cell="{ record }"><div class="row-actions"><a-button size="small" @click="openEdit(record as AccountOut)">编辑</a-button><a-button size="small" @click="openResetPassword(record as AccountOut)">重置密码</a-button></div></template></a-table-column>
           </template>
@@ -325,13 +325,13 @@ onMounted(() => {
           <label><div class="field-label">用户名</div><a-input v-model="form.username" :disabled="Boolean(editing) || saving" placeholder="小写字母/数字开头，3–64位" /></label>
           <label v-if="!editing"><div class="field-label">初始密码</div><a-input-password v-model="form.secret" :disabled="saving" placeholder="至少 8 位" /></label>
           <label><div class="field-label">姓名</div><a-input v-model="form.full_name" :disabled="saving" /></label>
-          <label><div class="field-label">角色</div><a-select v-model="form.role_code" :disabled="Boolean(editing) || saving" :popup-container="popupContainer"><a-option v-for="r in roleOptions" :key="r.code" :value="r.code">{{ r.name }} ({{ r.code }})</a-option></a-select></label>
-          <label><div class="field-label">工号（可选）</div><a-input v-model="form.employee_no" :disabled="saving" placeholder="如 EMP-001" /></label>
+          <label><div class="field-label">角色</div><a-select v-model="form.role_code" :disabled="Boolean(editing) || saving" :popup-container="popupContainer"><a-option v-for="r in roleOptions" :key="r.code" :value="r.code">{{ r.name }}</a-option></a-select></label>
+          <label><div class="field-label">工号</div><a-input v-model="form.employee_no" :disabled="saving" placeholder="如 EMP-001" /></label>
           <label><div class="field-label">手机号</div><a-input v-model="form.phone" :disabled="saving" /></label>
-          <label><div class="field-label">邮箱（可选）</div><a-input v-model="form.email" :input-attrs="{ type: 'email' }" :disabled="saving" /></label>
-          <label><div class="field-label">在途派单上限（1–20）</div><a-input :model-value="Number.isNaN(form.max_active_dispatch) ? '' : String(form.max_active_dispatch)" :input-attrs="{ type: 'number', min: 1, max: 20 }" :disabled="saving" @input="(value: string) => { form.max_active_dispatch = value.trim() ? Number(value) : NaN }" /></label>
-          <label v-if="editing"><div class="field-label">账号状态（禁止修改自身状态）</div><a-select v-model="form.status" :disabled="isEditingSelf || saving" :popup-container="popupContainer"><a-option value="ACTIVE">ACTIVE</a-option><a-option value="DISABLED">DISABLED</a-option><a-option value="LOCKED">LOCKED</a-option></a-select><p v-if="isEditingSelf" class="field-help field-help--warning">不能修改当前登录管理员自己的账号状态</p></label>
-          <label class="field-full"><div class="field-label">维修技能（多选）</div><a-select v-model="form.skills" multiple :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in FAULT_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
+          <label><div class="field-label">邮箱</div><a-input v-model="form.email" :input-attrs="{ type: 'email' }" :disabled="saving" /></label>
+          <label><div class="field-label">在途派单上限</div><a-input :model-value="Number.isNaN(form.max_active_dispatch) ? '' : String(form.max_active_dispatch)" :input-attrs="{ type: 'number', min: 1, max: 20 }" :disabled="saving" @input="(value: string) => { form.max_active_dispatch = value.trim() ? Number(value) : NaN }" /></label>
+          <label v-if="editing"><div class="field-label">账号状态</div><a-select v-model="form.status" :disabled="isEditingSelf || saving" :popup-container="popupContainer"><a-option v-for="(label, code) in ACCOUNT_STATUS_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select><p v-if="isEditingSelf" class="field-help field-help--warning">不能修改当前登录管理员自己的账号状态</p></label>
+          <label class="field-full"><div class="field-label">维修技能</div><a-select v-model="form.skills" multiple :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in FAULT_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
         </div>
       </template>
       <template #footer><a-button :disabled="saving" @click="dialogVisible = false">取消</a-button><a-button type="primary" :loading="saving" :disabled="saving" @click="handleSave">保存</a-button></template>

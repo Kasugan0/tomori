@@ -142,7 +142,7 @@ describe('business rule versions', () => {
     savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: active, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
-    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.findAll('button').find(button => /查看版本[^0-9]*1/.test(button.text()))!.trigger('click')
     await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === '编辑说明')!.trigger('click')
     const input = wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]')
     expect((input.element as HTMLInputElement).value).toBe('')
@@ -157,7 +157,7 @@ describe('business rule versions', () => {
     savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 48, response_minutes: null }, description: null, is_active: false, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
-    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.findAll('button').find(button => /查看版本[^0-9]*1/.test(button.text()))!.trigger('click')
     await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === '编辑说明')!.trigger('click')
     await wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]').setValue('保留的说明')
     await wrapper.get('input[type="checkbox"]').setValue(true)
@@ -205,7 +205,7 @@ describe('business rule versions', () => {
     savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: original, description: '历史 SLA', is_active: false, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
-    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.findAll('button').find(button => /查看版本[^0-9]*1/.test(button.text()))!.trigger('click')
     const row = wrapper.get('[data-testid="rule-version-8"]')
     await row.get('summary').trigger('click')
     expect(row.get('details').element.open).toBe(true)
@@ -306,7 +306,7 @@ describe('business rule versions', () => {
     savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 48, response_minutes: null }, description: null, is_active: active, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
-    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.findAll('button').find(button => /查看版本[^0-9]*1/.test(button.text()))!.trigger('click')
     await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === action)!.trigger('click')
     await confirmButton('确认')
     expect(writes).toEqual([{ method: 'patch', url: '/business-rules/8', body: { is_active: expected } }])
@@ -381,7 +381,7 @@ describe('business rule versions', () => {
     savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 48, response_minutes: null }, description: '旧说明', is_active: false, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
-    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.findAll('button').find(button => /查看版本[^0-9]*1/.test(button.text()))!.trigger('click')
     await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === '编辑说明')!.trigger('click')
     await wrapper.get('input[placeholder="例如：调整维修人员推荐权重"]').setValue('新说明')
     await wrapper.get('input[type="checkbox"]').setValue(true)
@@ -398,7 +398,7 @@ describe('business rule versions', () => {
     savedRules = [{ id: 8, rule_code: 'sla_policy', version: 2, rule_value: { statutory_deadline_hours: 36, response_minutes: null }, description: null, is_active: true, created_at: '2026-01-01T00:00:00Z' }]
     const wrapper = await openRules()
     await wrapper.findAll('.nav-item').find(button => button.text().includes('响应与维修时限'))!.trigger('click')
-    await wrapper.findAll('button').find(button => button.text().includes('查看版本（1）'))!.trigger('click')
+    await wrapper.findAll('button').find(button => /查看版本[^0-9]*1/.test(button.text()))!.trigger('click')
     await wrapper.get('[data-testid="rule-version-8"]').findAll('button').find(button => button.text() === '停用')!.trigger('click')
     await confirmButton('取消')
     expect(writes).toHaveLength(0)

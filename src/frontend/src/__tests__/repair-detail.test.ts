@@ -116,7 +116,7 @@ describe('repair detail workflow', () => {
     }
     const wrapper = await openDetail()
     await wrapper.get('[data-testid="repair-escalate-btn"]').trigger('click')
-    const dialog = wrapper.get('[role="dialog"][aria-label="异常升级（转管理员人工复核）"]')
+    const dialog = wrapper.get('[role="dialog"][aria-label^="异常升级"]')
     const modal = wrapper.findComponent(AccessibleModal)
     const reason = dialog.get('textarea')
     await reason.setValue('需要封路')
@@ -175,7 +175,7 @@ describe('repair detail workflow', () => {
       return response
     }
     const wrapper = await openDetail()
-    expect(wrapper.text()).toContain('本次完工记录（#11）')
+    expect(wrapper.text()).toContain('本次完工记录 #11')
     expect(wrapper.text()).toContain('未完成')
     expect(wrapper.text()).not.toContain('全部 6 件套已确认')
     expect(calls.some(call => call.method !== 'get')).toBe(false)
@@ -233,7 +233,7 @@ describe('repair detail workflow', () => {
     expect((upload.get('files') as File).name).toBe('repair.png')
     expect(calls[completeIndex].data).toMatchObject({ electrical_safety_checked: true, repair_summary: '更换驱动' })
     expect(wrapper.text()).toContain('维修完工已提交')
-    expect(wrapper.text()).toContain('本次完工记录（#11）')
+    expect(wrapper.text()).toContain('本次完工记录 #11')
     expect(calls.filter(call => call.url === '/repair-processes')).toHaveLength(0)
     wrapper.unmount()
   })
@@ -393,7 +393,7 @@ describe('repair detail workflow', () => {
       return response
     }
     const wrapper = await openDetail()
-    expect(wrapper.text()).toContain('本次完工记录（#11）')
+    expect(wrapper.text()).toContain('本次完工记录 #11')
     expect(wrapper.text()).toContain('路口灯损坏')
     expect(wrapper.text()).toContain('断电验电')
     expect(wrapper.text()).toContain('驱动故障')
@@ -414,7 +414,7 @@ describe('repair detail workflow', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="repair-accept-btn"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="repair-complete-submit-btn"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('本次完工记录（#11）')
+    expect(wrapper.text()).toContain('本次完工记录 #11')
     expect(calls.slice(start).map(call => call.url)).toEqual(['/tickets/5'])
     wrapper.unmount()
   })
@@ -459,7 +459,7 @@ describe('repair detail workflow', () => {
       return response
     }
     const wrapper = await openDetail()
-    expect(wrapper.text()).toContain('本次完工记录（#11）')
+    expect(wrapper.text()).toContain('本次完工记录 #11')
     expect(wrapper.text()).not.toMatch(/另一派工维修记录|另一工单维修记录|他人维修记录/)
     wrapper.unmount()
   })
@@ -468,7 +468,7 @@ describe('repair detail workflow', () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
     const wrapper = await openDetail()
     const input = wrapper.get('input[type="file"]')
-    expect(((input.element as HTMLInputElement).labels?.[0]?.textContent ?? '')).toContain('可选上传维修完工照片')
+    expect(((input.element as HTMLInputElement).labels?.[0]?.textContent ?? '')).toContain('维修完工照片')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['text'], 'note.txt', { type: 'text/plain' })] })
     await input.trigger('change')
     await flushPromises()
@@ -486,7 +486,7 @@ describe('repair detail workflow', () => {
     Object.defineProperty(input.element, 'files', { configurable: true, value: [image] })
     await input.trigger('change')
     await flushPromises()
-    await wrapper.findAll('button').find(button => button.text() === '上传维修照片 (1 张)')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '上传 1 张维修照片')!.trigger('click')
     await flushPromises()
     const upload = calls.find(call => call.url === '/tickets/5/evidences')?.data as FormData
     expect(upload.get('evidence_type')).toBe('REPAIR_PHOTO')

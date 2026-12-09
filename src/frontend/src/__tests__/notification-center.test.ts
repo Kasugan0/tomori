@@ -185,14 +185,14 @@ describe('notification center', () => {
     ])
     expect(useErrorBannerStore(pinia).banner).toMatchObject({ httpStatus: 500, code: 'INTERNAL_ERROR' })
     expect(wrapper.find(row).exists()).toBe(false)
-    expect(wrapper.get('#notification-tab-dead_letters').text()).toBe('死信队列 (1)')
+    expect(wrapper.get('#notification-tab-dead_letters').text()).toMatch(/^死信队列\D*1\D*$/)
     expect(wrapper.get('[data-testid="notification-row-18"] [data-testid="notification-retry-btn"]').attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('死信队列需要刷新')
 
     await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
     await flushPromises()
     expect(wrapper.find(row).exists()).toBe(action === 'retry')
-    expect(wrapper.get('#notification-tab-dead_letters').text()).toBe(action === 'retry' ? '死信队列 (2)' : '死信队列 (1)')
+    expect(wrapper.get('#notification-tab-dead_letters').text()).toMatch(action === 'retry' ? /^死信队列\D*2\D*$/ : /^死信队列\D*1\D*$/)
   })
 
   it('keeps an unread message actionable when marking it read fails', async () => {

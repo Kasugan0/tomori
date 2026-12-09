@@ -258,7 +258,7 @@ describe('dispatch recovery through real routes', () => {
     expect(summary.text()).toContain('原始现场提示')
     expect(summary.text()).toContain('7')
     expect(summary.text()).toContain('11')
-    expect(summary.text()).toContain('AUTO_RECOMMENDED')
+    expect(summary.text()).toContain('推荐派工')
     expect(summary.find('input, textarea, select, button').exists()).toBe(false)
   })
 })

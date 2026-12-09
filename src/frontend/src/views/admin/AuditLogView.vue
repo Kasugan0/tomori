@@ -5,6 +5,7 @@ import { Message } from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
 import { listAuditLogsApi } from '@/api/operations'
 import { isApiError } from '@/shared/api'
+import { AUDIT_ACTION_LABELS, AUDIT_RESOURCE_TYPE_LABELS, ROLE_LABELS } from '@/shared/enums'
 import { formatDateTime } from '@/shared/format'
 import type { AuditLogOut } from '@/shared/types'
 import { useErrorBannerStore } from '@/stores/errorBanner'
@@ -118,7 +119,7 @@ onMounted(async () => {
   <div class="admin-page admin-page--audit">
     <header class="admin-page-header">
       <div class="admin-heading">
-        <h2 class="tomori-page-title">操作审计日志（只读）</h2>
+        <h2 class="tomori-page-title">操作审计日志</h2>
         <p class="admin-page-description">按操作人、业务动作与请求状态追溯操作记录，查看请求载荷和业务快照。</p>
       </div>
       <a-button :loading="loading" :disabled="loading" @click="load()">刷新</a-button>
@@ -133,24 +134,24 @@ onMounted(async () => {
         <label class="filter-field">
           <span class="filter-label">操作人</span>
           <a-select :model-value="filters.actor_account_id" allow-clear allow-search placeholder="全部操作人" @change="(value) => { filters.actor_account_id = typeof value === 'number' ? value : undefined }">
-            <a-option v-for="acc in metadataStore.accounts" :key="acc.id" :value="acc.id">{{ acc.full_name }} ({{ acc.username }})</a-option>
+            <a-option v-for="acc in metadataStore.accounts" :key="acc.id" :value="acc.id">{{ acc.full_name }}</a-option>
           </a-select>
         </label>
         <div class="filter-field filter-field--wide">
           <label class="filter-label" for="audit-action">业务动作</label>
-          <a-input v-model="filters.action" :input-attrs="{ id: 'audit-action' }" placeholder="动作 (如 TICKET_DISPATCHED)" @press-enter="handleSearch" />
+          <a-input v-model="filters.action" :input-attrs="{ id: 'audit-action' }" placeholder="请输入业务动作" @press-enter="handleSearch" />
         </div>
         <div class="filter-field filter-field--compact">
           <label class="filter-label" for="audit-resource">资源类型</label>
-          <a-input v-model="filters.resource_type" :input-attrs="{ id: 'audit-resource' }" placeholder="资源类型" @press-enter="handleSearch" />
+          <a-input v-model="filters.resource_type" :input-attrs="{ id: 'audit-resource' }" placeholder="请输入资源类型" @press-enter="handleSearch" />
         </div>
         <div class="filter-field filter-field--compact">
           <label class="filter-label" for="audit-ticket">工单 ID</label>
-          <a-input v-model="filters.ticket_id" :input-attrs="{ id: 'audit-ticket', type: 'number' }" placeholder="工单 ID" @press-enter="handleSearch" />
+          <a-input v-model="filters.ticket_id" :input-attrs="{ id: 'audit-ticket', type: 'number' }" placeholder="请输入工单 ID" @press-enter="handleSearch" />
         </div>
         <div class="filter-field filter-field--compact">
           <label class="filter-label" for="audit-status">HTTP 状态</label>
-          <a-input v-model="filters.response_status" :input-attrs="{ id: 'audit-status', type: 'number' }" placeholder="HTTP 状态" @press-enter="handleSearch" />
+          <a-input v-model="filters.response_status" :input-attrs="{ id: 'audit-status', type: 'number' }" placeholder="请输入 HTTP 状态" @press-enter="handleSearch" />
         </div>
         <div class="filter-actions">
           <a-button type="primary" :disabled="loading" @click="handleSearch">筛选</a-button>
@@ -172,11 +173,11 @@ onMounted(async () => {
           <template #tr="{ rowIndex }"><tr :data-testid="`audit-log-row-${rowIndex}`" /></template>
           <template #columns>
             <a-table-column title="时间"><template #cell="{ record }">{{ formatDateTime(record.created_at) }}</template></a-table-column>
-            <a-table-column title="操作人"><template #cell="{ record }"><div class="cell-stack"><span>{{ record.actor_username || '匿名' }}</span><span class="cell-secondary">{{ record.actor_role_code || '-' }}</span></div></template></a-table-column>
-            <a-table-column title="动作"><template #cell="{ record }"><code>{{ record.action }}</code></template></a-table-column>
-            <a-table-column title="资源 / 工单"><template #cell="{ record }"><div class="cell-stack"><span>{{ record.resource_type }} #{{ record.resource_id || '-' }}</span><router-link v-if="record.ticket_id" :to="`/tickets/${record.ticket_id}`" class="admin-ticket-link">[工单#{{ record.ticket_id }}]</router-link></div></template></a-table-column>
+            <a-table-column title="操作人"><template #cell="{ record }"><div class="cell-stack"><span>{{ record.actor_username || '匿名' }}</span><span class="cell-secondary">{{ record.actor_role_code ? ((ROLE_LABELS as Record<string, string>)[record.actor_role_code] ?? record.actor_role_code) : '-' }}</span></div></template></a-table-column>
+            <a-table-column title="动作"><template #cell="{ record }">{{ AUDIT_ACTION_LABELS[record.action] ?? record.action }}</template></a-table-column>
+            <a-table-column title="资源 / 工单"><template #cell="{ record }"><div class="cell-stack"><span>{{ AUDIT_RESOURCE_TYPE_LABELS[record.resource_type] ?? record.resource_type }} #{{ record.resource_id || '-' }}</span><router-link v-if="record.ticket_id" :to="`/tickets/${record.ticket_id}`" class="admin-ticket-link">[工单#{{ record.ticket_id }}]</router-link></div></template></a-table-column>
             <a-table-column title="HTTP / 错误码"><template #cell="{ record }"><div class="cell-stack"><span><a-tag size="small" :color="record.response_status < 400 ? 'green' : 'red'">{{ record.response_status }}</a-tag></span><code v-if="record.error_code" class="cell-secondary">{{ record.error_code }}</code></div></template></a-table-column>
-            <a-table-column title="request_id"><template #cell="{ record }"><code>{{ record.request_id }}</code></template></a-table-column>
+            <a-table-column title="请求编号"><template #cell="{ record }"><code>{{ record.request_id }}</code></template></a-table-column>
             <a-table-column title="幂等键"><template #cell="{ record }"><code>{{ record.idempotency_key || '—' }}</code></template></a-table-column>
             <a-table-column title="明细"><template #cell="{ record }"><a-button size="small" @click="openDetail(record as AuditLogOut)">快照</a-button></template></a-table-column>
           </template>
@@ -188,7 +189,7 @@ onMounted(async () => {
       </div>
     </section>
 
-    <AccessibleModal v-model:visible="detailDialogVisible" title="审计记录明细（只读）" width="760px" :render-to-body="false" @error="handleModalError">
+    <AccessibleModal v-model:visible="detailDialogVisible" title="审计记录明细" width="760px" :render-to-body="false" @error="handleModalError">
       <div v-if="activeLog" class="admin-audit-detail">
         <dl class="admin-audit-context">
           <dt>请求方法</dt>
@@ -199,11 +200,11 @@ onMounted(async () => {
           <dd class="numeric">{{ activeLog.client_ip || '—' }}</dd>
         </dl>
         <section aria-labelledby="audit-request-title">
-          <h3 id="audit-request-title" class="admin-snapshot-heading">请求载荷 (request_payload)</h3>
+          <h3 id="audit-request-title" class="admin-snapshot-heading">请求载荷</h3>
           <pre class="json-pre" tabindex="0" role="region" aria-label="请求载荷 JSON，可滚动查看">{{ JSON.stringify(activeLog.request_payload, null, 2) || 'null' }}</pre>
         </section>
         <section aria-labelledby="audit-snapshot-title">
-          <h3 id="audit-snapshot-title" class="admin-snapshot-heading">业务快照 (business_snapshot_json)</h3>
+          <h3 id="audit-snapshot-title" class="admin-snapshot-heading">业务快照</h3>
           <pre class="json-pre" tabindex="0" role="region" aria-label="业务快照 JSON，可滚动查看">{{ JSON.stringify(activeLog.business_snapshot_json, null, 2) || 'null' }}</pre>
         </section>
       </div>

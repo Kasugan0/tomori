@@ -13,6 +13,7 @@ import { apiClient, isApiError } from '@/shared/api'
 import {
   FAULT_TYPE_LABELS,
   getNotEligibleReasonText,
+  OVERDUE_STAGE_LABELS,
   PRIORITY_META,
   TICKET_STATUS_META,
 } from '@/shared/enums'
@@ -154,9 +155,9 @@ const canOpenDispatch = computed(() => canStartDispatch())
 const selectedRegionDisplay = computed(() => {
   const t = selectedTicket.value
   if (!t) return '—'
-  if (t.region_name) return `${t.region_name} (#${t.region_id})`
+  if (t.region_name) return `${t.region_name} #${t.region_id}`
   const matched = metadataStore.regions.find((r) => r.id === t.region_id)
-  return matched ? `${matched.name} (#${matched.id})` : `区域 #${t.region_id}`
+  return matched ? `${matched.name} #${matched.id}` : `区域 #${t.region_id}`
 })
 
 const selectedEligibleCandidate = computed<DispatchCandidateItem | null>(
@@ -324,7 +325,7 @@ async function handleConfirmDispatch(): Promise<void> {
   const tech = selectedEligibleCandidate.value
   const summary = [
     `工单号：${ticket.ticket_no}`,
-    `维修员：${tech.full_name} (${tech.username})`,
+    `维修员：${tech.full_name} · ${tech.username}`,
     `所属区域：${selectedRegionDisplay.value}`,
     `维修截止时间：${formatRepairDeadline(ticket.repair_deadline_at, ticket.status)}`,
     reassignMode ? `改派原因：${reassignReason.value.trim()}` : '',
@@ -501,7 +502,7 @@ onMounted(async () => {
         :disabled="slaScanning || ticketsStore.operationStorageError"
         @click="handleSlaScan"
       >
-        {{ slaScanning ? '扫描中...' : '手动触发 SLA 扫描（演示/运维用）' }}
+        {{ slaScanning ? '扫描中...' : '手动触发 SLA 扫描' }}
       </a-button>
     </div>
 
@@ -524,7 +525,7 @@ onMounted(async () => {
           <div style="display: flex; flex-direction: column; gap: 10px">
             <label><div class="field-label">区域</div><a-select :model-value="filters.region_id" allow-clear placeholder="全部授权区域" @change="(value) => { filters.region_id = typeof value === 'number' ? value : undefined }"><a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }}</a-option></a-select></label>
             <label><div class="field-label">优先级</div><a-select :model-value="filters.priority" allow-clear placeholder="全部优先级" @change="(value) => { filters.priority = value ? value as PriorityCode : undefined }"><a-option v-for="p in PRIORITY_META" :key="p.code" :value="p.code">{{ p.code }} {{ p.label }}</a-option></a-select></label>
-            <label><div class="field-label">调度状态</div><a-select :model-value="filters.status" allow-clear placeholder="全部调度态" @change="(value) => { filters.status = value ? value as TicketStatus : undefined }"><a-option v-for="st in QUEUE_STATUSES" :key="st" :value="st">{{ TICKET_STATUS_META[st].label }} ({{ st }})</a-option></a-select></label>
+            <label><div class="field-label">调度状态</div><a-select :model-value="filters.status" allow-clear placeholder="全部调度态" @change="(value) => { filters.status = value ? value as TicketStatus : undefined }"><a-option v-for="st in QUEUE_STATUSES" :key="st" :value="st">{{ TICKET_STATUS_META[st].label }}</a-option></a-select></label>
             <label><div class="field-label">关键词</div><a-input v-model="filters.keyword" placeholder="工单号 / 标题 / 点位" @press-enter="loadQueue" /></label>
             <a-checkbox v-model="filters.is_sla_overdue">仅看 SLA 已超时</a-checkbox>
             <div style="display: flex; gap: 8px">
@@ -546,7 +547,7 @@ onMounted(async () => {
       <!-- Middle: Queue -->
       <a-col :xs="24" :lg="12" style="margin-bottom: 16px">
         <a-card>
-          <div class="panel-heading"><div><h2>工单队列（{{ queue.length }}）</h2><p>待派工 / 返修待派工置顶</p></div><span>02</span></div>
+          <div class="panel-heading"><div><h2>工单队列 {{ queue.length }}</h2><p>待派工 / 返修待派工置顶</p></div><span>02</span></div>
           <div v-if="loadingQueue" class="hint-text">加载中...</div>
           <div v-else-if="queue.length === 0" class="hint-text">暂无匹配工单</div>
           <div v-else class="queue-list">
@@ -567,7 +568,7 @@ onMounted(async () => {
                 <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
                   <strong>{{ t.ticket_no }}</strong>
                   <PriorityTag :priority="t.priority" />
-                  <a-tag v-if="t.status === 'REWORK_PENDING_DISPATCH' || t.rework_count > 0" color="red" size="small">返修 (第 {{ Math.max(t.rework_count, 1) }} 轮)</a-tag>
+                  <a-tag v-if="t.status === 'REWORK_PENDING_DISPATCH' || t.rework_count > 0" color="red" size="small">返修·第 {{ Math.max(t.rework_count, 1) }} 轮</a-tag>
                   <a-tag v-if="t.is_sla_overdue" color="red" size="small">超时</a-tag>
                 </div>
                 <StatusTag :status="t.status" />
@@ -594,7 +595,7 @@ onMounted(async () => {
             <PriorityTag :priority="selectedTicket.priority" />
             <StatusTag :status="selectedTicket.status" />
             <a-tag v-if="selectedTicket.is_sla_overdue" data-testid="workorder-sla-overdue-badge" :data-overdue-stage="selectedTicket.overdue_stage || 'REPAIR'" color="red" size="small">
-              SLA 超时 ({{ selectedTicket.overdue_stage || 'REPAIR' }}) {{ formatOverdueDuration(selectedTicket.overdue_stage === 'RESPONSE' ? selectedTicket.response_deadline_at : selectedTicket.repair_deadline_at) }}
+              {{ OVERDUE_STAGE_LABELS[selectedTicket.overdue_stage || 'REPAIR'] ?? '超时' }} {{ formatOverdueDuration(selectedTicket.overdue_stage === 'RESPONSE' ? selectedTicket.response_deadline_at : selectedTicket.repair_deadline_at) }}
             </a-tag>
           </div>
 
@@ -612,7 +613,7 @@ onMounted(async () => {
             :closable="false"
             show-icon
             style="margin-top: 10px"
-            title="当前工单处于人工复核中（MANUAL_REVIEW），需先到工单详情页执行复核裁决。"
+            title="当前工单处于人工复核中，需先到工单详情页执行复核裁决。"
           />
 
           <a-button
@@ -636,19 +637,19 @@ onMounted(async () => {
             </div>
 
             <div style="display: block; margin-bottom: 10px">
-              <div id="dispatch-assignee-label" class="field-label">选择维修人员（含不合格项 reason 展示）</div>
+              <div id="dispatch-assignee-label" class="field-label">选择维修人员</div>
               <a-select v-model="selectedTechAccountId" aria-labelledby="dispatch-assignee-label" placeholder="选择区域维修人员" data-testid="dispatch-assignee-select">
                 <a-option
                   v-for="(item, idx) in candidatesData.candidates"
                   :key="`cand-${item.account_id}`"
                   :value="item.account_id"
-                  :label="`${item.full_name} (${item.username})`"
+                  :label="`${item.full_name} · ${item.username}`"
                   :data-testid="`dispatch-assignee-option-${item.username}`"
                   data-eligible="true"
                 >
                   <div class="dispatch-option-row">
                     <span>
-                      {{ item.full_name }} ({{ item.username }})
+                      {{ item.full_name }} · {{ item.username }}
                       <small style="color: var(--tomori-text-muted)">
                         {{ item.active_dispatch_count }}/{{ item.max_active_dispatch }}
                       </small>
@@ -664,7 +665,7 @@ onMounted(async () => {
                   v-for="ex in candidatesData.excluded"
                   :key="`excl-${ex.account_id}`"
                   :value="ex.account_id"
-                  :label="`${ex.full_name} (${ex.username}) - ${getNotEligibleReasonText(ex.reason)}`"
+                  :label="`${ex.full_name} · ${ex.username} - ${getNotEligibleReasonText(ex.reason)}`"
                   :disabled="true"
                   :data-testid="`dispatch-assignee-option-${ex.username}`"
                   data-eligible="false"
@@ -672,7 +673,7 @@ onMounted(async () => {
                 >
                   <div class="dispatch-option-row">
                     <span>
-                      {{ ex.full_name }} ({{ ex.username }})
+                      {{ ex.full_name }} · {{ ex.username }}
                       <small style="color: var(--tomori-text-muted)">
                         {{ ex.active_dispatch_count }}/{{ ex.max_active_dispatch }}
                       </small>
@@ -688,20 +689,20 @@ onMounted(async () => {
             <div v-if="candidatesData.excluded.length > 0" class="excluded-box">
               <div style="font-weight: 600; margin-bottom: 4px">已排除人员及原因：</div>
               <div v-for="ex in candidatesData.excluded" :key="`excl-txt-${ex.account_id}`">
-                • {{ ex.full_name }} ({{ ex.username }})：{{ getNotEligibleReasonText(ex.reason) }}
+                • {{ ex.full_name }} · {{ ex.username }}：{{ getNotEligibleReasonText(ex.reason) }}
                 [{{ ex.active_dispatch_count }}/{{ ex.max_active_dispatch }}]
               </div>
             </div>
 
             <div v-if="isReassignMode" style="margin-top: 10px">
               <label style="display: block">
-                <div class="field-label">改派理由（必填）</div>
+                <div class="field-label">改派理由</div>
                 <a-textarea v-model="reassignReason" placeholder="请输入改派原因" />
               </label>
-              <a-checkbox v-model="reassignEscalate" style="margin-top: 8px">将原派工标记为已升级 (ESCALATED)</a-checkbox>
+              <a-checkbox v-model="reassignEscalate" style="margin-top: 8px">将原派工标记为已升级</a-checkbox>
             </div>
             <label v-else style="display: block; margin-top: 10px">
-              <div class="field-label">派工备注（可选）</div>
+              <div class="field-label">派工备注</div>
               <a-input v-model="dispatchRemark" placeholder="派工要求或现场提示" />
             </label>
 
@@ -719,7 +720,7 @@ onMounted(async () => {
 
           <div class="quick-links">
             <router-link :to="`/tickets/${selectedTicket.id}`" class="quick-link">完整工单详情</router-link>
-            <router-link :to="`/tickets/${selectedTicket.id}`" class="quick-link">手工调级 (Regrade)</router-link>
+            <router-link :to="`/tickets/${selectedTicket.id}`" class="quick-link">手工调级</router-link>
             <router-link :to="`/tickets/${selectedTicket.id}`" class="quick-link">人工复核裁决</router-link>
           </div>
         </a-card>

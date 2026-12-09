@@ -142,7 +142,7 @@ afterEach(() => {
 
 describe('confirmed evidence submissions keep their source', () => {
   it.each([
-    ['/repairs/3', '/repairs/4', '上传维修照片', 'REPAIR_PHOTO'],
+    ['/repairs/3', '/repairs/4', '张维修照片', 'REPAIR_PHOTO'],
     ['/tickets/5', '/tickets/6', '立即上传', 'ACCEPTANCE_PHOTO'],
   ])('uploads the clicked selection after navigation from %s without mutating the new page', async (from, to, label, type) => {
     const { router, wrapper } = await open(from)
@@ -167,7 +167,7 @@ describe('confirmed evidence submissions keep their source', () => {
   })
 
   it.each([
-    ['/repairs/3', '上传维修照片'],
+    ['/repairs/3', '张维修照片'],
     ['/tickets/5', '立即上传'],
   ])('does not send a clicked upload after the session changes on %s', async (path, label) => {
     const { wrapper } = await open(path)
@@ -334,7 +334,7 @@ describe('confirmed evidence submissions keep their source', () => {
       const escalation = wrapper.get('[data-testid="repair-escalate-btn"]')
       expect(escalation.attributes('disabled')).toBeDefined()
       await escalation.trigger('click')
-      expect(wrapper.find('[role="dialog"][aria-label="异常升级（转管理员人工复核）"]').isVisible()).toBe(false)
+      expect(wrapper.find('[role="dialog"][aria-label^="异常升级"]').isVisible()).toBe(false)
       const draft = wrapper.get('[data-testid="repair-process-note-input"]')
       expect((draft.element as HTMLTextAreaElement).value).toBe('新 A 的未提交内容')
     } else {

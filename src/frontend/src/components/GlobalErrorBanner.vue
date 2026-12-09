@@ -1,9 +1,18 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useRouter } from 'vue-router'
+import { TICKET_STATUS_META } from '@/shared/enums'
+import type { TicketStatus } from '@/shared/types'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 
 const router = useRouter()
 const bannerStore = useErrorBannerStore()
+
+const existingStatusLabel = computed(() => {
+  const status = bannerStore.banner?.conflict?.existingStatus
+  if (!status) return ''
+  return TICKET_STATUS_META[status as TicketStatus]?.label ?? status
+})
 
 function navigateConflict(ticketId: number): void {
   bannerStore.clear()
@@ -46,9 +55,7 @@ function navigateConflict(ticketId: number): void {
           @click.prevent="navigateConflict(bannerStore.banner.conflict.existingTicketId)"
         >
           查看既有工单 #{{ bannerStore.banner.conflict.existingTicketNo }}
-          <span v-if="bannerStore.banner.conflict.existingStatus">
-            （{{ bannerStore.banner.conflict.existingStatus }}）
-          </span>
+          <span v-if="existingStatusLabel">· {{ existingStatusLabel }}</span>
         </a>
       </div>
     </a-alert>

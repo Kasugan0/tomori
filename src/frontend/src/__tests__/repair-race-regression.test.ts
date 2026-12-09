@@ -231,10 +231,10 @@ describe('repair detail context regression', () => {
       await wrapper.get(`[data-testid="repair-material-name-${i}"]`).setValue('灯具')
     }
     await wrapper.get('[data-testid="repair-material-code-1"]').setValue('MAT-1')
-    expect(wrapper.text()).toContain('耗材编码（包括自动生成编码）不能重复')
+    expect(wrapper.text()).toContain('耗材编码不能重复，含自动生成编码')
     expect(wrapper.get('[data-testid="repair-complete-submit-btn"]').attributes('disabled')).toBeDefined()
     await wrapper.get('[data-testid="repair-material-code-1"]').setValue('MAT-X')
-    expect(wrapper.text()).not.toContain('耗材编码（包括自动生成编码）不能重复')
+    expect(wrapper.text()).not.toContain('耗材编码不能重复，含自动生成编码')
     expect(wrapper.get('[data-testid="repair-complete-submit-btn"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })

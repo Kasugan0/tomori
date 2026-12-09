@@ -188,7 +188,7 @@ async function openForm(action: 'dispatch' | 'reassign') {
     await flushPromises()
   }
   await choose('维修员甲')
-  const text = wrapper.get(action === 'dispatch' ? 'textarea[placeholder="可填写现场注意事项"]' : 'textarea[placeholder="请填写改派或超时升级改派原因"]')
+  const text = wrapper.get(action === 'dispatch' ? 'textarea[placeholder="可填写现场注意事项"]' : 'textarea[placeholder="请输入改派原因"]')
   await text.setValue('现场断电')
   const submit = wrapper.findAll('button').find(button => button.text() === (action === 'dispatch' ? '确认派工' : '确认改派'))!
   const retry = async () => {
@@ -367,7 +367,7 @@ describe('task186 idempotency after response loss', () => {
     expect(option).toBeDefined()
     option!.click()
     await flushPromises()
-    await dialog.get('textarea[placeholder="请填写改派或超时升级改派原因"]').setValue('原人员请假')
+    await dialog.get('textarea[placeholder="请输入改派原因"]').setValue('原人员请假')
     const submit = dialog.findAll('button').find(button => button.text() === '确认改派')!
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')

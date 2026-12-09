@@ -69,11 +69,6 @@ const visibleMobilePrimaryNav = computed(() => {
   const role = authStore.roleCode
   return role ? MOBILE_PRIMARY_ITEMS.filter((item) => item.roles.includes(role)) : []
 })
-const regionSummary = computed(() => {
-  if (!authStore.scopeAuthorizations.length) return authStore.roleCode === 'ADMIN' ? '全区域管理员' : '暂无区域授权'
-  const active = authStore.scopeAuthorizations.filter((s) => s.is_active)
-  return active.length ? active.map((s) => `${s.region_name || s.region_code || `区域#${s.region_id}`}(${SCOPE_TYPE_LABELS[s.scope_type]})`).join('、') : '暂无有效授权'
-})
 
 function isActive(path: string): boolean { return route.path === path || route.path.startsWith(`${path}/`) }
 function go(path: string): void { mobileMoreOpen.value = false; bannerStore.clear(); void router.push(path) }
@@ -132,7 +127,6 @@ async function handleChangePassword(): Promise<void> {
             {{ authStore.roleCode ? ROLE_LABELS[authStore.roleCode] : '' }}
           </a-tag>
         </div>
-        <div data-testid="shell-user-regions" class="shell-user-regions">{{ regionSummary }}</div>
       </div>
 
       <nav class="shell-nav" aria-label="主导航">
@@ -164,7 +158,6 @@ async function handleChangePassword(): Promise<void> {
         <span class="brand-mark" aria-hidden="true"></span>
         <div class="mobile-brand-text">
           <div class="shell-mobile-title">公共照明工单</div>
-          <div data-testid="shell-user-regions" class="shell-mobile-sub">{{ regionSummary }}</div>
         </div>
       </div>
       <div class="mobile-actions">
@@ -211,7 +204,7 @@ async function handleChangePassword(): Promise<void> {
     <AccessibleModal v-if="!isDesktop" v-model:visible="mobileMoreOpen" title="工作台菜单" width="min(560px, 94vw)" :render-to-body="false" :closable="false" :footer="false" @error="handleModalError">
       <template #title>
         <div class="drawer-head">
-          <strong>工作台菜单（{{ authStore.account?.full_name || authStore.account?.username || '已登录用户' }}）</strong>
+          <strong>工作台菜单 · {{ authStore.account?.full_name || authStore.account?.username || '已登录用户' }}</strong>
           <a-button class="drawer-close" @click="mobileMoreOpen = false">关闭</a-button>
         </div>
       </template>
@@ -232,8 +225,8 @@ async function handleChangePassword(): Promise<void> {
 
     <AccessibleModal v-model:visible="passwordDialogVisible" title="修改登录密码" width="min(380px, 92vw)" :render-to-body="false" :mask-closable="!changingPassword" :esc-to-close="!changingPassword" :closable="!changingPassword" @error="handleModalError">
       <div class="password-form">
-        <label><span>原密码</span><a-input-password v-model="oldSecret" :disabled="changingPassword" placeholder="请输入原密码" /></label>
-        <label><span>新密码（至少 8 位）</span><a-input-password v-model="newSecret" :disabled="changingPassword" placeholder="请输入新密码" /></label>
+        <label><span>原密码</span><a-input-password v-model="oldSecret" :disabled="changingPassword" /></label>
+        <label><span>新密码</span><a-input-password v-model="newSecret" :disabled="changingPassword" placeholder="至少 8 位" /></label>
       </div>
       <template #footer>
         <a-button :disabled="changingPassword" @click="passwordDialogVisible = false">取消</a-button>
@@ -265,7 +258,7 @@ async function handleChangePassword(): Promise<void> {
 .shell-user-card { margin: 12px 0; padding: 12px; background: var(--tomori-surface-muted); border-radius: 6px; }
 .shell-user-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .shell-user-name { font-size: 14px; font-weight: 600; color: var(--tomori-text); }
-.shell-user-regions { margin-top: 6px; font-size: 12px; color: var(--tomori-text-secondary); line-height: 1.5; word-break: break-word; }
+
 .shell-nav { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 4px 0; }
 .nav-group { display: flex; flex-direction: column; gap: 2px; }
 .nav-group-title { padding: 4px 12px; font-size: 12px; color: var(--tomori-text-muted); font-weight: 500; }
@@ -302,7 +295,7 @@ async function handleChangePassword(): Promise<void> {
 .mobile-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .mobile-brand-text { min-width: 0; }
 .shell-mobile-title { font-size: 15px; font-weight: 600; color: var(--tomori-text); }
-.shell-mobile-sub { font-size: 12px; color: var(--tomori-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .mobile-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .mobile-logout { min-height: 32px; padding: 5px 10px; font-size: 12px; }
 .shell-mobile-tabbar {

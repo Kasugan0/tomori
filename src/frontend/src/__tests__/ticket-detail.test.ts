@@ -180,7 +180,7 @@ describe('ticket detail manual review notice', () => {
 
     expect(calls).toContainEqual({ method: 'get', url: '/tickets/5', body: undefined })
     expect(wrapper.get('[data-testid="workorder-manual-review-notice"]').text())
-      .toBe(`工单已进入「等待管理员人工复核」状态（${label}）`)
+      .toBe(`工单已进入「等待管理员人工复核」状态 · ${label}`)
     expect(wrapper.get('[data-testid="workorder-detail-rework-count"]').element.parentElement?.textContent?.trim()).toBe('2')
   })
 
@@ -417,7 +417,7 @@ describe('ticket detail actions', () => {
     }
     const wrapper = await openTicket()
     const input = wrapper.get('.acceptance-action-panel input[type="file"]')
-    expect(((input.element as HTMLInputElement).labels?.[0]?.textContent ?? '')).toContain('可选上传验收照片')
+    expect(((input.element as HTMLInputElement).labels?.[0]?.textContent ?? '')).toContain('上传验收照片')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'proof.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
@@ -456,7 +456,7 @@ describe('ticket detail actions', () => {
     await dialog.findAll('button').find(button => button.text() === '取消')!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '立即派工')!.trigger('click')
     await flushPromises()
-    await choose(wrapper, '选择维修员', '维修员 (tech)')
+    await choose(wrapper, '选择维修员', '维修员 · tech')
     expect(dialog.findAll('button').find(button => button.text() === '确认派工')!.attributes('disabled')).toBeUndefined()
     expect(calls.some(call => call.url === '/tickets/5/dispatch')).toBe(false)
     wrapper.unmount()
@@ -536,12 +536,12 @@ describe('ticket detail actions', () => {
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'retry.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
-    const upload = wrapper.findAll('button').find(button => button.text() === '立即上传 (1 张)')!
+    const upload = wrapper.findAll('button').find(button => button.text() === '立即上传 1 张')!
     await upload.trigger('click')
     await flushPromises()
     expect(useErrorBannerStore(pinia).banner?.code).toBe('SERVICE_UNAVAILABLE')
     expect(wrapper.text()).toContain('retry.png')
-    const retry = wrapper.findAll('button').find(button => button.text() === '立即上传 (1 张)')!
+    const retry = wrapper.findAll('button').find(button => button.text() === '立即上传 1 张')!
     expect(retry.attributes('disabled')).toBeUndefined()
     apiClient.defaults.adapter = next
     await retry.trigger('click')
@@ -569,8 +569,8 @@ describe('ticket detail actions', () => {
     const wrapper = await openTicket()
     await wrapper.get('[data-testid="escalation-reassign-btn"]').trigger('click')
     await flushPromises()
-    await choose(wrapper, '选择新接单维修员', '维修员 (tech)')
-    const reason = wrapper.get('textarea[placeholder="请填写改派或超时升级改派原因"]')
+    await choose(wrapper, '选择新接单维修员', '维修员 · tech')
+    const reason = wrapper.get('textarea[placeholder="请输入改派原因"]')
     await reason.setValue('原人员不可用')
     await wrapper.findAll('button').find(button => button.text() === '确认改派')!.trigger('click')
     await flushPromises()
@@ -602,7 +602,7 @@ describe('ticket detail actions', () => {
       return response
     }
     const wrapper = await openTicket()
-    expect(wrapper.get('[data-testid="workorder-sla-overdue-badge"]').text()).toBe('SLA 已标记超时（维修）')
+    expect(wrapper.get('[data-testid="workorder-sla-overdue-badge"]').text()).toBe('SLA 已标记维修超时')
     expect(wrapper.get('[data-overdue-stage]').attributes('data-overdue-stage')).toBe('REPAIR')
     expect(wrapper.get('[data-testid="workorder-detail-repair-deadline"]').attributes('data-overdue')).toBe('true')
     expect(wrapper.get('[data-testid="workorder-detail-response-deadline"]').attributes('data-overdue')).toBe('false')
@@ -620,10 +620,10 @@ describe('ticket detail actions', () => {
     expect(calls.some(call => call.url === '/tickets/5/reassign')).toBe(false)
     await wrapper.get('[data-testid="escalation-reassign-btn"]').trigger('click')
     await flushPromises()
-    await choose(wrapper, '选择新接单维修员', '维修员 (tech)')
+    await choose(wrapper, '选择新接单维修员', '维修员 · tech')
     const escalation = wrapper.findAll('label').find(label => label.text().includes('标记为超时/异常升级改派'))!
     await escalation.get('input[type="checkbox"]').setValue(true)
-    await wrapper.get('textarea[placeholder="请填写改派或超时升级改派原因"]').setValue('原派工超时')
+    await wrapper.get('textarea[placeholder="请输入改派原因"]').setValue('原派工超时')
     await wrapper.findAll('button').find(button => button.text() === '确认改派')!.trigger('click')
     await flushPromises()
     await vi.waitFor(() => expect(calls.find(call => call.url === '/tickets/5/reassign')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, reason: '原派工超时', escalate: true }))
@@ -678,7 +678,7 @@ describe('ticket detail actions', () => {
 
     expect(calls.filter(call => call.method === 'get' && call.url === '/tickets/5')).toHaveLength(2)
     expect(wrapper.find(reminder).exists()).toBe(false)
-    expect(wrapper.get(badge).text()).toBe('SLA 已标记超时（响应）')
+    expect(wrapper.get(badge).text()).toBe('SLA 已标记响应超时')
     expect(wrapper.get(badge).attributes('data-overdue-stage')).toBe('RESPONSE')
     expect(wrapper.get(responseDeadline).attributes('data-overdue')).toBe('true')
     expect(wrapper.get('[data-testid="workorder-detail-repair-deadline"]').attributes('data-overdue')).toBe('false')
@@ -719,16 +719,16 @@ describe('ticket detail actions', () => {
     }
     const wrapper = await openTicket()
     expect(wrapper.get('[data-testid="rework-item-0"]').text()).toContain('RW-6')
-    expect(wrapper.text()).toContain('驱动 (M-1) × 1 个')
+    expect(wrapper.text()).toContain('驱动 · M-1 × 1 个')
     expect(wrapper.text()).toContain('维修员')
-    expect(wrapper.text()).toContain('REWORK_CREATED')
-    expect(wrapper.text()).toContain('INSPECTION_PHOTO')
-    expect(wrapper.text()).toContain('REPAIR_PHOTO')
+    expect(wrapper.text()).toContain('创建返修单')
+    expect(wrapper.text()).toContain('巡查照片')
+    expect(wrapper.text()).toContain('维修照片')
     expect(wrapper.text()).toContain('P-2')
     expect(wrapper.text()).toContain('维修员#77')
-    expect(wrapper.text()).toContain('验收通过 (APPROVED)')
-    expect(wrapper.text()).toContain('SLA_SCANNED')
-    expect(wrapper.text()).toContain('SYSTEM')
+    expect(wrapper.text()).toContain('验收通过')
+    expect(wrapper.text()).toContain('扫描超时工单')
+    expect(wrapper.text()).toContain('系统')
     wrapper.unmount()
   })
 
@@ -782,7 +782,7 @@ describe('ticket detail actions', () => {
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([png], 'first.png', { type: 'image/png' })] })
     await input.trigger('change')
     await flushPromises()
-    await wrapper.findAll('button').find(button => button.text() === '立即上传 (1 张)')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '立即上传 1 张')!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('本会话已上传待绑定验收照片 1 张')
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File([png], 'removed.png', { type: 'image/png' })] })
@@ -827,7 +827,7 @@ describe('ticket detail actions', () => {
     await flushPromises()
     const submit = wrapper.findAll('button').find(button => button.text() === '确认派工')!
     expect(submit.attributes('disabled')).toBeDefined()
-    await choose(wrapper, '选择维修员', '维修员 (tech)')
+    await choose(wrapper, '选择维修员', '维修员 · tech')
     await wrapper.get('textarea[placeholder="可填写现场注意事项"]').setValue('现场断电')
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
@@ -854,9 +854,9 @@ describe('ticket detail actions', () => {
     await wrapper.get('[data-testid="escalation-reassign-btn"]').trigger('click')
     await flushPromises()
     const submit = wrapper.findAll('button').find(button => button.text() === '确认改派')!
-    await choose(wrapper, '选择新接单维修员', '维修员 (tech)')
+    await choose(wrapper, '选择新接单维修员', '维修员 · tech')
     expect(submit.attributes('disabled')).toBeDefined()
-    await wrapper.get('textarea[placeholder="请填写改派或超时升级改派原因"]').setValue('原人员请假')
+    await wrapper.get('textarea[placeholder="请输入改派原因"]').setValue('原人员请假')
     await submit.trigger('click')
     await flushPromises()
     await vi.waitFor(() => expect(calls.find(call => call.url === '/tickets/5/reassign')?.body).toEqual({ technician_account_id: 7, scope_authorization_id: 11, reason: '原人员请假', escalate: false }))
@@ -910,7 +910,7 @@ describe('ticket detail actions', () => {
     await wrapper.get('textarea[placeholder="可补充现场位置、灯杆状况等说明"]').setValue('路口光源间歇闪烁')
     const save = wrapper.findAll('button').find(button => button.text() === '保存草稿修改')!
     expect(save.attributes('disabled')).toBeDefined()
-    await wrapper.get('textarea[placeholder="请填写人工现场观察依据（必填）"]').setValue('目视确认反复闪烁')
+    await wrapper.get('textarea[placeholder="请输入人工现场观察依据"]').setValue('目视确认反复闪烁')
     await save.trigger('click')
     await flushPromises()
     expect(calls.find(call => call.method === 'patch' && call.url === '/tickets/5')?.body).toMatchObject({ title: '已核对路灯', fault_type: 'FLICKERING', description: '路口光源间歇闪烁', manual_note: '目视确认反复闪烁' })

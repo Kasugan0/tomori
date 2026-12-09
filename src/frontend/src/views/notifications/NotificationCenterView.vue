@@ -10,6 +10,7 @@ import {
   retryNotificationApi,
 } from '@/api/operations'
 import { isApiError } from '@/shared/api'
+import { getEventTypeLabel } from '@/shared/enums'
 import { formatDateTime } from '@/shared/format'
 import type { NotificationTaskOut } from '@/shared/types'
 import { useAuthStore } from '@/stores/auth'
@@ -202,7 +203,7 @@ async function handleDeadLetter(id: number, action: 'retry' | 'acknowledge'): Pr
         totalDeadLetters.value -= 1
       }
     }
-    Message.success(action === 'retry' ? `通知 #${id} 已重回 PENDING 队列` : `死信 #${id} 已人工确认`)
+    Message.success(action === 'retry' ? `通知 #${id} 已重新排队待投递` : `死信 #${id} 已人工确认`)
     refreshMineAfterWrite()
     refreshDeadAfterWrite()
   } catch (err: unknown) {
@@ -256,7 +257,7 @@ onMounted(() => {
               <a-option value="all">全部状态</a-option><a-option value="unread">仅未读</a-option><a-option value="read">仅已读</a-option>
             </a-select>
           </label>
-          <label class="filter-field filter-event"><span class="filter-label">事件类型</span><a-input v-model="filterEventType" placeholder="事件类型 (如 TICKET_DISPATCHED)" @press-enter="applyFilters" /></label>
+          <label class="filter-field filter-event"><span class="filter-label">事件类型</span><a-input v-model="filterEventType" placeholder="事件类型代码" @press-enter="applyFilters" /></label>
           <a-button :disabled="loading" @click="applyFilters">筛选</a-button>
           <span v-if="filtersPending" class="hint-text">筛选条件尚未应用</span>
         </div>
@@ -269,7 +270,7 @@ onMounted(() => {
         <a-card v-for="item in items" :key="item.id" class="notif-card" :class="{ 'is-unread': !item.is_read }" :data-testid="`notification-row-${item.id}`">
           <div class="notif-head"><div class="notif-title"><a-tag size="small" :color="item.is_read ? 'gray' : 'orange'">{{ item.is_read ? '已读' : '未读' }}</a-tag><h2>{{ item.title }}</h2></div><span class="hint-text">{{ formatDateTime(item.created_at) }}</span></div>
           <p class="notif-body">{{ item.body }}</p>
-          <div class="notif-footer"><code class="event-type">{{ item.event_type }}</code><div class="notif-actions"><a-button v-if="!item.is_read" :loading="actingIds.has(item.id)" :disabled="actingIds.has(item.id) || mineStale" @click="markRead(item)">标记已读</a-button><a-button v-if="relatedTarget(item)" @click="router.push(relatedTarget(item) as string)">{{ relatedLabel(item) }}</a-button></div></div>
+          <div class="notif-footer"><span class="event-type">{{ getEventTypeLabel(item.event_type) }}</span><div class="notif-actions"><a-button v-if="!item.is_read" :loading="actingIds.has(item.id)" :disabled="actingIds.has(item.id) || mineStale" @click="markRead(item)">标记已读</a-button><a-button v-if="relatedTarget(item)" @click="router.push(relatedTarget(item) as string)">{{ relatedLabel(item) }}</a-button></div></div>
         </a-card>
         <div v-if="totalMine > minePageSize" class="pagination-wrap"><a-pagination :current="minePage" :page-size="minePageSize" :total="totalMine" show-total @change="(p: number) => loadMine(p)" /></div>
       </div>
@@ -278,10 +279,10 @@ onMounted(() => {
         <a-alert v-else-if="deadPage > Math.max(1, Math.ceil(totalDeadLetters / deadPageSize))" type="warning" :closable="false" show-icon>当前页已无数据，请刷新队列以返回有效页。</a-alert>
         <a-card v-else-if="deadLetters.length === 0" class="empty-box">暂无死信任务</a-card>
         <a-card v-for="dl in deadLetters" :key="dl.id" class="notif-card" :data-testid="`notification-row-${dl.id}`">
-          <div class="notif-head"><div class="notif-title"><a-tag size="small" color="red">DEAD_LETTER</a-tag><h2>{{ dl.title }}</h2></div><span class="hint-text">{{ formatDateTime(dl.created_at) }}</span></div>
+          <div class="notif-head"><div class="notif-title"><a-tag size="small" color="red">投递失败</a-tag><h2>{{ dl.title }}</h2></div><span class="hint-text">{{ formatDateTime(dl.created_at) }}</span></div>
           <p class="notif-body">{{ dl.body }}</p>
           <p v-if="dl.last_error" class="last-error">最近错误：{{ dl.last_error }}</p>
-          <div class="notif-footer"><div class="event-meta"><code class="event-type">{{ dl.event_type }}</code><span class="hint-text">尝试 {{ dl.attempt_count }}/{{ dl.max_attempts }}</span></div><div class="notif-actions"><a-button type="primary" data-testid="notification-retry-btn" :disabled="deadActingIds.has(dl.id) || deadStale" @click="handleDeadLetter(dl.id, 'retry')">重试派发</a-button><a-button data-testid="notification-acknowledge-btn" :disabled="deadActingIds.has(dl.id) || deadStale" @click="handleDeadLetter(dl.id, 'acknowledge')">人工确认放弃</a-button><a-button v-if="dl.related_ticket_id" @click="router.push(`/tickets/${dl.related_ticket_id}`)">查看工单 #{{ dl.related_ticket_id }}</a-button></div></div>
+          <div class="notif-footer"><div class="event-meta"><span class="event-type">{{ getEventTypeLabel(dl.event_type) }}</span><span class="hint-text">尝试 {{ dl.attempt_count }}/{{ dl.max_attempts }}</span></div><div class="notif-actions"><a-button type="primary" data-testid="notification-retry-btn" :disabled="deadActingIds.has(dl.id) || deadStale" @click="handleDeadLetter(dl.id, 'retry')">重试派发</a-button><a-button data-testid="notification-acknowledge-btn" :disabled="deadActingIds.has(dl.id) || deadStale" @click="handleDeadLetter(dl.id, 'acknowledge')">人工确认放弃</a-button><a-button v-if="dl.related_ticket_id" @click="router.push(`/tickets/${dl.related_ticket_id}`)">查看工单 #{{ dl.related_ticket_id }}</a-button></div></div>
         </a-card>
         <div v-if="totalDeadLetters > deadPageSize" class="pagination-wrap"><a-pagination :current="deadPage" :page-size="deadPageSize" :total="totalDeadLetters" show-total @change="(p: number) => loadDeadLetters(p)" /></div>
       </div>

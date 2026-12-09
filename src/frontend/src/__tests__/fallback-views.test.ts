@@ -130,7 +130,7 @@ describe('fallback pages', () => {
     const wrapper = track(mount(ForbiddenView, { global: { plugins: [pinia, router, ArcoVue] } }))
     expect(wrapper.get('h1').text()).toBe('当前账号无权访问该页面')
     expect(wrapper.get('[data-testid="forbidden-page"]').text()).toContain('/dispatch')
-    expect(wrapper.text()).toContain('TECHNICIAN')
+    expect(wrapper.text()).toContain('维修人员')
     await wrapper.get('[data-testid="forbidden-back-btn"]').trigger('click')
     await expect.poll(() => router.currentRoute.value.path).toBe('/repairs')
   })

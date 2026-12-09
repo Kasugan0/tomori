@@ -86,7 +86,7 @@ describe('API error banner', () => {
       const link = wrapper.get('[data-testid="conflict-existing-workorder-link"]')
       expect(link.attributes('href')).toBe('/tickets/42')
       expect(link.text()).toContain('T-42')
-      expect(link.text()).toContain('IN_REPAIR')
+      expect(link.text()).toContain('维修中')
       await link.trigger('click')
       await flushPromises()
       expect(router.currentRoute.value.fullPath).toBe('/tickets/42')

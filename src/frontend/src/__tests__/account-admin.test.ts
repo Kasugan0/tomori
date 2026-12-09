@@ -81,7 +81,7 @@ describe('account administration', () => {
   it('adds and removes skills through the modal popup and submits the remaining value', async () => {
     const wrapper = await openAccounts()
     await wrapper.get('[data-testid="account-row-2"] button').trigger('click')
-    const label = field(wrapper, '维修技能（多选）', true)
+    const label = field(wrapper, '维修技能', true)
     await label.get('.arco-select').trigger('click')
     await flushPromises()
     for (const text of ['灭灯', '闪烁']) {
@@ -154,7 +154,7 @@ describe('account administration', () => {
       expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
     }
     await wrapper.get('[data-testid="account-row-2"] button').trigger('click')
-    for (const name of ['角色', '账号状态（禁止修改自身状态）', '维修技能（多选）']) {
+    for (const name of ['角色', '账号状态', '维修技能']) {
       const label = field(wrapper, name, true)
       expect(Array.from((label.get('input').element as HTMLInputElement).labels ?? [])).toContain(label.element)
     }
@@ -194,7 +194,7 @@ describe('account administration', () => {
     }
     const wrapper = await openAccounts()
     expect(wrapper.text()).toContain('处理现场维修')
-    expect(wrapper.get('[data-testid="account-row-2"]').text()).toContain('DISABLED')
+    expect(wrapper.get('[data-testid="account-row-2"]').text()).toContain('已停用')
     await field(wrapper, '系统角色').get('.arco-select').trigger('click')
     await flushPromises()
     expect(Array.from(document.querySelectorAll('.arco-select-option')).some(option => option.textContent?.includes('维修人员'))).toBe(true)
@@ -203,8 +203,8 @@ describe('account administration', () => {
 
   it('searches accounts using combined filters and resets them', async () => {
     const wrapper = await openAccounts()
-    await choose(wrapper, '系统角色', '维修人员 (TECHNICIAN)')
-    await choose(wrapper, '账号状态', 'ACTIVE')
+    await choose(wrapper, '系统角色', '维修人员')
+    await choose(wrapper, '账号状态', '正常')
     await wrapper.get('#account-keyword').setValue('  tech  ')
     await wrapper.findAll('button').find(button => button.text() === '查询')!.trigger('click')
     await flushPromises()
@@ -250,9 +250,9 @@ describe('account administration', () => {
   it('allows changing another account status without changing its role or username', async () => {
     const wrapper = await openAccounts()
     await wrapper.get('[data-testid="account-row-2"]').findAll('button')[0].trigger('click')
-    const select = field(wrapper, '账号状态（禁止修改自身状态）', true).get('input')
+    const select = field(wrapper, '账号状态', true).get('input')
     expect(select.attributes('disabled')).toBeUndefined()
-    await choose(wrapper, '账号状态（禁止修改自身状态）', 'DISABLED', true)
+    await choose(wrapper, '账号状态', '已停用', true)
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
     await flushPromises()
     expect(writes[0]).toMatchObject({ method: 'patch', url: '/accounts/2', body: { status: 'DISABLED' } })
@@ -313,7 +313,7 @@ describe('account administration', () => {
     const wrapper = await openAccounts()
     await wrapper.get('[data-testid="account-row-1"]').findAll('button')[0].trigger('click')
     expect(wrapper.get('input[placeholder="小写字母/数字开头，3–64位"]').attributes('disabled')).toBeDefined()
-    expect(field(wrapper, '账号状态（禁止修改自身状态）', true).get('input').attributes('disabled')).toBeDefined()
+    expect(field(wrapper, '账号状态', true).get('input').attributes('disabled')).toBeDefined()
     await wrapper.get('.dialog-grid > label:nth-child(2) input').setValue('管理员更新')
     await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
     await flushPromises()

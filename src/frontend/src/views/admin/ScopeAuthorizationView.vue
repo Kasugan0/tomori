@@ -59,7 +59,7 @@ const accountMap = computed(() => {
 const regionMap = computed(() => {
   const map = new Map<number, string>()
   for (const r of metadataStore.regions) {
-    map.set(r.id, `${r.name} (${r.region_code})`)
+    map.set(r.id, r.name)
   }
   return map
 })
@@ -173,7 +173,7 @@ async function handleCreate(): Promise<void> {
 async function handleDeactivate(scope: ScopeAuthorizationOut): Promise<void> {
   const confirmed = await confirmAction({
     title: '停用授权确认',
-    content: '软停用授权记录后保留历史派单外键引用，确认停用？',
+    content: '停用授权记录后，历史派单关联仍会保留，确认停用？',
     okText: '确认停用',
     cancelText: '取消',
     okButtonProps: { status: 'danger' },
@@ -182,7 +182,7 @@ async function handleDeactivate(scope: ScopeAuthorizationOut): Promise<void> {
 
   try {
     await deactivateScopeAuthorizationApi(scope.id)
-    Message.success('已软停用该区域授权')
+    Message.success('已停用该区域授权')
     await load()
   } catch (err: unknown) {
     if (isApiError(err)) bannerStore.showFromApiError(err)
@@ -203,7 +203,7 @@ onMounted(async () => {
   <div class="admin-page admin-page--scopes">
     <header class="admin-page-header">
       <div class="admin-heading">
-        <h2 class="tomori-page-title">业务范围授权管理（区域 × 账号）</h2>
+        <h2 class="tomori-page-title">业务范围授权管理</h2>
         <p class="admin-page-description">为账号授予指定区域的巡检、维修或管理权限，并维护授权生效时间与有效期限。</p>
       </div>
       <a-button type="primary" @click="openGrantDialog">新增区域授权</a-button>
@@ -215,7 +215,7 @@ onMounted(async () => {
         <p class="admin-section-hint">按账号、区域、授权类型与状态组合查询。</p>
       </div>
       <div class="filter-row">
-        <label class="filter-field"><span class="filter-label">授权账号</span><a-select :model-value="filters.account_id" allow-clear allow-search placeholder="全部账号" @change="(value) => { filters.account_id = typeof value === 'number' ? value : undefined }"><a-option v-for="acc in metadataStore.accounts" :key="acc.id" :value="acc.id">{{ acc.full_name }} ({{ acc.username }})</a-option></a-select></label>
+        <label class="filter-field"><span class="filter-label">授权账号</span><a-select :model-value="filters.account_id" allow-clear allow-search placeholder="全部账号" @change="(value) => { filters.account_id = typeof value === 'number' ? value : undefined }"><a-option v-for="acc in metadataStore.accounts" :key="acc.id" :value="acc.id">{{ acc.full_name }}</a-option></a-select></label>
         <label class="filter-field"><span class="filter-label">区域范围</span><a-select :model-value="filters.region_id" allow-clear placeholder="全部区域" @change="(value) => { filters.region_id = typeof value === 'number' ? value : undefined }"><a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }}</a-option></a-select></label>
         <label class="filter-field"><span class="filter-label">授权类型</span><a-select :model-value="filters.scope_type" allow-clear placeholder="全部授权类型" @change="(value) => { filters.scope_type = value ? value as ScopeType : undefined }"><a-option v-for="(label, code) in SCOPE_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
         <label class="filter-field filter-field--compact"><span class="filter-label">启用状态</span><a-select v-model="filters.is_active"><a-option value="all">全部状态</a-option><a-option value="true">仅已启用</a-option><a-option value="false">仅已停用</a-option></a-select></label>
@@ -224,7 +224,7 @@ onMounted(async () => {
           <a-button @click="handleReset">重置</a-button>
         </div>
       </div>
-      <p class="admin-context-note">软停用会使授权失效，授权记录与历史派单引用仍然保留。</p>
+      <p class="admin-context-note">停用会使授权失效，授权记录与历史派单引用仍然保留。</p>
     </section>
 
     <section class="admin-panel admin-results" aria-labelledby="scope-results-title" :aria-busy="loading">
@@ -242,11 +242,11 @@ onMounted(async () => {
             <a-table-column title="授权ID" data-index="id" />
             <a-table-column title="账号"><template #cell="{ record }"><div v-if="accountMap.get(record.account_id)" class="cell-stack"><span>{{ accountMap.get(record.account_id)?.full_name }}</span><code class="cell-secondary">{{ accountMap.get(record.account_id)?.username }}</code></div><template v-else>#{{ record.account_id }}</template></template></a-table-column>
             <a-table-column title="运维区域"><template #cell="{ record }">{{ record.region_name || regionMap.get(record.region_id) || `区域#${record.region_id}` }}</template></a-table-column>
-            <a-table-column title="权限类型"><template #cell="{ record }"><code>{{ record.scope_type }}</code></template></a-table-column>
+            <a-table-column title="权限类型"><template #cell="{ record }">{{ (SCOPE_TYPE_LABELS as Record<string, string>)[record.scope_type] ?? record.scope_type }}</template></a-table-column>
             <a-table-column title="有效期"><template #cell="{ record }"><div class="cell-stack"><span>{{ formatDateTime(record.valid_from) }} 起</span><span class="cell-secondary">{{ record.valid_to ? `${formatDateTime(record.valid_to)} 止` : '无截止时间' }}</span></div></template></a-table-column>
             <a-table-column title="启用状态"><template #cell="{ record }"><a-tag size="small" :color="record.is_active ? 'green' : 'gray'">{{ record.is_active ? '已启用' : '已停用' }}</a-tag></template></a-table-column>
             <a-table-column title="备注"><template #cell="{ record }">{{ record.remark || '—' }}</template></a-table-column>
-            <a-table-column title="操作"><template #cell="{ record }"><a-button v-if="record.is_active" status="danger" size="small" @click="handleDeactivate(record as ScopeAuthorizationOut)">软停用 (DELETE)</a-button></template></a-table-column>
+            <a-table-column title="操作"><template #cell="{ record }"><a-button v-if="record.is_active" status="danger" size="small" @click="handleDeactivate(record as ScopeAuthorizationOut)">停用</a-button></template></a-table-column>
           </template>
           <template #empty><strong>暂无授权记录</strong><p>调整账号或启用状态，或通过“新增区域授权”授予权限。</p></template>
         </a-table>
@@ -260,12 +260,12 @@ onMounted(async () => {
       <template #default="{ popupContainer }">
         <p class="admin-dialog-intro">选择账号与运维区域后确认授权类型。生效时间留空表示立即生效，过期时间留空表示长期有效。</p>
         <div class="dialog-grid dialog-grid--single">
-          <label><div class="field-label">被授权账号</div><a-select v-model="form.account_id" allow-search :popup-container="popupContainer" :disabled="saving" @change="(value) => handleAccountPick(typeof value === 'number' ? value : undefined)"><a-option v-for="acc in metadataStore.accounts" :key="acc.id" :value="acc.id">{{ acc.full_name }} ({{ acc.username }} · {{ ROLE_LABELS[acc.role_code] }})</a-option></a-select></label>
-          <label><div class="field-label">运维区域</div><a-select v-model="form.region_id" :popup-container="popupContainer" :disabled="saving"><a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }} ({{ r.region_code }})</a-option></a-select></label>
-          <label><div class="field-label">授权类型 (scope_type)</div><a-select v-model="form.scope_type" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in SCOPE_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
-          <label><div class="field-label">生效时间（留空表示立即生效）</div><a-input v-model="form.valid_from" :input-attrs="{ type: 'datetime-local' }" :disabled="saving" /></label>
-          <label><div class="field-label">过期时间（留空表示长期有效）</div><a-input v-model="form.valid_to" :input-attrs="{ type: 'datetime-local' }" :disabled="saving" /></label>
-          <label><div class="field-label">备注</div><a-input v-model="form.remark" placeholder="可选" :disabled="saving" /></label>
+          <label><div class="field-label">被授权账号</div><a-select v-model="form.account_id" allow-search :popup-container="popupContainer" :disabled="saving" @change="(value) => handleAccountPick(typeof value === 'number' ? value : undefined)"><a-option v-for="acc in metadataStore.accounts" :key="acc.id" :value="acc.id">{{ acc.full_name }} · {{ ROLE_LABELS[acc.role_code] }}</a-option></a-select></label>
+          <label><div class="field-label">运维区域</div><a-select v-model="form.region_id" :popup-container="popupContainer" :disabled="saving"><a-option v-for="r in metadataStore.regions" :key="r.id" :value="r.id">{{ r.name }}</a-option></a-select></label>
+          <label><div class="field-label">授权类型</div><a-select v-model="form.scope_type" :popup-container="popupContainer" :disabled="saving"><a-option v-for="(label, code) in SCOPE_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label>
+          <label><div class="field-label">生效时间</div><a-input v-model="form.valid_from" :input-attrs="{ type: 'datetime-local' }" :disabled="saving" /></label>
+          <label><div class="field-label">过期时间</div><a-input v-model="form.valid_to" :input-attrs="{ type: 'datetime-local' }" :disabled="saving" /></label>
+          <label><div class="field-label">备注</div><a-input v-model="form.remark" placeholder="请输入备注" :disabled="saving" /></label>
         </div>
       </template>
       <template #footer><a-button :disabled="saving" @click="dialogVisible = false">取消</a-button><a-button type="primary" :loading="saving" :disabled="saving" @click="handleCreate">确认授予</a-button></template>
