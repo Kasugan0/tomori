@@ -55,7 +55,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Request, expect
 
 from integration.conftest import (
     _DEFAULT_ROLES,
@@ -537,6 +537,47 @@ def pytest_runtest_makereport(
 _E2E_CALL_FAILED = pytest.StashKey[bool]()
 
 
+def _safe_url(url: str) -> str:
+    parts = urlsplit(url)
+    allowed = {
+        "login",
+        "dashboard",
+        "inspection",
+        "new",
+        "tickets",
+        "repairs",
+        "dispatch",
+        "403",
+    }
+    path = "/".join(
+        part if part in allowed else "<id>" if part.isdecimal() else "<redacted>"
+        for part in parts.path.split("/")
+        if part
+    )
+    host = (
+        parts.hostname
+        if parts.hostname in {"127.0.0.1", "localhost"}
+        else "<external>"
+    )
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{host}{port}/{path}"
+
+
+def _record_request_failed(events: list[dict[str, str]], failed: Request) -> None:
+    failure = failed.failure or ""
+    if failure.startswith("net::ERR_ABORTED"):
+        return
+    events.append(
+        {
+            "event": "requestfailed",
+            "url": _safe_url(failed.url),
+            "method": failed.method,
+            "resource_type": failed.resource_type,
+            "failure": failure,
+        }
+    )
+
+
 @pytest.fixture(autouse=True)
 def _artifact_capture(
     request: pytest.FixtureRequest,
@@ -567,16 +608,7 @@ def _artifact_capture(
         else None,
     )
     page.on("pageerror", lambda _error: events.append({"event": "pageerror"}))
-    page.on(
-        "requestfailed",
-        lambda failed: events.append(
-            {
-                "event": "requestfailed",
-                "method": failed.method,
-                "resource_type": failed.resource_type,
-            }
-        ),
-    )
+    page.on("requestfailed", lambda failed: _record_request_failed(events, failed))
     yield
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", request.node.nodeid)[-120:]
     try:
@@ -591,29 +623,7 @@ def _artifact_capture(
     if not call_failed and not events:
         return
     try:
-        parts = urlsplit(page.url)
-        allowed = {
-            "login",
-            "dashboard",
-            "inspection",
-            "new",
-            "tickets",
-            "repairs",
-            "dispatch",
-            "403",
-        }
-        path = "/".join(
-            part if part in allowed else "<id>" if part.isdecimal() else "<redacted>"
-            for part in parts.path.split("/")
-            if part
-        )
-        host = (
-            parts.hostname
-            if parts.hostname in {"127.0.0.1", "localhost"}
-            else "<external>"
-        )
-        port = f":{parts.port}" if parts.port else ""
-        diagnostic = {"url": f"{parts.scheme}://{host}{port}/{path}", "events": events}
+        diagnostic = {"url": _safe_url(page.url), "events": events}
         (e2e_artifacts / f"{safe}.diagnostic.json").write_text(
             json.dumps(diagnostic, ensure_ascii=False, indent=2), encoding="utf-8"
         )

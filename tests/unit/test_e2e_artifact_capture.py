@@ -60,6 +60,37 @@ def test_unexpected_browser_event_fails_and_saves_diagnostics(
     assert "private detail" not in json.dumps(diagnostic)
 
 
+def test_navigation_abort_request_failed_is_ignored(
+    page: Page, capture: tuple[Iterator[None], Path]
+) -> None:
+    fixture, _ = capture
+    page.set_content(
+        '<button id="go" onclick="fetch(\'https://httpbin.org/delay/10\'); '
+        "location.href='about:blank'\">go</button>"
+    )
+    page.locator("#go").click()
+    page.wait_for_timeout(2000)
+    with pytest.raises(StopIteration):
+        next(fixture)
+
+
+def test_connection_refused_request_failed_fails(
+    page: Page, capture: tuple[Iterator[None], Path]
+) -> None:
+    fixture, artifacts = capture
+    page.set_content('<img src="http://127.0.0.1:1/no">')
+    page.wait_for_timeout(500)
+    with pytest.raises(pytest.fail.Exception, match="Unexpected browser events"):
+        next(fixture)
+    diagnostic = json.loads((artifacts / "browser-events.diagnostic.json").read_text())
+    event = next(
+        item for item in diagnostic["events"] if item["event"] == "requestfailed"
+    )
+    assert event["resource_type"] == "image"
+    assert event["url"].startswith("http://127.0.0.1:1/")
+    assert event["failure"].startswith("net::ERR_")
+
+
 def test_http_error_console_message_does_not_fail(
     page: Page, capture: tuple[Iterator[None], Path]
 ) -> None:
