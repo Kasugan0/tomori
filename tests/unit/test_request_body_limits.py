@@ -1,3 +1,5 @@
+from collections.abc import Awaitable, Callable
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,12 +19,16 @@ from tomori.main import RequestBodyLimitError, RequestBodyLimitMiddleware, creat
     ],
 )
 async def test_streamed_body_limits(path: str, content_type: str, limit: int) -> None:
-    async def consume(scope, receive, send):
+    async def consume(
+        scope: dict[str, object],
+        receive: Callable[..., Awaitable[dict[str, object]]],
+        send: Callable[..., Awaitable[None]],
+    ) -> None:
         while (await receive()).get("more_body"):
             pass
 
     middleware = RequestBodyLimitMiddleware(consume, max_bytes=2 * 1024 * 1024)
-    scope = {
+    scope: dict[str, object] = {
         "type": "http",
         "method": "POST",
         "path": path,
@@ -37,10 +43,10 @@ async def test_streamed_body_limits(path: str, content_type: str, limit: int) ->
             ]
         )
 
-        async def receive():
+        async def receive() -> dict[str, object]:
             return next(chunks)
 
-        async def send(message):
+        async def send(message: dict[str, object]) -> None:
             pass
 
         await middleware(scope, receive, send)

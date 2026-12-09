@@ -12,11 +12,12 @@ migration; nothing is mutated before every present index is verified.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any, NamedTuple
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.engine import RowMapping
 
 revision: str = "0012_evidence_cleanup_indexes"
 down_revision: str | Sequence[str] | None = "0011_ticket_operation_fences"
@@ -99,7 +100,7 @@ _PROBE_SQL = (
 )
 
 
-def _signature(row: Mapping[str, Any]) -> tuple[Any, ...]:
+def _signature(row: RowMapping) -> tuple[Any, ...]:
     """The catalog-level identity of a single-key index definition.
 
     indkey's physical attnum is deliberately absent: a LIKE-cloned probe
@@ -117,7 +118,7 @@ def _signature(row: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def _catalog_rows() -> dict[str, Mapping[str, Any]]:
+def _catalog_rows() -> dict[str, RowMapping]:
     rows = (
         op.get_bind()
         .execute(
@@ -172,7 +173,7 @@ def _index_states() -> dict[str, str]:
     """
     rows = _catalog_rows()
     states: dict[str, str] = {}
-    pending: list[Mapping[str, Any]] = []
+    pending: list[RowMapping] = []
     for index in _INDEXES:
         row = rows.get(index.name)
         if row is None:

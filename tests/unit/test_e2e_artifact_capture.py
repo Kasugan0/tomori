@@ -7,6 +7,7 @@ poison every subsequent asyncio unit test.
 
 import json
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,9 +26,9 @@ def page() -> Iterator[Page]:
 
 
 @pytest.fixture
-def capture(page: Page, tmp_path):
+def capture(page: Page, tmp_path: Path) -> tuple[Iterator[None], Path]:
     node = SimpleNamespace(nodeid="browser-events", stash={})
-    fixture = e2e_conftest._artifact_capture.__wrapped__(
+    fixture = e2e_conftest._artifact_capture._get_wrapped_function()(
         SimpleNamespace(node=node), page, tmp_path
     )
     next(fixture)
@@ -35,7 +36,9 @@ def capture(page: Page, tmp_path):
 
 
 @pytest.mark.parametrize("event", ["console", "pageerror", "requestfailed"])
-def test_unexpected_browser_event_fails_and_saves_diagnostics(page, capture, event):
+def test_unexpected_browser_event_fails_and_saves_diagnostics(
+    page: Page, capture: tuple[Iterator[None], Path], event: str
+) -> None:
     fixture, artifacts = capture
     page.set_content("<html><body>ready</body></html>")
     if event == "console":
@@ -57,7 +60,9 @@ def test_unexpected_browser_event_fails_and_saves_diagnostics(page, capture, eve
     assert "private detail" not in json.dumps(diagnostic)
 
 
-def test_http_error_console_message_does_not_fail(page, capture):
+def test_http_error_console_message_does_not_fail(
+    page: Page, capture: tuple[Iterator[None], Path]
+) -> None:
     fixture, _ = capture
     messages = []
     page.on("console", lambda message: messages.append(message.text))

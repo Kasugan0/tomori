@@ -5,13 +5,15 @@ from __future__ import annotations
 import importlib.util
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from types import ModuleType
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy.dialects import postgresql
+from sqlalchemy import Table
+from sqlalchemy.dialects import registry
 from sqlalchemy.schema import CreateIndex
 from tomori.models.fault_evidence import FaultEvidence
 
@@ -66,7 +68,7 @@ PROBE_SIGS = {
 }
 
 
-def _load_migration(name: str = "cleanup_index_migration"):
+def _load_migration(name: str = "cleanup_index_migration") -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, MIGRATION)
     assert spec and spec.loader
     migration = importlib.util.module_from_spec(spec)
@@ -147,17 +149,19 @@ def test_cleanup_index_migration_and_model_match() -> None:
     context = MigrationContext.configure(
         dialect_name="postgresql", opts={"as_sql": True, "output_buffer": output}
     )
-    migration.op = Operations(context)
+    setattr(migration, "op", Operations(context))
     assert context.autocommit_block is not None
     migration.upgrade()
     upgrade = output.getvalue()
-    indexes = {index.name: index for index in FaultEvidence.__table__.indexes}
+    table = cast(Table, FaultEvidence.__table__)
+    indexes = {str(index.name): index for index in table.indexes}
     for name, expression in EXPECTED.items():
         statement = (
             f"CREATE INDEX CONCURRENTLY {name} ON fault_evidences ({expression})"
         )
         assert statement in upgrade
-        compiled = str(CreateIndex(indexes[name]).compile(dialect=postgresql.dialect()))
+        dialect = registry.load("postgresql")()
+        compiled = str(CreateIndex(indexes[name]).compile(dialect=dialect))
         assert compiled == statement.replace(" CONCURRENTLY", "")
     # Offline upgrade must never emit destructive statements it cannot verify.
     assert "DROP INDEX" not in upgrade
@@ -169,7 +173,7 @@ def test_offline_downgrade_is_refused() -> None:
     context = MigrationContext.configure(
         dialect_name="postgresql", opts={"as_sql": True, "output_buffer": output}
     )
-    migration.op = Operations(context)
+    setattr(migration, "op", Operations(context))
     with pytest.raises(RuntimeError, match="cannot verify"):
         migration.downgrade()
     assert "DROP INDEX" not in output.getvalue()

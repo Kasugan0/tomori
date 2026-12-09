@@ -11,6 +11,7 @@ import sys
 import traceback
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Literal, cast
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
@@ -231,7 +232,13 @@ def test_production_cannot_fall_back_to_example_secrets(
         },
     )
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, tomori_config_dir=tmp_path, app_env=" Production ")
+        Settings(
+            _env_file=None,
+            tomori_config_dir=tmp_path,
+            app_env=cast(
+                Literal["development", "test", "e2e", "production"], " Production "
+            ),
+        )
 
 
 @pytest.mark.parametrize("copied", ["jwt", "database"])

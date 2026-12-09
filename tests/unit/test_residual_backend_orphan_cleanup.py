@@ -2,6 +2,7 @@
 
 import logging
 import os
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -231,7 +232,7 @@ async def test_cleanup_skips_inaccessible_directory_and_retries_next_cycle(
     other.write_bytes(b"image")
     original_scandir = os.scandir
 
-    def scandir(path: object) -> object:
+    def scandir(path: str | os.PathLike[str]) -> Iterator[os.DirEntry[str]]:
         if path == demo:
             raise PermissionError("denied")
         return original_scandir(path)
@@ -276,7 +277,7 @@ async def test_directory_type_failure_does_not_skip_siblings(
     bad_entry.is_dir.side_effect = PermissionError("denied")
 
     @contextmanager
-    def scandir(path: object):
+    def scandir(path: str | os.PathLike[str]) -> Iterator[Iterator[object]]:
         with original_scandir(path) as entries:
             if path == tmp_path:
                 rest = [entry for entry in entries if entry.name != "demo"]

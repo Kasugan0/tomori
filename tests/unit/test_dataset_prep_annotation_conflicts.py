@@ -105,8 +105,10 @@ def test_yolo_lookup_does_not_use_another_split_label(tmp_path: Path) -> None:
     other_label.parent.mkdir()
     other_label.write_text("0 0.3 0.3 0.1 0.1\n")
     assert _find_yolo_label_file(tmp_path, image) == split_label
+    label_file = _find_yolo_label_file(tmp_path, image)
+    assert label_file is not None
     boxes, had_rows = _parse_yolo_labels(
-        _find_yolo_label_file(tmp_path, image),
+        label_file,
         {0: (0, "on")},
         upright_w=100,
         upright_h=100,

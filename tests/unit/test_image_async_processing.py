@@ -5,9 +5,13 @@ import hashlib
 import io
 import threading
 
+from typing import NoReturn, TypedDict, cast
+
 import pytest
 from PIL import Image
+from starlette.datastructures import UploadFile
 from starlette.requests import Request
+from starlette.types import Message
 
 from tomori.api.idempotency import hash_multipart_payload
 from tomori.api.v1._ticket_uploads import parse_ai_candidates
@@ -18,7 +22,9 @@ from tomori.services.tickets.service import _validate_media_batch
 pytestmark = pytest.mark.asyncio
 
 
-async def test_image_work_runs_off_loop_and_limits_concurrency(monkeypatch):
+async def test_image_work_runs_off_loop_and_limits_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     loop = asyncio.get_running_loop()
     release = threading.Event()
     lock = threading.Lock()
@@ -30,7 +36,7 @@ async def test_image_work_runs_off_loop_and_limits_concurrency(monkeypatch):
     loop_thread = threading.get_ident()
     worker_threads = []
 
-    def blocked(raw, **kwargs):
+    def blocked(raw: bytes, **kwargs: object) -> bytes:
         nonlocal active, peak, calls
         with lock:
             active += 1
@@ -62,16 +68,19 @@ async def test_image_work_runs_off_loop_and_limits_concurrency(monkeypatch):
     finally:
         release.set()
         results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
-    assert results == [bytes([i]) for i in range(3)]
+    # The stubbed worker returns the raw bytes, not a ValidatedMediaFile.
+    assert cast("list[bytes]", results) == [bytes([i]) for i in range(3)]
     assert third_started.is_set()
     assert peak == 2
 
 
-async def test_image_worker_propagates_exception_and_arguments(monkeypatch):
+async def test_image_worker_propagates_exception_and_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     error = RuntimeError("decode failed")
     seen = []
 
-    def fail(raw, **kwargs):
+    def fail(raw: bytes, **kwargs: object) -> NoReturn:
         seen.append((raw, kwargs))
         raise error
 
@@ -100,11 +109,16 @@ async def test_image_worker_propagates_exception_and_arguments(monkeypatch):
     ]
 
 
-async def test_real_image_validation_and_normalization():
+class _ImageKwargs(TypedDict, total=False):
+    filename: str
+    content_type: str
+
+
+async def test_real_image_validation_and_normalization() -> None:
     output = io.BytesIO()
     Image.new("RGB", (3, 2), "green").save(output, format="PNG")
     raw = output.getvalue()
-    kwargs = {"filename": "image.png", "content_type": "image/png"}
+    kwargs: _ImageKwargs = {"filename": "image.png", "content_type": "image/png"}
     result = await images.async_validate_and_normalize_image(raw, **kwargs)
     assert result == images.validate_and_normalize_image(raw, **kwargs)
     assert (result.width, result.height, result.mime, result.ext) == (
@@ -123,7 +137,9 @@ async def test_real_image_validation_and_normalization():
 
 
 @pytest.mark.parametrize("duplicate", [False, True])
-async def test_ai_parser_reuses_decoded_images_and_raw_digests(monkeypatch, duplicate):
+async def test_ai_parser_reuses_decoded_images_and_raw_digests(
+    monkeypatch: pytest.MonkeyPatch, duplicate: bool
+) -> None:
     files = []
     for color in ("red", "red" if duplicate else "blue"):
         output = io.BytesIO()
@@ -142,7 +158,7 @@ async def test_ai_parser_reuses_decoded_images_and_raw_digests(monkeypatch, dupl
     body += b"--boundary--\r\n"
     sent = False
 
-    async def receive():
+    async def receive() -> Message:
         nonlocal sent
         assert not sent
         sent = True
@@ -160,12 +176,25 @@ async def test_ai_parser_reuses_decoded_images_and_raw_digests(monkeypatch, dupl
     original = images._decode_and_normalize_image
     decoded = []
 
-    def count_decode(raw, *args, **kwargs):
+    def count_decode(
+        raw: bytes,
+        detected_format: str,
+        *,
+        max_bytes: int,
+        max_pixels: int,
+        file_index: int,
+    ) -> tuple[bytes, int, int]:
         decoded.append(raw)
-        return original(raw, *args, **kwargs)
+        return original(
+            raw,
+            detected_format,
+            max_bytes=max_bytes,
+            max_pixels=max_pixels,
+            file_index=file_index,
+        )
 
-    async def read_file(file, *, max_upload_bytes):
-        return await file.read(max_upload_bytes + 1)
+    async def read_file(item: UploadFile, *, max_upload_bytes: int) -> bytes:
+        return await item.read(max_upload_bytes + 1)
 
     monkeypatch.setattr(images, "_decode_and_normalize_image", count_decode)
     parsed = await parse_ai_candidates(
@@ -197,8 +226,10 @@ async def test_ai_parser_reuses_decoded_images_and_raw_digests(monkeypatch, dupl
                 max_upload_bytes=1024 * 1024,
                 validated_files=parsed.validated_files,
             )
-        assert caught.value.details["reason"] == "DUPLICATE_EVIDENCE"
-        assert caught.value.details["file_index"] == 1
+        details = caught.value.details
+        assert details is not None
+        assert details["reason"] == "DUPLICATE_EVIDENCE"
+        assert details["file_index"] == 1
     else:
         result = await _validate_media_batch(
             parsed.raw_files,
@@ -210,7 +241,9 @@ async def test_ai_parser_reuses_decoded_images_and_raw_digests(monkeypatch, dupl
     assert decoded == files
 
 
-async def test_cancelled_task_keeps_worker_concurrency_limit(monkeypatch):
+async def test_cancelled_task_keeps_worker_concurrency_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     loop = asyncio.get_running_loop()
     release = threading.Event()
     lock = threading.Lock()
@@ -220,7 +253,7 @@ async def test_cancelled_task_keeps_worker_concurrency_limit(monkeypatch):
     calls = 0
     peak = 0
 
-    def blocked(raw, **kwargs):
+    def blocked(raw: bytes, **kwargs: object) -> bytes:
         nonlocal active, calls, peak
         with lock:
             active += 1

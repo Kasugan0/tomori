@@ -19,6 +19,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import psycopg
@@ -102,7 +103,7 @@ def _migrate(url: str, direction: str, revision: str, *, sql: bool = False) -> N
     getattr(command, direction)(config, revision, sql=sql)
 
 
-def _load():
+def _load() -> ModuleType:
     spec = importlib.util.spec_from_file_location("m0012_integration", MIGRATION_FILE)
     assert spec and spec.loader
     migration = importlib.util.module_from_spec(spec)
@@ -118,7 +119,7 @@ def _invoke(url: str, entrypoint: str) -> None:
     try:
         with engine.connect() as connection:
             context = MigrationContext.configure(connection=connection)
-            migration.op = Operations(context)
+            setattr(migration, "op", Operations(context))
             getattr(migration, entrypoint)()
     finally:
         engine.dispose()
@@ -255,7 +256,9 @@ def _interruptible_build(url: str, name: str, expression: str) -> None:
             errors.append(exc)
 
     try:
-        blocker_pid = blocker.execute("SELECT pg_backend_pid()").fetchone()[0]
+        pid_row = blocker.execute("SELECT pg_backend_pid()").fetchone()
+        assert pid_row is not None
+        blocker_pid = pid_row[0]
         account = blocker.execute(
             "INSERT INTO accounts (username, password_hash, full_name) "
             "VALUES ('m0012_blocker', 'unused', 'Blocker') RETURNING id"

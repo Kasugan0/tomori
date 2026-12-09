@@ -31,7 +31,7 @@ import sys
 import types
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import pytest
 from PIL import Image, ImageDraw
@@ -94,7 +94,9 @@ def test_settings_rejects_placeholder_and_weak_jwt_secrets_in_production(
     ):
         Settings(
             _env_file=None,
-            app_env=prod_env,
+            app_env=cast(
+                Literal["development", "test", "e2e", "production"], prod_env
+            ),
             jwt_secret_key=weak_secret,
         )
 
