@@ -42,6 +42,6 @@ Tomori 文档按业务、设计、实现与验证组织。初次体验从部署�
 
 [rental-sequence.puml](diagrams/rental-sequence.puml) 及其 [SVG](images/rental-sequence.svg) 按课程作业目录结构命名，实际内容是公共照明故障报障、派工和验收的业务顺序图，不涉及租车业务；[order-state.puml](diagrams/order-state.puml) 描述工单及关联实体的状态流转。非功能约束与核验方法见[需求规格](02-需求规格说明.md#非功能需求与核验说明)。
 
-图源存放在 [diagrams](diagrams/)，渲染图存放在 [images](images/)；业务用例、架构、领域模型、数据模型、流程与状态机分别在相关正文中引用。其中 `report-sequence.puml` 只有源文件，尚未渲染为 SVG，也未被正文引用。界面截图记录了[管理员看板](images/screenshots/admin-health-notifications.png)、[待派工详情](images/screenshots/workorder-full-flow.png)、[夜间正常亮灯参照](images/screenshots/ai-candidates-d30.png)和[视觉不可用时的人工填报](images/screenshots/vision-disabled-fallback.png)。截图使用演示数据，不代表现场识别效果或全流程验收。
+图源存放在 [diagrams](diagrams/)，渲染图存放在 [images](images/)；业务用例、架构、领域模型、数据模型、流程与状态机分别在相关正文中引用。界面截图记录了[管理员看板](images/screenshots/admin-health-notifications.png)、[待派工详情](images/screenshots/workorder-full-flow.png)、[夜间正常亮灯参照](images/screenshots/ai-candidates-d30.png)和[视觉不可用时的人工填报](images/screenshots/vision-disabled-fallback.png)。截图使用演示数据，不代表现场识别效果或全流程验收。
 
 本文档以仓库中的源码与编号文档为准；文档随代码演进，若两者不一致，以源码为准。

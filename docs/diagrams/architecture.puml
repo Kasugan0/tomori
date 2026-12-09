@@ -2,6 +2,7 @@
 left to right direction
 title 系统架构与源码位置
 actor 用户 as user
+component "nginx 边缘\n静态资源 + /api 反代\nlimit_req / XFF" as edge
 package "src/frontend" {
 component "Vue 3 SPA\n角色视图与路由" as spa
 }
@@ -20,7 +21,9 @@ artifact "schema.sql\n独立建表 DDL" as schema
 artifact "seed.sql\n唯一演示数据源" as seed
 }
 artifact "migrations/\nAlembic" as migrations
-user --> spa
+user --> edge : HTTP
+edge --> spa : 静态资源
+edge --> api : /api 反代
 spa --> api : HTTP / JSON\nJWT；部分写请求 Idempotency-Key
 api --> svc
 svc --> models
@@ -41,6 +44,6 @@ note bottom of cli
 end note
 note bottom of vision
 进程内模块；权重及运行模式取决于配置。
-历史模型产物身份尚需核验。
+模型产物按 digest/路径清单核验。
 end note
 @enduml
