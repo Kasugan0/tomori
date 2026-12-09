@@ -9,13 +9,23 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import RepairDetailView from '@/views/repair/RepairDetailView.vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
 import { apiClient } from '@/shared/api'
+import { ERROR_CODE_TEXT } from '@/shared/enums'
 import { pinia } from '@/stores/pinia'
 import { useDispatchesStore } from '@/stores/dispatches'
+import type { DispatchRecordOut, TicketStatus } from '@/shared/types'
 
+const technicianId = 7
 const originalAdapter = apiClient.defaults.adapter
 const safetyIds = ['power-isolated', 'voltage-verified-zero', 'insulation-intact', 'grounding-connected', 'ppe-worn']
-let status = 'ACCEPTED'
+let status: DispatchRecordOut['status'] = 'ACCEPTED'
+let rejectionTicketStatus: TicketStatus | undefined
 let calls: Array<{ method: string | undefined, url: string | undefined, data: unknown }>
+
+const completedProcess = {
+  id: 11, dispatch_record_id: 3, ticket_id: 5, technician_account_id: technicianId,
+  arrived_at: '2026-01-01T00:00:00Z', electrical_safety_checked: true,
+  safety_note: '断电验电', root_cause: '驱动故障', repair_summary: '更换驱动',
+}
 
 enableAutoUnmount(afterEach)
 beforeEach(() => {
@@ -23,21 +33,38 @@ beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   calls = []
   status = 'ACCEPTED'
+  rejectionTicketStatus = 'PENDING_DISPATCH'
+  const technician = useAuthStore(pinia)
+  technician.account = {
+    id: technicianId, username: 'technician', full_name: '维修员', employee_no: null,
+    phone: null, email: null, status: 'ACTIVE', role_code: 'TECHNICIAN', skills: [],
+    max_active_dispatch: 5, token_version: 0, manager_account_id: null,
+    last_login_at: null, created_at: '2026-01-01T00:00:00Z',
+  }
   useDispatchesStore(pinia).myDispatches = []
   apiClient.defaults.adapter = async config => {
     const url = config.url ?? ''
     const data = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
     calls.push({ method: config.method, url, data })
+    if (config.method === 'get' && (url === '/dispatches/999' || url === '/dispatches/4')) {
+      const response: AxiosResponse = { data: { error: { code: 'RESOURCE_NOT_FOUND', message: '派工记录不存在' } }, status: 404, statusText: 'Not Found', headers: new AxiosHeaders(), config }
+      throw new AxiosError('not found', 'ERR_BAD_REQUEST', config, undefined, response)
+    }
     if (url.endsWith('/reject')) status = 'REJECTED'
     if (url.endsWith('/accept')) status = 'ACCEPTED'
     if (url.endsWith('/complete')) status = 'COMPLETED'
     if (url.endsWith('/escalate')) status = 'ESCALATED'
-    const dispatch = { id: 3, ticket_id: 5, status, region_id: 1, ticket_no: 'T-5', accept_deadline_at: '2099-01-01T00:00:00Z', repair_deadline_at: '2099-01-01T00:00:00Z', dispatched_at: '2026-01-01T00:00:00Z' }
+    const dispatch = { id: 3, ticket_id: 5, technician_account_id: technicianId, status, ticket_status: status === 'REJECTED' ? rejectionTicketStatus : undefined, region_id: 1, ticket_no: 'T-5', accept_deadline_at: '2099-01-01T00:00:00Z', repair_deadline_at: '2099-01-01T00:00:00Z', dispatched_at: '2026-01-01T00:00:00Z' }
     let response: unknown = dispatch
     if (url === '/health') response = { upload_limits: { max_files: 10, max_file_bytes: 15 * 1024 * 1024, ai_request_timeout_ms: 30000 } }
     if (url === '/dispatches') response = { items: [dispatch], total: 1, page: 1, page_size: 100 }
-    if (url === '/tickets/5') response = { id: 5, ticket_no: 'T-5', evidences: [], status: 'IN_REPAIR' }
-    if (url === '/repair-processes') response = { items: [], total: 0, page: 1, page_size: 100 }
+    if (url === '/tickets/5') {
+      response = {
+        id: 5, ticket_no: 'T-5', evidences: [], dispatches: [dispatch],
+        repair_processes: status === 'COMPLETED' ? [completedProcess] : [],
+        status: status === 'COMPLETED' ? 'PENDING_ACCEPTANCE' : dispatch.ticket_status ?? 'IN_REPAIR',
+      }
+    }
     if (url.endsWith('/complete')) response = { dispatch, ticket: { id: 5, status: 'PENDING_ACCEPTANCE' }, repair_process_id: 1, material_usage_ids: [] }
     return { data: response, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
   }
@@ -54,6 +81,7 @@ async function openDetail(id = '3') {
   const wrapper = mount(RepairDetailView, { attachTo: document.body, global: { plugins: [pinia, router, ArcoVue], stubs: { transition: false } } })
   setConfirmContext(wrapper.vm.$.appContext)
   await flushPromises()
+  expect(calls.filter(call => call.url === '/repair-processes' || call.url === '/dispatches')).toHaveLength(0)
   return wrapper
 }
 
@@ -124,12 +152,15 @@ describe('repair detail workflow', () => {
         throw new AxiosError('unavailable', undefined, config, undefined, response)
       }
       const response = await next(config)
-      if (config.url === '/dispatches') response.data.items[0] = { ...response.data.items[0], ticket_no: undefined }
+      if (config.url === '/dispatches/3') response.data = { ...response.data, ticket_no: undefined }
       return response
     }
     const wrapper = await openDetail()
     expect(wrapper.text()).toContain(detailFails ? '工单 #5' : 'T-5')
-    if (detailFails) expect(useErrorBannerStore(pinia).banner?.code).toBe('SERVICE_UNAVAILABLE')
+    if (detailFails) {
+      expect(useErrorBannerStore(pinia).banner?.code).toBe('SERVICE_UNAVAILABLE')
+      expect(wrapper.find('[data-testid="repair-arrival-checkin-btn"]').exists()).toBe(false)
+    }
     expect(calls.some(call => call.method !== 'get')).toBe(false)
     wrapper.unmount()
   })
@@ -140,7 +171,7 @@ describe('repair detail workflow', () => {
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
       const response = await next(config)
-      if (config.url === '/repair-processes') response.data = [{ id: 11, dispatch_record_id: 3, arrived_at: '2026-01-01T00:00:00Z', electrical_safety_checked: false, safety_note: null, root_cause: '未知', repair_summary: '现场处置' }]
+      if (config.url === '/tickets/5') response.data.repair_processes = [{ ...completedProcess, electrical_safety_checked: false, safety_note: null }]
       return response
     }
     const wrapper = await openDetail()
@@ -193,6 +224,8 @@ describe('repair detail workflow', () => {
     await flushPromises()
     const uploadIndex = calls.findIndex(call => call.url === '/tickets/5/evidences' && call.method === 'post')
     const completeIndex = calls.findIndex(call => call.url === '/dispatches/3/complete' && call.method === 'post')
+    expect(calls.filter(call => call.url === '/dispatches/3')).toHaveLength(1)
+    expect(calls.findIndex(call => call.url === '/dispatches')).toBeGreaterThan(completeIndex)
     expect(uploadIndex).toBeGreaterThanOrEqual(0)
     expect(completeIndex).toBeGreaterThan(uploadIndex)
     const upload = calls[uploadIndex].data as FormData
@@ -200,6 +233,33 @@ describe('repair detail workflow', () => {
     expect((upload.get('files') as File).name).toBe('repair.png')
     expect(calls[completeIndex].data).toMatchObject({ electrical_safety_checked: true, repair_summary: '更换驱动' })
     expect(wrapper.text()).toContain('维修完工已提交')
+    expect(wrapper.text()).toContain('本次完工记录（#11）')
+    expect(calls.filter(call => call.url === '/repair-processes')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('retains the successful completion when the ticket detail refresh fails', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/tickets/5' && status === 'COMPLETED') {
+        calls.push({ method: config.method, url: config.url, data: config.data })
+        const response: AxiosResponse = {
+          data: { error: { code: 'SERVICE_UNAVAILABLE', message: '工单详情暂不可用' } },
+          status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config,
+        }
+        throw new AxiosError('unavailable', undefined, config, undefined, response)
+      }
+      return next(config)
+    }
+    const wrapper = await openDetail()
+    await checkAll(wrapper)
+    await wrapper.get('[data-testid="repair-complete-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('维修完工已提交')
+    expect(wrapper.get('[data-testid="repair-complete-submit-btn"]').attributes('disabled')).toBeDefined()
+    expect(calls.filter(call => call.url === '/tickets/5')).toHaveLength(2)
+    expect(calls.filter(call => call.url === '/repair-processes')).toHaveLength(0)
     wrapper.unmount()
   })
 
@@ -250,7 +310,7 @@ describe('repair detail workflow', () => {
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
       const response = await next(config)
-      if (config.url === '/dispatches' && config.method === 'get') response.data.items[0] = { ...response.data.items[0], accept_deadline_at: acceptDeadline, repair_deadline_at: repairDeadline }
+      if (config.url === '/tickets/5') response.data.dispatches[0] = { ...response.data.dispatches[0], accept_deadline_at: acceptDeadline, repair_deadline_at: repairDeadline }
       return response
     }
     const wrapper = await openDetail()
@@ -264,7 +324,7 @@ describe('repair detail workflow', () => {
     if (typeof next !== 'function') throw new Error('expected test adapter')
     let first = true
     apiClient.defaults.adapter = async config => {
-      if (config.url === '/dispatches' && first) {
+      if (config.url === '/dispatches/3' && first) {
         first = false
         const response: AxiosResponse = { data: { error: { code: 'SERVICE_UNAVAILABLE', message: '维修任务暂不可用' } }, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config }
         throw new AxiosError('unavailable', undefined, config, undefined, response)
@@ -309,11 +369,16 @@ describe('repair detail workflow', () => {
     wrapper.unmount()
   })
 
-  it('does not expose repair actions for a dispatch absent from the current list', async () => {
-    const wrapper = await openDetail('999')
+  it.each([
+    ['4', 'owned by another technician'],
+    ['999', 'missing'],
+  ])('hides actions when dispatch %s is %s', async id => {
+    const wrapper = await openDetail(id)
     expect(wrapper.text()).toContain('未找到对应的派工记录')
     expect(wrapper.find('[data-testid="repair-accept-btn"]').exists()).toBe(false)
-    expect(calls.some(call => call.url === '/dispatches')).toBe(true)
+    expect(wrapper.find('[data-testid="repair-arrival-checkin-btn"]').exists()).toBe(false)
+    expect(wrapper.find('input[type="file"]').exists()).toBe(false)
+    expect(calls.filter(call => call.url?.startsWith('/dispatches')).map(call => call.url)).toEqual([`/dispatches/${id}`])
     expect(calls.some(call => call.url?.startsWith('/tickets/'))).toBe(false)
     wrapper.unmount()
   })
@@ -324,7 +389,6 @@ describe('repair detail workflow', () => {
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
       const response = await next(config)
-      if (config.url === '/repair-processes') response.data = [{ id: 11, dispatch_record_id: 3, arrived_at: '2026-01-01T00:00:00Z', electrical_safety_checked: true, safety_note: '断电验电', root_cause: '驱动故障', repair_summary: '更换驱动' }]
       if (config.url === '/tickets/5') response.data = { ...response.data, description: '路口灯损坏', evidences: [{ id: 12, evidence_type: 'INSPECTION_PHOTO' }] }
       return response
     }
@@ -338,6 +402,68 @@ describe('repair detail workflow', () => {
     wrapper.unmount()
   })
 
+  it('refreshes a cached pending dispatch from the ticket detail', async () => {
+    status = 'PENDING_ACCEPT'
+    useDispatchesStore(pinia).myDispatches = [{ id: 3, ticket_id: 5, technician_account_id: technicianId, status } as DispatchRecordOut]
+    const wrapper = await openDetail()
+    expect(calls.filter(call => call.url !== '/health').map(call => call.url)).toEqual(['/tickets/5'])
+    expect(wrapper.find('[data-testid="repair-accept-btn"]').exists()).toBe(true)
+    status = 'COMPLETED'
+    const start = calls.length
+    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="repair-accept-btn"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="repair-complete-submit-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('本次完工记录（#11）')
+    expect(calls.slice(start).map(call => call.url)).toEqual(['/tickets/5'])
+    wrapper.unmount()
+  })
+
+  it.each([
+    { id: 4 },
+    { ticket_id: 6 },
+    { technician_account_id: 8 },
+  ])('disables the cached dispatch when detail returns a different identity %j', async differentIdentity => {
+    status = 'PENDING_ACCEPT'
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url === '/tickets/5') {
+        response.data.dispatches = [{ ...response.data.dispatches[0], ...differentIdentity }]
+      }
+      return response
+    }
+    const wrapper = await openDetail()
+    expect(wrapper.find('[data-testid="repair-accept-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="repair-reject-btn"]').exists()).toBe(false)
+    const complete = wrapper.find('[data-testid="repair-complete-submit-btn"]')
+    expect(!complete.exists() || complete.attributes('disabled') !== undefined).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('shows only the completed process matching the dispatch, ticket and technician', async () => {
+    status = 'COMPLETED'
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url === '/tickets/5') {
+        response.data.repair_processes = [
+          { ...completedProcess, id: 21, dispatch_record_id: 4, repair_summary: '另一派工维修记录' },
+          { ...completedProcess, id: 22, ticket_id: 6, repair_summary: '另一工单维修记录' },
+          { ...completedProcess, id: 23, technician_account_id: 8, repair_summary: '他人维修记录' },
+          completedProcess,
+        ]
+      }
+      return response
+    }
+    const wrapper = await openDetail()
+    expect(wrapper.text()).toContain('本次完工记录（#11）')
+    expect(wrapper.text()).not.toMatch(/另一派工维修记录|另一工单维修记录|他人维修记录/)
+    wrapper.unmount()
+  })
+
   it('rejects non-images, allows removing a pending photo and uploads a replacement', async () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 100, height: 100, close() {} }))
     const wrapper = await openDetail()
@@ -346,7 +472,9 @@ describe('repair detail workflow', () => {
     Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['text'], 'note.txt', { type: 'text/plain' })] })
     await input.trigger('change')
     await flushPromises()
-    expect(wrapper.text()).toContain('JPEG')
+    const error = wrapper.get('.tomori-field-error').text()
+    expect(error).toContain('note.txt')
+    expect(error).toContain(ERROR_CODE_TEXT.UNSUPPORTED_IMAGE_FORMAT)
     expect(calls.some(call => call.url === '/tickets/5/evidences')).toBe(false)
     const image = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'repair.png', { type: 'image/png' })
     Object.defineProperty(input.element, 'files', { configurable: true, value: [image] })
@@ -367,8 +495,12 @@ describe('repair detail workflow', () => {
     wrapper.unmount()
   })
 
-  it('rejects only with a valid reason and confirmed dialog', async () => {
+  it.each([
+    ['PENDING_DISPATCH', '待派工'],
+    ['MANUAL_REVIEW', '人工复核'],
+  ] as const)('rejects only with a valid reason and shows the returned ticket state %s', async (ticketStatus, expectedMessage) => {
     status = 'PENDING_ACCEPT'
+    rejectionTicketStatus = ticketStatus
     const wrapper = await openDetail()
     await wrapper.get('[data-testid="repair-reject-btn"]').trigger('click')
     const reason = wrapper.get('[data-testid="repair-reject-reason-input"]')
@@ -380,7 +512,10 @@ describe('repair detail workflow', () => {
     await submit.trigger('click')
     await respond('确认拒单')
     expect(calls.find(call => call.url === '/dispatches/3/reject')?.data).toEqual({ reject_reason: '缺少设备' })
-    expect(wrapper.text()).toContain('已拒单')
+    const message = wrapper.get('.arco-alert-success').text()
+    expect(message).toContain('已拒单')
+    expect(message).toContain(expectedMessage)
+    if (ticketStatus === 'MANUAL_REVIEW') expect(message).not.toContain('待派工')
     wrapper.unmount()
   })
 

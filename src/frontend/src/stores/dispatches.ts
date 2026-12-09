@@ -32,16 +32,30 @@ export const useDispatchesStore = defineStore('dispatches', () => {
   async function fetchMine(params?: DispatchListParams): Promise<void> {
     const session = auth.sessionGeneration
     const request = ++latestFetch
+    const filters = { ...params }
+    const technicianId = auth.roleCode === 'TECHNICIAN' ? auth.account?.id : filters.technician_account_id
+    const recordsAtStart = new Map(myDispatches.value.map(item => [item.id, item]))
     loading.value = true
     try {
       const result = await fetchAllPages((page, pageSize) => {
         if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
-        return listDispatchesApi({ ...params, page, page_size: pageSize })
+        return listDispatchesApi({ ...filters, page, page_size: pageSize })
       })
       if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
       if (request !== latestFetch) return
-      myDispatches.value = result
-      total.value = result.length
+
+      // Detail readbacks and action receipts can replace records while the list is in flight.
+      const rows = new Map(result.map(item => [item.id, item]))
+      for (const item of myDispatches.value) {
+        if (item === recordsAtStart.get(item.id)) continue
+        const matchesFilters = (filters.status === undefined || item.status === filters.status) &&
+          (filters.ticket_id === undefined || item.ticket_id === filters.ticket_id) &&
+          (technicianId === undefined || item.technician_account_id === technicianId)
+        if (matchesFilters) rows.set(item.id, item)
+        else rows.delete(item.id)
+      }
+      myDispatches.value = [...rows.values()]
+      total.value = rows.size
     } finally {
       if (session === auth.sessionGeneration && request === latestFetch) loading.value = false
     }

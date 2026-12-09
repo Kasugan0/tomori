@@ -161,6 +161,46 @@ describe('repair workbench', () => {
     expect(requests.mock.calls.map(([config]) => requestIdentity(config))).toEqual([listRequest])
   })
 
+  it('sorts and counts all pages while limiting concurrent requests', async () => {
+    const items = Array.from({ length: 601 }, (_, index) => ({
+      ...rows[0], id: index + 1, ticket_id: index + 101, ticket_no: `T-${index + 1}`,
+      status: index % 2 === 0 ? 'ACCEPTED' : 'COMPLETED', ticket_priority: 'P3',
+    }))
+    items[600] = { ...items[600], status: 'PENDING_ACCEPT', ticket_priority: 'P1' }
+    const pending = new Map<number, () => void>()
+    let active = 0
+    let maxActive = 0
+    apiClient.defaults.adapter = config => new Promise(resolve => {
+      const page = Number(config.params.page)
+      active++
+      maxActive = Math.max(maxActive, active)
+      const finish = () => {
+        active--
+        resolve({ data: { items: items.slice((page - 1) * 100, page * 100), total: items.length, page, page_size: 100 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config })
+      }
+      if (page === 1) finish()
+      else pending.set(page, finish)
+    })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/repairs', component: RepairWorkbenchView }] })
+    await router.push('/repairs')
+    await router.isReady()
+    const wrapper = mount(RepairWorkbenchView, { global: { plugins: [pinia, router, ArcoVue] } })
+    cleanups.push(() => wrapper.unmount())
+    await flushPromises()
+    expect([...pending.keys()]).toEqual([2, 3, 4, 5, 6])
+    pending.get(6)!()
+    await flushPromises()
+    expect(pending.has(7)).toBe(true)
+    for (const page of [7, 5, 4, 3, 2]) pending.get(page)!()
+    await flushPromises()
+    expect(maxActive).toBe(5)
+    expect(wrapper.findAll('.dispatch-card')).toHaveLength(601)
+    expect(wrapper.findAll('.dispatch-card')[0].attributes('data-testid')).toBe('repair-row-601')
+    expect(wrapper.findAll('[role="tab"]').map(tab => tab.text())).toEqual(['全部派工 (601)', '待接单 (1)', '维修中 (300)', '已完工 (300)'])
+    await wrapper.findAll('[role="tab"]')[1].trigger('click')
+    expect(wrapper.findAll('.dispatch-card').map(row => row.attributes('data-testid'))).toEqual(['repair-row-601'])
+  })
+
   it('renders the empty state after a successful empty response', async () => {
     const { wrapper } = await openWorkbench([])
     expect(wrapper.text()).toContain('当前分类暂无派工单')

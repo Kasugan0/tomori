@@ -155,6 +155,77 @@ describe('inspection store', () => {
     expect(api.createManualTicketJsonApi).not.toHaveBeenCalled()
   })
 
+  it('reuses manual multipart keys for the same ordered file content and changes them for a different upload', async () => {
+    const store = useInspectionStore()
+    store.manualMode = true
+    store.lightingPointId = 12
+    const photo = (contents: string) => new File([contents], 'site.png', { type: 'image/png' })
+    const firstPhoto = photo('abc')
+    const secondPhoto = photo('xyz')
+    store.files = [firstPhoto, secondPhoto]
+    const request = vi.mocked(api.createManualTicketMultipartApi)
+    request.mockRejectedValue(new Error('response lost'))
+
+    const first = store.submitConfirmedOrManual()
+    store.files.reverse()
+    await expect(first).rejects.toThrow('response lost')
+    expect(request.mock.calls[0][0].files[0]).toBe(firstPhoto)
+    expect(request.mock.calls[0][0].files[1]).toBe(secondPhoto)
+    const originalKey = request.mock.calls[0][1]
+    expect(originalKey).toEqual(expect.stringMatching(/^[A-Za-z0-9_-]{8,128}$/))
+
+    await expect(store.submitConfirmedOrManual()).rejects.toThrow('response lost')
+    const reorderedKey = request.mock.calls[1][1]
+    expect(reorderedKey).not.toBe(originalKey)
+    store.files = [photo('abc'), photo('uvw')]
+    await expect(store.submitConfirmedOrManual()).rejects.toThrow('response lost')
+    expect(request.mock.calls[2][1]).not.toBe(originalKey)
+    expect(request.mock.calls[2][1]).not.toBe(reorderedKey)
+
+    store.files = [photo('abc'), photo('xyz')]
+    request.mockResolvedValueOnce({ ...ticket(9), status: 'PENDING_DISPATCH' })
+    await expect(store.submitConfirmedOrManual()).resolves.toMatchObject({ id: 9 })
+    expect(request.mock.calls[3][1]).toBe(originalKey)
+    expect(store.files).toEqual([])
+    expect(store.manualMode).toBe(false)
+    expect(store.lastConsumedManualTicketId).toBe(9)
+  })
+
+  it('retains a newer draft when an older manual submission succeeds', async () => {
+    const store = useInspectionStore()
+    const request = vi.mocked(api.createManualTicketJsonApi)
+    const reply = deferred<FaultTicketOut>()
+    request.mockReturnValueOnce(reply.promise)
+    store.manualMode = true
+    store.lightingPointId = 12
+    store.description = '旧草稿'
+    const original = store.submitConfirmedOrManual()
+    store.description = '新草稿'
+    reply.resolve({ ...ticket(9), status: 'PENDING_DISPATCH' })
+    await original
+    expect(store.description).toBe('新草稿')
+
+    store.description = '旧草稿'
+    await expect(store.submitConfirmedOrManual()).resolves.toMatchObject({ id: 9 })
+    expect(request).toHaveBeenCalledOnce()
+    expect(store.description).toBe('')
+  })
+
+  it('drops the ambiguous manual key on a session change', async () => {
+    const store = useInspectionStore()
+    const request = vi.mocked(api.createManualTicketJsonApi)
+    request.mockRejectedValue(new Error('response lost'))
+    store.manualMode = true
+    store.lightingPointId = 12
+    await expect(store.submitConfirmedOrManual()).rejects.toThrow('response lost')
+    useAuthStore().clearSession()
+    store.manualMode = true
+    store.lightingPointId = 12
+    await expect(store.submitConfirmedOrManual()).rejects.toThrow('response lost')
+    expect(request.mock.calls[1][0]).toEqual(request.mock.calls[0][0])
+    expect(request.mock.calls[1][1]).not.toBe(request.mock.calls[0][1])
+  })
+
   it('requires disposed faults and a retained main type, then sends exact decisions', async () => {
     const store = useInspectionStore()
     store.resumeDraft(ticket(), [evidence(10, [candidate('a', true), candidate('b', true, 'OTHER'), candidate('ref', false)])])

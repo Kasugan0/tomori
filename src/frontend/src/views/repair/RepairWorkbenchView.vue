@@ -129,73 +129,72 @@ onMounted(() => {
       </a-button>
     </div>
     <div id="workbench-panel" role="tabpanel" :aria-labelledby="`workbench-tab-${activeTab}`">
-
-    <a-card v-if="dispatchesStore.loading && dispatchesStore.myDispatches.length === 0" class="empty-box">
-      正在加载我的派工单...
-    </a-card>
-
-    <a-card v-else-if="filteredDispatches.length === 0" class="empty-box">
-      当前分类暂无派工单
-    </a-card>
-
-    <div v-else class="dispatch-card-grid">
-      <a-card
-        v-for="d in filteredDispatches"
-        :key="d.id"
-        :data-testid="`repair-row-${d.id}`"
-        class="dispatch-card"
-        :class="{ 'is-overdue-card': isDispatchOverdue(d) }"
-        @click="goDetail(d.id)"
-      >
-        <div class="dispatch-card-top">
-          <div class="dispatch-no-wrap">
-            <strong class="cell-mono">{{ d.ticket_no || `工单 #${d.ticket_id}` }}</strong>
-            <a-tag v-if="isDispatchOverdue(d)" color="red" size="small">已超时</a-tag>
-          </div>
-          <div class="dispatch-tags">
-            <PriorityTag :priority="d.ticket_priority ?? null" />
-            <StatusTag :status="d.status" kind="dispatch" />
-          </div>
-        </div>
-
-        <div class="dispatch-title">
-          {{ d.ticket_title || `故障维修任务 #${d.id}` }}
-        </div>
-
-        <div v-if="d.point_code" class="dispatch-point">点位 {{ d.point_code }}</div>
-        <div class="dispatch-sub">
-          <span v-if="d.ticket_fault_type">{{ FAULT_TYPE_LABELS[d.ticket_fault_type] }}</span>
-          <span v-if="d.point_name || d.point_code">
-            · {{ d.point_name || d.point_code }}
-          </span>
-          <span v-if="d.region_name"> · {{ d.region_name }}</span>
-        </div>
-
-        <div class="dispatch-deadlines">
-          <div :class="{ 'overdue-text': isAcceptOverdue(d) }">
-            接单截止：{{ formatDateTime(d.accept_deadline_at) }}
-            <span v-if="isAcceptOverdue(d)" style="margin-left: 6px">
-              {{ formatOverdueDuration(d.accept_deadline_at) }}
-            </span>
-          </div>
-          <div :class="{ 'overdue-text': isRepairOverdue(d) }">
-            维修截止：{{ formatRepairDeadline(d.repair_deadline_at, d.ticket_status) }}
-            <span
-              v-if="isRepairOverdue(d)"
-              style="margin-left: 6px"
-            >
-              {{ formatOverdueDuration(d.repair_deadline_at) }}
-            </span>
-          </div>
-        </div>
-
-        <p class="next-step">{{ d.status === 'PENDING_ACCEPT' ? '下一步：核对任务并接单' : d.status === 'ACCEPTED' ? '下一步：到场、安全检查与维修记录' : d.status === 'COMPLETED' ? '查看维修结果与工单进展' : '查看派工状态与历史记录' }}</p>
-        <div class="dispatch-card-footer">
-          <span class="cell-sub">派工单 #{{ d.id }} · {{ formatDateTime(d.dispatched_at) }}</span>
-          <a-button type="primary" size="small" @click.stop="goDetail(d.id)">进入处置</a-button>
-        </div>
+      <a-card v-if="dispatchesStore.loading && dispatchesStore.myDispatches.length === 0" class="empty-box">
+        正在加载我的派工单...
       </a-card>
-    </div>
+
+      <a-card v-else-if="filteredDispatches.length === 0" class="empty-box">
+        当前分类暂无派工单
+      </a-card>
+
+      <div v-else class="dispatch-card-grid">
+        <a-card
+          v-for="d in filteredDispatches"
+          :key="d.id"
+          :data-testid="`repair-row-${d.id}`"
+          class="dispatch-card"
+          :class="{ 'is-overdue-card': isDispatchOverdue(d) }"
+          @click="goDetail(d.id)"
+        >
+          <div class="dispatch-card-top">
+            <div class="dispatch-no-wrap">
+              <strong class="cell-mono">{{ d.ticket_no || `工单 #${d.ticket_id}` }}</strong>
+              <a-tag v-if="isDispatchOverdue(d)" color="red" size="small">已超时</a-tag>
+            </div>
+            <div class="dispatch-tags">
+              <PriorityTag :priority="d.ticket_priority ?? null" />
+              <StatusTag :status="d.status" kind="dispatch" />
+            </div>
+          </div>
+
+          <div class="dispatch-title">
+            {{ d.ticket_title || `故障维修任务 #${d.id}` }}
+          </div>
+
+          <div v-if="d.point_code" class="dispatch-point">点位 {{ d.point_code }}</div>
+          <div class="dispatch-sub">
+            <span v-if="d.ticket_fault_type">{{ FAULT_TYPE_LABELS[d.ticket_fault_type] }}</span>
+            <span v-if="d.point_name || d.point_code">
+              · {{ d.point_name || d.point_code }}
+            </span>
+            <span v-if="d.region_name"> · {{ d.region_name }}</span>
+          </div>
+
+          <div class="dispatch-deadlines">
+            <div :class="{ 'overdue-text': isAcceptOverdue(d) }">
+              接单截止：{{ formatDateTime(d.accept_deadline_at) }}
+              <span v-if="isAcceptOverdue(d)" style="margin-left: 6px">
+                {{ formatOverdueDuration(d.accept_deadline_at) }}
+              </span>
+            </div>
+            <div :class="{ 'overdue-text': isRepairOverdue(d) }">
+              维修截止：{{ formatRepairDeadline(d.repair_deadline_at, d.ticket_status) }}
+              <span
+                v-if="isRepairOverdue(d)"
+                style="margin-left: 6px"
+              >
+                {{ formatOverdueDuration(d.repair_deadline_at) }}
+              </span>
+            </div>
+          </div>
+
+          <p class="next-step">{{ d.status === 'PENDING_ACCEPT' ? '下一步：核对任务并接单' : d.status === 'ACCEPTED' ? '下一步：到场、安全检查与维修记录' : d.status === 'COMPLETED' ? '查看维修结果与工单进展' : '查看派工状态与历史记录' }}</p>
+          <div class="dispatch-card-footer">
+            <span class="cell-sub">派工单 #{{ d.id }} · {{ formatDateTime(d.dispatched_at) }}</span>
+            <a-button type="primary" size="small" @click.stop="goDetail(d.id)">进入处置</a-button>
+          </div>
+        </a-card>
+      </div>
     </div>
   </div>
 </template>

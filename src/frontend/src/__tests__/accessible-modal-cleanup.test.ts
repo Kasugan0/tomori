@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, mount } from '@vue/test-utils'
-import { defineComponent } from 'vue'
 import ArcoVue from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
+import ParentActionHost from './fixtures/modal-cleanup-parent-action-host'
+import ParentHost from './fixtures/modal-cleanup-parent-host'
+import ControlledHost from './fixtures/modal-cleanup-controlled-host'
 
 const fault = vi.hoisted(() => ({
   failNextDeactivate: false,
@@ -62,7 +64,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 describe('modal cleanup after deactivation error', () => {
   it('removes the failed top owner so the previously open modal remains usable', async () => {
     const errors: unknown[] = []
-    const host = defineComponent({ components: { AccessibleModal }, data: () => ({ child: false }), template: `<div><AccessibleModal :visible="true" title="父窗口"><button id="parent-action">父操作</button></AccessibleModal><AccessibleModal v-if="child" :visible="true" title="子窗口"><button>子操作</button></AccessibleModal></div>` })
+    const host = ParentActionHost
     const wrapper = mount(host, { attachTo: document.body, global: { plugins: [ArcoVue], stubs: { transition: false }, config: { errorHandler: error => { errors.push(error) } } } })
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="父窗口"]')?.contains(document.activeElement)).toBe(true))
     const parentAction = document.querySelector<HTMLButtonElement>('#parent-action')!
@@ -97,7 +99,7 @@ describe('modal cleanup after deactivation error', () => {
 
   it('reactivates the previous owner when deactivation throws before cleanup', async () => {
     const errors: unknown[] = []
-    const host = defineComponent({ components: { AccessibleModal }, data: () => ({ child: false }), template: `<div><AccessibleModal :visible="true" title="父窗口"><button>父操作</button></AccessibleModal><AccessibleModal v-if="child" :visible="true" title="子窗口"><button>子操作</button></AccessibleModal></div>` })
+    const host = ParentHost
     const wrapper = mount(host, { attachTo: document.body, global: { plugins: [ArcoVue], stubs: { transition: false }, config: { errorHandler: error => { errors.push(error) } } } })
     try {
       await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="父窗口"]')?.contains(document.activeElement)).toBe(true))
@@ -125,7 +127,7 @@ describe('modal cleanup after deactivation error', () => {
   })
 
   it('emits error without close on handleClose deactivation failure and preserves original activation error', async () => {
-    const host = defineComponent({ components: { AccessibleModal }, data: () => ({ parent: true, child: false }), template: `<div><AccessibleModal v-model:visible="parent" title="父窗口" :render-to-body="false"><button id="parent-btn">父操作</button></AccessibleModal><AccessibleModal v-model:visible="child" title="子窗口" :render-to-body="false"><button>子操作</button></AccessibleModal></div>` })
+    const host = ControlledHost
     const wrapper = mount(host, { attachTo: document.body, global: { plugins: [ArcoVue], stubs: { transition: false } } })
     const [parentModal, childModal] = wrapper.findAllComponents(AccessibleModal)
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="父窗口"]')?.contains(document.activeElement)).toBe(true))

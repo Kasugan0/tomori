@@ -686,6 +686,66 @@ describe('inspection reporting', () => {
     wrapper.unmount()
   })
 
+  it('replays the same manual ticket key after a lost response and remount', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    const keys: string[] = []
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/tickets') {
+        keys.push(String(config.headers.get('Idempotency-Key')))
+        if (keys.length === 1) throw new AxiosError('response lost', undefined, config)
+        const replay = await next(config)
+        replay.headers = new AxiosHeaders({ 'x-idempotent-replay': 'true' })
+        return replay
+      }
+      return next(config)
+    }
+    const first = await openInspection()
+    await first.wrapper.get('[data-testid="inspection-manual-mode-toggle"]').trigger('click')
+    await pick(first.wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
+    await first.wrapper.get('[data-testid="inspection-fault-desc-input"]').setValue('路灯已坏')
+    await first.wrapper.get('[data-testid="inspection-submit-btn"]').trigger('click')
+    await confirmDialog('提交故障工单确认', '确认提交')
+    first.wrapper.unmount()
+
+    const second = await openInspection()
+    expect((second.wrapper.get('[data-testid="inspection-fault-desc-input"]').element as HTMLTextAreaElement).value).toBe('路灯已坏')
+    await second.wrapper.get('[data-testid="inspection-submit-btn"]').trigger('click')
+    await confirmDialog('提交故障工单确认', '确认提交')
+    expect(keys).toEqual([expect.stringMatching(/^[A-Za-z0-9_-]{8,128}$/), keys[0]])
+    expect(second.router.currentRoute.value.path).toBe('/tickets/5')
+    second.wrapper.unmount()
+  })
+
+  it('consumes a manual draft when a successful response arrives after unmount', async () => {
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let release!: () => void
+    const waitForReply = new Promise<void>(resolve => { release = resolve })
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/tickets') await waitForReply
+      return next(config)
+    }
+    const first = await openInspection()
+    await first.wrapper.get('[data-testid="inspection-manual-mode-toggle"]').trigger('click')
+    await pick(first.wrapper, '[data-testid="inspection-pole-select"]', 'P-2 · 路口灯')
+    await first.wrapper.get('[data-testid="inspection-fault-desc-input"]').setValue('路灯已坏')
+    await first.wrapper.get('[data-testid="inspection-submit-btn"]').trigger('click')
+    await confirmDialog('提交故障工单确认', '确认提交')
+    expect(useInspectionStore(pinia).manualSubmissionPending).toBe(true)
+    first.wrapper.unmount()
+
+    const second = await openInspection()
+    expect(second.wrapper.get('[data-testid="inspection-submit-btn"]').attributes('disabled')).toBeDefined()
+    release()
+    await flushPromises()
+    expect(useInspectionStore(pinia).description).toBe('')
+    expect(useInspectionStore(pinia).manualMode).toBe(false)
+    expect(calls.filter(call => call.url === '/tickets')).toHaveLength(1)
+    expect(second.wrapper.get('[data-testid="inspection-submit-btn"]').attributes('disabled')).toBeDefined()
+    second.wrapper.unmount()
+  })
+
   it('keeps the manual draft after a duplicate response', async () => {
     ticketError = true
     const { wrapper, router } = await openInspection()

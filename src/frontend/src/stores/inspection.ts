@@ -6,8 +6,11 @@ import {
   analyzeAiCandidatesApi,
   createManualTicketJsonApi,
   createManualTicketMultipartApi,
+  type CreateManualTicketJsonPayload,
 } from '@/api/tickets'
 import { isApiError } from '@/shared/api'
+import { generateUuidV4 } from '@/shared/idempotency'
+import { sha256 } from '@/shared/sha256'
 import type {
   AiCandidatesResponseOut,
   CandidateDecision,
@@ -63,7 +66,22 @@ export const useInspectionStore = defineStore('inspection', () => {
   const auth = useAuthStore()
   const tickets = useTicketsStore()
   let analysisSequence = 0
+  let manualDraftRevision = 0
+  const pendingManualKeys = new Map<string, string>()
+  const completedManualTickets = new Map<string, FaultTicketOut>()
+  const manualSubmissionPending = ref(false)
+  const lastConsumedManualTicketId = ref<number | null>(null)
+
+  watch([
+    lightingPointId, facilityAssetId, faultType, title, description, manualNote, safetyFlag,
+    manualMode, files, evidences, draftTicket, hasAnalyzed, decisions,
+  ], () => { manualDraftRevision++ }, { deep: true, flush: 'sync' })
+
   watch(() => auth.sessionGeneration, () => {
+    pendingManualKeys.clear()
+    completedManualTickets.clear()
+    manualSubmissionPending.value = false
+    lastConsumedManualTicketId.value = null
     reset()
     lightingPointId.value = null
     regionId.value = null
@@ -263,7 +281,7 @@ export const useInspectionStore = defineStore('inspection', () => {
   }
 
   async function submitConfirmedOrManual(
-    idempotencyKey: string,
+    idempotencyKey?: string,
     onReplay?: () => void,
   ): Promise<FaultTicketOut> {
     if (draftTicket.value && manualMode.value && (tickets.ticketIntents[draftTicket.value.id] || tickets.recoverableOperations[draftTicket.value.id])) {
@@ -306,6 +324,10 @@ export const useInspectionStore = defineStore('inspection', () => {
       return result
     }
 
+    return submitManualTicket(idempotencyKey, onReplay)
+  }
+
+  function captureManualTicket(): { payload: CreateManualTicketJsonPayload; photos: readonly File[] } {
     if (!lightingPointId.value) {
       throw new Error('LIGHTING_POINT_REQUIRED')
     }
@@ -330,23 +352,75 @@ export const useInspectionStore = defineStore('inspection', () => {
           }
           return { evidence_id: item.evidenceId, candidate_id: item.candidate.candidate_id, decision: 'rejected' as const }
         })
-      return createManualTicketJsonApi({ ...basePayload, evidence_ids: evidences.value.map((ev) => ev.id), candidate_decisions: candidateDecisions }, idempotencyKey, onReplay)
+      return {
+        payload: { ...basePayload, evidence_ids: evidences.value.map((ev) => ev.id), candidate_decisions: candidateDecisions },
+        photos: [],
+      }
     }
 
-    if (files.value.length > 0) {
-      return createManualTicketMultipartApi(
-        { ...basePayload, files: files.value },
-        idempotencyKey,
-        onReplay,
-      )
-    }
+    if (files.value.length > 0) return { payload: basePayload, photos: [...files.value] }
 
     const evidenceIds = evidences.value.map((e) => e.id).filter((id) => typeof id === 'number')
-    return createManualTicketJsonApi(
-      { ...basePayload, evidence_ids: evidenceIds.length > 0 ? evidenceIds : undefined },
-      idempotencyKey,
-      onReplay,
-    )
+    return {
+      payload: { ...basePayload, evidence_ids: evidenceIds.length > 0 ? evidenceIds : undefined },
+      photos: [],
+    }
+  }
+
+  async function submitManualTicket(preferredKey?: string, onReplay?: () => void): Promise<FaultTicketOut> {
+    if (manualSubmissionPending.value) throw new Error('SUBMIT_IN_PROGRESS')
+    const { payload, photos } = captureManualTicket()
+    const session = auth.sessionGeneration
+    const revision = manualDraftRevision
+    manualSubmissionPending.value = true
+    lastConsumedManualTicketId.value = null
+
+    let fingerprint: string | undefined
+    try {
+      // Multipart replay identity follows server-side filename, byte digest and size in upload order.
+      const photoDigests = []
+      for (const photo of photos) {
+        const bytes = await photo.arrayBuffer()
+        const digest = globalThis.crypto?.subtle
+          ? new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes))
+          : sha256(new Uint8Array(bytes))
+        photoDigests.push([photo.name || 'upload', Array.from(digest), photo.size])
+      }
+      fingerprint = JSON.stringify([payload, photoDigests])
+      if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
+
+      let ticket = completedManualTickets.get(fingerprint)
+      if (ticket) {
+        onReplay?.()
+      } else {
+        const unusedPreferredKey = preferredKey && ![...pendingManualKeys.values()].includes(preferredKey)
+          ? preferredKey : undefined
+        const key = pendingManualKeys.get(fingerprint) ?? unusedPreferredKey ?? generateUuidV4()
+        pendingManualKeys.set(fingerprint, key)
+        ticket = photos.length > 0
+          ? await createManualTicketMultipartApi({ ...payload, files: [...photos] }, key, onReplay)
+          : await createManualTicketJsonApi(payload, key, onReplay)
+      }
+      if (session !== auth.sessionGeneration) throw new Error('STALE_SESSION')
+
+      pendingManualKeys.delete(fingerprint)
+      if (revision === manualDraftRevision) {
+        completedManualTickets.delete(fingerprint)
+        reset()
+        lastConsumedManualTicketId.value = ticket.id
+      } else {
+        completedManualTickets.set(fingerprint, ticket)
+      }
+      return ticket
+    } catch (error: unknown) {
+      if (fingerprint !== undefined && session === auth.sessionGeneration && isApiError(error) &&
+          ['IDEMPOTENCY_PAYLOAD_MISMATCH', 'IDEMPOTENCY_KEY_INVALID'].includes(error.error.code)) {
+        pendingManualKeys.delete(fingerprint)
+      }
+      throw error
+    } finally {
+      if (session === auth.sessionGeneration) manualSubmissionPending.value = false
+    }
   }
 
   // 草稿与候选绑定分析时的点位：更换点位必须显式作废分析产物
@@ -400,6 +474,8 @@ export const useInspectionStore = defineStore('inspection', () => {
     manualNote,
     safetyFlag,
     showReferenceBoxes,
+    manualSubmissionPending,
+    lastConsumedManualTicketId,
     photoError,
     visionFallback,
     analyzeInProgress,

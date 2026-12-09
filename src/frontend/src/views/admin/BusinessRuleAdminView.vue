@@ -272,45 +272,47 @@ onMounted(() => { banner.clear(); void load() })
       </section>
     </div>
     <AccessibleModal v-model:visible="dialog" :title="mode === 'version' ? `调整${information[selected].title}` : `编辑版本 ${base?.version}`" width="min(760px, 94vw)" :mask-closable="!saving" :esc-to-close="!saving" :closable="!saving" :render-to-body="false" @error="handleModalError">
-      <template #default="{ popupContainer }"><fieldset class="editor" :disabled="saving">
-        <p v-if="mode === 'version'" class="explain">基于{{ base ? `版本 ${base.version}` : '系统默认值' }}创建新版本。发布后立即生效，并停用同类当前版本。</p><p v-else class="explain">只能更改版本说明和启用状态；规则内容不能原地修改。</p><div v-if="error" role="alert" class="dialog-error">{{ error }}</div>
-        <template v-if="mode === 'version' && !rawEditing">
-          <template v-if="selected === 'grading_rules'">
-            <p class="explain">按顺序判断，每条规则只需满足其中一个情形；一个情形中的条件需要同时满足。</p><article v-for="(branch, bi) in list(draft.rules)" :key="bi" class="branch">
-              <div class="branch-head"><strong>第 {{ bi + 1 }} 条</strong><div><a-button  type="text" :disabled="bi === 0" @click="moveBranch(bi, -1)">上移</a-button><a-button  type="text" :disabled="bi === list(draft.rules).length - 1" @click="moveBranch(bi, 1)">下移</a-button><a-button  type="text" @click="setField('rules', list(draft.rules).filter((_, i) => i !== bi))">删除</a-button></div></div><div class="fields"><label>规则标识<a-input :model-value="String(obj(branch).rule_id ?? '')" :input-attrs="{ maxlength: 64 }" :disabled="saving" @input="(value: string) => editBranch(bi, 'rule_id', value)" /></label><label>命中后的优先级<a-select :model-value="String(obj(branch).priority ?? '')" :popup-container="popupContainer" :disabled="saving" @change="(value) => editBranch(bi, 'priority', value)"><a-option v-for="(label, code) in priority" :key="code" :value="code">{{ code }} {{ label }}</a-option></a-select></label></div>
-              <div v-for="(condition, ci) in list(obj(branch).any)" :key="ci" class="condition"><div class="branch-head"><strong>情形 {{ ci + 1 }}</strong><a-button type="text"  @click="editBranch(bi, 'any', list(obj(branch).any).filter((_, i) => i !== ci))">删除情形</a-button></div><div class="fields"><label>故障类型<a-select :model-value="String(obj(condition).fault_type ?? '')" :popup-container="popupContainer" :disabled="saving" @change="(value) => editCondition(bi, ci, 'fault_type', value)"><a-option value="">不限</a-option><a-option v-for="(label, code) in FAULT_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label><label>道路等级<a-select :model-value="String(obj(condition).road_level ?? '')" :popup-container="popupContainer" :disabled="saving" @change="(value) => editCondition(bi, ci, 'road_level', value)"><a-option value="">不限</a-option><a-option v-for="(label, code) in ROAD_LEVEL_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label><label>安全隐患<a-select :model-value="obj(condition).safety_flag === true ? 'true' : obj(condition).safety_flag === false ? 'false' : ''" :popup-container="popupContainer" :disabled="saving" @change="(value) => editCondition(bi, ci, 'safety_flag', value === '' ? '' : value === 'true')"><a-option value="">不限</a-option><a-option value="true">有</a-option><a-option value="false">无</a-option></a-select></label></div><fieldset v-for="group in [{ key: 'fault_type_in', title: '故障类型属于', options: FAULT_TYPE_LABELS }, { key: 'road_level_in', title: '道路等级属于', options: ROAD_LEVEL_LABELS }, { key: 'asset_importance_in', title: '设施重要度属于', options: { CRITICAL: '关键', HIGH: '重要', NORMAL: '普通' } }]" :key="group.key" class="check-group"><legend>{{ group.title }}（不选表示不限）</legend><a-checkbox v-for="(label, code) in group.options" :key="code" :model-value="list(obj(condition)[group.key]).includes(code)" :disabled="saving" @change="(checked) => toggleCondition(bi, ci, group.key, String(code), checked === true)">{{ label }}</a-checkbox></fieldset></div><a-button  type="text" @click="editBranch(bi, 'any', [...list(obj(branch).any), {}])">＋ 添加一种情形</a-button>
-            </article><a-button   @click="setField('rules', [...list(draft.rules), { rule_id: '', priority: 'P3', any: [{}] }])">添加分级规则</a-button><div class="fields"><label>未命中时的优先级<a-input model-value="P4 观察" disabled /></label><label>未命中时的规则标识<a-input :model-value="String(draft.default_rule_id ?? '')" :disabled="saving" @input="(value: string) => setField('default_rule_id', value)" /></label></div><p class="fine">规则标识用于记录命中结果，必须各不相同。其他字段会随原内容保留。</p>
-          </template>
-          <div v-else-if="selected === 'sla_policy'" class="fields">
-            <div class="fixed-field">
-              <span>维修截止时间</span>
-              <strong data-testid="sla-repair-hours">{{ statutoryRepairHours }} 小时</strong>
-              <small>法定时限，从确认工单起算，适用于全部优先级。</small>
-              <small v-if="hasLegacyRepairHours(base)">此时限用于新版本，旧版仍保留原值。</small>
+      <template #default="{ popupContainer }">
+        <fieldset class="editor" :disabled="saving">
+          <p v-if="mode === 'version'" class="explain">基于{{ base ? `版本 ${base.version}` : '系统默认值' }}创建新版本。发布后立即生效，并停用同类当前版本。</p><p v-else class="explain">只能更改版本说明和启用状态；规则内容不能原地修改。</p><div v-if="error" role="alert" class="dialog-error">{{ error }}</div>
+          <template v-if="mode === 'version' && !rawEditing">
+            <template v-if="selected === 'grading_rules'">
+              <p class="explain">按顺序判断，每条规则只需满足其中一个情形；一个情形中的条件需要同时满足。</p><article v-for="(branch, bi) in list(draft.rules)" :key="bi" class="branch">
+                <div class="branch-head"><strong>第 {{ bi + 1 }} 条</strong><div><a-button type="text" :disabled="bi === 0" @click="moveBranch(bi, -1)">上移</a-button><a-button type="text" :disabled="bi === list(draft.rules).length - 1" @click="moveBranch(bi, 1)">下移</a-button><a-button type="text" @click="setField('rules', list(draft.rules).filter((_, i) => i !== bi))">删除</a-button></div></div><div class="fields"><label>规则标识<a-input :model-value="String(obj(branch).rule_id ?? '')" :input-attrs="{ maxlength: 64 }" :disabled="saving" @input="(value: string) => editBranch(bi, 'rule_id', value)" /></label><label>命中后的优先级<a-select :model-value="String(obj(branch).priority ?? '')" :popup-container="popupContainer" :disabled="saving" @change="(value) => editBranch(bi, 'priority', value)"><a-option v-for="(label, code) in priority" :key="code" :value="code">{{ code }} {{ label }}</a-option></a-select></label></div>
+                <div v-for="(condition, ci) in list(obj(branch).any)" :key="ci" class="condition"><div class="branch-head"><strong>情形 {{ ci + 1 }}</strong><a-button type="text" @click="editBranch(bi, 'any', list(obj(branch).any).filter((_, i) => i !== ci))">删除情形</a-button></div><div class="fields"><label>故障类型<a-select :model-value="String(obj(condition).fault_type ?? '')" :popup-container="popupContainer" :disabled="saving" @change="(value) => editCondition(bi, ci, 'fault_type', value)"><a-option value="">不限</a-option><a-option v-for="(label, code) in FAULT_TYPE_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label><label>道路等级<a-select :model-value="String(obj(condition).road_level ?? '')" :popup-container="popupContainer" :disabled="saving" @change="(value) => editCondition(bi, ci, 'road_level', value)"><a-option value="">不限</a-option><a-option v-for="(label, code) in ROAD_LEVEL_LABELS" :key="code" :value="code">{{ label }}</a-option></a-select></label><label>安全隐患<a-select :model-value="obj(condition).safety_flag === true ? 'true' : obj(condition).safety_flag === false ? 'false' : ''" :popup-container="popupContainer" :disabled="saving" @change="(value) => editCondition(bi, ci, 'safety_flag', value === '' ? '' : value === 'true')"><a-option value="">不限</a-option><a-option value="true">有</a-option><a-option value="false">无</a-option></a-select></label></div><fieldset v-for="group in [{ key: 'fault_type_in', title: '故障类型属于', options: FAULT_TYPE_LABELS }, { key: 'road_level_in', title: '道路等级属于', options: ROAD_LEVEL_LABELS }, { key: 'asset_importance_in', title: '设施重要度属于', options: { CRITICAL: '关键', HIGH: '重要', NORMAL: '普通' } }]" :key="group.key" class="check-group"><legend>{{ group.title }}（不选表示不限）</legend><a-checkbox v-for="(label, code) in group.options" :key="code" :model-value="list(obj(condition)[group.key]).includes(code)" :disabled="saving" @change="(checked) => toggleCondition(bi, ci, group.key, String(code), checked === true)">{{ label }}</a-checkbox></fieldset></div><a-button type="text" @click="editBranch(bi, 'any', [...list(obj(branch).any), {}])">＋ 添加一种情形</a-button>
+              </article><a-button @click="setField('rules', [...list(draft.rules), { rule_id: '', priority: 'P3', any: [{}] }])">添加分级规则</a-button><div class="fields"><label>未命中时的优先级<a-input model-value="P4 观察" disabled /></label><label>未命中时的规则标识<a-input :model-value="String(draft.default_rule_id ?? '')" :disabled="saving" @input="(value: string) => setField('default_rule_id', value)" /></label></div><p class="fine">规则标识用于记录命中结果，必须各不相同。其他字段会随原内容保留。</p>
+            </template>
+            <div v-else-if="selected === 'sla_policy'" class="fields">
+              <div class="fixed-field">
+                <span>维修截止时间</span>
+                <strong data-testid="sla-repair-hours">{{ statutoryRepairHours }} 小时</strong>
+                <small>法定时限，从确认工单起算，适用于全部优先级。</small>
+                <small v-if="hasLegacyRepairHours(base)">此时限用于新版本，旧版仍保留原值。</small>
+              </div>
+              <label>响应截止时间（分钟）<a-input :model-value="String(numberValue(draft.response_minutes))" :input-attrs="{ type: 'number', min: 1, step: 1, 'data-testid': 'sla-response-minutes' }" placeholder="留空表示不单独设置" :disabled="saving" @input="(value: string) => setNumber('response_minutes', value, true)" /><small>留空为不单独设置，不要填写 0。</small></label>
+              <p class="fine">紧急告知时间等其他字段会原样保留。当前运行逻辑未读取紧急告知时间。</p>
             </div>
-            <label>响应截止时间（分钟）<a-input :model-value="String(numberValue(draft.response_minutes))" :input-attrs="{ type: 'number', min: 1, step: 1, 'data-testid': 'sla-response-minutes' }" placeholder="留空表示不单独设置" :disabled="saving" @input="(value: string) => setNumber('response_minutes', value, true)" /><small>留空为不单独设置，不要填写 0。</small></label>
-            <p class="fine">紧急告知时间等其他字段会原样保留。当前运行逻辑未读取紧急告知时间。</p>
-          </div>
-          <div v-else-if="selected === 'dispatch_scoring_weights'" class="fields"><label v-for="item in [{ key: 'workload', label: '工作负载权重' }, { key: 'skill', label: '技能匹配权重' }, { key: 'on_time_rate', label: '按时完成率权重' }]" :key="item.key">{{ item.label }}（%）<a-input :model-value="String(percentInput(obj(draft.weights)[item.key]))" :input-attrs="{ type: 'number', min: 0, max: 100, step: 0.01 }" :disabled="saving" @input="(value: string) => setWeight(item.key, value)" /></label><label>最多推荐人数<a-input :model-value="String(numberValue(draft.max_recommendations ?? 10))" :input-attrs="{ type: 'number', min: 1, max: 50, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('max_recommendations', value)" /><small>1 至 50 人；三个权重合计须为 100%。</small></label><p class="fine">超载惩罚系数会原样保留，当前推荐计算未读取该字段。</p></div>
-          <div v-else-if="selected === 'rework_policy'" class="fields"><label>最多正常返修轮次<a-input :model-value="String(numberValue(draft.max_rework_rounds))" :input-attrs="{ type: 'number', min: 1, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('max_rework_rounds', value)" /><small>超过此轮次后进入人工复核。</small></label></div><div v-else class="fields"><label>候选单未确认时限（小时）<a-input :model-value="String(numberValue(draft.ttl_hours))" :input-attrs="{ type: 'number', min: 1, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('ttl_hours', value)" /><small>超过时限后由后台扫描撤销。</small></label></div>
-        </template>
-        <details v-if="mode === 'version'" class="raw">
-          <summary>查看或编辑完整规则数据</summary>
-          <p class="fine">表单未展示的字段会保留。直接编辑数据适合熟悉规则结构的管理员。<template v-if="selected === 'sla_policy'">{{ fixedRepairHoursMessage }}</template></p>
-          <a-button v-if="!rawEditing" @click="rawText = JSON.stringify(draft, null, 2); rawEditing = true">编辑完整数据</a-button>
-          <template v-else>
-            <a-textarea v-model="rawText" class="json-input" :disabled="saving" :textarea-attrs="{ 'aria-label': '完整规则数据' }" />
-            <a-button @click="applyRaw">应用数据到表单</a-button>
-            <a-button v-if="selected === 'sla_policy'" type="text" @click="rawEditing = false; error = ''">放弃完整数据编辑</a-button>
+            <div v-else-if="selected === 'dispatch_scoring_weights'" class="fields"><label v-for="item in [{ key: 'workload', label: '工作负载权重' }, { key: 'skill', label: '技能匹配权重' }, { key: 'on_time_rate', label: '按时完成率权重' }]" :key="item.key">{{ item.label }}（%）<a-input :model-value="String(percentInput(obj(draft.weights)[item.key]))" :input-attrs="{ type: 'number', min: 0, max: 100, step: 0.01 }" :disabled="saving" @input="(value: string) => setWeight(item.key, value)" /></label><label>最多推荐人数<a-input :model-value="String(numberValue(draft.max_recommendations ?? 10))" :input-attrs="{ type: 'number', min: 1, max: 50, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('max_recommendations', value)" /><small>1 至 50 人；三个权重合计须为 100%。</small></label><p class="fine">超载惩罚系数会原样保留，当前推荐计算未读取该字段。</p></div>
+            <div v-else-if="selected === 'rework_policy'" class="fields"><label>最多正常返修轮次<a-input :model-value="String(numberValue(draft.max_rework_rounds))" :input-attrs="{ type: 'number', min: 1, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('max_rework_rounds', value)" /><small>超过此轮次后进入人工复核。</small></label></div><div v-else class="fields"><label>候选单未确认时限（小时）<a-input :model-value="String(numberValue(draft.ttl_hours))" :input-attrs="{ type: 'number', min: 1, step: 1 }" :disabled="saving" @input="(value: string) => setNumber('ttl_hours', value)" /><small>超过时限后由后台扫描撤销。</small></label></div>
           </template>
-          <pre v-if="!rawEditing">{{ JSON.stringify(draft, null, 2) }}</pre>
-        </details>
-        <template v-if="mode === 'meta'">
-          <a-checkbox v-model="active" :disabled="saving || (!base?.is_active && hasLegacyRepairHours(base))">启用此版本</a-checkbox>
-          <p v-if="hasLegacyRepairHours(base)" class="fine">{{ fixedRepairHoursMessage }}停用后，此旧版本不能再启用。</p>
-        </template>
-        <label class="description">{{ mode === 'version' ? '变更说明' : '版本说明' }}<a-input v-model="description" :input-attrs="{ maxlength: 512 }" :disabled="saving" placeholder="例如：调整维修人员推荐权重" /></label>
-      </fieldset></template><template #footer><a-button :disabled="saving" @click="dialog = false">取消</a-button> <a-button type="primary" :loading="saving" :disabled="saving" @click="save">{{ saving ? '正在保存…' : mode === 'version' ? '发布新版本' : '保存说明和状态' }}</a-button></template>
+          <details v-if="mode === 'version'" class="raw">
+            <summary>查看或编辑完整规则数据</summary>
+            <p class="fine">表单未展示的字段会保留。直接编辑数据适合熟悉规则结构的管理员。<template v-if="selected === 'sla_policy'">{{ fixedRepairHoursMessage }}</template></p>
+            <a-button v-if="!rawEditing" @click="rawText = JSON.stringify(draft, null, 2); rawEditing = true">编辑完整数据</a-button>
+            <template v-else>
+              <a-textarea v-model="rawText" class="json-input" :disabled="saving" :textarea-attrs="{ 'aria-label': '完整规则数据' }" />
+              <a-button @click="applyRaw">应用数据到表单</a-button>
+              <a-button v-if="selected === 'sla_policy'" type="text" @click="rawEditing = false; error = ''">放弃完整数据编辑</a-button>
+            </template>
+            <pre v-if="!rawEditing">{{ JSON.stringify(draft, null, 2) }}</pre>
+          </details>
+          <template v-if="mode === 'meta'">
+            <a-checkbox v-model="active" :disabled="saving || (!base?.is_active && hasLegacyRepairHours(base))">启用此版本</a-checkbox>
+            <p v-if="hasLegacyRepairHours(base)" class="fine">{{ fixedRepairHoursMessage }}停用后，此旧版本不能再启用。</p>
+          </template>
+          <label class="description">{{ mode === 'version' ? '变更说明' : '版本说明' }}<a-input v-model="description" :input-attrs="{ maxlength: 512 }" :disabled="saving" placeholder="例如：调整维修人员推荐权重" /></label>
+        </fieldset>
+      </template><template #footer><a-button :disabled="saving" @click="dialog = false">取消</a-button> <a-button type="primary" :loading="saving" :disabled="saving" @click="save">{{ saving ? '正在保存…' : mode === 'version' ? '发布新版本' : '保存说明和状态' }}</a-button></template>
     </AccessibleModal>
   </main>
 </template>

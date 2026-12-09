@@ -1,4 +1,4 @@
-import type { TicketStatus } from './types'
+import type { FaultTicketOut, TicketStatus } from './types'
 
 export function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return '—'
@@ -30,6 +30,16 @@ export function isDeadlinePast(iso: string | null | undefined): boolean {
   const ms = new Date(iso).getTime()
   if (Number.isNaN(ms)) return false
   return ms < Date.now()
+}
+
+export function getPassedSlaDeadlineStage(
+  ticket: Pick<FaultTicketOut, 'status' | 'response_deadline_at' | 'repair_deadline_at'>,
+): FaultTicketOut['overdue_stage'] {
+  const inResponseStage = ['PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH', 'DISPATCHED'].includes(ticket.status)
+  const inRepairStage = inResponseStage || ticket.status === 'IN_REPAIR' || ticket.status === 'MANUAL_REVIEW'
+  if (inRepairStage && isDeadlinePast(ticket.repair_deadline_at)) return 'REPAIR'
+  if (inResponseStage && isDeadlinePast(ticket.response_deadline_at)) return 'RESPONSE'
+  return null
 }
 
 export function formatOverdueDuration(iso: string | null | undefined): string {

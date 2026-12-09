@@ -461,9 +461,10 @@ describe('ticket SLA and dispatch retries', () => {
       return response
     }
     const { wrapper } = await openView()
-    const badge = wrapper.find('[data-testid="workorder-sla-overdue-badge"]')
-    if (stage) expect(badge.attributes('data-overdue-stage')).toBe(stage)
-    else expect(badge.exists()).toBe(false)
+    expect(wrapper.find('[data-testid="workorder-sla-overdue-badge"]').exists()).toBe(false)
+    const reminder = wrapper.find('[data-testid="workorder-sla-deadline-passed"]')
+    if (stage) expect(reminder.text()).toBe('响应截止时间已过')
+    else expect(reminder.exists()).toBe(false)
     if (state === 'PENDING_ACCEPTANCE') {
       const repairDeadline = wrapper.get('[data-testid="workorder-detail-repair-deadline"]')
       expect(repairDeadline.text()).toContain('2001')

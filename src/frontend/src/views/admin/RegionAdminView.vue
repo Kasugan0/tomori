@@ -237,39 +237,39 @@ onMounted(() => {
       @error="handleModalError"
     >
       <template #default="{ popupContainer }">
-      <p class="admin-dialog-intro">区域层级用于组织片区、道路与路段；区域编码创建后不可修改。</p>
-      <div class="dialog-grid dialog-grid--single">
-        <label>
-          <div class="field-label">区域编码</div>
-          <a-input v-model="form.region_code" :disabled="Boolean(editing) || saving" placeholder="如 WH-HGY-01" />
-        </label>
-        <label>
-          <div class="field-label">区域名称</div>
-          <a-input v-model="form.name" :disabled="saving" placeholder="如 洪山区-虎泉街" />
-        </label>
-        <label>
-          <div class="field-label">层级（1 片区 / 2 道路 / 3 路段）</div>
-          <a-input :model-value="Number.isNaN(form.level) ? '' : String(form.level)" :input-attrs="{ type: 'number', min: 1, max: 3, step: 1 }" :disabled="saving" @input="(value: string) => { form.level = value.trim() === '' ? NaN : Number(value) }" />
-        </label>
-        <label>
-          <span class="field-label">上级区域（可选）</span>
-          <a-select
-            :model-value="form.parent_region_id ?? undefined"
-            allow-clear
-            :disabled="saving"
-            :popup-container="popupContainer"
-            placeholder="无上级区域"
-            @change="(value) => { form.parent_region_id = typeof value === 'number' ? value : null }"
-          >
-            <a-option v-for="cand in parentCandidates" :key="cand.id" :value="cand.id">{{ cand.name }} ({{ cand.region_code }})</a-option>
-          </a-select>
-        </label>
-        <label>
-          <div class="field-label">说明</div>
-          <a-textarea v-model="form.description" :disabled="saving" />
-        </label>
-        <a-checkbox v-if="editing" v-model="form.is_active" :disabled="saving">启用该区域（停用后禁止向此区域新派单）</a-checkbox>
-      </div>
+        <p class="admin-dialog-intro">区域层级用于组织片区、道路与路段；区域编码创建后不可修改。</p>
+        <div class="dialog-grid dialog-grid--single">
+          <label>
+            <div class="field-label">区域编码</div>
+            <a-input v-model="form.region_code" :disabled="Boolean(editing) || saving" placeholder="如 WH-HGY-01" />
+          </label>
+          <label>
+            <div class="field-label">区域名称</div>
+            <a-input v-model="form.name" :disabled="saving" placeholder="如 洪山区-虎泉街" />
+          </label>
+          <label>
+            <div class="field-label">层级（1 片区 / 2 道路 / 3 路段）</div>
+            <a-input :model-value="Number.isNaN(form.level) ? '' : String(form.level)" :input-attrs="{ type: 'number', min: 1, max: 3, step: 1 }" :disabled="saving" @input="(value: string) => { form.level = value.trim() === '' ? NaN : Number(value) }" />
+          </label>
+          <label>
+            <span class="field-label">上级区域（可选）</span>
+            <a-select
+              :model-value="form.parent_region_id ?? undefined"
+              allow-clear
+              :disabled="saving"
+              :popup-container="popupContainer"
+              placeholder="无上级区域"
+              @change="(value) => { form.parent_region_id = typeof value === 'number' ? value : null }"
+            >
+              <a-option v-for="cand in parentCandidates" :key="cand.id" :value="cand.id">{{ cand.name }} ({{ cand.region_code }})</a-option>
+            </a-select>
+          </label>
+          <label>
+            <div class="field-label">说明</div>
+            <a-textarea v-model="form.description" :disabled="saving" />
+          </label>
+          <a-checkbox v-if="editing" v-model="form.is_active" :disabled="saving">启用该区域（停用后禁止向此区域新派单）</a-checkbox>
+        </div>
       </template>
       <template #footer>
         <a-button :disabled="saving" @click="dialogVisible = false">取消</a-button>

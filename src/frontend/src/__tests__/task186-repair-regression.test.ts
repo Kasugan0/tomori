@@ -6,6 +6,7 @@ import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import RepairDetailView from '@/views/repair/RepairDetailView.vue'
 import { apiClient } from '@/shared/api'
+import { useAuthStore } from '@/stores/auth'
 import { useDispatchesStore } from '@/stores/dispatches'
 import type { DispatchRecordOut } from '@/shared/types'
 
@@ -33,21 +34,22 @@ function response(config: InternalAxiosRequestConfig, data: unknown): AxiosRespo
 
 const originalAdapter = apiClient.defaults.adapter
 const safetyIds = ['power-isolated', 'voltage-verified-zero', 'insulation-intact', 'grounding-connected', 'ppe-worn']
+const technicianId = 7
 const dispatches = [
-  { id: 1, ticket_id: 11, status: 'ACCEPTED', region_id: 1, ticket_no: 'T-11' },
-  { id: 2, ticket_id: 22, status: 'ACCEPTED', region_id: 1, ticket_no: 'T-22' },
+  { id: 1, ticket_id: 11, status: 'ACCEPTED', technician_account_id: technicianId, region_id: 1, ticket_no: 'T-11' },
+  { id: 2, ticket_id: 22, status: 'ACCEPTED', technician_account_id: technicianId, region_id: 1, ticket_no: 'T-22' },
 ] as DispatchRecordOut[]
 
 function page(items: DispatchRecordOut[]) {
   return { items, total: items.length, page: 1, page_size: 100 }
 }
 
-function ticket(id: number, title: string) {
-  return { id, title, evidences: [], status: 'IN_REPAIR' }
+function ticket(id: number, title: string, records = dispatches.filter(dispatch => dispatch.ticket_id === id), repairProcesses: ReturnType<typeof process>[] = []) {
+  return { id, title, evidences: [], status: 'IN_REPAIR', dispatches: records, repair_processes: repairProcesses }
 }
 
 function process(id: number, repairSummary: string) {
-  return { id, dispatch_record_id: 1, arrived_at: '2026-01-01T00:00:00Z', electrical_safety_checked: true, safety_note: '安全记录', root_cause: null, repair_summary: repairSummary }
+  return { id, dispatch_record_id: 1, ticket_id: 11, technician_account_id: technicianId, arrived_at: '2026-01-01T00:00:00Z', electrical_safety_checked: true, safety_note: '安全记录', root_cause: null, repair_summary: repairSummary }
 }
 
 function ordinaryResponse(config: InternalAxiosRequestConfig) {
@@ -55,7 +57,6 @@ function ordinaryResponse(config: InternalAxiosRequestConfig) {
   if (config.url === '/dispatches') return response(config, page(dispatches))
   if (config.url === '/tickets/11') return response(config, ticket(11, '当前 A 工单'))
   if (config.url === '/tickets/22') return response(config, ticket(22, 'B 工单'))
-  if (config.url === '/repair-processes') return response(config, { items: [] })
   throw new Error(`unexpected request: ${config.method} ${config.url}`)
 }
 
@@ -69,10 +70,17 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-async function openDetail(records = dispatches) {
+async function openDetail() {
   const pinia = createPinia()
+  const technician = useAuthStore(pinia)
+  technician.account = {
+    id: technicianId, username: 'technician', full_name: '维修员', employee_no: null,
+    phone: null, email: null, status: 'ACTIVE', role_code: 'TECHNICIAN', skills: [],
+    max_active_dispatch: 5, token_version: 0, manager_account_id: null,
+    last_login_at: null, created_at: '2026-01-01T00:00:00Z',
+  }
   const store = useDispatchesStore(pinia)
-  store.myDispatches = [...records]
+  store.myDispatches = [...dispatches]
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/repairs/:dispatchId', component: RepairDetailView },
   ] })
@@ -103,8 +111,11 @@ describe('task186 repair deadline ownership', () => {
     { status: 'COMPLETED', accept: '2026-12-02T06:00:00Z', repair: '2026-12-02T05:00:00Z', acceptOverdue: false, repairOverdue: false },
   ] as const)('marks each applicable deadline independently for $status / $accept / $repair', async ({ status, accept, repair, acceptOverdue, repairOverdue }) => {
     vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-02T07:00:00Z'))
-    apiClient.defaults.adapter = config => Promise.resolve(ordinaryResponse(config))
-    const { wrapper } = await openDetail([{ ...dispatches[0], status, accept_deadline_at: accept, repair_deadline_at: repair }])
+    const dispatch = { ...dispatches[0], status, accept_deadline_at: accept, repair_deadline_at: repair }
+    apiClient.defaults.adapter = config => Promise.resolve(config.url === '/tickets/11'
+      ? response(config, ticket(11, 'A 工单', [dispatch]))
+      : ordinaryResponse(config))
+    const { wrapper } = await openDetail()
     const deadlines = wrapper.findAll('.deadline-facts > .meta-item')
     expect(deadlines).toHaveLength(2)
     const acceptField = deadlines[0]
@@ -124,10 +135,11 @@ describe('task186 repair deadline ownership', () => {
 
   it('uses the displayed ticket repair deadline when the dispatch has no repair deadline', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-02T07:00:00Z'))
+    const dispatch = { ...dispatches[0], accept_deadline_at: '2026-12-02T09:00:00Z', repair_deadline_at: null }
     apiClient.defaults.adapter = config => Promise.resolve(config.url === '/tickets/11'
-      ? response(config, { ...ticket(11, 'A 工单'), repair_deadline_at: '2026-12-02T05:00:00Z' })
+      ? response(config, { ...ticket(11, 'A 工单', [dispatch]), repair_deadline_at: '2026-12-02T05:00:00Z' })
       : ordinaryResponse(config))
-    const { wrapper } = await openDetail([{ ...dispatches[0], accept_deadline_at: '2026-12-02T09:00:00Z', repair_deadline_at: null }])
+    const { wrapper } = await openDetail()
     const deadlines = wrapper.findAll('.deadline-facts > .meta-item')
     expect(deadlines[0].find('.overdue-text').exists()).toBe(false)
     expect(deadlines[1].get('.overdue-text').text()).toContain('（已超时 2 小时 0 分）')
@@ -138,14 +150,11 @@ describe('task186 repair deadline ownership', () => {
 describe('task186 repair request ownership', () => {
   it.each(['success', 'failure'] as const)('keeps the latest A pending after the first A %s and finally have completed', async outcome => {
     const oldTicket = controlledResponse()
-    const oldProcesses = controlledResponse()
     const latestTicket = controlledResponse()
     let phase: 'initial' | 'old' | 'latest' = 'initial'
     apiClient.defaults.adapter = config => {
       if (phase === 'old' && config.url === '/tickets/11') return oldTicket.request(config)
-      if (phase === 'old' && config.url === '/repair-processes' && config.params?.ticket_id === 11) return oldProcesses.request(config)
       if (phase === 'latest' && config.url === '/tickets/11') return latestTicket.request(config)
-      if (phase === 'latest' && config.url === '/repair-processes' && config.params?.ticket_id === 11) return Promise.resolve(response(config, { items: [process(502, '当前 A 维修记录')] }))
       return Promise.resolve(ordinaryResponse(config))
     }
     const { wrapper, router, reload, refreshButton } = await openDetail()
@@ -160,8 +169,7 @@ describe('task186 repair request ownership', () => {
     await router.push('/repairs/1')
     await flushPromises()
     expect(refreshButton().attributes('disabled')).toBeDefined()
-    oldProcesses.succeed({ items: [process(501, '最初 A 维修记录')] })
-    if (outcome === 'success') oldTicket.succeed(ticket(11, '最初 A 工单'))
+    if (outcome === 'success') oldTicket.succeed(ticket(11, '最初 A 工单', [dispatches[0]], [process(501, '最初 A 维修记录')]))
     else oldTicket.fail()
     await oldLoad
     await flushPromises()
@@ -170,7 +178,7 @@ describe('task186 repair request ownership', () => {
     expect(wrapper.text()).not.toContain('最初 A 工单')
     expect(wrapper.text()).not.toContain('最初 A 维修记录')
     expect(wrapper.text()).not.toContain('加载维修详情失败')
-    latestTicket.succeed(ticket(11, '切回后的 A 工单'))
+    latestTicket.succeed(ticket(11, '切回后的 A 工单', [{ ...dispatches[0], status: 'COMPLETED' }], [process(502, '当前 A 维修记录')]))
     await flushPromises()
     expect(refreshButton().attributes('disabled')).toBeUndefined()
     expect(wrapper.text()).toContain('切回后的 A 工单')
@@ -179,53 +187,46 @@ describe('task186 repair request ownership', () => {
     expect(wrapper.text()).not.toContain('最初 A 维修记录')
   })
 
-  it.each(['success', 'failure'] as const)('does not let the first uncached fetchMine %s or finally end a later A lookup', async outcome => {
+  it.each(['success', 'failure'] as const)('ignores the first single dispatch lookup %s during A → B → A', async outcome => {
     const firstLookup = controlledResponse()
     const latestLookup = controlledResponse()
-    let lookups = 0
-    const ticketRequests: string[] = []
+    const reads: Array<string | undefined> = []
+    let aLookups = 0
     apiClient.defaults.adapter = config => {
-      if (config.url === '/dispatches') {
-        lookups++
-        if (lookups === 1) return firstLookup.request(config)
-        if (lookups === 2) return Promise.resolve(response(config, page([dispatches[1]])))
-        if (lookups === 3) return latestLookup.request(config)
-        throw new Error('unexpected extra dispatch lookup')
+      if (config.url !== '/health') reads.push(config.url)
+      if (config.url === '/dispatches/1') {
+        return (++aLookups === 1 ? firstLookup : latestLookup).request(config)
       }
-      if (config.url?.startsWith('/tickets/')) ticketRequests.push(config.url)
+      if (config.url === '/dispatches/2') return Promise.resolve(response(config, dispatches[1]))
       return Promise.resolve(ordinaryResponse(config))
     }
     const { wrapper, router, store, reload, refreshButton } = await openDetail()
     store.myDispatches = []
     const oldLoad = reload()
     await flushPromises()
-    expect(lookups).toBe(1)
-    expect(store.loading).toBe(true)
+    expect(reads).toEqual(['/tickets/11', '/dispatches/1'])
+    expect(refreshButton().attributes('disabled')).toBeDefined()
     await router.push('/repairs/2')
     await flushPromises()
     expect(wrapper.text()).toContain('B 工单')
     await router.push('/repairs/1')
     await flushPromises()
-    expect(lookups).toBe(3)
-    expect(wrapper.text()).toContain('正在加载维修任务')
-    if (outcome === 'success') firstLookup.succeed(page([{ ...dispatches[0], ticket_title: '最初 A 派工摘要' }]))
+    expect(reads).toEqual(['/tickets/11', '/dispatches/1', '/dispatches/2', '/tickets/22', '/dispatches/1'])
+    expect(wrapper.text()).toContain('正在加载维修任务（派工单 #1）')
+    if (outcome === 'success') firstLookup.succeed({ ...dispatches[0], ticket_id: 99 })
     else firstLookup.fail()
     await oldLoad
     await flushPromises()
-    expect(store.loading).toBe(true)
     expect(refreshButton().attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('正在加载维修任务')
-    expect(wrapper.text()).not.toContain('最初 A 派工摘要')
+    expect(wrapper.text()).toContain('正在加载维修任务（派工单 #1）')
     expect(wrapper.text()).not.toContain('未找到对应的派工记录')
     expect(wrapper.text()).not.toContain('加载维修详情失败')
-    expect(ticketRequests).toEqual(['/tickets/11', '/tickets/22'])
-    latestLookup.succeed(page([dispatches[0]]))
+    expect(reads).toEqual(['/tickets/11', '/dispatches/1', '/dispatches/2', '/tickets/22', '/dispatches/1'])
+    latestLookup.succeed(dispatches[0])
     await flushPromises()
-    expect(store.loading).toBe(false)
     expect(refreshButton().attributes('disabled')).toBeUndefined()
     expect(wrapper.text()).toContain('当前 A 工单')
-    expect(ticketRequests).toEqual(['/tickets/11', '/tickets/22', '/tickets/11'])
-    expect(store.myDispatches).toEqual([dispatches[0]])
+    expect(reads).toEqual(['/tickets/11', '/dispatches/1', '/dispatches/2', '/tickets/22', '/dispatches/1', '/tickets/11'])
   })
 })
 
@@ -241,6 +242,7 @@ describe('task186 repair material payload', () => {
         return Promise.resolve(response(config, { dispatch: { ...dispatches[0], status: 'COMPLETED' }, ticket: { id: 11, status: 'PENDING_ACCEPTANCE' }, repair_process_id: 1, material_usage_ids: [1] }))
       }
       if (completed && config.url === '/dispatches') return Promise.resolve(response(config, page([{ ...dispatches[0], status: 'COMPLETED' }])))
+      if (completed && config.url === '/tickets/11') return Promise.resolve(response(config, { ...ticket(11, '当前 A 工单', [{ ...dispatches[0], status: 'COMPLETED' }], [process(1, '更换驱动')]), status: 'PENDING_ACCEPTANCE' }))
       return Promise.resolve(ordinaryResponse(config))
     }
     const { wrapper } = await openDetail()
@@ -291,6 +293,7 @@ describe('task186 repair material payload', () => {
         return Promise.resolve(response(config, { dispatch: { ...dispatches[0], status: 'COMPLETED' }, ticket: { id: 11, status: 'PENDING_ACCEPTANCE' }, repair_process_id: 1, material_usage_ids: [1, 2] }))
       }
       if (completed && config.url === '/dispatches') return Promise.resolve(response(config, page([{ ...dispatches[0], status: 'COMPLETED' }, dispatches[1]])))
+      if (completed && config.url === '/tickets/11') return Promise.resolve(response(config, { ...ticket(11, '当前 A 工单', [{ ...dispatches[0], status: 'COMPLETED' }], [process(1, '更换驱动')]), status: 'PENDING_ACCEPTANCE' }))
       return Promise.resolve(ordinaryResponse(config))
     }
     const { wrapper } = await openDetail()

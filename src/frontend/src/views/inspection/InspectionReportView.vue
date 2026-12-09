@@ -95,7 +95,6 @@ const effectiveLimits = computed(() => uploadLimits.limits && ({
 }))
 
 const analyzeSubmit = shallowRef(useIdempotentSubmit())
-const ticketSubmit = shallowRef(useIdempotentSubmit())
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const activeEvidenceIndex = ref(0)
@@ -150,7 +149,6 @@ watch(() => authStore.sessionGeneration, () => {
   assetSyncInProgress.value = false
   if (fileInputRef.value) fileInputRef.value.value = ''
   analyzeSubmit.value = useIdempotentSubmit()
-  ticketSubmit.value = useIdempotentSubmit()
   const isCurrent = captureContext()
   void nextTick().then(() => {
     if (isCurrent() && authStore.isAuthenticated) void loadUploadLimits()
@@ -175,7 +173,6 @@ watch(() => store.lightingPointId, (pointId) => {
   editingItem.value = null
   submitting.value = false
   submittedSuccess.value = false
-  ticketSubmit.value = useIdempotentSubmit()
 }, { flush: 'sync' })
 watch(() => [
   store.lightingPointId, store.facilityAssetId, store.faultType, store.title,
@@ -311,7 +308,7 @@ const canAnalyze = computed<boolean>(
 )
 
 const canSubmit = computed<boolean>(() => {
-  if (draftActionsLocked.value || submitting.value || ticketSubmit.value.isSubmitting.value || assetSyncInProgress.value) return false
+  if (draftActionsLocked.value || submitting.value || store.manualSubmissionPending || assetSyncInProgress.value) return false
   if (!store.lightingPointId) return false
   if (store.files.length && (!uploadLimits.canUpload || !effectiveLimits.value || store.files.length > effectiveLimits.value.maxFiles || store.files.some(file => file.size > effectiveLimits.value!.maxBytes))) return false
   if (store.hasQualityFail) return false
@@ -366,26 +363,6 @@ watch(
   () => {
     analyzeSubmit.value.resetKey()
   },
-)
-
-watch(
-  () => [
-    store.lightingPointId,
-    store.facilityAssetId,
-    store.faultType,
-    store.title,
-    store.description,
-    store.manualNote,
-    store.safetyFlag,
-    store.manualMode,
-    store.files,
-    store.selectedMainFaultType,
-    JSON.stringify(store.decisions),
-  ],
-  () => {
-    ticketSubmit.value.resetKey()
-  },
-  { flush: 'sync' },
 )
 
 onMounted(async () => {
@@ -520,7 +497,6 @@ function removeSelectedFile(idx: number): void {
     fileInputRef.value.value = ''
   }
   analyzeSubmit.value.resetKey()
-  ticketSubmit.value.resetKey()
 }
 
 async function handleAnalyze(): Promise<void> {
@@ -735,7 +711,6 @@ async function handleSubmit(): Promise<void> {
   const revision = contextRevision
   const point = pointRevision
   const draftId = store.draftTicket?.id
-  const submitter = ticketSubmit.value
   const confirmedCount = store.faultCandidates.filter((c) => c.decision === 'confirmed').length
   const modifiedCount = store.faultCandidates.filter((c) => c.decision === 'modified').length
   const rejectedCount = store.faultCandidates.filter((c) => c.decision === 'rejected').length
@@ -754,30 +729,24 @@ async function handleSubmit(): Promise<void> {
   if (!confirmed || !isCurrent() || revision !== contextRevision || !canSubmit.value) return
   if (!store.manualMode && !allowsTicketAction('confirm', store.draftTicket, Date.now())) return
 
+  const manual = store.manualMode
   submitting.value = true
+  let replayed = false
   try {
-    const created = await submitter.run((key, markReplayed) =>
-      store.submitConfirmedOrManual(key, markReplayed),
-    )
-    if (!isCurrent() || point !== pointRevision || revision !== contextRevision) return
+    const created = await store.submitConfirmedOrManual(undefined, () => { replayed = true })
+    if (!isCurrent() || point !== pointRevision || (manual
+      ? store.lastConsumedManualTicketId !== created.id
+      : revision !== contextRevision)) return
     submittedSuccess.value = true
     Message.success(
-      submitter.lastReplayed.value
+      replayed
         ? `工单 ${created.ticket_no} 已存在（幂等重放）`
         : `工单 ${created.ticket_no} 已提交`,
     )
-    store.reset()
+    if (!manual) store.reset()
     await router.push(`/tickets/${created.id}`)
   } catch (err: unknown) {
     if (isCurrent() && draftId != null) reconcileFencedDraft(draftId, err)
-    if (
-      isCurrent() && point === pointRevision && isApiError(err) &&
-      (err.error.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH' ||
-        err.error.code === 'DUPLICATE_ACTIVE_TICKET' ||
-        err.error.code === 'IDEMPOTENCY_KEY_INVALID')
-    ) {
-      submitter.resetKey()
-    }
   } finally {
     if (isCurrent() && point === pointRevision) submitting.value = false
   }
@@ -1217,7 +1186,7 @@ async function handleSubmit(): Promise<void> {
           :disabled="!canSubmit"
           @click="handleSubmit"
         >
-          {{ submitting || ticketSubmit.isSubmitting.value ? '提交中...' : store.manualMode ? '提交人工报障单' : '确认候选并提交工单' }}
+          {{ submitting || store.manualSubmissionPending ? '提交中...' : store.manualMode ? '提交人工报障单' : '确认候选并提交工单' }}
         </a-button>
         <span v-if="!canSubmit && submitGateHint" class="hint-text">
           {{ submitGateHint }}

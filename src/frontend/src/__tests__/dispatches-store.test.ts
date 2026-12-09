@@ -26,6 +26,41 @@ describe('dispatches store', () => {
     expect(store.loading).toBe(false)
   })
 
+  it.each([undefined, 'PENDING_ACCEPT'] as const)('keeps newer detail records when an older list finishes (status=%s)', async status => {
+    const pending = { id: 3, ticket_id: 9, technician_account_id: 2, status: 'PENDING_ACCEPT' } as (ReturnType<typeof useDispatchesStore>['myDispatches'])[number]
+    const accepted = { ...pending, status: 'ACCEPTED' } as const
+    const another = { ...pending, id: 4 }
+    const discovered = { ...accepted, id: 5 }
+    const requests: unknown[] = []
+    let releaseList!: (items: typeof pending[]) => void
+    const staleList = new Promise<typeof pending[]>(resolve => { releaseList = resolve })
+    apiClient.defaults.adapter = async config => {
+      requests.push(config.params)
+      const items = requests.length === 1 ? await staleList : [another]
+      return { data: { items, total: items.length, page: 1, page_size: 100 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+
+    const store = useDispatchesStore()
+    store.myDispatches = [pending]
+    const params = { status, ticket_id: 9, technician_account_id: 2 }
+    const refresh = store.fetchMine(params)
+    expect(store.loading).toBe(true)
+    // The repair detail replaces the cached record or inserts one discovered by a cold read.
+    store.myDispatches[0] = accepted
+    store.myDispatches.push(discovered)
+    releaseList([another, pending])
+    await refresh
+
+    const expected = status ? [another] : [another, accepted, discovered]
+    expect(store.myDispatches).toEqual(expected)
+    expect(store.total).toBe(expected.length)
+    expect(store.loading).toBe(false)
+
+    await store.fetchMine(params)
+    expect(store.myDispatches).toEqual([another])
+    expect(requests).toEqual(Array.from({ length: 2 }, () => ({ ...params, page: 1, page_size: 100 })))
+  })
+
   it('retains a successful accept if refreshing the list fails', async () => {
     const requests: string[] = []
     apiClient.defaults.adapter = async config => {

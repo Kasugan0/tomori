@@ -137,12 +137,12 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
       <div class="urgent-grid">
         <router-link v-for="card in urgentCards" :key="card.key" :to="card.target" class="summary-card is-urgent" :class="`tone-${card.tone}`" :data-testid="`dashboard-summary-card-${card.key}`">
           <a-card class="summary-card-inner" :bordered="false">
-          <div class="summary-head">
-            <span class="summary-label">{{ card.label }}</span>
-            <span class="summary-go">查看</span>
-          </div>
-          <div class="summary-value">{{ loading ? '—' : card.value }}</div>
-          <div class="summary-hint">{{ card.hint }}</div>
+            <div class="summary-head">
+              <span class="summary-label">{{ card.label }}</span>
+              <span class="summary-go">查看</span>
+            </div>
+            <div class="summary-value">{{ loading ? '—' : card.value }}</div>
+            <div class="summary-hint">{{ card.hint }}</div>
           </a-card>
         </router-link>
       </div>
@@ -156,12 +156,12 @@ onMounted(() => { bannerStore.clear(); void loadSummary() })
       <div class="flow-grid">
         <router-link v-for="card in flowCards" :key="card.key" :to="card.target" class="summary-card" :class="`tone-${card.tone}`" :data-testid="`dashboard-summary-card-${card.key}`">
           <a-card class="summary-card-inner" :bordered="false">
-          <div class="summary-head">
-            <span class="summary-label">{{ card.label }}</span>
-            <span class="summary-go">查看</span>
-          </div>
-          <div class="summary-value is-compact">{{ loading ? '—' : card.value }}</div>
-          <div class="summary-hint">{{ card.hint }}</div>
+            <div class="summary-head">
+              <span class="summary-label">{{ card.label }}</span>
+              <span class="summary-go">查看</span>
+            </div>
+            <div class="summary-value is-compact">{{ loading ? '—' : card.value }}</div>
+            <div class="summary-hint">{{ card.hint }}</div>
           </a-card>
         </router-link>
       </div>

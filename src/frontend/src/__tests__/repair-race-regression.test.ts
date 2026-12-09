@@ -7,6 +7,7 @@ import RepairDetailView from '@/views/repair/RepairDetailView.vue'
 import { apiClient } from '@/shared/api'
 import { validateStaticImageFiles, type UploadValidationResult } from '@/shared/upload'
 import { pinia } from '@/stores/pinia'
+import { useAuthStore } from '@/stores/auth'
 import { useDispatchesStore } from '@/stores/dispatches'
 import type { DispatchRecordOut } from '@/shared/types'
 
@@ -26,19 +27,28 @@ function response(config: InternalAxiosRequestConfig, data: unknown): AxiosRespo
 }
 
 const previousAdapter = apiClient.defaults.adapter
+const technicianId = 7
 const dispatches = [
-  { id: 1, ticket_id: 11, status: 'ACCEPTED', region_id: 1, ticket_no: 'T-11' },
-  { id: 2, ticket_id: 22, status: 'ACCEPTED', region_id: 1, ticket_no: 'T-22' },
+  { id: 1, ticket_id: 11, status: 'ACCEPTED', technician_account_id: technicianId, region_id: 1, ticket_no: 'T-11' },
+  { id: 2, ticket_id: 22, status: 'ACCEPTED', technician_account_id: technicianId, region_id: 1, ticket_no: 'T-22' },
 ] as DispatchRecordOut[]
 
 beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
+  const technician = useAuthStore(pinia)
+  technician.account = {
+    id: technicianId, username: 'technician', full_name: '维修员', employee_no: null,
+    phone: null, email: null, status: 'ACTIVE', role_code: 'TECHNICIAN', skills: [],
+    max_active_dispatch: 5, token_version: 0, manager_account_id: null,
+    last_login_at: null, created_at: '2026-01-01T00:00:00Z',
+  }
   useDispatchesStore(pinia).myDispatches = [...dispatches]
   vi.mocked(validateStaticImageFiles).mockResolvedValue({ valid: true })
 })
 
 afterEach(() => {
+  useAuthStore(pinia).clearSession()
   apiClient.defaults.adapter = previousAdapter
   useDispatchesStore(pinia).myDispatches = []
   vi.restoreAllMocks()
@@ -55,11 +65,14 @@ async function openDetail() {
   return { wrapper, router }
 }
 
+function ticketDetail(dispatch: DispatchRecordOut, title: string) {
+  return { id: dispatch.ticket_id, title, status: 'IN_REPAIR', evidences: [], dispatches: [dispatch], repair_processes: [] }
+}
+
 function ordinaryAdapter(config: InternalAxiosRequestConfig) {
   if (config.url === '/health') return response(config, { upload_limits: { max_files: 2, max_file_bytes: 100, ai_request_timeout_ms: 1000 } })
-  if (config.url === '/tickets/11') return response(config, { id: 11, title: '旧工单', evidences: [] })
-  if (config.url === '/tickets/22') return response(config, { id: 22, title: '新工单', evidences: [] })
-  if (config.url === '/repair-processes') return response(config, { items: [] })
+  if (config.url === '/tickets/11') return response(config, ticketDetail(dispatches[0], '旧工单'))
+  if (config.url === '/tickets/22') return response(config, ticketDetail(dispatches[1], '新工单'))
   throw new Error(`unexpected request: ${config.url}`)
 }
 
@@ -126,11 +139,79 @@ describe('repair detail context regression', () => {
     await router.push('/repairs/2')
     await flushPromises()
     expect(wrapper.text()).toContain('新工单')
-    old.resolve(response(oldConfig!, { id: 11, title: '旧工单', evidences: [] }))
+    old.resolve(response(oldConfig!, ticketDetail({ ...dispatches[0], status: 'PENDING_ACCEPT' }, '旧工单')))
     await flushPromises()
     expect(wrapper.text()).toContain('新工单')
     expect(wrapper.text()).not.toContain('旧工单')
     expect(wrapper.text()).toContain('派工单 #2')
+    expect(wrapper.find('[data-testid="repair-accept-btn"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('discards an old technician response after a session switch on the same route', async () => {
+    const old = deferred<AxiosResponse>()
+    let oldConfig: InternalAxiosRequestConfig | undefined
+    let detailRequests = 0
+    const nextDispatch = { ...dispatches[0], technician_account_id: 8 }
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/dispatches/1') return response(config, nextDispatch)
+      if (config.url === '/tickets/11') {
+        if (++detailRequests === 1) {
+          oldConfig = config
+          return old.promise
+        }
+        return response(config, ticketDetail(nextDispatch, '新会话工单'))
+      }
+      return ordinaryAdapter(config)
+    }
+    const { wrapper } = await openDetail()
+    await flushPromises()
+    expect(oldConfig).toBeDefined()
+    const auth = useAuthStore(pinia)
+    auth.account = { ...auth.account!, id: 8 }
+    auth.sessionGeneration++
+    await flushPromises()
+    expect(wrapper.text()).toContain('新会话工单')
+    old.resolve(response(oldConfig!, ticketDetail({ ...dispatches[0], status: 'PENDING_ACCEPT' }, '旧会话工单')))
+    await flushPromises()
+    expect(wrapper.text()).toContain('新会话工单')
+    expect(wrapper.text()).not.toContain('旧会话工单')
+    expect(wrapper.find('[data-testid="repair-accept-btn"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="repair-arrival-checkin-btn"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('does not read an old technician ticket when the single dispatch lookup resolves after a session switch', async () => {
+    useDispatchesStore(pinia).myDispatches = []
+    const old = deferred<AxiosResponse>()
+    let oldConfig: InternalAxiosRequestConfig | undefined
+    const currentDispatch = { ...dispatches[0], ticket_id: 33, technician_account_id: 8 }
+    const reads: Array<string | undefined> = []
+    apiClient.defaults.adapter = async config => {
+      if (config.url !== '/health') reads.push(config.url)
+      if (config.url === '/dispatches/1') {
+        if (oldConfig) return response(config, currentDispatch)
+        oldConfig = config
+        return old.promise
+      }
+      if (config.url === '/tickets/33') return response(config, ticketDetail(currentDispatch, '新会话工单'))
+      return ordinaryAdapter(config)
+    }
+    const { wrapper } = await openDetail()
+    await flushPromises()
+    expect(oldConfig).toBeDefined()
+    expect(wrapper.text()).toContain('派工单 #1')
+    expect(reads).toEqual(['/dispatches/1'])
+    const auth = useAuthStore(pinia)
+    auth.account = { ...auth.account!, id: 8 }
+    auth.sessionGeneration++
+    await flushPromises()
+    expect(wrapper.text()).toContain('新会话工单')
+    old.resolve(response(oldConfig!, dispatches[0]))
+    await flushPromises()
+    expect(reads).toEqual(['/dispatches/1', '/dispatches/1', '/tickets/33'])
+    expect(wrapper.text()).toContain('新会话工单')
+    expect(wrapper.get('[data-testid="repair-arrival-checkin-btn"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 

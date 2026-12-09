@@ -144,6 +144,57 @@ describe('notification center', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['retry', 'PENDING'],
+    ['acknowledge', 'SENT'],
+  ] as const)('removes a resolved dead letter after %s even when the queue refresh fails', async (action, status) => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'ADMIN'
+    const dead = { id: 17, title: '投递失败', body: '失败消息', event_type: 'DISPATCHED', status: 'DEAD_LETTER', is_read: false, created_at: '2026-01-01', attempt_count: 3, max_attempts: 3, last_error: '连接失败' }
+    const other = { ...dead, id: 18 }
+    const requests: string[] = []
+    let queueReads = 0
+    apiClient.defaults.adapter = async config => {
+      requests.push(`${config.method} ${config.url}`)
+      const response = { status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      if (config.method === 'post' && config.url === `/notifications/17/${action}`) {
+        return { ...response, data: { ...dead, status } }
+      }
+      const isQueue = config.url === '/notifications/dead-letters'
+      if (isQueue && ++queueReads === 2) {
+        const failure: AxiosResponse = { ...response, status: 500, data: { error: { code: 'INTERNAL_ERROR', message: '死信队列刷新失败' } } }
+        throw new AxiosError('failed', undefined, config, undefined, failure)
+      }
+      const items = !isQueue ? [] : queueReads === 1 || action === 'retry' ? [dead, other] : [other]
+      return { ...response, data: { items, total: items.length, page: 1, page_size: 30 } }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push('/notifications?tab=dead-letters')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
+    await flushPromises()
+
+    const row = '[data-testid="notification-row-17"]'
+    await wrapper.get(`${row} [data-testid="notification-${action}-btn"]`).trigger('click')
+    await flushPromises()
+    expect(requests).toEqual([
+      'get /notifications', 'get /notifications/dead-letters',
+      `post /notifications/17/${action}`,
+      'get /notifications', 'get /notifications/dead-letters',
+    ])
+    expect(useErrorBannerStore(pinia).banner).toMatchObject({ httpStatus: 500, code: 'INTERNAL_ERROR' })
+    expect(wrapper.find(row).exists()).toBe(false)
+    expect(wrapper.get('#notification-tab-dead_letters').text()).toBe('死信队列 (1)')
+    expect(wrapper.get('[data-testid="notification-row-18"] [data-testid="notification-retry-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('死信队列需要刷新')
+
+    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find(row).exists()).toBe(action === 'retry')
+    expect(wrapper.get('#notification-tab-dead_letters').text()).toBe(action === 'retry' ? '死信队列 (2)' : '死信队列 (1)')
+  })
+
   it('keeps an unread message actionable when marking it read fails', async () => {
     const auth = useAuthStore(pinia)
     auth.token = 'token'
@@ -195,6 +246,9 @@ describe('notification center', () => {
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ is_read: false, event_type: 'TICKET_DISPATCHED', page: 1 })
     await wrapper.get('input[placeholder^="事件类型"]').setValue('TICKET_ACCEPTED')
+    await wrapper.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
+    await flushPromises()
+    expect(queries.at(-1)).toMatchObject({ page: 2, event_type: 'TICKET_DISPATCHED' })
     await wrapper.get('input[placeholder^="事件类型"]').trigger('keydown', { key: 'Enter' })
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ is_read: false, event_type: 'TICKET_ACCEPTED', page: 1 })
@@ -202,6 +256,238 @@ describe('notification center', () => {
     await flushPromises()
     expect(queries.at(-1)).toMatchObject({ page: 2, event_type: 'TICKET_ACCEPTED' })
     wrapper.unmount()
+  })
+
+  it.each(['mine', 'dead_letters'] as const)('keeps the displayed %s page after a failed page request and recovers', async tab => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'ADMIN'
+    let failPage = true
+    const endpoint = tab === 'mine' ? '/notifications' : '/notifications/dead-letters'
+    apiClient.defaults.adapter = async config => {
+      const page = Number(config.params.page)
+      if (config.url === endpoint && page === 2 && failPage) throw new Error('page failed')
+      const item = { id: page, title: `第${page}页`, body: '', event_type: 'READY', is_read: true, created_at: '2026-01-01', attempt_count: 3, max_attempts: 3 }
+      return { data: { items: config.url === endpoint ? [item] : [], total: config.url === endpoint ? 31 : 0, page, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push(tab === 'mine' ? '/notifications' : '/notifications?tab=dead-letters')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue], stubs: {
+      APagination: { props: ['current'], emits: ['change'], template: '<button @click="$emit(\u0027change\u0027, 2)">页码 {{ current }}</button>' },
+    } } })
+    await flushPromises()
+    await wrapper.get('.pagination-wrap button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.pagination-wrap button').text()).toBe('页码 1')
+    expect(wrapper.text()).toContain('第1页')
+    failPage = false
+    await wrapper.get('.pagination-wrap button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.pagination-wrap button').text()).toBe('页码 2')
+    expect(wrapper.text()).toContain('第2页')
+  })
+
+  it.each(['mine', 'dead_letters'] as const)('keeps the %s snapshot when correcting an out-of-range page fails', async tab => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'ADMIN'
+    const endpoint = tab === 'mine' ? '/notifications' : '/notifications/dead-letters'
+    let correcting = false
+    let failCorrection = true
+    apiClient.defaults.adapter = async config => {
+      const page = Number(config.params.page)
+      if (config.url === endpoint && correcting && page === 1 && failCorrection) throw new Error('correction failed')
+      const item = { id: page, title: `原第${page}页`, body: '', event_type: 'READY', is_read: true, created_at: '2026-01-01', attempt_count: 3, max_attempts: 3 }
+      const total = config.url === endpoint ? (correcting ? 1 : 31) : 0
+      return { data: { items: config.url === endpoint ? [item] : [], total, page, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push(tab === 'mine' ? '/notifications' : '/notifications?tab=dead-letters')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue], stubs: {
+      APagination: { props: ['current'], emits: ['change'], template: '<button @click="$emit(\u0027change\u0027, 2)">页码 {{ current }}</button>' },
+    } } })
+    await flushPromises()
+    await wrapper.get('.pagination-wrap button').trigger('click')
+    await flushPromises()
+    correcting = true
+    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.pagination-wrap button').text()).toBe('页码 2')
+    expect(wrapper.text()).toContain('原第2页')
+    failCorrection = false
+    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.pagination-wrap').exists()).toBe(false)
+    expect(wrapper.text()).toContain('原第1页')
+  })
+
+  it('retains the applied filter and page after a failed filter request', async () => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'INSPECTOR'
+    let failFilter = true
+    const queries: Array<Record<string, unknown>> = []
+    apiClient.defaults.adapter = async config => {
+      queries.push({ ...config.params })
+      if (config.params.event_type === 'NEW' && failFilter) throw new Error('filter failed')
+      const page = Number(config.params.page)
+      const title = config.params.event_type ?? `旧结果第${page}页`
+      const item = { id: page, title, body: '', event_type: title, is_read: true, created_at: '2026-01-01' }
+      return { data: { items: [item], total: 31, page, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push('/notifications')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue], stubs: {
+      APagination: { props: ['current'], emits: ['change'], template: '<button @click="$emit(\u0027change\u0027, 2)">页码 {{ current }}</button>' },
+    } } })
+    await flushPromises()
+    await wrapper.get('.pagination-wrap button').trigger('click')
+    await flushPromises()
+    await wrapper.get('input[placeholder^="事件类型"]').setValue('NEW')
+    await wrapper.findAll('button').find(button => button.text() === '筛选')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('旧结果第2页')
+    expect(wrapper.text()).toContain('筛选条件尚未应用')
+    expect(wrapper.get('.pagination-wrap button').text()).toBe('页码 2')
+    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(queries.at(-1)).toMatchObject({ page: 2, event_type: undefined })
+    failFilter = false
+    await wrapper.findAll('button').find(button => button.text() === '筛选')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('NEW')
+    expect(wrapper.text()).not.toContain('筛选条件尚未应用')
+    expect(wrapper.get('.pagination-wrap button').text()).toBe('页码 1')
+  })
+
+  it('does not let a read operation refresh replace a newer filter request', async () => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'INSPECTOR'
+    let finishRead!: () => void
+    let finishFilter!: () => void
+    let read = false
+    let firstFilter = true
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/notifications/1/read') {
+        await new Promise<void>(resolve => { finishRead = resolve })
+        read = true
+        return { data: {}, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      }
+      const snapshotRead = read
+      if (config.params.event_type === 'NEW' && firstFilter) {
+        firstFilter = false
+        await new Promise<void>(resolve => { finishFilter = resolve })
+      }
+      const title = config.params.event_type ?? '初始通知'
+      return { data: { items: [{ id: 1, title, body: '', event_type: title, is_read: snapshotRead, created_at: '2026-01-01' }], total: 1, page: 1, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push('/notifications')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '标记已读')!.trigger('click')
+    await flushPromises()
+    const input = wrapper.get('input[placeholder^="事件类型"]')
+    await input.setValue('NEW')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    finishRead()
+    await flushPromises()
+    finishFilter()
+    await flushPromises()
+    expect(wrapper.text()).toContain('NEW')
+    expect(wrapper.text()).not.toContain('筛选条件尚未应用')
+    expect(wrapper.get('[data-testid="notification-row-1"]').text()).toContain('已读')
+    expect(wrapper.findAll('button').some(button => button.text() === '标记已读')).toBe(false)
+  })
+
+  it('blocks repeated read actions if the refresh after a successful write fails', async () => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'INSPECTOR'
+    let wrote = false
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/notifications/1/read') {
+        wrote = true
+        return { data: {}, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      }
+      if (wrote) throw new Error('refresh failed')
+      return { data: { items: [{ id: 1, title: '通知', body: '', event_type: 'READY', is_read: false, created_at: '2026-01-01' }], total: 1, page: 1, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push('/notifications')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '标记已读')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('通知状态需要刷新')
+    expect(wrapper.findAll('button').find(button => button.text() === '标记已读')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('ignores an older success after the latest filter request fails', async () => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'INSPECTOR'
+    let resolveOld!: () => void
+    apiClient.defaults.adapter = async config => {
+      if (config.params.event_type === 'OLD') await new Promise<void>(resolve => { resolveOld = resolve })
+      if (config.params.event_type === 'NEW') throw new Error('latest failed')
+      const title = config.params.event_type ?? '初始结果'
+      return { data: { items: [{ id: 1, title, body: '', event_type: title, is_read: true, created_at: '2026-01-01' }], total: 1, page: 1, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push('/notifications')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
+    await flushPromises()
+    const input = wrapper.get('input[placeholder^="事件类型"]')
+    await input.setValue('OLD')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    await input.setValue('NEW')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    resolveOld()
+    await flushPromises()
+    expect(wrapper.text()).toContain('初始结果')
+    expect(wrapper.text()).not.toContain('OLD')
+    expect(wrapper.text()).toContain('筛选条件尚未应用')
+  })
+
+  it('ignores an older filter response that arrives after the latest response', async () => {
+    const auth = useAuthStore(pinia)
+    auth.token = 'token'
+    auth.roleCode = 'INSPECTOR'
+    let resolveOld!: () => void
+    apiClient.defaults.adapter = async config => {
+      if (config.params.event_type === 'OLD') await new Promise<void>(resolve => { resolveOld = resolve })
+      const event = config.params.event_type ?? 'INITIAL'
+      const item = { id: event === 'OLD' ? 1 : 2, title: event, body: '', event_type: event, is_read: true, created_at: '2026-01-01' }
+      return { data: { items: [item], total: 1, page: 1, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/notifications', component: NotificationCenterView }] })
+    await router.push('/notifications')
+    await router.isReady()
+    const wrapper = mount(NotificationCenterView, { global: { plugins: [pinia, router, ArcoVue] } })
+    await flushPromises()
+    const input = wrapper.get('input[placeholder^="事件类型"]')
+    await input.setValue('OLD')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    await input.setValue('NEW')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('NEW')
+    resolveOld()
+    await flushPromises()
+    expect(wrapper.text()).toContain('NEW')
+    expect(wrapper.text()).not.toContain('OLD')
   })
 
   it('marks an unread notification and reloads the list', async () => {
@@ -246,10 +532,15 @@ describe('notification center', () => {
     let deadLetters = [dead, { ...dead, id: 18, title: '另一条投递失败' }]
     apiClient.defaults.adapter = async config => {
       requests.push(`${config.method} ${config.url}`)
-      if (config.method === 'post' && config.url === '/notifications/17/retry') deadLetters = deadLetters.filter(item => item.id !== 17)
-      if (config.method === 'post' && config.url === '/notifications/18/acknowledge') deadLetters = deadLetters.filter(item => item.id !== 18)
+      const response = { status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      if (config.method === 'post') {
+        const target = deadLetters.find(item => config.url?.startsWith(`/notifications/${item.id}/`))!
+        const status = config.url?.endsWith('/retry') ? 'PENDING' : 'SENT'
+        deadLetters = deadLetters.filter(item => item.id !== target.id)
+        return { ...response, data: { ...target, status } }
+      }
       const items = config.url === '/notifications/dead-letters' ? deadLetters : []
-      return { data: { items, total: items.length, page: 1, page_size: 30 }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+      return { ...response, data: { items, total: items.length, page: 1, page_size: 30 } }
     }
     const router = createRouter({ history: createMemoryHistory(), routes: [
       { path: '/notifications', component: NotificationCenterView },

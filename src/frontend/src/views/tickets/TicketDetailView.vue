@@ -29,7 +29,7 @@ import {
   formatOverdueDuration,
   formatRepairDeadline,
   formatResponseDeadline,
-  isDeadlinePast,
+  getPassedSlaDeadlineStage,
 } from '@/shared/format'
 import type {
   AcceptanceDecision,
@@ -138,33 +138,26 @@ const canReassignTicket = computed(() => canStartTicketAction('reassign'))
 const canAcceptTicket = computed(() => canStartTicketAction('acceptance'))
 const canReviewResolve = computed(() => canStartTicketAction('review-resolve'))
 
-const isSlaOverdue = computed(() => {
+const passedSlaDeadlineStage = computed(() => {
   const t = ticket.value
-  if (!t) return false
-  if (t.is_sla_overdue) return true
-  const responseStates = ['PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH', 'DISPATCHED']
-  const repairStates = [...responseStates, 'IN_REPAIR', 'MANUAL_REVIEW']
-  return (responseStates.includes(t.status) && isDeadlinePast(t.response_deadline_at)) ||
-    (repairStates.includes(t.status) && isDeadlinePast(t.repair_deadline_at))
+  return t && !t.is_sla_overdue ? getPassedSlaDeadlineStage(t) : null
 })
 
-const overdueStage = computed<'RESPONSE' | 'REPAIR'>(() => {
+const currentManualReviewReason = computed(() => {
   const t = ticket.value
-  if (!t) return 'REPAIR'
-  if (t.overdue_stage) return t.overdue_stage
-  if (['PENDING_DISPATCH', 'REWORK_PENDING_DISPATCH', 'DISPATCHED'].includes(t.status) && isDeadlinePast(t.response_deadline_at) && !isDeadlinePast(t.repair_deadline_at)) {
-    return 'RESPONSE'
-  }
-  return 'REPAIR'
-})
+  if (t?.status !== 'MANUAL_REVIEW') return null
+  const reason = t.manual_review_reason
+  if (!reason) return '未提供复核原因'
 
-const hasReworkThresholdAlert = computed(() => {
-  const t = ticket.value
-  if (!t) return false
-  return (
-    t.status === 'MANUAL_REVIEW' ||
-    t.rework_orders.some((rw) => rw.requires_manual_review)
+  // 维修员填写的文本也可能与系统原因代码相同。
+  const reviewEntry = [...t.timeline].reverse().find(
+    (entry) => entry.business_snapshot_json?.to_status === 'MANUAL_REVIEW',
   )
+  if (reviewEntry?.action !== 'DISPATCH_ESCALATED') {
+    if (reason === 'rework_threshold_exceeded') return '返修次数已超限'
+    if (reason === 'dispatch_reject_threshold_exceeded') return '累计拒单次数已超限'
+  }
+  return `维修员异常升级：${reason}`
 })
 
 // AI 候选草稿编辑 / 确认
@@ -663,7 +656,7 @@ function openReassignDialog(): void {
   if (!t || !canStartTicketAction('reassign', Date.now()) || writeDialogOpen.value) return
   reassignCandidateId.value = null
   reassignReason.value = ''
-  reassignEscalate.value = isSlaOverdue.value
+  reassignEscalate.value = t.is_sla_overdue
   reassignDialogVisible.value = true
   void loadDispatchCandidates(t.id)
 }
@@ -1009,7 +1002,12 @@ async function handleSubmitAcceptance(): Promise<void> {
             <PriorityTag :priority="ticket.priority" testid="workorder-detail-priority" />
             <StatusTag :status="ticket.status" testid="workorder-detail-status" />
             <a-tag v-if="ticket.confirmed_by_inspector" data-testid="workorder-detail-confirmed-badge" color="green" size="small">巡查员已确认</a-tag>
-            <a-tag v-if="isSlaOverdue" data-testid="workorder-sla-overdue-badge" :data-overdue-stage="overdueStage" color="red" size="small">SLA 已超时（{{ overdueStage === 'RESPONSE' ? '响应' : '维修' }}）</a-tag>
+            <a-tag v-if="ticket.is_sla_overdue" data-testid="workorder-sla-overdue-badge" :data-overdue-stage="ticket.overdue_stage" color="red" size="small">
+              SLA 已标记超时<span v-if="ticket.overdue_stage">（{{ ticket.overdue_stage === 'RESPONSE' ? '响应' : '维修' }}）</span>
+            </a-tag>
+            <a-tag v-else-if="passedSlaDeadlineStage" data-testid="workorder-sla-deadline-passed" color="orange" size="small">
+              {{ passedSlaDeadlineStage === 'RESPONSE' ? '响应' : '维修' }}截止时间已过
+            </a-tag>
           </div>
           <div class="detail-actions-inline">
             <a-button
@@ -1062,7 +1060,6 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <span class="meta-label">返修次数</span>
                 <span class="meta-value">
                   <span data-testid="workorder-detail-rework-count">{{ ticket.rework_count }}</span>
-                  <a-tag v-if="hasReworkThresholdAlert" color="red" size="small" style="margin-left: 8px">已达返修阈值，本单需管理员强制复核</a-tag>
                 </span>
               </div>
               <div class="meta-cell">
@@ -1095,7 +1092,7 @@ async function handleSubmitAcceptance(): Promise<void> {
               >
                 {{ formatRepairDeadline(ticket.repair_deadline_at, ticket.status) }}
                 <span
-                  v-if="isSlaOverdue && overdueStage === 'REPAIR' && ticket.repair_deadline_at"
+                  v-if="ticket.is_sla_overdue && ticket.overdue_stage === 'REPAIR' && ticket.repair_deadline_at"
                   class="is-overdue-text"
                   style="margin-left: 6px; font-size: 12px"
                 >
@@ -1115,11 +1112,11 @@ async function handleSubmitAcceptance(): Promise<void> {
 
         <!-- 等待管理员人工复核通知（所有角色可见） -->
         <div
-          v-if="ticket.status === 'MANUAL_REVIEW'"
+          v-if="currentManualReviewReason"
           data-testid="workorder-manual-review-notice"
           class="manual-review-banner"
         >
-          工单已进入「等待管理员人工复核」状态（{{ ticket.manual_review_reason || '返修次数达阈值或多次异常' }}）
+          工单已进入「等待管理员人工复核」状态（{{ currentManualReviewReason }}）
         </div>
       </a-card>
 
@@ -1509,7 +1506,7 @@ async function handleSubmitAcceptance(): Promise<void> {
                 <strong class="cell-mono">{{ rw.rework_no }}</strong>
                 <span>第 {{ rw.round_no }} 轮</span>
                 <StatusTag :status="rw.status" kind="rework" />
-                <a-tag v-if="rw.requires_manual_review" color="red" size="small">超阈值强制复核</a-tag>
+                <a-tag v-if="rw.requires_manual_review" size="small">人工复核记录</a-tag>
               </div>
               <div class="rework-item-reason">驳回原因：{{ rw.reject_reason }}</div>
               <div v-if="rw.manual_review_decision" class="cell-sub" style="margin-top: 4px">

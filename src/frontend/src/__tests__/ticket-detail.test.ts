@@ -13,7 +13,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useInspectionStore } from '@/stores/inspection'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 import { useMetadataStore } from '@/stores/metadata'
-import type { AuthMeOut, DispatchRecordOut, RoleCode, TicketStatus } from '@/shared/types'
+import type { AuthMeOut, DispatchRecordOut, FaultTicketDetailOut, RoleCode, TicketStatus } from '@/shared/types'
 
 let originalAdapter: typeof apiClient.defaults.adapter
 let savedAuth: ReturnType<typeof useAuthStore>['$state']
@@ -25,6 +25,7 @@ let savedTitle: string
 const fixtureTime = '2026-01-01T00:00:00Z'
 const regionId = 1
 let ticketStatus: TicketStatus = 'PENDING_ACCEPTANCE'
+let reviewDetail: Partial<Pick<FaultTicketDetailOut, 'manual_review_reason' | 'rework_count' | 'rework_orders' | 'dispatch_reject_count' | 'timeline'>>
 let authenticatedRole: RoleCode
 
 function currentAccount(): AuthMeOut {
@@ -77,6 +78,7 @@ beforeEach(() => {
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
   vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => [new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
   ticketStatus = 'PENDING_ACCEPTANCE'
+  reviewDetail = {}
   ticketPriority = 'P2'
   rejectRefresh = false
   calls = []
@@ -94,7 +96,7 @@ beforeEach(() => {
       throw new AxiosError('failed', undefined, config, undefined, response)
     }
     if (url === '/health') return { data: { upload_limits: { max_file_bytes: 15 * 1024 * 1024, max_files: 10, ai_request_timeout_ms: 690000 } }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
-    let data: unknown = { id: 5, ticket_no: 'T-5', title: '路灯损坏', description: '现场', status: ticketStatus, priority: ticketPriority, fault_type: 'LAMP_OUT', reporter_account_id: 1, lighting_point_id: 2, region_id: regionId, rework_count: 0, is_sla_overdue: false, evidences: [], rework_orders: [], repair_processes: [], dispatches: activeDispatches(), acceptances: [], timeline: [], created_at: fixtureTime }
+    let data: unknown = { id: 5, ticket_no: 'T-5', title: '路灯损坏', description: '现场', status: ticketStatus, priority: ticketPriority, fault_type: 'LAMP_OUT', reporter_account_id: 1, lighting_point_id: 2, region_id: regionId, rework_count: 0, is_sla_overdue: false, evidences: [], rework_orders: [], repair_processes: [], dispatches: activeDispatches(), acceptances: [], timeline: [], created_at: fixtureTime, ...reviewDetail }
     if (url === '/auth/me' && config.method === 'get') data = currentAccount()
     if (url.endsWith('/evidences') && config.method === 'post') data = [{ id: 99, evidence_type: (body as FormData).get('evidence_type') }]
     if (url.endsWith('/dispatch-candidates')) data = { candidates: [{ account_id: 7, username: 'tech', full_name: '维修员', scope_authorization_id: 11, active_dispatch_count: 0, max_active_dispatch: 5, recommend_score: 0.9 }], excluded: [] }
@@ -164,6 +166,62 @@ async function choose(wrapper: ReturnType<typeof mount>, labelText: string, opti
   option!.click()
   await flushPromises()
 }
+
+describe('ticket detail manual review notice', () => {
+  it.each([
+    ['rework_threshold_exceeded', '返修次数已超限'],
+    ['dispatch_reject_threshold_exceeded', '累计拒单次数已超限'],
+    ['需要专业人员排查漏电', '维修员异常升级：需要专业人员排查漏电'],
+    [null, '未提供复核原因'],
+  ])('shows the current review reason from the ticket detail response (%s)', async (reason, label) => {
+    ticketStatus = 'MANUAL_REVIEW'
+    reviewDetail = { manual_review_reason: reason, rework_count: 2, dispatch_reject_count: 3 }
+    const wrapper = await openTicket()
+
+    expect(calls).toContainEqual({ method: 'get', url: '/tickets/5', body: undefined })
+    expect(wrapper.get('[data-testid="workorder-manual-review-notice"]').text())
+      .toBe(`工单已进入「等待管理员人工复核」状态（${label}）`)
+    expect(wrapper.get('[data-testid="workorder-detail-rework-count"]').element.parentElement?.textContent?.trim()).toBe('2')
+  })
+
+  it('preserves a technician reason that matches a threshold code', async () => {
+    ticketStatus = 'MANUAL_REVIEW'
+    reviewDetail = {
+      manual_review_reason: 'rework_threshold_exceeded',
+      timeline: [
+        { id: 1, action: 'ACCEPTANCE_REJECTED', actor_username: 'inspector', actor_role_code: 'INSPECTOR', business_snapshot_json: { from_status: 'PENDING_ACCEPTANCE', to_status: 'MANUAL_REVIEW' }, created_at: fixtureTime },
+        { id: 2, action: 'DISPATCH_ESCALATED', actor_username: 'technician', actor_role_code: 'TECHNICIAN', business_snapshot_json: { from_status: 'IN_REPAIR', to_status: 'MANUAL_REVIEW' }, created_at: fixtureTime },
+      ],
+    }
+    const wrapper = await openTicket()
+
+    expect(wrapper.get('[data-testid="workorder-manual-review-notice"]').text())
+      .toContain('维修员异常升级：rework_threshold_exceeded')
+    expect(wrapper.text()).not.toContain('返修次数已超限')
+  })
+
+  it.each(['CLOSED', 'PENDING_DISPATCH'] as const)('keeps a resolved rework in history for %s', async status => {
+    ticketStatus = status
+    reviewDetail = {
+      manual_review_reason: null,
+      rework_count: 1,
+      rework_orders: [{
+        id: 8, rework_no: 'RW-1', ticket_id: 5, source_acceptance_id: 6, round_no: 1,
+        region_id: regionId, status: 'CLOSED_BY_REVIEW', reject_reason: '照明仍未恢复',
+        requires_manual_review: true, manual_review_decided_by_account_id: 2,
+        manual_review_decided_at: fixtureTime,
+        manual_review_decision: status === 'CLOSED' ? 'SPECIAL_CLOSE' : 'APPROVE_REASSIGN',
+        manual_review_note: null, closed_at: fixtureTime, created_at: fixtureTime, updated_at: fixtureTime,
+      }],
+    }
+    const wrapper = await openTicket()
+
+    expect(wrapper.find('[data-testid="workorder-manual-review-notice"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="workorder-detail-rework-count"]').element.parentElement?.textContent?.trim()).toBe('1')
+    expect(wrapper.get('[data-testid="rework-item-0"]').text()).toContain('复核结案')
+    expect(wrapper.text()).not.toContain('超阈值')
+  })
+})
 
 describe('ticket detail actions', () => {
   it('keeps the dispatch modal open while pending and mounts its dropdown inside the dialog', async () => {
@@ -544,8 +602,11 @@ describe('ticket detail actions', () => {
       return response
     }
     const wrapper = await openTicket()
-    expect(wrapper.text()).toContain('SLA 已超时（维修）')
+    expect(wrapper.get('[data-testid="workorder-sla-overdue-badge"]').text()).toBe('SLA 已标记超时（维修）')
     expect(wrapper.get('[data-overdue-stage]').attributes('data-overdue-stage')).toBe('REPAIR')
+    expect(wrapper.get('[data-testid="workorder-detail-repair-deadline"]').attributes('data-overdue')).toBe('true')
+    expect(wrapper.get('[data-testid="workorder-detail-response-deadline"]').attributes('data-overdue')).toBe('false')
+    expect(wrapper.find('[data-testid="workorder-sla-deadline-passed"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -585,19 +646,58 @@ describe('ticket detail actions', () => {
     wrapper.unmount()
   })
 
-  it('identifies an overdue response when repair deadline is still in the future', async () => {
+  it('shows a passed response deadline before the scan and the recorded stage after refreshing', async () => {
     ticketStatus = 'PENDING_DISPATCH'
+    let scanned = false
     const next = apiClient.defaults.adapter
     if (typeof next !== 'function') throw new Error('expected test adapter')
     apiClient.defaults.adapter = async config => {
       const response = await next(config)
-      if (config.url === '/tickets/5' && config.method === 'get') response.data = { ...response.data, is_sla_overdue: true, response_deadline_at: '2000-01-01T00:00:00Z', repair_deadline_at: '2999-01-01T00:00:00Z' }
+      if (config.url === '/tickets/5' && config.method === 'get') {
+        response.data = {
+          ...response.data,
+          is_sla_overdue: scanned,
+          overdue_stage: scanned ? 'RESPONSE' : null,
+          response_deadline_at: '2000-01-01T00:00:00Z',
+          repair_deadline_at: '2999-01-01T00:00:00Z',
+        }
+      }
       return response
     }
     const wrapper = await openTicket()
-    expect(wrapper.text()).toContain('SLA 已超时（响应）')
-    expect(wrapper.get('[data-overdue-stage]').attributes('data-overdue-stage')).toBe('RESPONSE')
-    wrapper.unmount()
+    const badge = '[data-testid="workorder-sla-overdue-badge"]'
+    const reminder = '[data-testid="workorder-sla-deadline-passed"]'
+    const responseDeadline = '[data-testid="workorder-detail-response-deadline"]'
+    expect(wrapper.get(reminder).text()).toBe('响应截止时间已过')
+    expect(wrapper.find(badge).exists()).toBe(false)
+    expect(wrapper.get(responseDeadline).attributes('data-overdue')).toBe('false')
+
+    scanned = true
+    await wrapper.findAll('button').find(button => button.text() === '刷新详情')!.trigger('click')
+    await flushPromises()
+
+    expect(calls.filter(call => call.method === 'get' && call.url === '/tickets/5')).toHaveLength(2)
+    expect(wrapper.find(reminder).exists()).toBe(false)
+    expect(wrapper.get(badge).text()).toBe('SLA 已标记超时（响应）')
+    expect(wrapper.get(badge).attributes('data-overdue-stage')).toBe('RESPONSE')
+    expect(wrapper.get(responseDeadline).attributes('data-overdue')).toBe('true')
+    expect(wrapper.get('[data-testid="workorder-detail-repair-deadline"]').attributes('data-overdue')).toBe('false')
+  })
+
+  it('shows no deadline reminder for a closed ticket with expired deadlines', async () => {
+    ticketStatus = 'CLOSED'
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url === '/tickets/5' && config.method === 'get') {
+        response.data = { ...response.data, response_deadline_at: '2000-01-01T00:00:00Z', repair_deadline_at: '2000-01-01T00:00:00Z' }
+      }
+      return response
+    }
+    const wrapper = await openTicket()
+    expect(wrapper.find('[data-testid="workorder-sla-deadline-passed"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="workorder-sla-overdue-badge"]').exists()).toBe(false)
   })
 
   it('shows repair, evidence, rework, dispatch and acceptance history', async () => {
@@ -737,10 +837,20 @@ describe('ticket detail actions', () => {
     wrapper.unmount()
   })
 
-  it('requires a reason when reassigning a dispatched ticket', async () => {
+  it('requires a reason and sends a normal reassignment for an unmarked passed deadline', async () => {
     ticketStatus = 'DISPATCHED'
     authenticatedRole = 'ADMIN'
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url === '/tickets/5' && config.method === 'get') {
+        response.data = { ...response.data, response_deadline_at: '2000-01-01T00:00:00Z' }
+      }
+      return response
+    }
     const wrapper = await openTicket()
+    expect(wrapper.get('[data-testid="workorder-sla-deadline-passed"]').text()).toBe('响应截止时间已过')
     await wrapper.get('[data-testid="escalation-reassign-btn"]').trigger('click')
     await flushPromises()
     const submit = wrapper.findAll('button').find(button => button.text() === '确认改派')!

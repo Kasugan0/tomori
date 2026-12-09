@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
 import { confirmAction } from '@/shared/confirm'
-import { listRepairProcessesApi } from '@/api/dispatches'
+import { getDispatchApi } from '@/api/dispatches'
 import { getTicketDetailApi, uploadTicketEvidencesApi } from '@/api/tickets'
 import AuthImage from '@/components/AuthImage.vue'
 import PriorityTag from '@/components/PriorityTag.vue'
@@ -67,7 +67,6 @@ const isCurrent = (context: number) => !disposed && context === contextVersion
 
 const dispatch = ref<DispatchRecordOut | null>(null)
 const ticketDetail = ref<FaultTicketDetailOut | null>(null)
-const repairProcesses = ref<RepairProcessOut[]>([])
 const loading = ref(false)
 const loadError = ref<string | null>(null)
 const actionSuccessMessage = ref<string | null>(null)
@@ -113,8 +112,10 @@ const escalateSubmitting = ref(false)
 const isAccepted = computed(() => dispatch.value?.status === 'ACCEPTED')
 
 const existingProcess = computed<RepairProcessOut | null>(() => {
-  if (!dispatch.value) return null
-  return repairProcesses.value.find((p) => p.dispatch_record_id === dispatch.value?.id) ?? null
+  const record = dispatch.value
+  if (!record) return null
+  return ticketDetail.value?.repair_processes.find(process => process.dispatch_record_id === record.id &&
+    process.ticket_id === record.ticket_id && process.technician_account_id === record.technician_account_id) ?? null
 })
 
 const allFiveChecked = computed(() =>
@@ -199,7 +200,6 @@ function resetLocalState(): void {
   escalateSubmitting.value = false
   dispatch.value = null
   ticketDetail.value = null
-  repairProcesses.value = []
   loadError.value = null
   actionSuccessMessage.value = null
   rejectBoxVisible.value = false
@@ -225,13 +225,27 @@ function resetLocalState(): void {
   completeSubmit.value = useIdempotentSubmit()
 }
 
-async function resolveDispatchRecord(id: number): Promise<DispatchRecordOut | null> {
-  const cached = dispatchesStore.myDispatches.find((item) => item.id === id)
-  if (cached) return cached
-
-  // fetchMine 已全量翻页拉取，命中即返回，否则判为无此派工
-  await dispatchesStore.fetchMine()
-  return dispatchesStore.myDispatches.find((item) => item.id === id) ?? null
+async function readRepairDetail(
+  record: DispatchRecordOut,
+  current: () => boolean,
+): Promise<void> {
+  const cached = dispatchesStore.myDispatches.find(item => item.id === record.id)
+  const detail = await getTicketDetailApi(record.ticket_id)
+  if (!current()) return
+  const owned = detail.dispatches.find(item => item.id === record.id && item.ticket_id === detail.id &&
+    item.technician_account_id === auth.account?.id)
+  if (detail.id !== record.ticket_id || !owned) {
+    dispatch.value = null
+    ticketDetail.value = null
+    loadError.value = '未找到对应的派工记录'
+    return
+  }
+  dispatch.value = owned
+  ticketDetail.value = detail
+  loadError.value = null
+  const index = dispatchesStore.myDispatches.findIndex(item => item.id === record.id)
+  if (index < 0 && !cached) dispatchesStore.myDispatches.push(owned)
+  else if (index >= 0 && dispatchesStore.myDispatches[index] === cached) dispatchesStore.myDispatches[index] = owned
 }
 
 async function loadDetail(): Promise<void> {
@@ -246,52 +260,40 @@ async function loadDetail(): Promise<void> {
   }
   loading.value = true
   loadError.value = null
+  let ticketLabel = ''
   try {
-    const found = await resolveDispatchRecord(id)
+    const cached = dispatchesStore.myDispatches.find(item => item.id === id)
+    const found = cached ?? await getDispatchApi(id)
     if (!current()) return
-    if (!found) {
-      loadError.value = '未找到对应的派工记录'
+    if (found?.id !== id || !auth.account || found.technician_account_id !== auth.account.id) {
       dispatch.value = null
+      ticketDetail.value = null
+      loadError.value = '未找到对应的派工记录'
       return
     }
-    dispatch.value = found
-    const [tDetail, procRes] = await Promise.all([
-      getTicketDetailApi(found.ticket_id),
-      listRepairProcessesApi({ ticket_id: found.ticket_id }),
-    ])
-    if (!current()) return
-    dispatch.value = found
-    ticketDetail.value = tDetail
-    repairProcesses.value = Array.isArray(procRes) ? procRes : procRes.items
+    ticketLabel = found.ticket_no ?? `工单 #${found.ticket_id}`
+    await readRepairDetail(found, current)
   } catch (err: unknown) {
-    if (current()) loadError.value = isApiError(err) ? err.error.message || '加载维修详情失败' : '加载维修详情失败'
+    if (current()) {
+      if (!ticketLabel && isApiError(err) && err.httpStatus === 404) {
+        loadError.value = '未找到对应的派工记录'
+      } else {
+        const reason = isApiError(err) ? err.error.message : ''
+        loadError.value = [ticketLabel, reason || '加载维修详情失败'].filter(Boolean).join(' · ')
+      }
+    }
   } finally {
     if (current()) loading.value = false
   }
 }
 
-async function refreshAfterAction(context: number, completed?: DispatchRecordOut): Promise<void> {
-  if (!isCurrent(context)) return
+async function refreshAfterAction(context: number): Promise<void> {
+  const record = dispatch.value
+  if (!record || !isCurrent(context)) return
   const request = ++detailVersion
-  const current = () => isCurrent(context) && request === detailVersion
-  const id = dispatchId.value
   loading.value = false
   try {
-    const fresh = completed ?? dispatchesStore.myDispatches.find((item) => item.id === id) ?? await resolveDispatchRecord(id)
-    if (!current()) return
-    const targetTicketId = fresh?.ticket_id ?? ticketDetail.value?.id
-    if (!targetTicketId) {
-      dispatch.value = fresh
-      return
-    }
-    const [tDetail, procRes] = await Promise.all([
-      getTicketDetailApi(targetTicketId),
-      listRepairProcessesApi({ ticket_id: targetTicketId }),
-    ])
-    if (!current()) return
-    dispatch.value = fresh
-    ticketDetail.value = tDetail
-    repairProcesses.value = Array.isArray(procRes) ? procRes : procRes.items
+    await readRepairDetail(record, () => isCurrent(context) && request === detailVersion)
   } catch {
     // 刷新失败由全局错误横幅处理，保留写入成功状态。
   }
@@ -299,9 +301,9 @@ async function refreshAfterAction(context: number, completed?: DispatchRecordOut
 
 watch(() => dispatchesStore.lastCompletion, receipt => {
   if (!receipt || disposed || receipt.session !== auth.sessionGeneration || receipt.dispatch.id !== dispatchId.value) return
-  if (dispatch.value && dispatch.value.ticket_id !== receipt.dispatch.ticket_id) return
+  if (receipt.dispatch.technician_account_id !== auth.account?.id || (dispatch.value && dispatch.value.ticket_id !== receipt.dispatch.ticket_id)) return
   dispatch.value = receipt.dispatch
-  void refreshAfterAction(currentContext(), receipt.dispatch)
+  void refreshAfterAction(currentContext())
 }, { flush: 'sync' })
 
 watch(rejectReason, () => {
@@ -391,7 +393,7 @@ async function handleReject(): Promise<void> {
   const context = currentContext()
   const reason = rejectReason.value.trim()
   const ok = await confirmDialog(
-    '拒单后本单将退回待派工池等待管理员改派，是否确认拒单？',
+    '是否确认拒单并将本单交回管理员处理？',
     '确认拒单',
     '确认拒单',
   )
@@ -407,9 +409,13 @@ async function handleReject(): Promise<void> {
     dispatch.value = res
     rejectBoxVisible.value = false
     rejectReason.value = ''
+    const previousDetail = ticketDetail.value
     await refreshAfterAction(context)
     if (!isCurrent(context)) return
-    actionSuccessMessage.value = '已拒单（REJECTED），工单已退回待派工'
+    const status = res.ticket_status ?? (ticketDetail.value !== previousDetail ? ticketDetail.value?.status : undefined)
+    if (status === 'PENDING_DISPATCH') actionSuccessMessage.value = '已拒单（REJECTED），工单已退回待派工'
+    else if (status === 'MANUAL_REVIEW') actionSuccessMessage.value = '已拒单（REJECTED），工单已进入人工复核'
+    else actionSuccessMessage.value = '已拒单（REJECTED）'
   } catch (err: unknown) {
     if (isCurrent(context)) handleIdempotentError(err, rejectSubmit)
   }
@@ -611,12 +617,12 @@ async function handleEscalateSubmit(): Promise<void> {
   <div class="repair-detail-page workflow-page">
     <div class="tomori-page-header">
       <div class="page-heading-group">
-        <a-button   @click="router.push('/repairs')">
+        <a-button @click="router.push('/repairs')">
           返回维修待办
         </a-button>
         <h1 class="tomori-page-title">维修处置详情</h1>
       </div>
-      <a-button   :disabled="loading" @click="loadDetail">
+      <a-button :disabled="loading" @click="loadDetail">
         刷新
       </a-button>
     </div>
@@ -631,9 +637,9 @@ async function handleEscalateSubmit(): Promise<void> {
       {{ actionSuccessMessage }}
     </a-alert>
 
-    <a-card v-if="loading && !dispatch" class="state-box">正在加载维修任务...</a-card>
+    <a-card v-if="loading && !dispatch" class="state-box">正在加载维修任务（派工单 #{{ dispatchId }}）...</a-card>
 
-    <a-card v-else-if="loadError && !dispatch" class="state-box">
+    <a-card v-else-if="loadError" class="state-box">
       <div style="margin-bottom: 12px">{{ loadError }}</div>
       <a-button @click="loadDetail">重新加载</a-button>
     </a-card>

@@ -26,12 +26,13 @@ function pauseValidation() {
 }
 
 const originalAdapter = apiClient.defaults.adapter
-const dispatch = (id: number) => ({ id, ticket_id: id + 2, status: 'ACCEPTED', region_id: 1, ticket_no: `T-${id + 2}`, dispatched_at: '2026-01-01T00:00:00Z' })
+const dispatch = (id: number) => ({ id, ticket_id: id + 2, technician_account_id: 1, status: 'ACCEPTED', region_id: 1, ticket_no: `T-${id + 2}`, dispatched_at: '2026-01-01T00:00:00Z' })
 const calls: Array<{ method?: string; url?: string; data: unknown }> = []
 const uploads = () => calls.filter(({ method, url }) => method === 'post' && url?.endsWith('/evidences'))
 const completions = () => calls.filter(({ method, url }) => method === 'post' && url?.endsWith('/complete'))
 
 function installAdapter(): void {
+  let completed = false
   apiClient.defaults.adapter = async config => {
     const url = config.url ?? ''
     const data: unknown = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
@@ -40,15 +41,16 @@ function installAdapter(): void {
     let response: unknown
     if (match) {
       const id = Number(match[1])
-      response = { id, ticket_no: `T-${id}`, title: `工单 ${id}`, status: 'PENDING_ACCEPTANCE', region_id: 1, priority: 'P2', fault_type: 'LAMP_OUT', evidences: [], rework_orders: [], repair_processes: [], dispatches: [], acceptances: [], timeline: [] }
+      response = { id, ticket_no: `T-${id}`, title: `工单 ${id}`, status: 'PENDING_ACCEPTANCE', region_id: 1, priority: 'P2', fault_type: 'LAMP_OUT', evidences: [], rework_orders: [], repair_processes: [], dispatches: [{ ...dispatch(id - 2), status: completed && id === 5 ? 'COMPLETED' : 'ACCEPTED' }], acceptances: [], timeline: [] }
     } else if (url === '/auth/me') {
       response = { account: { id: 1, username: 'inspector', role_code: 'INSPECTOR' }, role_code: 'INSPECTOR', scope_authorizations: [{ account_id: 1, region_id: 1, scope_type: 'INSPECT', is_active: true, valid_from: '2000-01-01T00:00:00Z', valid_to: null }] }
     } else if (url === '/health') {
       response = { upload_limits: { max_files: 10, max_file_bytes: 100, ai_request_timeout_ms: 30000 } }
+    } else if (config.method === 'get' && (url === '/dispatches/3' || url === '/dispatches/4')) {
+      const id = Number(url.split('/').at(-1))
+      response = { ...dispatch(id), status: completed && id === 3 ? 'COMPLETED' : 'ACCEPTED' }
     } else if (url === '/dispatches') {
-      response = { items: [dispatch(3), dispatch(4)], total: 2, page: 1, page_size: 100 }
-    } else if (url === '/repair-processes') {
-      response = { items: [], total: 0, page: 1, page_size: 100 }
+      response = { items: [{ ...dispatch(3), status: completed ? 'COMPLETED' : 'ACCEPTED' }, dispatch(4)], total: 2, page: 1, page_size: 100 }
     } else if (config.method === 'post' && url.endsWith('/evidences')) {
       response = [{ id: 51 }]
     } else if (url === '/tickets/5/operation-fence') {
@@ -57,6 +59,7 @@ function installAdapter(): void {
       const decision = (data as { decision: 'APPROVED' | 'REJECTED' }).decision
       response = { decision, ticket: { id: 5, status: decision === 'APPROVED' ? 'CLOSED' : 'REWORK_PENDING_DISPATCH' } }
     } else if (config.method === 'post' && url === '/dispatches/3/complete') {
+      completed = true
       response = { dispatch: { ...dispatch(3), status: 'COMPLETED' }, ticket: { id: 5, status: 'PENDING_ACCEPTANCE' }, repair_process_id: 1, material_usage_ids: [] }
     } else {
       throw new Error(`Unexpected request ${config.method} ${url}`)
@@ -143,6 +146,10 @@ describe('confirmed evidence submissions keep their source', () => {
     ['/tickets/5', '/tickets/6', '立即上传', 'ACCEPTANCE_PHOTO'],
   ])('uploads the clicked selection after navigation from %s without mutating the new page', async (from, to, label, type) => {
     const { router, wrapper } = await open(from)
+    if (type === 'REPAIR_PHOTO') {
+      const reads = calls.filter(({ url }) => url?.startsWith('/dispatches') || url === '/tickets/5')
+      expect(reads.map(({ url }) => url)).toEqual(['/dispatches/3', '/tickets/5'])
+    }
     await selectFile(wrapper, 'a.png')
     const valid = pauseValidation()
     await clickButton(wrapper, label)
@@ -319,6 +326,9 @@ describe('confirmed evidence submissions keep their source', () => {
     expectOriginalUpload('REPAIR_PHOTO')
     expect(completions()).toEqual([{ method: 'post', url: '/dispatches/3/complete', data: expect.objectContaining({ repair_summary: '仅 A 的维修记录', safety_note: '断电验电' }) }])
     expect(calls.indexOf(uploads()[0])).toBeLessThan(calls.indexOf(completions()[0]))
+    const listReads = calls.filter(({ url }) => url === '/dispatches')
+    expect(listReads).toHaveLength(1)
+    expect(calls.indexOf(listReads[0])).toBeGreaterThan(calls.indexOf(completions()[0]))
     if (intermediate) {
       expect(wrapper.text()).toContain('T-5')
       const escalation = wrapper.get('[data-testid="repair-escalate-btn"]')

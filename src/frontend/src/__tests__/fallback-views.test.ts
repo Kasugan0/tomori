@@ -118,8 +118,7 @@ describe('fallback pages', () => {
     expect(wrapper.text()).toContain('/missing?foo=1')
     expect(wrapper.get('button').text()).toContain('返回工作台首页')
     await wrapper.get('button').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/repairs')
+    await expect.poll(() => router.currentRoute.value.path).toBe('/repairs')
   })
 
   it('shows the denied destination and returns the role to its own home', async () => {
@@ -133,8 +132,7 @@ describe('fallback pages', () => {
     expect(wrapper.get('[data-testid="forbidden-page"]').text()).toContain('/dispatch')
     expect(wrapper.text()).toContain('TECHNICIAN')
     await wrapper.get('[data-testid="forbidden-back-btn"]').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/repairs')
+    await expect.poll(() => router.currentRoute.value.path).toBe('/repairs')
   })
 
   it('shows the requested missing URL and sends anonymous users to login', async () => {
@@ -144,7 +142,6 @@ describe('fallback pages', () => {
     expect(wrapper.get('h1').text()).toBe('页面不存在')
     expect(wrapper.text()).toContain('/missing?foo=1')
     await wrapper.get('button').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/login')
+    await expect.poll(() => router.currentRoute.value.path).toBe('/login')
   })
 })

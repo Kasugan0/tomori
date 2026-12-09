@@ -42,6 +42,17 @@ const minePage = ref(1)
 const minePageSize = 30
 const filterRead = ref<'all' | 'unread' | 'read'>('all')
 const filterEventType = ref('')
+type MineFilters = { is_read: boolean | undefined; event_type: string | undefined }
+const appliedFilters = ref<MineFilters>({ is_read: undefined, event_type: undefined })
+const draftFilters = computed<MineFilters>(() => ({
+  is_read: filterRead.value === 'unread' ? false : filterRead.value === 'read' ? true : undefined,
+  event_type: filterEventType.value.trim() || undefined,
+}))
+const filtersPending = computed(() => draftFilters.value.is_read !== appliedFilters.value.is_read || draftFilters.value.event_type !== appliedFilters.value.event_type)
+
+function applyFilters(): void {
+  void loadMine(1, { ...draftFilters.value })
+}
 
 const deadLetters = ref<NotificationTaskOut[]>([])
 const totalDeadLetters = ref(0)
@@ -51,18 +62,34 @@ const deadPageSize = 30
 const mineLoading = ref(false)
 const deadLoading = ref(false)
 const loading = computed(() => mineLoading.value || deadLoading.value)
-const actingId = ref<number | null>(null)
+const actingIds = ref(new Set<number>())
+const mineStale = ref(false)
+const deadStale = ref(false)
+let mineWriteRevision = 0
+let deadWriteRevision = 0
+const deadActingIds = ref(new Set<number>())
 
 let mineSequence = 0
 let deadSequence = 0
+let mineRefreshPending = false
+let deadRefreshPending = false
 
-async function loadMine(targetPage = minePage.value): Promise<void> {
+function refreshMineAfterWrite(): void {
+  if (mineLoading.value) mineRefreshPending = true
+  else void loadMine()
+}
+
+function refreshDeadAfterWrite(): void {
+  if (deadLoading.value) deadRefreshPending = true
+  else void loadDeadLetters()
+}
+
+async function loadMine(targetPage = minePage.value, filters = appliedFilters.value): Promise<void> {
   const sequence = ++mineSequence
+  const revision = mineWriteRevision
   mineLoading.value = true
-  minePage.value = targetPage
   const params = {
-    is_read: filterRead.value === 'unread' ? false : filterRead.value === 'read' ? true : undefined,
-    event_type: filterEventType.value.trim() || undefined,
+    ...filters,
     page: targetPage,
     page_size: minePageSize,
   }
@@ -70,47 +97,72 @@ async function loadMine(targetPage = minePage.value): Promise<void> {
     while (true) {
       const mineRes = await listNotificationsApi(params, true)
       if (sequence !== mineSequence) return
+      if (revision !== mineWriteRevision) {
+        mineRefreshPending = false
+        void loadMine(params.page, filters)
+        return
+      }
       const lastPage = Math.max(1, Math.ceil(mineRes.total / minePageSize))
       if (params.page > lastPage) {
         params.page = lastPage
-        minePage.value = lastPage
         continue
       }
+      minePage.value = params.page
+      appliedFilters.value = { ...filters }
       items.value = mineRes.items
       totalMine.value = mineRes.total
+      if (revision === mineWriteRevision) mineStale.value = false
       return
     }
   } catch (err: unknown) {
     if (sequence === mineSequence && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
-    if (sequence === mineSequence) mineLoading.value = false
+    if (sequence === mineSequence) {
+      mineLoading.value = false
+      if (mineRefreshPending) {
+        mineRefreshPending = false
+        void loadMine()
+      }
+    }
   }
 }
 
 async function loadDeadLetters(targetPage = deadPage.value): Promise<void> {
   if (authStore.roleCode !== 'ADMIN') return
   const sequence = ++deadSequence
+  const revision = deadWriteRevision
   deadLoading.value = true
-  deadPage.value = targetPage
   const params = { page: targetPage, page_size: deadPageSize }
   try {
     while (true) {
       const dlRes = await listDeadLetterNotificationsApi(params, true)
       if (sequence !== deadSequence) return
+      if (revision !== deadWriteRevision) {
+        deadRefreshPending = false
+        void loadDeadLetters(params.page)
+        return
+      }
       const lastPage = Math.max(1, Math.ceil(dlRes.total / deadPageSize))
       if (params.page > lastPage) {
         params.page = lastPage
-        deadPage.value = lastPage
         continue
       }
+      deadPage.value = params.page
       deadLetters.value = dlRes.items
       totalDeadLetters.value = dlRes.total
+      if (revision === deadWriteRevision) deadStale.value = false
       return
     }
   } catch (err: unknown) {
     if (sequence === deadSequence && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
-    if (sequence === deadSequence) deadLoading.value = false
+    if (sequence === deadSequence) {
+      deadLoading.value = false
+      if (deadRefreshPending) {
+        deadRefreshPending = false
+        void loadDeadLetters()
+      }
+    }
   }
 }
 
@@ -119,28 +171,44 @@ async function load(): Promise<void> {
 }
 
 async function markRead(item: NotificationTaskOut): Promise<void> {
-  actingId.value = item.id
+  if (actingIds.value.has(item.id) || mineStale.value) return
+  actingIds.value.add(item.id)
   try {
     await markNotificationReadApi(item.id)
+    mineWriteRevision++
+    mineStale.value = true
     Message.success('已标为已读')
-    await loadMine(minePage.value)
+    refreshMineAfterWrite()
   } catch (err: unknown) {
     if (isApiError(err)) bannerStore.showFromApiError(err)
   } finally {
-    actingId.value = null
+    actingIds.value.delete(item.id)
   }
 }
 
-async function handleRetry(item: NotificationTaskOut): Promise<void> {
-  actingId.value = item.id
+async function handleDeadLetter(id: number, action: 'retry' | 'acknowledge'): Promise<void> {
+  if (deadActingIds.value.has(id) || deadStale.value) return
+  deadActingIds.value.add(id)
   try {
-    await retryNotificationApi(item.id)
-    Message.success(`通知 #${item.id} 已重回 PENDING 队列`)
-    await load()
+    const result = await (action === 'retry' ? retryNotificationApi(id) : acknowledgeNotificationApi(id))
+    deadWriteRevision++
+    deadStale.value = true
+    const index = deadLetters.value.findIndex(item => item.id === result.id)
+    if (index !== -1) {
+      if (result.status === 'DEAD_LETTER') {
+        deadLetters.value[index] = result
+      } else {
+        deadLetters.value.splice(index, 1)
+        totalDeadLetters.value -= 1
+      }
+    }
+    Message.success(action === 'retry' ? `通知 #${id} 已重回 PENDING 队列` : `死信 #${id} 已人工确认`)
+    refreshMineAfterWrite()
+    refreshDeadAfterWrite()
   } catch (err: unknown) {
     if (isApiError(err)) bannerStore.showFromApiError(err)
   } finally {
-    actingId.value = null
+    deadActingIds.value.delete(id)
   }
 }
 
@@ -158,19 +226,6 @@ function relatedLabel(item: NotificationTaskOut): string {
     return item.related_dispatch_id ? `查看派工 #${item.related_dispatch_id}` : '查看我的待办'
   }
   return `查看工单 #${item.related_ticket_id}`
-}
-
-async function handleAcknowledge(item: NotificationTaskOut): Promise<void> {
-  actingId.value = item.id
-  try {
-    await acknowledgeNotificationApi(item.id)
-    Message.success(`死信 #${item.id} 已人工确认`)
-    await load()
-  } catch (err: unknown) {
-    if (isApiError(err)) bannerStore.showFromApiError(err)
-  } finally {
-    actingId.value = null
-  }
 }
 
 onMounted(() => {
@@ -193,37 +248,43 @@ onMounted(() => {
       <a-button v-if="authStore.roleCode === 'ADMIN'" id="notification-tab-dead_letters" data-tab="dead_letters" role="tab" aria-controls="notification-panel" :aria-selected="activeTab === 'dead_letters'" :tabindex="activeTab === 'dead_letters' ? 0 : -1" :type="activeTab === 'dead_letters' ? 'primary' : 'text'" @click="activeTab = 'dead_letters'">死信队列 ({{ totalDeadLetters }})</a-button>
     </div>
     <div id="notification-panel" role="tabpanel" :aria-labelledby="`notification-tab-${activeTab}`">
-    <a-card v-if="activeTab === 'mine'" class="filter-card"><div class="filter-row">
-      <label class="filter-field">
-        <span class="filter-label">阅读状态</span>
-        <a-select v-model="filterRead" @change="() => loadMine(1)">
-          <a-option value="all">全部状态</a-option><a-option value="unread">仅未读</a-option><a-option value="read">仅已读</a-option>
-        </a-select>
-      </label>
-      <label class="filter-field filter-event"><span class="filter-label">事件类型</span><a-input v-model="filterEventType" placeholder="事件类型 (如 TICKET_DISPATCHED)" @press-enter="() => loadMine(1)" /></label>
-      <a-button :disabled="loading" @click="() => loadMine(1)">筛选</a-button>
-    </div></a-card>
-    <div v-else class="queue-note">派发达到重试上限的通知会进入死信队列。可以重试派发，或在核对后人工确认放弃。</div>
-    <a-card v-if="loading" class="empty-box">加载中...</a-card>
-    <div v-else-if="activeTab === 'mine'" class="notif-list">
-      <a-card v-if="items.length === 0" class="empty-box">暂无站内通知</a-card>
-      <a-card v-for="item in items" :key="item.id" class="notif-card" :class="{ 'is-unread': !item.is_read }" :data-testid="`notification-row-${item.id}`">
-        <div class="notif-head"><div class="notif-title"><a-tag size="small" :color="item.is_read ? 'gray' : 'orange'">{{ item.is_read ? '已读' : '未读' }}</a-tag><h2>{{ item.title }}</h2></div><span class="hint-text">{{ formatDateTime(item.created_at) }}</span></div>
-        <p class="notif-body">{{ item.body }}</p>
-        <div class="notif-footer"><code class="event-type">{{ item.event_type }}</code><div class="notif-actions"><a-button v-if="!item.is_read" :loading="actingId === item.id" :disabled="actingId === item.id" @click="markRead(item)">标记已读</a-button><a-button v-if="relatedTarget(item)" @click="router.push(relatedTarget(item) as string)">{{ relatedLabel(item) }}</a-button></div></div>
+      <a-card v-if="activeTab === 'mine'" class="filter-card">
+        <div class="filter-row">
+          <label class="filter-field">
+            <span class="filter-label">阅读状态</span>
+            <a-select v-model="filterRead" @change="applyFilters">
+              <a-option value="all">全部状态</a-option><a-option value="unread">仅未读</a-option><a-option value="read">仅已读</a-option>
+            </a-select>
+          </label>
+          <label class="filter-field filter-event"><span class="filter-label">事件类型</span><a-input v-model="filterEventType" placeholder="事件类型 (如 TICKET_DISPATCHED)" @press-enter="applyFilters" /></label>
+          <a-button :disabled="loading" @click="applyFilters">筛选</a-button>
+          <span v-if="filtersPending" class="hint-text">筛选条件尚未应用</span>
+        </div>
       </a-card>
-      <div v-if="totalMine > minePageSize" class="pagination-wrap"><a-pagination v-model:current="minePage" :page-size="minePageSize" :total="totalMine" show-total @change="(p: number) => loadMine(p)" /></div>
-    </div>
-    <div v-else class="notif-list">
-      <a-card v-if="deadLetters.length === 0" class="empty-box">暂无死信任务</a-card>
-      <a-card v-for="dl in deadLetters" :key="dl.id" class="notif-card" :data-testid="`notification-row-${dl.id}`">
-        <div class="notif-head"><div class="notif-title"><a-tag size="small" color="red">DEAD_LETTER</a-tag><h2>{{ dl.title }}</h2></div><span class="hint-text">{{ formatDateTime(dl.created_at) }}</span></div>
-        <p class="notif-body">{{ dl.body }}</p>
-        <p v-if="dl.last_error" class="last-error">最近错误：{{ dl.last_error }}</p>
-        <div class="notif-footer"><div class="event-meta"><code class="event-type">{{ dl.event_type }}</code><span class="hint-text">尝试 {{ dl.attempt_count }}/{{ dl.max_attempts }}</span></div><div class="notif-actions"><a-button type="primary" data-testid="notification-retry-btn" :disabled="actingId === dl.id" @click="handleRetry(dl)">重试派发</a-button><a-button data-testid="notification-acknowledge-btn" :disabled="actingId === dl.id" @click="handleAcknowledge(dl)">人工确认放弃</a-button><a-button v-if="dl.related_ticket_id" @click="router.push(`/tickets/${dl.related_ticket_id}`)">查看工单 #{{ dl.related_ticket_id }}</a-button></div></div>
-      </a-card>
-      <div v-if="totalDeadLetters > deadPageSize" class="pagination-wrap"><a-pagination v-model:current="deadPage" :page-size="deadPageSize" :total="totalDeadLetters" show-total @change="(p: number) => loadDeadLetters(p)" /></div>
-    </div>
+      <div v-else class="queue-note">派发达到重试上限的通知会进入死信队列。可以重试派发，或在核对后人工确认放弃。</div>
+      <a-card v-if="loading" class="empty-box">加载中...</a-card>
+      <div v-else-if="activeTab === 'mine'" class="notif-list">
+        <a-alert v-if="mineStale" type="warning" :closable="false" show-icon>通知状态需要刷新，请刷新后继续操作。</a-alert>
+        <a-card v-if="items.length === 0" class="empty-box">暂无站内通知</a-card>
+        <a-card v-for="item in items" :key="item.id" class="notif-card" :class="{ 'is-unread': !item.is_read }" :data-testid="`notification-row-${item.id}`">
+          <div class="notif-head"><div class="notif-title"><a-tag size="small" :color="item.is_read ? 'gray' : 'orange'">{{ item.is_read ? '已读' : '未读' }}</a-tag><h2>{{ item.title }}</h2></div><span class="hint-text">{{ formatDateTime(item.created_at) }}</span></div>
+          <p class="notif-body">{{ item.body }}</p>
+          <div class="notif-footer"><code class="event-type">{{ item.event_type }}</code><div class="notif-actions"><a-button v-if="!item.is_read" :loading="actingIds.has(item.id)" :disabled="actingIds.has(item.id) || mineStale" @click="markRead(item)">标记已读</a-button><a-button v-if="relatedTarget(item)" @click="router.push(relatedTarget(item) as string)">{{ relatedLabel(item) }}</a-button></div></div>
+        </a-card>
+        <div v-if="totalMine > minePageSize" class="pagination-wrap"><a-pagination :current="minePage" :page-size="minePageSize" :total="totalMine" show-total @change="(p: number) => loadMine(p)" /></div>
+      </div>
+      <div v-else class="notif-list">
+        <a-alert v-if="deadStale" type="warning" :closable="false" show-icon>死信队列需要刷新，请刷新后继续操作。</a-alert>
+        <a-alert v-else-if="deadPage > Math.max(1, Math.ceil(totalDeadLetters / deadPageSize))" type="warning" :closable="false" show-icon>当前页已无数据，请刷新队列以返回有效页。</a-alert>
+        <a-card v-else-if="deadLetters.length === 0" class="empty-box">暂无死信任务</a-card>
+        <a-card v-for="dl in deadLetters" :key="dl.id" class="notif-card" :data-testid="`notification-row-${dl.id}`">
+          <div class="notif-head"><div class="notif-title"><a-tag size="small" color="red">DEAD_LETTER</a-tag><h2>{{ dl.title }}</h2></div><span class="hint-text">{{ formatDateTime(dl.created_at) }}</span></div>
+          <p class="notif-body">{{ dl.body }}</p>
+          <p v-if="dl.last_error" class="last-error">最近错误：{{ dl.last_error }}</p>
+          <div class="notif-footer"><div class="event-meta"><code class="event-type">{{ dl.event_type }}</code><span class="hint-text">尝试 {{ dl.attempt_count }}/{{ dl.max_attempts }}</span></div><div class="notif-actions"><a-button type="primary" data-testid="notification-retry-btn" :disabled="deadActingIds.has(dl.id) || deadStale" @click="handleDeadLetter(dl.id, 'retry')">重试派发</a-button><a-button data-testid="notification-acknowledge-btn" :disabled="deadActingIds.has(dl.id) || deadStale" @click="handleDeadLetter(dl.id, 'acknowledge')">人工确认放弃</a-button><a-button v-if="dl.related_ticket_id" @click="router.push(`/tickets/${dl.related_ticket_id}`)">查看工单 #{{ dl.related_ticket_id }}</a-button></div></div>
+        </a-card>
+        <div v-if="totalDeadLetters > deadPageSize" class="pagination-wrap"><a-pagination :current="deadPage" :page-size="deadPageSize" :total="totalDeadLetters" show-total @change="(p: number) => loadDeadLetters(p)" /></div>
+      </div>
     </div>
   </div>
 </template>

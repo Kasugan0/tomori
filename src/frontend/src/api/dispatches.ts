@@ -108,6 +108,11 @@ export async function listDispatchesApi(
   return data
 }
 
+export async function getDispatchApi(dispatchId: number): Promise<DispatchRecordOut> {
+  const { data } = await apiClient.get<DispatchRecordOut>(`/dispatches/${dispatchId}`)
+  return data
+}
+
 export async function acceptDispatchApi(
   dispatchId: number,
   idempotencyKey: string,

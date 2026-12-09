@@ -5,12 +5,11 @@ import { Message } from '@arco-design/web-vue'
 import { confirmAction } from '@/shared/confirm'
 import { getDispatchCandidatesApi } from '@/api/dispatches'
 import { triggerSlaScanApi } from '@/api/operations'
-import { listTicketsApi } from '@/api/tickets'
 import PriorityTag from '@/components/PriorityTag.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import TicketOperationRecovery from '@/components/TicketOperationRecovery.vue'
 import { useTicketActions } from '@/features/tickets/actions'
-import { isApiError } from '@/shared/api'
+import { apiClient, isApiError } from '@/shared/api'
 import { fetchAllPages } from '@/shared/pagination'
 import {
   FAULT_TYPE_LABELS,
@@ -30,6 +29,7 @@ import type {
   DispatchCandidatesResponseOut,
   FaultTicketDetailOut,
   FaultTicketOut,
+  PaginatedResponse,
   PriorityCode,
   SlaScanResponseOut,
   TicketStatus,
@@ -229,7 +229,9 @@ async function loadQueue(): Promise<void> {
   const request = ++queueRequest
   activeQueueRequest = request
   loadingQueue.value = true
+  queueStale.value = true
   try {
+    const status = filters.value.status
     const commonParams = {
       region_id: filters.value.region_id,
       priority: filters.value.priority,
@@ -237,17 +239,24 @@ async function loadQueue(): Promise<void> {
       keyword: filters.value.keyword.trim() || undefined,
     }
 
+    const fetchPage = async (status: TicketStatus, page: number, pageSize: number) => {
+      const { data } = await apiClient.get<PaginatedResponse<FaultTicketOut>>('/tickets', {
+        params: { ...commonParams, status, page, page_size: pageSize },
+        metaFlags: { skipGlobalErrorBanner: true },
+      })
+      return data
+    }
     let items: FaultTicketOut[] = []
-    if (filters.value.status) {
+    if (status) {
       const fetched = await fetchAllPages((page, pageSize) =>
-        listTicketsApi({ ...commonParams, status: filters.value.status, page, page_size: pageSize }),
+        fetchPage(status, page, pageSize),
       )
       items = fetched.filter((t) => QUEUE_STATUSES.includes(t.status))
     } else {
       const responses = await Promise.all(
         QUEUE_STATUSES.map((st) =>
           fetchAllPages((page, pageSize) =>
-            listTicketsApi({ ...commonParams, status: st, page, page_size: pageSize }),
+            fetchPage(st, page, pageSize),
           ),
         ),
       )
@@ -285,8 +294,8 @@ async function loadQueue(): Promise<void> {
     } else if (selectedTicketId.value !== null) {
       await loadSelectedDetail(selectedTicketId.value)
     }
-  } catch {
-    // 全局错误横幅已处理
+  } catch (err: unknown) {
+    if (request === queueRequest && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
   } finally {
     if (request === activeQueueRequest) {
       activeQueueRequest = 0

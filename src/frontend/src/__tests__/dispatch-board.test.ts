@@ -230,6 +230,187 @@ describe('dispatch board', () => {
     wrapper.unmount()
   })
 
+  it('keeps the status for every page of an older queue request after resetting the filters', async () => {
+    const wrapper = await openBoard()
+    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
+    await wrapper.get('input[placeholder="工单号 / 标题 / 点位"]').setValue('原筛选')
+
+    let releaseFirstPage!: () => void
+    const firstPage = new Promise<void>(resolve => { releaseFirstPage = resolve })
+    const fixtureAdapter = apiClient.defaults.adapter
+    if (typeof fixtureAdapter !== 'function') throw new Error('缺少看板测试适配器')
+    apiClient.defaults.adapter = async config => {
+      const response = await fixtureAdapter(config)
+      if (config.url !== '/tickets' || config.params.keyword !== '原筛选') return response
+      if (config.params.page === 1) {
+        await firstPage
+        return { ...response, data: { ...response.data, total: 101 } }
+      }
+      return { ...response, data: { ...response.data, items: [{ id: 99, ticket_no: 'T-99', status, priority: 'P2' }] } }
+    }
+
+    const button = (text: string) => wrapper.findAll('button').find(item => item.text() === text)!
+    try {
+      await button('刷新队列').trigger('click')
+      await flushPromises()
+      expect(calls.filter(call => call.url === '/tickets' && call.params?.keyword === '原筛选')
+        .map(call => [call.params?.page, call.params?.status])).toEqual([[1, 'PENDING_DISPATCH']])
+
+      await button('重置').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
+    } finally {
+      releaseFirstPage()
+      await flushPromises()
+    }
+
+    expect(calls.filter(call => call.url === '/tickets' && call.params?.keyword === '原筛选')
+      .map(call => [call.params?.page, call.params?.status])).toEqual([[1, 'PENDING_DISPATCH'], [2, 'PENDING_DISPATCH']])
+    expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-testid="dispatch-queue-row-T-99"]').exists()).toBe(false)
+  })
+
+  it('blocks an open candidate during a failed queue refresh and allows dispatch after retry', async () => {
+    const wrapper = await openBoard()
+    await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
+    await flushPromises()
+    const submit = wrapper.get<HTMLButtonElement>('[data-testid="dispatch-confirm-btn"]')
+    expect(submit.element.disabled).toBe(false)
+
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let fail = true
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/tickets' && fail) {
+        await pending
+        const response: AxiosResponse = { data: { error: { code: 'SERVICE_UNAVAILABLE', message: '队列不可用' } }, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config }
+        throw new AxiosError('unavailable', undefined, config, undefined, response)
+      }
+      return next(config)
+    }
+    await wrapper.get('input[placeholder="工单号 / 标题 / 点位"]').setValue('筛选')
+    try {
+      await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
+      await flushPromises()
+      expect(submit.element.disabled).toBe(true)
+      submit.element.click()
+      expect(calls.some(call => call.url === '/tickets/5/dispatch' && call.method === 'post')).toBe(false)
+    } finally {
+      release()
+      await flushPromises()
+    }
+    expect(submit.element.disabled).toBe(true)
+    expect(useErrorBannerStore(pinia).banner?.code).toBe('SERVICE_UNAVAILABLE')
+    submit.element.click()
+    expect(calls.some(call => call.url === '/tickets/5/dispatch' && call.method === 'post')).toBe(false)
+
+    fail = false
+    await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
+    await flushPromises()
+    expect(submit.element.disabled).toBe(false)
+    await submit.trigger('click')
+    await respond('确认')
+    expect(calls.filter(call => call.url === '/tickets/5/dispatch' && call.method === 'post')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('keeps the old queue when a later page fails and restores dispatch after retry', async () => {
+    const wrapper = await openBoard()
+    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
+    await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
+    await flushPromises()
+    const submit = wrapper.get<HTMLButtonElement>('[data-testid="dispatch-confirm-btn"]')
+    expect(submit.element.disabled).toBe(false)
+    expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
+
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let failSecondPage = true
+    apiClient.defaults.adapter = async config => {
+      const response = await next(config)
+      if (config.url !== '/tickets') return response
+      if (config.params.page === 2 && failSecondPage) {
+        const errorResponse: AxiosResponse = { data: { error: { code: 'SERVICE_UNAVAILABLE', message: '队列不可用' } }, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config }
+        throw new AxiosError('unavailable', undefined, config, undefined, errorResponse)
+      }
+      const ticket = response.data.items[0]
+      const items = config.params.page === 1
+        ? [ticket, ...Array.from({ length: 99 }, (_, index) => ({ ...ticket, id: index + 99, ticket_no: `T-${index + 99}` }))]
+        : [{ ...ticket, id: 198, ticket_no: 'T-198' }]
+      return { ...response, data: { ...response.data, items, total: 101, page: config.params.page } }
+    }
+
+    const beforeRefresh = calls.length
+    await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
+    await flushPromises()
+    expect(calls.slice(beforeRefresh).filter(call => call.url === '/tickets')
+      .map(call => [call.params?.page, call.params?.status])).toEqual([[1, 'PENDING_DISPATCH'], [2, 'PENDING_DISPATCH']])
+    expect(wrapper.get('[data-testid="dispatch-queue-row-T-5"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.findAll('[data-testid^="dispatch-queue-row-"]').map(row => row.attributes('data-testid')))
+      .toEqual(['dispatch-queue-row-T-5'])
+    expect(wrapper.text()).toContain('列表或工单详情需要刷新。请重新加载后再操作。')
+    expect(useErrorBannerStore(pinia).banner?.code).toBe('SERVICE_UNAVAILABLE')
+    expect(submit.element.disabled).toBe(true)
+    submit.element.click()
+    expect(calls.filter(call => call.url === '/tickets/5/dispatch' && call.method === 'post')).toEqual([])
+
+    failSecondPage = false
+    const beforeRetry = calls.length
+    await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
+    await flushPromises()
+    expect(calls.slice(beforeRetry).filter(call => call.url === '/tickets')
+      .map(call => [call.params?.page, call.params?.status])).toEqual([[1, 'PENDING_DISPATCH'], [2, 'PENDING_DISPATCH']])
+    expect(wrapper.find('[data-testid="dispatch-queue-row-T-99"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="dispatch-queue-row-T-198"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('列表或工单详情需要刷新。请重新加载后再操作。')
+    expect(submit.element.disabled).toBe(false)
+    await submit.trigger('click')
+    await respond('确认')
+    expect(calls.filter(call => call.url === '/tickets/5/dispatch' && call.method === 'post')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('ignores an older queue failure after a newer refresh succeeds', async () => {
+    const wrapper = await openBoard()
+    await wrapper.get('[data-testid="dispatch-open-btn"]').trigger('click')
+    await flushPromises()
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const next = apiClient.defaults.adapter
+    if (typeof next !== 'function') throw new Error('expected test adapter')
+    let oldRequests = 0
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/tickets' && config.params.keyword === '旧筛选') {
+        oldRequests++
+        await pending
+        const response: AxiosResponse = { data: { error: { code: 'SERVICE_UNAVAILABLE', message: '旧请求失败' } }, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), config }
+        throw new AxiosError('unavailable', undefined, config, undefined, response)
+      }
+      return next(config)
+    }
+    await choose(wrapper, '调度状态', '待派工 (PENDING_DISPATCH)')
+    await wrapper.get('input[placeholder="工单号 / 标题 / 点位"]').setValue('旧筛选')
+    try {
+      await wrapper.findAll('button').find(button => button.text() === '刷新队列')!.trigger('click')
+      await flushPromises()
+      expect(oldRequests).toBe(1)
+      await wrapper.findAll('button').find(button => button.text() === '重置')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.get<HTMLButtonElement>('[data-testid="dispatch-confirm-btn"]').element.disabled).toBe(false)
+    } finally {
+      release()
+      await flushPromises()
+    }
+    expect(useErrorBannerStore(pinia).banner).toBeNull()
+    expect(wrapper.get<HTMLButtonElement>('[data-testid="dispatch-confirm-btn"]').element.disabled).toBe(false)
+    await wrapper.get('[data-testid="dispatch-confirm-btn"]').trigger('click')
+    await respond('确认')
+    expect(calls.filter(call => call.url === '/tickets/5/dispatch' && call.method === 'post')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
   it('resets the selected technician when changing tickets and defaults again on reopen', async () => {
     multipleTickets = true
     const next = apiClient.defaults.adapter

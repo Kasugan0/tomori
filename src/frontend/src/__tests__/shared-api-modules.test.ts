@@ -86,6 +86,27 @@ describe('pagination, formatting and actions', () => {
     })).rejects.toBe(failure)
   })
 
+  it('bounds requests across simultaneous page collections and preserves page order', async () => {
+    let active = 0
+    let maximum = 0
+    const pending: Array<() => void> = []
+    const fetchPage = async (page: number, page_size: number) => {
+      active++
+      maximum = Math.max(maximum, active)
+      await new Promise<void>(resolve => pending.push(resolve))
+      active--
+      return { items: [page], total: 1000, page, page_size }
+    }
+    const results = Promise.all([fetchAllPages(fetchPage), fetchAllPages(fetchPage)])
+    for (let i = 0; i < 20; i++) {
+      await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0))
+      pending.pop()!()
+    }
+    expect(await results).toEqual([Array.from({ length: 10 }, (_, i) => i + 1), Array.from({ length: 10 }, (_, i) => i + 1)])
+    expect(maximum).toBeLessThanOrEqual(5)
+    expect(maximum).toBe(5)
+  })
+
   it('formats missing, invalid and overdue values', () => {
     vi.useFakeTimers().setSystemTime(new Date('2025-01-01T12:00:00Z'))
     expect(formatDateTime(null)).toBe('—')

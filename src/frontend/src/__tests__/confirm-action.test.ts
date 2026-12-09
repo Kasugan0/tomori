@@ -4,6 +4,7 @@ import * as Vue from 'vue'
 import ArcoVue from '@arco-design/web-vue'
 import { confirmAction, setConfirmContext } from '@/shared/confirm'
 import { router } from '@/router'
+import BlankRoot from './fixtures/blank-root'
 
 vi.mock('vue', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue')>()
@@ -13,7 +14,7 @@ vi.mock('vue', async (importOriginal) => {
 const apps: Array<{ app: App; host: HTMLElement }> = []
 
 function configuredApp(): App {
-  const app = createApp({ template: '<div />' })
+  const app = createApp(BlankRoot)
   app.use(ArcoVue)
   const host = document.createElement('div')
   document.body.appendChild(host)
@@ -136,7 +137,7 @@ describe('confirmAction initialization', () => {
 
   it('restores the previous live registration after disposing the newest one', async () => {
     const first = configuredApp()
-    const second = createApp({ template: '<div />' })
+    const second = createApp(BlankRoot)
     const disposeSecond = setConfirmContext(second._context)
     const observed: Array<Vue.AppContext | null> = []
     vi.mocked(Vue.render).mockImplementation(vnode => {
@@ -153,7 +154,7 @@ describe('confirmAction initialization', () => {
 
   it('does not revive a registration disposed while a newer one is active', async () => {
     const first = configuredApp()
-    const second = createApp({ template: '<div />' })
+    const second = createApp(BlankRoot)
     const disposeSecond = setConfirmContext(second._context)
     first.unmount()
     apps.pop()!.host.remove()

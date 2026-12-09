@@ -1,19 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { defineComponent, nextTick } from 'vue'
+import { nextTick } from 'vue'
 import ArcoVue, { Modal } from '@arco-design/web-vue'
 import AccessibleModal from '@/components/AccessibleModal.vue'
+import Host from './fixtures/modal-host'
+import SelectHost from './fixtures/modal-select-host'
+import NestedHost from './fixtures/modal-nested-host'
+import { createReverseHost } from './fixtures/modal-reverse-host'
+import ReopenHost from './fixtures/modal-reopen-host'
+import SiblingHost from './fixtures/modal-sibling-host'
 
 enableAutoUnmount(afterEach)
-
-const Host = defineComponent({
-  components: { AccessibleModal },
-  data: () => ({ visible: false }),
-  template: `<div><button id="launch" @click="visible = true">打开</button>
-    <AccessibleModal v-model:visible="visible" title="区域设置" :render-to-body="false">
-      <button id="first">第一项</button><button id="last">最后一项</button>
-    </AccessibleModal></div>`,
-})
 
 beforeEach(() => {
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }))
@@ -57,7 +54,7 @@ describe('accessible modal with real Arco components', () => {
   })
 
   it('keeps select popup inside its dialog and handles selection', async () => {
-    const host = defineComponent({ components: { AccessibleModal }, template: `<AccessibleModal :visible="true" title="选择区域" :render-to-body="false" v-slot="{ popupContainer }"><a-select :popup-container="popupContainer" placeholder="选区域"><a-option value="one">东区</a-option></a-select></AccessibleModal>` })
+    const host = SelectHost
     const wrapper = mount(host, { attachTo: document.body, global: { plugins: [ArcoVue], stubs: { transition: false } } })
     await flushPromises()
     const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="选择区域"]')!
@@ -75,7 +72,7 @@ describe('accessible modal with real Arco components', () => {
   })
 
   it('restores focus to the parent when a nested dialog closes', async () => {
-    const host = defineComponent({ components: { AccessibleModal }, data: () => ({ parent: true, child: false }), template: `<AccessibleModal :visible="parent" title="父窗口" :render-to-body="false"><button id="child-open" @click="child = true">打开子窗口</button><AccessibleModal v-model:visible="child" title="子窗口" :render-to-body="false"><button id="child-action">子操作</button></AccessibleModal></AccessibleModal>` })
+    const host = NestedHost
     const wrapper = mount(host, { attachTo: document.body, global: { plugins: [ArcoVue], stubs: { transition: false } } })
     await flushPromises()
     const opener = wrapper.get('#child-open')
@@ -91,7 +88,7 @@ describe('accessible modal with real Arco components', () => {
   })
 
   it.each([false, true])('keeps the child on top when parent open arrives late (teleport=%s)', async teleport => {
-    const host = defineComponent({ components: { AccessibleModal }, template: `<AccessibleModal :visible="true" title="逆序父窗口" :render-to-body="${teleport}"><button>父操作</button><AccessibleModal :visible="true" title="逆序子窗口" :render-to-body="${teleport}"><button>子操作</button></AccessibleModal></AccessibleModal>` })
+    const host = createReverseHost(teleport)
     const wrapper = mount(host, { attachTo: document.body, global: { plugins: [ArcoVue], stubs: { transition: false } } })
     await nextTick()
     await nextTick()
@@ -143,7 +140,7 @@ describe('accessible modal with real Arco components', () => {
   })
 
   it('returns focus to the new trigger after a complete close and reopen', async () => {
-    const host = defineComponent({ components: { AccessibleModal }, data: () => ({ visible: false }), template: `<div><button id="first-trigger" @click="visible = true">首次打开</button><button id="second-trigger" @click="visible = true">再次打开</button><AccessibleModal v-model:visible="visible" title="重开窗口" :render-to-body="false"><button>弹窗操作</button></AccessibleModal></div>` })
+    const host = ReopenHost
     const wrapper = mount(host, { attachTo: document.body, global: { plugins: [ArcoVue], stubs: { transition: false } } })
     for (const [index, selector] of ['#first-trigger', '#second-trigger'].entries()) {
       const trigger = wrapper.get(selector)
@@ -159,7 +156,7 @@ describe('accessible modal with real Arco components', () => {
   })
 
   it('does not steal focus when a non-top sibling is unmounted', async () => {
-    const host = defineComponent({ components: { AccessibleModal }, data: () => ({ parent: true }), template: `<div><AccessibleModal v-if="parent" :visible="true" title="后台窗口"><button>后台</button></AccessibleModal><AccessibleModal :visible="true" title="前台窗口"><button id="top-action">前台</button></AccessibleModal></div>` })
+    const host = SiblingHost
     const wrapper = mount(host, { attachTo: document.body, global: { plugins: [ArcoVue], stubs: { transition: false } } })
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="前台窗口"]')?.contains(document.activeElement)).toBe(true))
     await wrapper.setData({ parent: false })
