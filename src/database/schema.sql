@@ -1,25 +1,26 @@
 -- ============================================================================
 -- Tomori (#141 公共照明故障工单系统) — 数据库建表脚本（schema.sql）
 -- ----------------------------------------------------------------------------
--- 结构对应 `migrations/` 至 0011（当前 head：
--- 0011_ticket_operation_fences）；可通过
+-- 结构对应 `migrations/` 至 0012（当前 head：
+-- 0012_evidence_cleanup_indexes）；可通过
 -- `psql -f src/database/schema.sql` 重建结构。
 -- 不含 `alembic_version` 版本台账，由 Alembic 自管。
 --
 -- 规模（脚本文本静态计数）：19 表 / 80 CHECK / 42 FOREIGN KEY / 17 UNIQUE 约束 +
--- 44 INDEX（含 6 partial UNIQUE INDEX）/ 17 SEQUENCE。
+-- 47 INDEX（含 6 partial UNIQUE INDEX）/ 17 SEQUENCE。
 --
 -- 当前 Compose 内置数据库镜像基于 postgres:17.12-bookworm；本注释不表示导出来源。
 -- 使用：psql -h 127.0.0.1 -p 25432 -U tomori -d <new_db> -f src/database/schema.sql
 -- ============================================================================
+
 --
 -- PostgreSQL database dump
 --
 
-\restrict YJH5lFwGQvBWo4etgUi6vqd4G5iXQScquKVUMHhKxnLl9WQAJUzJD4zeRShsP3y
+\restrict Jycky9JTm3Jfs8CQ1iVN6xlQDYCjg9jMN7rqOXsZ5kMV3WbAjpKR83rIJeKO2zg
 
--- Dumped from database version 17.12
--- Dumped by pg_dump version 18.7
+-- Dumped from database version 17.12 (Debian 17.12-1.pgdg12+1)
+-- Dumped by pg_dump version 17.12 (Debian 17.12-1.pgdg12+1)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -155,6 +156,9 @@ ALTER SEQUENCE public.accounts_id_seq OWNED BY public.accounts.id;
 
 
 --
+
+
+--
 -- Name: audit_logs; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -266,15 +270,15 @@ CREATE TABLE public.dispatch_records (
     rejected_at timestamp with time zone,
     reject_reason character varying(256),
     completed_at timestamp with time zone,
-    completed_repair_id bigint,
-    completion_marker boolean DEFAULT true NOT NULL,
     escalated_at timestamp with time zone,
     escalate_reason character varying(256),
     cancelled_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    completed_repair_id bigint,
+    completion_marker boolean DEFAULT true NOT NULL,
     CONSTRAINT ck_dispatch_records_accepted_at_required CHECK ((((status)::text = ANY ((ARRAY['ACCEPTED'::character varying, 'COMPLETED'::character varying])::text[])) = (accepted_at IS NOT NULL))),
     CONSTRAINT ck_dispatch_records_completed_at_required CHECK ((((status)::text = 'COMPLETED'::text) = (completed_at IS NOT NULL))),
-    CONSTRAINT ck_dispatch_records_completed_repair_required CHECK (((status = 'COMPLETED') = (completed_repair_id IS NOT NULL))),
+    CONSTRAINT ck_dispatch_records_completed_repair_required CHECK ((((status)::text = 'COMPLETED'::text) = (completed_repair_id IS NOT NULL))),
     CONSTRAINT ck_dispatch_records_completion_marker_true CHECK ((completion_marker IS TRUE)),
     CONSTRAINT ck_dispatch_records_dispatch_mode_enum CHECK (((dispatch_mode)::text = ANY ((ARRAY['MANUAL'::character varying, 'AUTO_RECOMMENDED'::character varying, 'REASSIGN'::character varying])::text[]))),
     CONSTRAINT ck_dispatch_records_escalate_reason_required CHECK ((((status)::text <> ALL ((ARRAY['ESCALATED'::character varying, 'TIMEOUT_REASSIGNED'::character varying])::text[])) OR (escalated_at IS NOT NULL))),
@@ -442,7 +446,7 @@ CREATE TABLE public.fault_tickets (
     CONSTRAINT ck_fault_tickets_counters_non_negative CHECK (((rework_count >= 0) AND (dispatch_reject_count >= 0))),
     CONSTRAINT ck_fault_tickets_fault_type_enum CHECK (((fault_type)::text = ANY ((ARRAY['LAMP_OUT'::character varying, 'FIXTURE_DAMAGED'::character varying, 'OCCLUDED'::character varying, 'ELECTRIC_HAZARD'::character varying, 'FLICKERING'::character varying, 'OTHER'::character varying])::text[]))),
     CONSTRAINT ck_fault_tickets_grading_score_range CHECK (((grading_score IS NULL) OR ((grading_score >= (0)::numeric) AND (grading_score <= (100)::numeric)))),
-    CONSTRAINT ck_fault_tickets_inspector_confirmation_serialized CHECK ((((confirmed_by_inspector = false) AND (confirmed_by_inspector_id IS NULL) AND (confirmed_at IS NULL) AND status IN ('AI_CANDIDATE_PENDING', 'CANCELLED')) OR ((confirmed_by_inspector = true) AND (confirmed_by_inspector_id IS NOT NULL) AND (confirmed_at IS NOT NULL) AND ((status)::text <> 'AI_CANDIDATE_PENDING'::text)))),
+    CONSTRAINT ck_fault_tickets_inspector_confirmation_serialized CHECK ((((confirmed_by_inspector = false) AND (confirmed_by_inspector_id IS NULL) AND (confirmed_at IS NULL) AND ((status)::text = ANY ((ARRAY['AI_CANDIDATE_PENDING'::character varying, 'CANCELLED'::character varying])::text[]))) OR ((confirmed_by_inspector = true) AND (confirmed_by_inspector_id IS NOT NULL) AND (confirmed_at IS NOT NULL) AND ((status)::text <> 'AI_CANDIDATE_PENDING'::text)))),
     CONSTRAINT ck_fault_tickets_manual_review_reason_required CHECK ((((status)::text <> 'MANUAL_REVIEW'::text) OR (manual_review_reason IS NOT NULL))),
     CONSTRAINT ck_fault_tickets_overdue_consistent CHECK ((((is_sla_overdue = true) AND (overdue_stage IS NOT NULL) AND (overdue_marked_at IS NOT NULL)) OR ((is_sla_overdue = false) AND (overdue_stage IS NULL) AND (overdue_marked_at IS NULL)))),
     CONSTRAINT ck_fault_tickets_overdue_stage_enum CHECK (((overdue_stage IS NULL) OR ((overdue_stage)::text = ANY ((ARRAY['RESPONSE'::character varying, 'REPAIR'::character varying])::text[])))),
@@ -654,6 +658,17 @@ ALTER SEQUENCE public.notification_tasks_id_seq OWNED BY public.notification_tas
 
 
 --
+-- Name: operation_epoch; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.operation_epoch (
+    id smallint NOT NULL,
+    epoch uuid NOT NULL,
+    CONSTRAINT ck_operation_epoch_singleton CHECK ((id = 1))
+);
+
+
+--
 -- Name: repair_processes; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -821,6 +836,19 @@ ALTER SEQUENCE public.scope_authorizations_id_seq OWNED BY public.scope_authoriz
 
 
 --
+-- Name: ticket_operation_fences; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ticket_operation_fences (
+    epoch uuid NOT NULL,
+    owner_account_id bigint NOT NULL,
+    ticket_id bigint NOT NULL,
+    generation bigint NOT NULL,
+    CONSTRAINT ck_ticket_operation_fences_generation CHECK ((generation >= 0))
+);
+
+
+--
 -- Name: acceptance_records id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -940,6 +968,9 @@ ALTER TABLE ONLY public.scope_authorizations ALTER COLUMN id SET DEFAULT nextval
 
 
 --
+
+
+--
 -- Name: acceptance_records pk_acceptance_records; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1044,6 +1075,14 @@ ALTER TABLE ONLY public.notification_tasks
 
 
 --
+-- Name: operation_epoch pk_operation_epoch; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.operation_epoch
+    ADD CONSTRAINT pk_operation_epoch PRIMARY KEY (id);
+
+
+--
 -- Name: repair_processes pk_repair_processes; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1073,6 +1112,14 @@ ALTER TABLE ONLY public.roles
 
 ALTER TABLE ONLY public.scope_authorizations
     ADD CONSTRAINT pk_scope_authorizations PRIMARY KEY (id);
+
+
+--
+-- Name: ticket_operation_fences pk_ticket_operation_fences; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ticket_operation_fences
+    ADD CONSTRAINT pk_ticket_operation_fences PRIMARY KEY (epoch, owner_account_id, ticket_id);
 
 
 --
@@ -1314,6 +1361,27 @@ CREATE INDEX ix_dispatch_records_ticket_id ON public.dispatch_records USING btre
 --
 
 CREATE INDEX ix_facility_assets_lighting_point_id ON public.facility_assets USING btree (lighting_point_id);
+
+
+--
+-- Name: ix_fault_evidences_analysis_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_fault_evidences_analysis_id ON public.fault_evidences USING btree (analysis_id);
+
+
+--
+-- Name: ix_fault_evidences_annotated_image_url_md5; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_fault_evidences_annotated_image_url_md5 ON public.fault_evidences USING btree (md5(ltrim(regexp_replace(replace((ai_result_json ->> 'annotated_image_url'::text), chr(92), '/'::text), '(/[.]?)+/'::text, '/'::text, 'g'::text), './'::text)));
+
+
+--
+-- Name: ix_fault_evidences_storage_path_md5; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_fault_evidences_storage_path_md5 ON public.fault_evidences USING btree (md5(ltrim(regexp_replace(replace((storage_path)::text, chr(92), '/'::text), '(/[.]?)+/'::text, '/'::text, 'g'::text), './'::text)));
 
 
 --
@@ -1856,27 +1924,8 @@ ALTER TABLE ONLY public.scope_authorizations
 
 
 --
--- Persistent operation epoch and ticket watermarks.
-CREATE TABLE public.operation_epoch (
-    id smallint NOT NULL,
-    epoch uuid NOT NULL,
-    CONSTRAINT pk_operation_epoch PRIMARY KEY (id),
-    CONSTRAINT ck_operation_epoch_singleton CHECK (id = 1)
-);
-
-INSERT INTO public.operation_epoch (id, epoch) VALUES (1, gen_random_uuid());
-
-CREATE TABLE public.ticket_operation_fences (
-    epoch uuid NOT NULL,
-    owner_account_id bigint NOT NULL,
-    ticket_id bigint NOT NULL,
-    generation bigint NOT NULL,
-    CONSTRAINT pk_ticket_operation_fences PRIMARY KEY (epoch, owner_account_id, ticket_id),
-    CONSTRAINT ck_ticket_operation_fences_generation CHECK (generation >= 0)
-);
-
 -- PostgreSQL database dump complete
 --
 
-\unrestrict YJH5lFwGQvBWo4etgUi6vqd4G5iXQScquKVUMHhKxnLl9WQAJUzJD4zeRShsP3y
+\unrestrict Jycky9JTm3Jfs8CQ1iVN6xlQDYCjg9jMN7rqOXsZ5kMV3WbAjpKR83rIJeKO2zg
 
