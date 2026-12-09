@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import TicketOperationRecovery from '@/components/TicketOperationRecovery.vue'
+import { confirmAction } from '@/shared/confirm'
 import { useTicketActions } from '@/features/tickets/actions'
 import { patchTicketApi } from '@/api/tickets'
 import type { TicketOperationKind } from '@/api/ticketOperation'
