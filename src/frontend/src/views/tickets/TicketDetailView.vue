@@ -5,6 +5,7 @@ import AccessibleModal from '@/components/AccessibleModal.vue'
 import PriorityTag from '@/components/PriorityTag.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import TicketOperationRecovery from '@/components/TicketOperationRecovery.vue'
+import { getDispatchCandidatesApi } from '@/api/dispatches'
 import { useTicketActions, type TicketAction } from '@/features/tickets/actions'
 import {
   FAULT_TYPE_LABELS,
@@ -19,7 +20,11 @@ import {
   formatResponseDeadline,
   getPassedSlaDeadlineStage,
 } from '@/shared/format'
-import type { FaultTicketDetailOut } from '@/shared/types'
+import type {
+  DispatchCandidateItem,
+  DispatchExcludedItem,
+  FaultTicketDetailOut,
+} from '@/shared/types'
 import { useAuthStore } from '@/stores/auth'
 import { useErrorBannerStore } from '@/stores/errorBanner'
 import { useTicketsStore } from '@/stores/tickets'
@@ -72,7 +77,40 @@ const writeDialogOpen = ref(false)
 const detailLoadedSeq = ref(0)
 let retriedSeq = 0
 const lastRetriedIntent = ref<RetriedIntentSignal | null>(null)
+const evidenceAcceptanceRef = ref<InstanceType<typeof TicketEvidenceAcceptanceCard> | null>(null)
 const modalsRef = ref<InstanceType<typeof TicketActionModals> | null>(null)
+
+const loadingCandidates = ref(false)
+const candidateList = ref<DispatchCandidateItem[]>([])
+const excludedList = ref<DispatchExcludedItem[]>([])
+
+let candidateRequest = 0
+async function loadDispatchCandidates(id: number): Promise<void> {
+  const generation = viewGeneration.value
+  const request = ++candidateRequest
+  const isCurrent = () => request === candidateRequest && isSameContext(generation, id)
+  loadingCandidates.value = true
+  candidateList.value = []
+  excludedList.value = []
+  try {
+    const res = await getDispatchCandidatesApi(id, true)
+    if (!isCurrent()) return
+    candidateList.value = res.candidates
+    excludedList.value = res.excluded
+  } catch (err: unknown) {
+    if (isCurrent() && isApiError(err) && err.httpStatus !== 401) bannerStore.showFromApiError(err)
+  } finally {
+    if (isCurrent()) loadingCandidates.value = false
+  }
+}
+
+async function handleSaveDraft(): Promise<void> {
+  await evidenceAcceptanceRef.value?.handleSaveDraft()
+}
+
+defineExpose({
+  handleSaveDraft,
+})
 
 // 权限裁决统一走 actions.ts can()
 const detailStale = computed(() => ticketsStore.staleTicketIds.includes(ticketId.value))
@@ -149,6 +187,9 @@ watch(() => authStore.sessionGeneration, () => {
   draftUnavailableVisible.value = false
   loadError.value = null
   actionSuccessMessage.value = null
+  loadingCandidates.value = false
+  candidateList.value = []
+  excludedList.value = []
 }, { flush: 'sync' })
 
 watch(
@@ -159,6 +200,9 @@ watch(
     draftUnavailableVisible.value = false
     loadError.value = null
     actionSuccessMessage.value = null
+    loadingCandidates.value = false
+    candidateList.value = []
+    excludedList.value = []
     void loadDetail()
   },
   { immediate: true },
@@ -370,6 +414,7 @@ async function retryTicketIntent(): Promise<void> {
       <div class="detail-workspace">
         <div class="detail-main">
           <TicketEvidenceAcceptanceCard
+            ref="evidenceAcceptanceRef"
             :ticket="ticket"
             :ticket-id="ticketId"
             :view-generation="viewGeneration"
@@ -413,11 +458,15 @@ async function retryTicketIntent(): Promise<void> {
         :recovery-checking="recoveryChecking"
         :intent-summary="intentSummary"
         :last-retried-intent="lastRetriedIntent"
+        :loading-candidates="loadingCandidates"
+        :candidate-list="candidateList"
+        :excluded-list="excludedList"
         @update:write-dialog-open="(val) => { writeDialogOpen = val }"
         @success="(msg) => { actionSuccessMessage = msg }"
         @clear-success="actionSuccessMessage = null"
         @retry-intent="retryTicketIntent"
         @reload-detail="loadDetail"
+        @load-candidates="loadDispatchCandidates"
       />
     </template>
     <AccessibleModal v-model:visible="draftUnavailableVisible" title="无法恢复草稿" :render-to-body="false" @error="handleModalError">
