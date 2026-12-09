@@ -24,7 +24,8 @@ from tomori.schemas.ticket import (
 from tomori.services.exceptions import VALIDATION_ERROR, AppError
 from tomori.services.media_io.images import (
     ALLOWED_IMAGE_MIMES,
-    validate_and_normalize_image,
+    ValidatedMediaFile,
+    async_validate_and_normalize_image,
 )
 from tomori.services.media_io.storage import validate_upload_count
 from tomori.settings import MAX_FILES_PER_REQUEST
@@ -232,6 +233,7 @@ class AiCandidatesUpload:
     """
 
     raw_files: RawFiles
+    validated_files: list[ValidatedMediaFile]
     lighting_point_id: int | None
     facility_asset_id: int | None
     region_id: int | None
@@ -347,13 +349,16 @@ async def parse_ai_candidates(
             read_capped_file=read_capped_file,
         )
         file_digests = _file_digests(raw_files)
+        validated_files = []
         for index, (raw, filename, content_type) in enumerate(raw_files):
-            validate_and_normalize_image(
-                raw,
-                filename=filename,
-                content_type=content_type,
-                file_index=index,
-                max_bytes=max_upload_bytes,
+            validated_files.append(
+                await async_validate_and_normalize_image(
+                    raw,
+                    filename=filename,
+                    content_type=content_type,
+                    file_index=index,
+                    max_bytes=max_upload_bytes,
+                )
             )
         lighting_point_id = _parse_optional_int(
             form.get("lighting_point_id"), "lighting_point_id"
@@ -384,6 +389,7 @@ async def parse_ai_candidates(
     )
     return AiCandidatesUpload(
         raw_files,
+        validated_files,
         lighting_point_id,
         facility_asset_id,
         region_id,

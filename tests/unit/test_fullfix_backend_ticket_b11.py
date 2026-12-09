@@ -74,7 +74,7 @@ def setup_flow(
     payload = {"candidates": candidates}
     analysis_id = str(uuid4())
     monkeypatch.setattr(
-        ticket_service, "_validate_media_batch", Mock(return_value=[media])
+        ticket_service, "_validate_media_batch", AsyncMock(return_value=[media])
     )
     monkeypatch.setattr(ticket_service, "_lock_upload_files", AsyncMock())
 
@@ -425,25 +425,43 @@ def test_ai_service_enforces_configured_file_count(
     monkeypatch.setattr(ticket_service, "MAX_FILES_PER_REQUEST", 2)
     monkeypatch.setattr(
         ticket_service,
-        "validate_and_normalize_image",
-        Mock(side_effect=[SimpleNamespace(sha256="a"), SimpleNamespace(sha256="b")]),
+        "async_validate_and_normalize_image",
+        AsyncMock(
+            side_effect=[SimpleNamespace(sha256="a"), SimpleNamespace(sha256="b")]
+        ),
     )
     files: list[tuple[bytes, str | None, str | None]] = [
         (b"data", "a.jpg", "image/jpeg")
     ] * 2
     assert (
         len(
-            ticket_service._validate_media_batch(
-                files, min_count=1, max_upload_bytes=1024
+            asyncio.run(
+                ticket_service._validate_media_batch(
+                    files, min_count=1, max_upload_bytes=1024
+                )
             )
         )
         == 2
     )
     with pytest.raises(AppError) as caught:
-        ticket_service._validate_media_batch(
-            files + files[:1], min_count=1, max_upload_bytes=1024
+        asyncio.run(
+            ticket_service._validate_media_batch(
+                files + files[:1], min_count=1, max_upload_bytes=1024
+            )
         )
     assert caught.value.code == TOO_MANY_FILES
+
+
+def test_prevalidated_media_count_must_match_raw_files() -> None:
+    with pytest.raises(ValueError, match="validated_files must match raw_files"):
+        asyncio.run(
+            ticket_service._validate_media_batch(
+                [(b"data", "a.jpg", "image/jpeg")],
+                min_count=1,
+                max_upload_bytes=1024,
+                validated_files=[],
+            )
+        )
 
 
 def test_ai_endpoint_enforces_configured_file_count(

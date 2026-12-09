@@ -38,7 +38,7 @@ from tomori.services.exceptions import (
 from tomori.services.grading import GradingOutcome, evaluate_ticket_grading
 from tomori.services.media_io.images import (
     ValidatedMediaFile,
-    validate_and_normalize_image,
+    async_validate_and_normalize_image,
 )
 from tomori.services.media_io.storage import validate_upload_count
 from tomori.services.media_journal import FileJournal
@@ -114,11 +114,12 @@ async def next_ticket_no(session: AsyncSession, *, now: datetime | None = None) 
     return f"{prefix}{max(used, default=0) + 1:04d}"
 
 
-def _validate_media_batch(
+async def _validate_media_batch(
     raw_files: list[tuple[bytes, str | None, str | None]],
     *,
     min_count: int,
     max_upload_bytes: int,
+    validated_files: list[ValidatedMediaFile] | None = None,
 ) -> list[ValidatedMediaFile]:
     """数量 + 逐图 4 层白名单/EXIF 归一化，全部通过才返回（落盘在调用方之后执行）。
 
@@ -128,15 +129,21 @@ def _validate_media_batch(
     validate_upload_count(
         len(raw_files), min_count=min_count, max_count=MAX_FILES_PER_REQUEST
     )
+    if validated_files is not None and len(validated_files) != len(raw_files):
+        raise ValueError("validated_files must match raw_files")
     validated: list[ValidatedMediaFile] = []
     seen: set[str] = set()
     for idx, (raw, filename, content_type) in enumerate(raw_files):
-        media = validate_and_normalize_image(
-            raw,
-            filename=filename,
-            content_type=content_type,
-            file_index=idx,
-            max_bytes=max_upload_bytes,
+        media = (
+            validated_files[idx]
+            if validated_files is not None
+            else await async_validate_and_normalize_image(
+                raw,
+                filename=filename,
+                content_type=content_type,
+                file_index=idx,
+                max_bytes=max_upload_bytes,
+            )
         )
         if media.sha256 in seen:
             raise AppError(
@@ -290,7 +297,9 @@ async def analyze_ai_candidates_flow(
     upload_dir: Path,
     max_upload_bytes: int,
     journal: FileJournal,
+    validated_files: list[ValidatedMediaFile] | None = None,
 ) -> tuple[FaultTicket | None, list[FaultEvidence], list[AuditLog]]:
+    """分析图片；预校验结果仅供内部传入，必须与原始文件同源且同序。"""
     now = ensure_utc()
     lighting_point_id = await resolve_asset_point_id(
         session, lighting_point_id, facility_asset_id, has_inspect_scope_fn
@@ -304,8 +313,11 @@ async def analyze_ai_candidates_flow(
     )
 
     # 2–7. 数量 + 4 层白名单 + EXIF 归一化（全部通过才进入写盘）
-    validated = _validate_media_batch(
-        raw_files, min_count=1, max_upload_bytes=max_upload_bytes
+    validated = await _validate_media_batch(
+        raw_files,
+        min_count=1,
+        max_upload_bytes=max_upload_bytes,
+        validated_files=validated_files,
     )
 
     # 8–9. 落盘 + 逐图视觉推理（D2：任一步失败删除全部已写文件）
@@ -470,7 +482,7 @@ async def create_manual_ticket_flow(
         lighting_point_id=lighting_point_id,
         facility_asset_id=facility_asset_id,
     )
-    validated = _validate_media_batch(
+    validated = await _validate_media_batch(
         raw_files, min_count=0, max_upload_bytes=max_upload_bytes
     )
 
@@ -631,7 +643,7 @@ async def upload_ticket_evidences_flow(
     """为既有工单补传静态图片证据（1..10 张，同票 sha256 去重由 DB 兜底）。"""
     validate_evidence_upload(ticket, evidence_type)
     ts = ensure_utc(now)
-    validated = _validate_media_batch(
+    validated = await _validate_media_batch(
         raw_files, min_count=1, max_upload_bytes=max_upload_bytes
     )
 

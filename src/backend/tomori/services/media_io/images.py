@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import io
 import struct
+import threading
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Final
 
+import anyio
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from tomori.services.exceptions import (
@@ -24,6 +27,8 @@ from tomori.settings import MAX_IMAGE_PIXELS
 
 MAX_UPLOAD_BYTES: Final[int] = 15 * 1024 * 1024
 MAX_IMAGE_EDGE: Final[int] = 12_000
+_IMAGE_WORK_LIMITER = anyio.CapacityLimiter(2)
+_IMAGE_DECODE_SLOTS = threading.BoundedSemaphore(2)
 
 ALLOWED_IMAGE_EXTENSIONS: Final[frozenset[str]] = frozenset(
     {".jpg", ".jpeg", ".png", ".webp"}
@@ -539,4 +544,48 @@ def validate_and_normalize_image(
         height=height,
         sha256=hashlib.sha256(clean_bytes).hexdigest(),
         size_bytes=len(clean_bytes),
+    )
+
+
+def _limited_validate_image(
+    raw: bytes,
+    *,
+    filename: str | None,
+    content_type: str | None,
+    file_index: int,
+    max_bytes: int,
+    max_pixels: int,
+) -> ValidatedMediaFile:
+    with _IMAGE_DECODE_SLOTS:
+        return validate_and_normalize_image(
+            raw,
+            filename=filename,
+            content_type=content_type,
+            file_index=file_index,
+            max_bytes=max_bytes,
+            max_pixels=max_pixels,
+        )
+
+
+async def async_validate_and_normalize_image(
+    raw: bytes,
+    *,
+    filename: str | None = None,
+    content_type: str | None = None,
+    file_index: int = 0,
+    max_bytes: int = MAX_UPLOAD_BYTES,
+    max_pixels: int = MAX_IMAGE_PIXELS,
+) -> ValidatedMediaFile:
+    """在线程中执行图片校验，并限制并发解码的内存开销。"""
+    return await anyio.to_thread.run_sync(
+        partial(
+            _limited_validate_image,
+            raw,
+            filename=filename,
+            content_type=content_type,
+            file_index=file_index,
+            max_bytes=max_bytes,
+            max_pixels=max_pixels,
+        ),
+        limiter=_IMAGE_WORK_LIMITER,
     )
