@@ -28,6 +28,7 @@ COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv
 COPY --chmod=0644 --from=builder --chown=10001:10001 /app/alembic.ini /app/alembic.ini
 COPY --from=builder --chown=10001:10001 /app/migrations /app/migrations
 COPY --from=seed --chmod=0644 seed.sql /app/database/seed.sql
+RUN chmod 0755 /app/database
 COPY --chown=0:0 assets/demo/ /app/assets/demo/
 RUN chown -R 0:0 /app/assets \
     && find /app/assets -type d -exec chmod 0755 {} + \
