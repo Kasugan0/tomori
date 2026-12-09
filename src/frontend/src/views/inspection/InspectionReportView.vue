@@ -2,9 +2,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
-import AccessibleModal from '@/components/AccessibleModal.vue'
-import { confirmAction } from '@/shared/confirm'
-import AuthImage from '@/components/AuthImage.vue'
 import TicketOperationRecovery from '@/components/TicketOperationRecovery.vue'
 import { useTicketActions } from '@/features/tickets/actions'
 import { patchTicketApi } from '@/api/tickets'
@@ -16,57 +13,24 @@ import {
   MANUAL_NOTE_REQUIRED_FAULT_TYPES,
   PRIORITY_META,
 } from '@/shared/enums'
-import { formatConfidence, formatFileSize } from '@/shared/format'
+import { formatFileSize } from '@/shared/format'
 import { useIdempotentSubmit } from '@/shared/idempotency'
 import type {
-  FaultCandidateResultOut,
   FaultType,
   FaultTicketOut,
   LightingPointOut,
-  QualityGrade,
-  RawClass,
-  SceneLightingHint,
 } from '@/shared/types'
 import { MAX_UPLOAD_FILES, MAX_UPLOAD_SIZE_BYTES, validateStaticImageFiles } from '@/shared/upload'
 import { useUploadLimitsStore } from '@/shared/uploadLimits'
 import { useAuthStore } from '@/stores/auth'
-import { useInspectionStore, type FlattenedCandidateItem } from '@/stores/inspection'
+import { useInspectionStore } from '@/stores/inspection'
 import { useMetadataStore } from '@/stores/metadata'
 import { useTicketsStore } from '@/stores/tickets'
-
-const DISCLAIMER_TEXT =
-  'AI 生成故障候选，由巡查员逐条确认后提交工单。'
-
-const SCENE_LIGHTING_TEXT: Record<SceneLightingHint, string> = {
-  auto: '自动测光',
-  night: '夜间',
-  twilight: '黄昏/黎明',
-  day: '白天',
-}
-
-const SCENE_LIGHTING_OPTIONS: ReadonlyArray<{ value: SceneLightingHint; label: string }> = (
-  Object.keys(SCENE_LIGHTING_TEXT) as SceneLightingHint[]
-).map((value) => ({ value, label: SCENE_LIGHTING_TEXT[value] }))
-
-const QUALITY_GRADE_TEXT: Record<QualityGrade, string> = {
-  pass: '合格',
-  warn: '待复核',
-  fail: '不合格',
-}
-
-const RAW_CLASS_TEXT: Record<RawClass, string> = {
-  streetlight_on: '亮灯',
-  streetlight_off: '灭灯',
-  streetlight_damaged: '灯具破损',
-  streetlight_occluded: '遮挡',
-}
-
-const FAULT_TYPE_OPTIONS: ReadonlyArray<{ value: FaultType; label: string }> = (
-  Object.keys(FAULT_TYPE_LABELS) as FaultType[]
-).map((code) => ({
-  value: code,
-  label: FAULT_TYPE_LABELS[code],
-}))
+import InspectionCandidateViewer from './components/InspectionCandidateViewer.vue'
+import {
+  FAULT_TYPE_OPTIONS,
+  SCENE_LIGHTING_OPTIONS,
+} from './inspectionHelpers'
 
 const router = useRouter()
 const authStore = useAuthStore()
@@ -131,8 +95,7 @@ const effectiveLimits = computed(() => uploadLimits.limits && ({
 const analyzeSubmit = shallowRef(useIdempotentSubmit())
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
-const activeEvidenceIndex = ref(0)
-const showAnnotatedImage = ref(false)
+const candidateViewerRef = ref<InstanceType<typeof InspectionCandidateViewer> | null>(null)
 const submitting = ref(false)
 const submittedSuccess = ref(false)
 const assetSyncInProgress = ref(false)
@@ -140,7 +103,7 @@ const validatingFiles = ref(0)
 let assetRequest = 0
 let fileRequest = 0
 let pointRequest = 0
-let contextRevision = 0
+const contextRevision = ref(0)
 let pointRevision = 0
 let viewActive = true
 const previousPointId = ref<number | null>(store.lightingPointId)
@@ -157,28 +120,13 @@ onBeforeUnmount(() => {
   pointRequest++
 })
 
-// Edit candidate dialog state
-const editDialogVisible = ref(false)
-const editingItem = ref<FlattenedCandidateItem | null>(null)
-const editFaultType = ref<FaultType>('LAMP_OUT')
-const editNote = ref('')
-
-watch(draftActionsLocked, (locked) => {
-  if (locked) editDialogVisible.value = false
-})
-
 watch(() => authStore.sessionGeneration, () => {
   assetRequest++
   fileRequest++
   pointRequest++
-  contextRevision++
+  contextRevision.value++
   pointRevision++
   previousPointId.value = store.lightingPointId
-  editDialogVisible.value = false
-  editingItem.value = null
-  editNote.value = ''
-  activeEvidenceIndex.value = 0
-  showAnnotatedImage.value = false
   submitting.value = false
   submittedSuccess.value = false
   assetSyncInProgress.value = false
@@ -204,8 +152,6 @@ watch(() => store.lightingPointId, (pointId) => {
   previousPointId.value = pointId
   pointRevision++
   fileRequest++
-  editDialogVisible.value = false
-  editingItem.value = null
   submitting.value = false
   submittedSuccess.value = false
 }, { flush: 'sync' })
@@ -214,7 +160,7 @@ watch(() => [
   store.description, store.manualNote, store.safetyFlag, store.manualMode,
   store.files, store.evidences, store.draftTicket, store.selectedMainFaultType,
   JSON.stringify(store.decisions),
-], () => { contextRevision++ }, { flush: 'sync' })
+], () => { contextRevision.value++ }, { flush: 'sync' })
 
 const authorizedInspectRegionIds = computed<Set<number>>(() => {
   const scopes = authStore.scopeAuthorizations.filter(
@@ -239,63 +185,6 @@ const pointAssets = computed(() => {
   if (!store.lightingPointId) return []
   return metadataStore.assets.filter((a) => a.lighting_point_id === store.lightingPointId)
 })
-
-const activeEvidence = computed(() => {
-  return store.evidences[activeEvidenceIndex.value] ?? store.evidences[0] ?? null
-})
-
-const activeEvidenceResult = computed<FaultCandidateResultOut | null>(() => {
-  const ev = activeEvidence.value
-  if (!ev) return null
-  if (ev.ai_result_json) return ev.ai_result_json
-  if (ev.candidates) return ev as FaultCandidateResultOut
-  return null
-})
-
-const activeImageWidth = computed<number>(
-  () => activeEvidenceResult.value?.image_width || activeEvidence.value?.image_width || 16,
-)
-
-const activeImageHeight = computed<number>(
-  () => activeEvidenceResult.value?.image_height || activeEvidence.value?.image_height || 9,
-)
-
-const activeOriginalUrl = computed<string | null>(
-  () =>
-    activeEvidenceResult.value?.original_image_url ??
-    activeEvidence.value?.raw_url ??
-    activeEvidence.value?.url ??
-    null,
-)
-
-const activeAnnotatedUrl = computed<string | null>(
-  () =>
-    activeEvidenceResult.value?.annotated_image_url ??
-    activeEvidence.value?.annotated_url ??
-    null,
-)
-
-const effectiveShowAnnotated = computed<boolean>(
-  () => showAnnotatedImage.value && Boolean(activeAnnotatedUrl.value),
-)
-
-const activeEvidenceCandidates = computed<FlattenedCandidateItem[]>(() =>
-  store.flattenedCandidates.filter((item) => item.evidenceIndex === activeEvidenceIndex.value),
-)
-
-const activeEvidenceOverlayItems = computed<FlattenedCandidateItem[]>(() =>
-  activeEvidenceCandidates.value.filter((item) => {
-    if (!store.showReferenceBoxes && !item.candidate.is_fault_candidate) return false
-    return true
-  }),
-)
-
-const visibleCandidateCards = computed<FlattenedCandidateItem[]>(() => {
-  if (store.showReferenceBoxes) return store.flattenedCandidates
-  return store.flattenedCandidates.filter((item) => item.candidate.is_fault_candidate)
-})
-
-const disclaimerText = DISCLAIMER_TEXT
 
 const qualityFailSummary = computed<string | null>(() => {
   const messages: string[] = []
@@ -421,9 +310,9 @@ onBeforeRouteLeave(async () => {
     store.manualNote.trim().length > 0
   if (!hasUnsaved) return true
   const isCurrent = captureContext()
-  const revision = contextRevision
+  const revision = contextRevision.value
   const confirmed = await confirmAction({ title: '离开确认', content: '当前有未提交的巡查图片或候选处置记录，确定离开本页吗？', okText: '离开', cancelText: '留下' })
-  return confirmed && isCurrent() && revision === contextRevision
+  return confirmed && isCurrent() && revision === contextRevision.value
 })
 
 // AI 分析草稿与候选处置绑定分析时的点位（Lead 裁决方案 b）：
@@ -436,7 +325,7 @@ async function handlePointChange(pointId: number | string | null | undefined): P
   const prev = previousPointId.value
   const draftId = store.draftTicket?.id ?? null
   const point = pointRevision
-  const revision = contextRevision
+  const revision = contextRevision.value
   if (store.hasAnalyzed && numericId !== prev) {
     let confirmed = false
     try {
@@ -446,7 +335,7 @@ async function handlePointChange(pointId: number | string | null | undefined): P
       console.error('更换点位确认失败', error)
       Message.error('确认弹窗打开失败，请重试')
     }
-    if (draftActionsLocked.value || !isCurrent() || request !== pointRequest || point !== pointRevision || revision !== contextRevision || (store.draftTicket?.id ?? null) !== draftId) return
+    if (draftActionsLocked.value || !isCurrent() || request !== pointRequest || point !== pointRevision || revision !== contextRevision.value || (store.draftTicket?.id ?? null) !== draftId) return
     if (!confirmed) {
       store.lightingPointId = prev
       syncRegionFromPoint()
@@ -532,10 +421,10 @@ async function handleFileChange(event: Event): Promise<void> {
     return
   }
 
-  const revision = contextRevision
+  const revision = contextRevision.value
   if (store.hasAnalyzed) {
     const confirmed = await confirmAction({ title: '更换图片确认', content: '更换图片将清除本页分析结果和候选处置；服务端已有草稿仍然存在。确认更换？', okText: '清除本页结果并更换', cancelText: '取消' })
-    if (!confirmed || !isCurrent() || request !== fileRequest || point !== pointRevision || revision !== contextRevision || draftActionsLocked.value || store.analyzeInProgress) {
+    if (!confirmed || !isCurrent() || request !== fileRequest || point !== pointRevision || revision !== contextRevision.value || draftActionsLocked.value || store.analyzeInProgress) {
       input.value = ''
       return
     }
@@ -548,10 +437,10 @@ async function removeSelectedFile(idx: number): Promise<void> {
   if (draftActionsLocked.value || store.draftTicket || store.analyzeInProgress) return
   const request = ++fileRequest
   const isCurrent = captureContext()
-  const revision = contextRevision
+  const revision = contextRevision.value
   if (store.hasAnalyzed) {
     const confirmed = await confirmAction({ title: '移除图片确认', content: '移除图片将清除本页分析结果和候选处置；服务端已有草稿仍然存在。确认移除？', okText: '清除本页结果并移除', cancelText: '取消' })
-    if (!confirmed || !isCurrent() || request !== fileRequest || revision !== contextRevision || draftActionsLocked.value || store.analyzeInProgress) return
+    if (!confirmed || !isCurrent() || request !== fileRequest || revision !== contextRevision.value || draftActionsLocked.value || store.analyzeInProgress) return
   }
   store.removeFile(idx)
   store.clearPhotoError()
@@ -582,8 +471,7 @@ async function handleAnalyze(): Promise<void> {
   const isCurrent = captureContext()
   const submitter = analyzeSubmit.value
   try {
-    activeEvidenceIndex.value = 0
-    showAnnotatedImage.value = false
+    candidateViewerRef.value?.resetViewer()
     await submitter.run((key, markReplayed) => store.analyze(key, markReplayed))
   } catch (err: unknown) {
     if (
@@ -593,124 +481,6 @@ async function handleAnalyze(): Promise<void> {
     ) {
       submitter.resetKey()
     }
-  }
-}
-
-function bboxStyle(bbox: [number, number, number, number]): Record<string, string> {
-  const x1 = Math.max(0, Math.min(1, bbox[0]))
-  const y1 = Math.max(0, Math.min(1, bbox[1]))
-  const x2 = Math.max(x1, Math.min(1, bbox[2]))
-  const y2 = Math.max(y1, Math.min(1, bbox[3]))
-  return {
-    left: `${x1 * 100}%`,
-    top: `${y1 * 100}%`,
-    width: `${(x2 - x1) * 100}%`,
-    height: `${(y2 - y1) * 100}%`,
-  }
-}
-
-function getReferenceTagLabel(item: FlattenedCandidateItem): string {
-  if (item.candidate.visual_signal_state === 'DAYTIME_UNPOWERED_EXPECTED') {
-    return '白天正常灭灯参照 · 不生成故障'
-  }
-  return '正常亮灯参照 · 不生成故障'
-}
-
-function getCandidateDisplayTitle(item: FlattenedCandidateItem): string {
-  if (item.decision === 'modified' && item.editedFaultType) {
-    return `${FAULT_TYPE_LABELS[item.editedFaultType]} · 已改判`
-  }
-  if (item.candidate.candidate_fault_type) {
-    return FAULT_TYPE_LABELS[item.candidate.candidate_fault_type]
-  }
-  if (item.candidate.visual_signal_state === 'NORMAL_LIT') {
-    return '正常亮灯'
-  }
-  if (item.candidate.visual_signal_state === 'DAYTIME_UNPOWERED_EXPECTED') {
-    return '白天正常灭灯'
-  }
-  return RAW_CLASS_TEXT[item.candidate.raw_class]
-}
-
-function getDecisionTagLabel(item: FlattenedCandidateItem): string {
-  switch (item.decision) {
-    case 'confirmed':
-      return '已确认故障'
-    case 'modified':
-      return `已改判：${item.editedFaultType ? FAULT_TYPE_LABELS[item.editedFaultType] : ''}`
-    case 'rejected':
-      return '已剔除'
-    default:
-      return item.candidate.is_fault_candidate ? '待巡查员确认' : '正常参照 · 不生成故障'
-  }
-}
-
-function getCardBorderClass(item: FlattenedCandidateItem): string {
-  if (!item.candidate.is_fault_candidate) return 'is-ref-card'
-  if (
-    item.candidate.opencv_roi_metrics.fusion_status === 'low_confidence_conflict' ||
-    item.candidate.candidate_fault_type === 'OCCLUDED'
-  ) {
-    return 'is-warn-fault-card'
-  }
-  return 'is-fault-card'
-}
-
-function getBboxBorderClass(item: FlattenedCandidateItem): string {
-  if (!item.candidate.is_fault_candidate) return 'is-reference'
-  if (
-    item.candidate.opencv_roi_metrics.fusion_status === 'low_confidence_conflict' ||
-    item.candidate.candidate_fault_type === 'OCCLUDED'
-  ) {
-    return 'is-fault-warn'
-  }
-  return 'is-fault'
-}
-
-function confirmCandidate(item: FlattenedCandidateItem): void {
-  if (draftActionsLocked.value || !item.candidate.is_fault_candidate || store.hasQualityFail) return
-  store.decideCandidate(item.evidenceId, item.candidate.candidate_id, 'confirmed')
-}
-
-function openEditCandidate(item: FlattenedCandidateItem): void {
-  if (draftActionsLocked.value || store.hasQualityFail) return
-  editingItem.value = item
-  editFaultType.value = item.editedFaultType ?? item.candidate.candidate_fault_type ?? 'OTHER'
-  editNote.value = item.editedNote ?? ''
-  editDialogVisible.value = true
-}
-
-function handleModalError(error: unknown): void { console.error('打开改判弹窗失败', error); Message.error('弹窗打开失败，请重试') }
-function saveEditCandidate(): void {
-  if (draftActionsLocked.value || !editingItem.value) return
-  const trimmedNote = editNote.value.trim()
-  if (MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(editFaultType.value) && !trimmedNote) {
-    Message.warning('改判为闪烁或电气安全隐患时需填写改判说明')
-    return
-  }
-  store.decideCandidate(
-    editingItem.value.evidenceId,
-    editingItem.value.candidate.candidate_id,
-    'modified',
-    editFaultType.value,
-    trimmedNote || undefined,
-  )
-  if (trimmedNote) {
-    store.manualNote = trimmedNote
-  }
-  if (!store.draftTicket) {
-    store.manualMode = true
-  }
-  editDialogVisible.value = false
-}
-
-async function rejectCandidate(item: FlattenedCandidateItem): Promise<void> {
-  if (draftActionsLocked.value || store.hasQualityFail) return
-  const isCurrent = captureContext()
-  const revision = contextRevision
-  const confirmed = await confirmAction({ title: '剔除候选确认', content: `确认剔除候选 #${item.flatIndex + 1}「${getCandidateDisplayTitle(item)}」，置信度 ${formatConfidence(item.candidate.fused_confidence)}？`, okText: '确认剔除', cancelText: '取消' })
-  if (confirmed && isCurrent() && revision === contextRevision && !store.hasQualityFail && !draftActionsLocked.value) {
-    store.decideCandidate(item.evidenceId, item.candidate.candidate_id, 'rejected')
   }
 }
 
@@ -786,7 +556,7 @@ async function refreshDraft(): Promise<void> {
 async function handleSubmit(): Promise<void> {
   if (!canSubmit.value || (!store.manualMode && !allowsTicketAction('confirm', store.draftTicket, Date.now()))) return
   const isCurrent = captureContext()
-  const revision = contextRevision
+  const revision = contextRevision.value
   const point = pointRevision
   const draftId = store.draftTicket?.id
   const confirmedCount = store.faultCandidates.filter((c) => c.decision === 'confirmed').length
@@ -804,7 +574,7 @@ async function handleSubmit(): Promise<void> {
       : `将提交 1 个故障点位：${pointDisplay}，附 ${photoCount} 张静态图；处置故障候选 ${store.faultCandidates.length} 条，确认 ${confirmedCount} / 修改 ${modifiedCount} / 剔除 ${rejectedCount}。确认提交并进入待派工？`,
     okText: '确认提交', cancelText: '再核对一下',
   })
-  if (!confirmed || !isCurrent() || revision !== contextRevision || !canSubmit.value) return
+  if (!confirmed || !isCurrent() || revision !== contextRevision.value || !canSubmit.value) return
   if (!store.manualMode && !allowsTicketAction('confirm', store.draftTicket, Date.now())) return
 
   const manual = store.manualMode
@@ -814,7 +584,7 @@ async function handleSubmit(): Promise<void> {
     const created = await store.submitConfirmedOrManual(undefined, () => { replayed = true })
     if (!isCurrent() || point !== pointRevision || (manual
       ? store.lastConsumedManualTicketId !== created.id
-      : revision !== contextRevision)) return
+      : revision !== contextRevision.value)) return
     submittedSuccess.value = true
     Message.success(
       replayed
@@ -1020,209 +790,11 @@ async function handleSubmit(): Promise<void> {
       />
     </a-card>
 
-    <!-- Step 3: 免责说明 + 多图叠加 + 候选卡片 -->
-    <a-card v-if="!draftActionsLocked" class="inspection-section">
-      <div class="section-head"><span class="step-index">03</span><div><h2 class="section-heading">核对影像与候选</h2><p>查看图片标记，对故障候选逐条确认、修改或剔除。</p></div></div>
-
-      <!-- Always-visible non-collapsible AI safety disclaimers -->
-      <a-alert
-        data-testid="inspection-ai-disclaimer"
-        :title="disclaimerText"
-        type="info"
-        :closable="false"
-        show-icon
-        style="margin-bottom: 10px"
-      />
-      <div
-        data-testid="inspection-ai-requires-confirmation"
-        class="confirm-notice-bar"
-      >
-        请逐条确认故障候选。现场维修前须断电并完成电气安全检查。
-      </div>
-
-      <!-- Reference box toggle & disposition progress -->
-      <div v-if="store.hasAnalyzed" class="toolbar-row">
-        <a-checkbox v-model="store.showReferenceBoxes">显示夜间亮灯/白天灭灯参照框 · 共 {{ store.referenceCandidates.length }} 条</a-checkbox>
-
-        <span class="hint-text">
-          故障候选处置进度：<strong>{{ store.faultDisposedCount }} / {{ store.faultCandidates.length }}</strong>
-        </span>
-      </div>
-
-      <div
-        v-if="store.hasAnalyzed && store.flattenedCandidates.length === 0"
-        data-testid="inspection-candidates-empty"
-        class="notice-box notice-box--info"
-      >
-        未识别到路灯目标，请手动填报
-      </div>
-
-      <div
-        v-if="store.isAllReferenceOrEmpty"
-        data-testid="inspection-no-ticket-notice"
-        class="notice-box notice-box--info"
-      >
-        本次识别共 {{ store.evidences.length }} 张，未发现故障候选，巡查影像已归档，未建故障单
-      </div>
-
-      <!-- Multi-image Evidence Switcher & Interactive bbox_norm Viewer -->
-      <div v-if="activeEvidence" class="evidence-viewer-wrap">
-        <div class="evidence-tabs">
-          <a-button
-            v-for="(ev, idx) in store.evidences"
-            :key="ev.id || idx"
-            :type="activeEvidenceIndex === idx ? 'primary' : 'secondary'"
-            @click="activeEvidenceIndex = idx"
-          >
-            第 {{ idx + 1 }} 张
-          </a-button>
-        </div>
-
-        <div class="evidence-meta-bar">
-          <span v-if="activeEvidenceResult?.image_quality" class="hint-text">
-            图像质量：<strong>{{ QUALITY_GRADE_TEXT[activeEvidenceResult.image_quality.quality_grade] }}</strong> ·
-            场景光照：<strong>{{ SCENE_LIGHTING_TEXT[activeEvidenceResult.image_quality.scene_lighting] }}</strong> ·
-            分辨率：{{ activeImageWidth }}×{{ activeImageHeight }}
-          </span>
-          <a-checkbox v-model="showAnnotatedImage" :disabled="!activeAnnotatedUrl">查看后端标注图</a-checkbox>
-        </div>
-
-        <a-alert
-          v-if="activeEvidenceResult?.image_quality?.quality_grade === 'warn' && activeEvidenceResult.image_quality.warnings?.length"
-          type="warning"
-          :closable="false"
-          show-icon
-          style="margin-bottom: 10px"
-          :title="`第 ${activeEvidenceIndex + 1} 张图像质量提示：${activeEvidenceResult.image_quality.warnings.join('；')}`"
-        />
-
-        <div class="bbox-canvas-container">
-          <AuthImage
-            :evidence-id="activeEvidence.id"
-            :variant="effectiveShowAnnotated ? 'annotated' : 'raw'"
-            :src="effectiveShowAnnotated ? activeAnnotatedUrl : activeOriginalUrl"
-            :aspect-ratio="`${activeImageWidth} / ${activeImageHeight}`"
-          >
-            <template v-if="!effectiveShowAnnotated">
-              <div
-                v-for="item in activeEvidenceOverlayItems"
-                :key="`box-${item.flatIndex}`"
-                :data-testid="`inspection-candidate-bbox-${item.flatIndex}`"
-                :data-is-fault-candidate="String(item.candidate.is_fault_candidate)"
-                class="bbox-overlay-rect"
-                :class="getBboxBorderClass(item)"
-                :style="bboxStyle(item.candidate.bbox_norm)"
-              >
-                <span
-                  class="bbox-badge"
-                  :class="{ 'is-inside': item.candidate.bbox_norm[1] < 0.08 }"
-                >
-                  #{{ item.flatIndex + 1 }} {{ getCandidateDisplayTitle(item) }}
-                </span>
-              </div>
-            </template>
-          </AuthImage>
-        </div>
-
-        <p
-          v-if="store.flattenedCandidates.length > 0 && activeEvidenceCandidates.length === 0"
-          class="hint-text"
-          style="margin-top: 8px"
-        >
-          当前第 {{ activeEvidenceIndex + 1 }} 张图像未检出候选框，请切换上方其他图片标签查看。
-        </p>
-      </div>
-
-      <!-- Candidate Review Cards -->
-      <div data-testid="inspection-candidates-list" class="candidate-grid">
-        <div
-          v-for="item in visibleCandidateCards"
-          :key="`${item.evidenceId}-${item.candidate.candidate_id}`"
-          :data-testid="`inspection-candidate-item-${item.flatIndex}`"
-          :data-is-fault-candidate="String(item.candidate.is_fault_candidate)"
-          :data-fusion-status="item.candidate.opencv_roi_metrics.fusion_status"
-          :data-decision="item.decision"
-          class="candidate-card"
-          :class="getCardBorderClass(item)"
-        >
-          <div class="candidate-header">
-            <div class="candidate-title-wrap">
-              <a-tag v-if="item.candidate.is_fault_candidate" color="red" size="small">故障候选</a-tag>
-              <a-tag v-else color="gray" size="small">{{ getReferenceTagLabel(item) }}</a-tag>
-              <span
-                :data-testid="`inspection-candidate-label-${item.flatIndex}`"
-                class="candidate-label-text"
-              >
-                #{{ item.flatIndex + 1 }} · {{ getCandidateDisplayTitle(item) }}
-              </span>
-            </div>
-
-            <div class="confidence-wrap">
-              <span class="confidence-prefix">置信度</span>
-              <span
-                :data-testid="`inspection-candidate-confidence-${item.flatIndex}`"
-                class="confidence-text"
-              >
-                {{ formatConfidence(item.candidate.fused_confidence) }}
-              </span>
-            </div>
-          </div>
-
-          <div class="candidate-meta">
-            <a-button type="text" size="small" @click="activeEvidenceIndex = item.evidenceIndex">第 {{ item.evidenceIndex + 1 }} 张图</a-button>
-            <span>处置状态：<strong>{{ getDecisionTagLabel(item) }}</strong></span>
-          </div>
-
-          <p class="candidate-summary">{{ item.candidate.diagnostic_summary }}</p>
-
-          <div class="candidate-severity-row">
-            <span class="severity-hint-label">AI 建议优先级：</span>
-            <a-tag v-if="item.candidate.suggested_severity_hint !== 'none'" :color="item.candidate.suggested_severity_hint === 'P1' ? 'red' : item.candidate.suggested_severity_hint === 'P2' ? 'orange' : item.candidate.suggested_severity_hint === 'P3' ? 'arcoblue' : 'gray'" size="small">
-              {{ PRIORITY_META[item.candidate.suggested_severity_hint].label }}
-            </a-tag>
-            <a-tag v-else color="gray" size="small">无建议 · 参照/非故障</a-tag>
-          </div>
-
-          <a-alert
-            v-if="item.candidate.opencv_roi_metrics.fusion_status === 'low_confidence_conflict'"
-            :data-testid="`inspection-candidate-conflict-${item.flatIndex}`"
-            type="warning"
-            :closable="false"
-            show-icon
-            style="margin-bottom: 10px"
-          >
-            AI 判断存在物理矛盾，请重点复核
-          </a-alert>
-
-          <div class="candidate-actions">
-            <a-button
-              type="primary"
-              :data-testid="`inspection-candidate-confirm-${item.flatIndex}`"
-              :disabled="!item.candidate.is_fault_candidate || store.hasQualityFail"
-              :title="item.candidate.is_fault_candidate ? '确认为故障' : '正常参照框请使用修改或剔除'"
-              @click="confirmCandidate(item)"
-            >
-              确认故障
-            </a-button>
-            <a-button
-              :data-testid="`inspection-candidate-edit-${item.flatIndex}`"
-              :disabled="store.hasQualityFail"
-              @click="openEditCandidate(item)"
-            >
-              修改判定
-            </a-button>
-            <a-button
-              status="danger"
-              :data-testid="`inspection-candidate-reject-${item.flatIndex}`"
-              :disabled="store.hasQualityFail"
-              @click="rejectCandidate(item)"
-            >
-              剔除
-            </a-button>
-          </div>
-        </div>
-      </div>
-    </a-card>
+    <InspectionCandidateViewer
+      ref="candidateViewerRef"
+      :draft-actions-locked="draftActionsLocked"
+      :context-revision="contextRevision"
+    />
 
     <!-- Step 4: 填写故障详情并提交 -->
     <a-card v-if="!draftActionsLocked" class="inspection-section">
@@ -1272,328 +844,7 @@ async function handleSubmit(): Promise<void> {
         </span>
       </div>
     </a-card>
-
-    <!-- Edit candidate modal -->
-    <AccessibleModal v-model:visible="editDialogVisible" title="修改 AI 候选判定" width="min(92vw, 420px)" :render-to-body="false" @error="handleModalError">
-      <template #default="{ popupContainer }">
-        <div style="display: flex; flex-direction: column; gap: 12px">
-          <label>
-            <div class="field-label">改判故障类型</div>
-            <a-select v-model="editFaultType" :popup-container="popupContainer">
-              <a-option v-for="opt in FAULT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option>
-            </a-select>
-            <div
-              v-if="MANUAL_NOTE_REQUIRED_FAULT_TYPES.includes(editFaultType)"
-              class="hint-text"
-              style="margin-top: 4px; color: var(--tomori-warning)"
-            >
-              改判为闪烁或电气隐患时需填写该候选的改判说明
-            </div>
-          </label>
-          <label>
-            <div class="field-label">改判说明</div>
-            <a-textarea v-model="editNote" :textarea-attrs="{ maxlength: 512 }" placeholder="请输入改判说明" />
-          </label>
-        </div>
-      </template>
-      <template #footer>
-        <a-button @click="editDialogVisible = false">取消</a-button>
-        <a-button type="primary" @click="saveEditCandidate">保存改判</a-button>
-      </template>
-    </AccessibleModal>
   </div>
 </template>
 
-<style scoped>
-.inspection-page {
-  min-width: 0;
-}
-.inspection-section { margin-bottom: 16px; }
-
-.page-sub { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
-.workflow-overview { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding: 16px 20px; margin: 0 0 16px; background: var(--tomori-surface); border: 1px solid var(--tomori-border); border-radius: 6px; }
-.workflow-overview div { display: flex; align-items: center; gap: 8px; }
-.workflow-overview span { color: #0e42d2; background: #e8f3ff; border-radius: 4px; padding: 3px 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
-.workflow-overview strong { color: var(--tomori-text); font-size: 13px; font-weight: 500; }
-.workflow-overview p { margin: 0 0 0 auto; color: var(--tomori-text-secondary); font-size: 12px; }
-.section-head { display: flex; align-items: flex-start; gap: 12px; border-bottom: 1px solid var(--tomori-border); padding-bottom: 16px; margin-bottom: 16px; }
-.section-head p { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
-.step-index { color: #0e42d2; background: #e8f3ff; border-radius: 4px; padding: 4px 8px; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
-.header-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-}
-
-.section-heading {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-}
-
-.form-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-  gap: 16px;
-}
-
-.field-label {
-  font-size: 13px;
-  font-weight: 500;
-  margin-bottom: 6px;
-  color: var(--tomori-text-secondary);
-}
-
-.hint-text {
-  font-size: 12px;
-  color: var(--tomori-text-muted);
-  line-height: 1.5;
-}
-
-.upload-action-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-
-.photo-file-input {
-  max-width: 100%;
-  font-size: 13px;
-}
-
-.file-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.file-chip {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  max-width: 100%;
-  background: #f0f9ff;
-  border: 1px solid #bae6fd;
-  border-radius: 4px;
-  padding: 4px 10px;
-  font-size: 12px;
-}
-
-.file-chip-name {
-  word-break: break-word;
-}
-
-.confirm-notice-bar {
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  color: #92400e;
-  border-radius: 4px;
-  padding: 10px 12px;
-  font-size: 13px;
-  line-height: 1.5;
-  margin-bottom: 12px;
-}
-
-.toolbar-row {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-
-.notice-box {
-  border-radius: 4px;
-  padding: 10px 12px;
-  font-size: 13px;
-  line-height: 1.5;
-  margin-bottom: 12px;
-}
-
-.notice-box--info {
-  background: #f2f3f5;
-  border: 1px solid #e5e6eb;
-  color: var(--tomori-text-secondary);
-}
-
-.evidence-viewer-wrap {
-  margin-bottom: 16px;
-}
-
-.evidence-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-
-.evidence-meta-bar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.bbox-canvas-container {
-  position: relative;
-  width: 100%;
-  max-width: 720px;
-}
-
-.bbox-overlay-rect {
-  position: absolute;
-  pointer-events: none;
-  box-sizing: border-box;
-}
-
-.bbox-overlay-rect.is-fault {
-  border: 2px solid #f56c6c;
-  background: rgba(245, 108, 108, 0.14);
-}
-
-.bbox-overlay-rect.is-fault-warn {
-  border: 2px solid #e6a23c;
-  background: rgba(230, 162, 60, 0.14);
-}
-
-.bbox-overlay-rect.is-reference {
-  border: 2px dashed #909399;
-  background: rgba(144, 147, 153, 0.12);
-}
-
-.bbox-badge {
-  position: absolute;
-  top: -20px;
-  left: 0;
-  background: rgba(17, 24, 39, 0.85);
-  color: #ffffff;
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 3px;
-  white-space: nowrap;
-}
-
-.bbox-badge.is-inside {
-  top: 2px;
-  left: 2px;
-}
-
-.candidate-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
-  gap: 16px;
-}
-
-.candidate-card {
-  border-radius: 6px;
-  padding: 16px;
-  background: #ffffff;
-  min-width: 0;
-}
-
-.candidate-card.is-fault-card {
-  border: 2px solid #f56c6c;
-}
-
-.candidate-card.is-warn-fault-card {
-  border: 2px solid #e6a23c;
-}
-
-.candidate-card.is-ref-card {
-  border: 2px dashed #909399;
-  background: #f8fafc;
-}
-
-.candidate-header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.candidate-title-wrap {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.candidate-label-text {
-  font-weight: 600;
-  font-size: 14px;
-  word-break: break-word;
-}
-
-.confidence-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--tomori-text-secondary);
-}
-
-.confidence-text {
-  font-weight: 600;
-}
-
-.candidate-meta {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--tomori-text-secondary);
-  margin-bottom: 8px;
-}
-
-.candidate-summary {
-  margin: 0 0 10px;
-  font-size: 13px;
-  line-height: 1.5;
-  word-break: break-word;
-}
-
-.candidate-severity-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-  font-size: 12px;
-  color: var(--tomori-text-secondary);
-}
-
-.severity-hint-label {
-  font-weight: 600;
-}
-
-.candidate-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.submit-row {
-  margin-top: 16px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-}
-@media (max-width: 767px) {
-  .workflow-overview { gap: 10px 16px; padding: 16px; }
-  .workflow-overview p { flex-basis: 100%; margin: 0; }
-  .inspection-page :deep(.arco-select-view), .inspection-page :deep(.arco-input-wrapper), .candidate-actions :deep(.arco-btn), .submit-row :deep(.arco-btn), .upload-action-row :deep(.arco-btn) { min-height: 44px; }
-}
-</style>
+<style src="./inspection-report.css"></style>
