@@ -1,0 +1,194 @@
+.ticket-detail-page {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ticket-detail-page .tomori-page-header { margin-bottom: 0; }
+.ticket-detail-page .arco-card { min-width: 0; }
+
+.ticket-detail-page .page-heading-group,
+.ticket-detail-page .detail-top-bar,
+.ticket-detail-page .detail-no-group,
+.ticket-detail-page .detail-actions-inline,
+.ticket-detail-page .form-actions-row,
+.ticket-detail-page .accept-decision-buttons,
+.ticket-detail-page .escalation-toolbar,
+.ticket-detail-page .rework-item-head,
+.ticket-detail-page .process-header,
+.ticket-detail-page .safety-flags-row,
+.ticket-detail-page .timeline-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ticket-detail-page .page-heading-group { gap: 16px; }
+.ticket-detail-page .tomori-page-title { font-size: 20px; font-weight: 500; }
+.ticket-detail-page .detail-top-bar { justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.ticket-detail-page .detail-ticket-no { font-size: 16px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.ticket-detail-page .detail-title { margin: 0 0 8px; font-size: 20px; line-height: 1.4; font-weight: 500; }
+.ticket-detail-page .detail-desc { max-width: 80ch; margin: 0 0 24px; color: var(--tomori-text-secondary); line-height: 1.7; }
+
+.ticket-detail-page .detail-summary-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 0.45fr);
+  gap: 24px;
+  padding-top: 24px;
+  border-top: 1px solid var(--tomori-border);
+}
+
+.ticket-detail-page .detail-location-grid,
+.ticket-detail-page .detail-meta-grid,
+.ticket-detail-page .form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 16px 24px;
+  min-width: 0;
+}
+
+.ticket-detail-page .detail-meta-grid { margin-top: 24px; }
+.ticket-detail-page .meta-cell,
+.ticket-detail-page .form-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ticket-detail-page .meta-label,
+.ticket-detail-page .filter-label { color: var(--tomori-text-secondary); font-size: 14px; line-height: 1.5; }
+.ticket-detail-page .meta-value { color: var(--tomori-text); font-size: 14px; }
+.ticket-detail-page .location-cell .meta-value { font-size: 16px; font-weight: 500; }
+.ticket-detail-page .detail-deadlines { display: grid; align-content: start; gap: 24px; padding: 16px; background: var(--tomori-surface-muted); border-left: 2px solid var(--tomori-border); }
+.ticket-detail-page .is-overdue-text { color: var(--tomori-danger); font-weight: 500; }
+
+.ticket-detail-page .status-note-box,
+.ticket-detail-page .manual-review-banner { margin-top: 16px; padding: 12px 16px; border-radius: 4px; font-size: 14px; }
+.ticket-detail-page .status-note-box { background: var(--tomori-surface-muted); color: var(--tomori-text-secondary); }
+.ticket-detail-page .manual-review-banner { border: 1px solid #fdcdc5; background: #ffece8; color: var(--tomori-danger); }
+
+.ticket-detail-page .detail-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 336px;
+  align-items: start;
+  gap: 24px;
+}
+
+.ticket-detail-page .detail-main,
+.ticket-detail-page .detail-sidebar { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.ticket-detail-page .workspace-heading h2,
+.ticket-detail-page .history-heading h2 { margin: 0; font-size: 16px; line-height: 1.5; font-weight: 500; }
+.ticket-detail-page .workspace-heading p,
+.ticket-detail-page .history-heading p { margin: 4px 0 0; color: var(--tomori-text-muted); font-size: 14px; }
+.ticket-detail-page .section-heading { margin: 0 0 16px; font-size: 16px; line-height: 1.5; font-weight: 500; }
+.ticket-detail-page .sub-heading { margin: 0 0 12px; font-size: 14px; line-height: 1.5; font-weight: 500; }
+
+.ticket-detail-page .draft-evidences-grid,
+.ticket-detail-page .evidence-compare-grid,
+.ticket-detail-page .two-col-history {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 24px;
+  min-width: 0;
+}
+
+.ticket-detail-page .draft-evidence-card { min-width: 0; }
+.ticket-detail-page .baseline-note { margin-top: 8px; padding: 8px 12px; border-radius: 4px; background: #fff7e8; color: var(--tomori-warning); font-size: 12px; }
+.ticket-detail-page .draft-ai-summary { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.ticket-detail-page .draft-cand-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 14px; }
+.ticket-detail-page .form-actions-row { margin-top: 16px; }
+.ticket-detail-page .evidence-column { min-width: 0; padding: 0; }
+.ticket-detail-page .evidence-col-title { margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--tomori-border); font-size: 14px; font-weight: 500; }
+.ticket-detail-page .evidence-thumb-list { display: flex; flex-direction: column; gap: 16px; }
+.ticket-detail-page .evidence-thumb-card { min-width: 0; }
+.ticket-detail-page .evidence-empty { padding: 24px 16px; background: var(--tomori-surface-muted); border-radius: 4px; text-align: center; color: var(--tomori-text-muted); font-size: 14px; }
+.ticket-detail-page .acceptance-action-panel { margin-top: 24px; padding-top: 24px; border-top: 1px solid var(--tomori-border); }
+
+.ticket-detail-page .upload-box,
+.ticket-detail-page .urge-fields-block { margin-bottom: 16px; padding: 16px; border: 1px dashed #c9cdd4; border-radius: 4px; background: var(--tomori-surface-muted); }
+.ticket-detail-page .upload-box:focus-within,
+.ticket-detail-page .urge-fields-block:focus-within { border-color: var(--tomori-primary); }
+.ticket-detail-page .urge-fields-block { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
+.ticket-detail-page .pending-file-list { display: flex; flex-direction: column; gap: 8px; list-style: none; padding: 0; margin: 12px 0 0; }
+.ticket-detail-page .pending-file-item { display: flex; justify-content: space-between; align-items: center; gap: 16px; min-width: 0; font-size: 14px; }
+.ticket-detail-page .pending-file-item > span { min-width: 0; flex: 1; }
+.ticket-detail-page .pending-file-item > button { flex-shrink: 0; }
+.ticket-detail-page .hint-text { color: var(--tomori-text-secondary); font-size: 12px; line-height: 1.6; }
+
+.ticket-detail-page .escalation-toolbar { margin-bottom: 16px; }
+.ticket-detail-page .review-resolve-panel { padding-top: 16px; border-top: 1px solid var(--tomori-border); }
+.ticket-detail-page .radio-group-vertical { display: flex; flex-direction: column; gap: 8px; }
+.ticket-detail-page .radio-group-vertical .arco-radio { min-height: 40px; align-items: center; padding: 8px 0; }
+
+.ticket-detail-page .detail-history-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 24px; }
+.ticket-detail-page .detail-history-layout > .arco-card:nth-child(n + 3) { grid-column: 1 / -1; }
+.ticket-detail-page .rework-history-list,
+.ticket-detail-page .process-list { display: flex; flex-direction: column; gap: 0; }
+.ticket-detail-page .rework-item-card,
+.ticket-detail-page .process-card,
+.ticket-detail-page .history-item { min-width: 0; padding: 16px 0; border-bottom: 1px solid var(--tomori-border); font-size: 14px; }
+.ticket-detail-page .rework-item-card:first-child,
+.ticket-detail-page .process-card:first-child,
+.ticket-detail-page .history-item:first-of-type { padding-top: 0; }
+.ticket-detail-page .rework-item-card:last-child,
+.ticket-detail-page .process-card:last-child,
+.ticket-detail-page .history-item:last-child { padding-bottom: 0; border-bottom: 0; }
+.ticket-detail-page .rework-item-head,
+.ticket-detail-page .process-header { margin-bottom: 8px; }
+.ticket-detail-page .rework-item-reason { color: var(--tomori-text-secondary); }
+.ticket-detail-page .safety-flags-row { margin-bottom: 12px; }
+.ticket-detail-page .process-field { margin-top: 8px; font-size: 14px; line-height: 1.7; }
+
+.ticket-detail-page .timeline-list { display: flex; flex-direction: column; gap: 0; }
+.ticket-detail-page .timeline-row { position: relative; display: flex; align-items: flex-start; gap: 16px; min-width: 0; padding-bottom: 24px; }
+.ticket-detail-page .timeline-row::before { position: absolute; top: 12px; bottom: 0; left: 3px; width: 1px; background: var(--tomori-border); content: ''; }
+.ticket-detail-page .timeline-row:last-child { padding-bottom: 0; }
+.ticket-detail-page .timeline-row:last-child::before { display: none; }
+.ticket-detail-page .timeline-dot { position: relative; width: 8px; height: 8px; border: 2px solid var(--tomori-primary); border-radius: 50%; background: var(--tomori-surface); margin-top: 6px; flex-shrink: 0; }
+.ticket-detail-page .timeline-body { min-width: 0; }
+.ticket-detail-page .timeline-head { gap: 8px 16px; font-size: 14px; }
+.ticket-detail-page .cell-mono { font-variant-numeric: tabular-nums; }
+.ticket-detail-page .cell-sub { font-size: 12px; color: var(--tomori-text-muted); line-height: 1.6; }
+.ticket-detail-page strong { font-weight: 500; }
+
+.ticket-detail-page .arco-btn { min-height: 40px; white-space: normal; line-height: 1.5; }
+.ticket-detail-page .arco-input-wrapper,
+.ticket-detail-page .arco-select-view { min-height: 40px; }
+.ticket-detail-page input[type='file'] { width: 100%; max-width: 100%; min-height: 40px; font: inherit; color: var(--tomori-text-secondary); }
+.ticket-detail-page input[type='file']::file-selector-button { min-height: 40px; margin-right: 12px; padding: 8px 12px; border: 1px solid #c9cdd4; border-radius: 4px; background: var(--tomori-surface); color: var(--tomori-text); font: inherit; cursor: pointer; }
+.ticket-detail-page .arco-alert { min-width: 0; }
+.ticket-detail-page .arco-alert-title,
+.ticket-detail-page .arco-alert-content { font-size: 14px; line-height: 1.6; }
+.ticket-detail-page .state-box { padding: 32px 24px; text-align: center; color: var(--tomori-text-secondary); }
+
+@media (max-width: 1199px) {
+  .ticket-detail-page .detail-workspace { grid-template-columns: minmax(0, 1fr); }
+  .ticket-detail-page .detail-sidebar { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); align-items: start; }
+  .ticket-detail-page .detail-sidebar > .workspace-heading { grid-column: 1 / -1; }
+}
+
+@media (max-width: 767px) {
+  .ticket-detail-page { gap: 16px; }
+  .ticket-detail-page .arco-card-body { padding: 16px; }
+  .ticket-detail-page .tomori-page-header { align-items: flex-start; }
+  .ticket-detail-page .page-heading-group { align-items: flex-start; gap: 8px; }
+  .ticket-detail-page .detail-summary-layout,
+  .ticket-detail-page .detail-history-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .ticket-detail-page .detail-summary-layout { padding-top: 16px; }
+  .ticket-detail-page .detail-deadlines { gap: 16px; }
+  .ticket-detail-page .detail-meta-grid { margin-top: 16px; }
+  .ticket-detail-page .detail-history-layout > .arco-card:nth-child(n + 3) { grid-column: auto; }
+  .ticket-detail-page .detail-workspace { gap: 24px; }
+  .ticket-detail-page .evidence-compare-grid,
+  .ticket-detail-page .two-col-history { gap: 24px; }
+  .ticket-detail-page .detail-actions-inline { width: 100%; }
+  .ticket-detail-page .detail-actions-inline > button,
+  .ticket-detail-page .form-actions-row > button,
+  .ticket-detail-page .accept-decision-buttons > button { flex: 1 1 auto; }
+  .ticket-detail-page .detail-sidebar .escalation-toolbar > button { width: 100%; }
+  .ticket-detail-page .arco-btn,
+  .ticket-detail-page .arco-input-wrapper,
+  .ticket-detail-page .arco-select-view,
+  .ticket-detail-page input[type='file'],
+  .ticket-detail-page input[type='file']::file-selector-button,
+  .ticket-detail-page .radio-group-vertical .arco-radio { min-height: 44px; }
+}

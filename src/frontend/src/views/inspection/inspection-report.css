@@ -1,0 +1,295 @@
+.inspection-page {
+  min-width: 0;
+}
+.inspection-page .inspection-section { margin-bottom: 16px; }
+
+.inspection-page .page-sub { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
+.inspection-page .workflow-overview { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding: 16px 20px; margin: 0 0 16px; background: var(--tomori-surface); border: 1px solid var(--tomori-border); border-radius: 6px; }
+.inspection-page .workflow-overview div { display: flex; align-items: center; gap: 8px; }
+.inspection-page .workflow-overview span { color: #0e42d2; background: #e8f3ff; border-radius: 4px; padding: 3px 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.inspection-page .workflow-overview strong { color: var(--tomori-text); font-size: 13px; font-weight: 500; }
+.inspection-page .workflow-overview p { margin: 0 0 0 auto; color: var(--tomori-text-secondary); font-size: 12px; }
+.inspection-page .section-head { display: flex; align-items: flex-start; gap: 12px; border-bottom: 1px solid var(--tomori-border); padding-bottom: 16px; margin-bottom: 16px; }
+.inspection-page .section-head p { margin: 4px 0 0; color: var(--tomori-text-secondary); font-size: 13px; }
+.inspection-page .step-index { color: #0e42d2; background: #e8f3ff; border-radius: 4px; padding: 4px 8px; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.inspection-page .header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.inspection-page .section-heading {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.inspection-page .form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 16px;
+}
+
+.inspection-page .field-label {
+  font-size: 13px;
+  font-weight: 500;
+  margin-bottom: 6px;
+  color: var(--tomori-text-secondary);
+}
+
+.inspection-page .hint-text {
+  font-size: 12px;
+  color: var(--tomori-text-muted);
+  line-height: 1.5;
+}
+
+.inspection-page .upload-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.inspection-page .photo-file-input {
+  max-width: 100%;
+  font-size: 13px;
+}
+
+.inspection-page .file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inspection-page .file-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.inspection-page .file-chip-name {
+  word-break: break-word;
+}
+
+.inspection-page .confirm-notice-bar {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  border-radius: 4px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  margin-bottom: 12px;
+}
+
+.inspection-page .toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.inspection-page .notice-box {
+  border-radius: 4px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  margin-bottom: 12px;
+}
+
+.inspection-page .notice-box--info {
+  background: #f2f3f5;
+  border: 1px solid #e5e6eb;
+  color: var(--tomori-text-secondary);
+}
+
+.inspection-page .evidence-viewer-wrap {
+  margin-bottom: 16px;
+}
+
+.inspection-page .evidence-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.inspection-page .evidence-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.inspection-page .bbox-canvas-container {
+  position: relative;
+  width: 100%;
+  max-width: 720px;
+}
+
+.inspection-page .bbox-overlay-rect {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+}
+
+.inspection-page .bbox-overlay-rect.is-fault {
+  border: 2px solid #f56c6c;
+  background: rgba(245, 108, 108, 0.14);
+}
+
+.inspection-page .bbox-overlay-rect.is-fault-warn {
+  border: 2px solid #e6a23c;
+  background: rgba(230, 162, 60, 0.14);
+}
+
+.inspection-page .bbox-overlay-rect.is-reference {
+  border: 2px dashed #909399;
+  background: rgba(144, 147, 153, 0.12);
+}
+
+.inspection-page .bbox-badge {
+  position: absolute;
+  top: -20px;
+  left: 0;
+  background: rgba(17, 24, 39, 0.85);
+  color: #ffffff;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+
+.inspection-page .bbox-badge.is-inside {
+  top: 2px;
+  left: 2px;
+}
+
+.inspection-page .candidate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 16px;
+}
+
+.inspection-page .candidate-card {
+  border-radius: 6px;
+  padding: 16px;
+  background: #ffffff;
+  min-width: 0;
+}
+
+.inspection-page .candidate-card.is-fault-card {
+  border: 2px solid #f56c6c;
+}
+
+.inspection-page .candidate-card.is-warn-fault-card {
+  border: 2px solid #e6a23c;
+}
+
+.inspection-page .candidate-card.is-ref-card {
+  border: 2px dashed #909399;
+  background: #f8fafc;
+}
+
+.inspection-page .candidate-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.inspection-page .candidate-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.inspection-page .candidate-label-text {
+  font-weight: 600;
+  font-size: 14px;
+  word-break: break-word;
+}
+
+.inspection-page .confidence-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--tomori-text-secondary);
+}
+
+.inspection-page .confidence-text {
+  font-weight: 600;
+}
+
+.inspection-page .candidate-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--tomori-text-secondary);
+  margin-bottom: 8px;
+}
+
+.inspection-page .candidate-summary {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.inspection-page .candidate-severity-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--tomori-text-secondary);
+}
+
+.inspection-page .severity-hint-label {
+  font-weight: 600;
+}
+
+.inspection-page .candidate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inspection-page .submit-row {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+@media (max-width: 767px) {
+  .inspection-page .workflow-overview { gap: 10px 16px; padding: 16px; }
+  .inspection-page .workflow-overview p { flex-basis: 100%; margin: 0; }
+  .inspection-page .arco-select-view,
+  .inspection-page .arco-input-wrapper,
+  .inspection-page .candidate-actions .arco-btn,
+  .inspection-page .submit-row .arco-btn,
+  .inspection-page .upload-action-row .arco-btn { min-height: 44px; }
+}
