@@ -70,17 +70,36 @@ def recovery_io(
         return json.dumps([info["user"], info["database"], False])
 
     def inspect(kind: str, name: str) -> dict[str, Any]:
-        labels = dict(
-            arg.split("=", 1) for arg in commands[0] if arg.startswith("tomori.")
-        )
         if kind == "volume":
+            create = next(
+                command
+                for command in commands
+                if command[:3] == ["docker", "volume", "create"]
+                and command[-1] == name
+            )
+            labels = dict(
+                arg.split("=", 1) for arg in create if arg.startswith("tomori.")
+            )
             return {"Name": name, "Driver": "local", "Options": {}, "Labels": labels}
         assert kind == "container" and name == cid
         args = state["create"]
+        labels = dict(
+            arg.split("=", 1) for arg in args if arg.startswith("tomori.")
+        )
         mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
-        pg = dict(part.split("=", 1) for part in mounts[1].split(",") if "=" in part)
-        credential = dict(
-            part.split("=", 1) for part in mounts[0].split(",") if "=" in part
+        mount_parts = [
+            dict(part.split("=", 1) for part in mount.split(",") if "=" in part)
+            for mount in mounts
+        ]
+        pg = next(
+            mount
+            for mount in mount_parts
+            if mount.get("target") == "/var/lib/postgresql/data"
+        )
+        credential = next(
+            mount
+            for mount in mount_parts
+            if mount.get("target") == "/run/tomori-secret"
         )
         return {
             "Id": cid,
@@ -266,7 +285,11 @@ def test_target_rejects_running_application(
 
 
 def make_backup(
-    dest: Path, info: dict[str, str], *, unsafe: bool = False
+    dest: Path,
+    info: dict[str, str],
+    *,
+    unsafe: bool = False,
+    include_identity: bool = True,
 ) -> dict[str, Any]:
     (dest / "database.dump").write_bytes(b"database")
     with tarfile.open(dest / "uploads.tar.gz", "w:gz") as archive:
@@ -274,7 +297,20 @@ def make_backup(
         entry.size = 5
         archive.addfile(entry, io.BytesIO(b"image"))
     manifest = {
-        "target": {key: info[key] for key in ("project", "user", "database", "volume")},
+        "target": {
+            key: info[key]
+            for key in (
+                "project",
+                "user",
+                "database",
+                "volume",
+                *(
+                    ("db_container", "db_image", "backend_container")
+                    if include_identity
+                    else ()
+                ),
+            )
+        },
         "sha256": {
             name: backup.digest(dest / name)
             for name in ("database.dump", "uploads.tar.gz")
@@ -284,7 +320,7 @@ def make_backup(
     return manifest
 
 
-@pytest.mark.parametrize("key", ["project", "user", "database", "volume"])
+@pytest.mark.parametrize("key", ["project", "user", "database", "volume", "db_image"])
 def test_restore_rejects_identity_mismatch_before_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, info: dict[str, str], key: str
 ) -> None:
@@ -406,6 +442,7 @@ def test_restore_transfers_database_then_uploads(
     info: dict[str, str],
     recovery_io: dict[str, Any],
     version: int,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     source = tmp_path / "source"
     source.mkdir()
@@ -448,12 +485,87 @@ def test_restore_transfers_database_then_uploads(
         assert helper_info["volume"] != info["volume"]
         assert helper_info["db_container"] == "c" * 64
     (receipt_path,) = tmp_path.glob("tomori-recovery-*/recovery.json")
+
+    backup.restore(
+        source,
+        {},
+        allow_legacy=version == 1,
+        confirm_offline_source_lost=True,
+    )
+    (offline_receipt_path,) = (
+        path
+        for path in tmp_path.glob("tomori-recovery-*/recovery.json")
+        if path != receipt_path
+    )
+    offline_receipt = json.loads(offline_receipt_path.read_text())
+    assert offline_receipt["offline"] is True
+    assert offline_receipt["status"] == "awaiting-manual-acceptance"
+    assert offline_receipt["source"]["volume"] == info["volume"]
+
     receipt = json.loads(receipt_path.read_text())
     assert receipt["status"] == "awaiting-manual-acceptance"
+    credential_path = Path(receipt["credential_file"])
+    assert credential_path.parent == receipt_path.parent
+    assert credential_path.stat().st_mode & 0o777 == 0o600
+    assert credential_path.read_text().strip()
+    assert str(credential_path) in capsys.readouterr().out
     assert receipt["backup_version"] == version
     assert receipt["database_baseline_verified"] is (version == 2)
     assert receipt["operation_epoch"] == {"rotated": False, "reason": "table absent"}
-    recovery_io["ready"].assert_called_once()
+    assert recovery_io["ready"].call_count == 2
+
+
+@pytest.mark.parametrize("key", ["project", "user", "database", "volume"])
+def test_offline_cli_rejects_mismatched_expected_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    info: dict[str, str],
+    external_calls: dict[str, Mock],
+    key: str,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    make_backup(source, info)
+    argv = [
+        "backup.py",
+        "restore",
+        "--confirm-offline-source-lost",
+        "--confirm-legacy-backup",
+        "--project",
+        "wrong" if key == "project" else info["project"],
+        "--directory",
+        str(source),
+    ]
+    if key != "project":
+        argv.extend([f"--expect-{key}", "wrong"])
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(ValueError, match=f"^Backup source mismatch: {key}$"):
+        backup.main()
+    for call in external_calls.values():
+        call.assert_not_called()
+
+
+def test_offline_restore_rejects_backup_without_image_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    info: dict[str, str],
+    recovery_io: dict[str, Any],
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    manifest = make_backup(source, info, include_identity=False)
+    manifest.update(
+        version=2,
+        database_summary={"tables": {}, "sequences": {}},
+        uploads=backup.archive_summary(source / "uploads.tar.gz"),
+    )
+    (source / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="recorded source image identity"):
+        backup.restore(source, {}, confirm_offline_source_lost=True)
+    (receipt_path,) = tmp_path.glob("tomori-recovery-*/recovery.json")
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["status"] == "failed-do-not-use"
+    assert receipt["volumes"] == []
 
 
 def test_failed_pg_restore_never_extracts_uploads(

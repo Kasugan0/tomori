@@ -691,7 +691,14 @@ def _recovery_identity(
         or any(c not in "0123456789abcdef" for c in cid)
         or (len(identifier) == 64 and identifier != cid)
         or container.get("Name") != "/" + receipt["planned_container"]
-        or container.get("Image") != info["db_image"]
+        or (not receipt.get("offline") and container.get("Image") != info["db_image"])
+        or (
+            receipt.get("offline")
+            and not (
+                container.get("Image") == info["db_image"]
+                or container.get("Config", {}).get("Image") == info["db_image"]
+            )
+        )
         or not receipt.get("token")
         or labels.get("tomori.recovery") != receipt["id"]
         or labels.get("tomori.recovery-token") != receipt["token"]
@@ -770,11 +777,26 @@ def _read_backup_manifest(
 
 
 def _verify_backup_inputs(
-    private: Path, manifest: dict[str, Any], info: dict[str, str], version: int
+    private: Path,
+    manifest: dict[str, Any],
+    info: dict[str, str],
+    version: int,
+    *,
+    confirm_offline_source_lost: bool,
 ) -> dict[str, Any]:
-    for key in ("project", "user", "database", "volume"):
-        if manifest["target"][key] != info[key]:
+    required = ("project", "user", "database", "volume")
+    if any(
+        not isinstance(manifest["target"].get(key), str) or not manifest["target"][key]
+        for key in required
+    ):
+        raise ValueError("Invalid backup target metadata")
+    for key in required:
+        if key in info and manifest["target"][key] != info[key]:
             raise ValueError(f"Backup source mismatch: {key}")
+        if key not in info:
+            if not confirm_offline_source_lost:
+                raise ValueError("Recovery source identity is unavailable")
+            info[key] = manifest["target"][key]
     for name in ("database.dump", "uploads.tar.gz"):
         if digest(private / name) != manifest["sha256"][name]:
             raise ValueError("Backup checksum mismatch")
@@ -783,6 +805,15 @@ def _verify_backup_inputs(
         raise ValueError("Backup upload metadata mismatch")
     if any(ch in info[key] for key in ("user", "database") for ch in "\r\n"):
         raise ValueError("Recovery database identifiers cannot contain newlines")
+    image = manifest["target"].get("db_image")
+    if confirm_offline_source_lost:
+        if not isinstance(image, str):
+            raise ValueError("Backup lacks recorded source image identity")
+        info["db_image"] = image
+    elif image is not None and image != info.get("db_image"):
+        raise ValueError("Backup source mismatch: db_image")
+    elif "db_image" not in info:
+        raise ValueError("Source image identity is unavailable")
     return expected_files
 
 
@@ -841,32 +872,31 @@ def _start_recovery_database(
         user=info["user"],
     )
     record()
-    cid = output(
-        [
-            "docker",
-            "create",
-            "--name",
-            "tomori-recovery-" + recovery_id,
-            *labels,
-            "--pull=never",
-            "--network",
-            "none",
-            "--env",
-            "POSTGRES_USER=" + info["user"],
-            "--env",
-            "POSTGRES_DB=" + info["database"],
-            "--env",
-            "POSTGRES_PASSWORD_FILE=/run/tomori-secret",
-            "--mount",
-            f"type=bind,source={credential_path},target=/run/tomori-secret,readonly",
-            "--mount",
-            f"type=volume,source={volumes[0]},target=/var/lib/postgresql/data,volume-nocopy",
-            "--entrypoint",
-            "/usr/local/bin/docker-entrypoint.sh",
-            info["db_image"],
-            "postgres",
-        ]
-    )
+    create = [
+        "docker",
+        "create",
+        "--name",
+        "tomori-recovery-" + recovery_id,
+        *labels,
+        "--pull=never",
+        "--network",
+        "none",
+        "--env",
+        "POSTGRES_USER=" + info["user"],
+        "--env",
+        "POSTGRES_DB=" + info["database"],
+        "--env",
+        "POSTGRES_PASSWORD_FILE=/run/tomori-secret",
+        "--mount",
+        f"type=bind,source={credential_path},target=/run/tomori-secret,readonly",
+        "--mount",
+        f"type=volume,source={volumes[0]},target=/var/lib/postgresql/data,volume-nocopy",
+        "--entrypoint",
+        "/usr/local/bin/docker-entrypoint.sh",
+        info["db_image"],
+        "postgres",
+    ]
+    cid = output(create)
     receipt.update(
         container=cid,
         status="allocated",
@@ -1145,7 +1175,35 @@ def _record_failed_recovery(
         cleanup_errors.append("failure output: " + type(print_error).__name__)
 
 
-def restore(dest: Path, info: dict[str, str], *, allow_legacy: bool = False) -> None:
+def _offline_recovery_info(manifest: dict[str, Any]) -> dict[str, str]:
+    target = manifest["target"]
+    if not (
+        isinstance(target.get("db_image"), str)
+        and (
+            target["db_image"].startswith("sha256:")
+            and len(target["db_image"]) == 71
+            and all(
+                char in "0123456789abcdef" for char in target["db_image"][7:]
+            )
+        )
+    ):
+        raise ValueError("Backup lacks recorded source image identity")
+    return {
+        "project": target["project"],
+        "user": target["user"],
+        "database": target["database"],
+        "volume": target["volume"],
+        "db_image": target["db_image"],
+    }
+
+
+def restore(
+    dest: Path,
+    info: dict[str, str],
+    *,
+    allow_legacy: bool = False,
+    confirm_offline_source_lost: bool = False,
+) -> None:
     """Restore into isolated resources for manual acceptance."""
     recovery_id = uuid.uuid4().hex
     recovery = dest.parent / ("tomori-recovery-" + recovery_id)
@@ -1183,8 +1241,19 @@ def restore(dest: Path, info: dict[str, str], *, allow_legacy: bool = False) -> 
             )
             receipt.update(backup_version=version, database_baseline_verified=False)
             record()
-            expected_files = _verify_backup_inputs(private, manifest, info, version)
-
+            expected_files = _verify_backup_inputs(
+                private,
+                manifest,
+                info,
+                version,
+                confirm_offline_source_lost=confirm_offline_source_lost,
+            )
+            if confirm_offline_source_lost:
+                info = _offline_recovery_info(manifest)
+                receipt["offline"] = True
+                receipt["source"] = info
+            elif "db_image" not in info:
+                raise ValueError("Source image identity is unavailable")
             target_info = _start_recovery_database(recovery, info, receipt, record)
             _verify_empty_recovery_database(target_info)
             receipt["status"] = "restoring-database"
@@ -1212,7 +1281,10 @@ def restore(dest: Path, info: dict[str, str], *, allow_legacy: bool = False) -> 
                 "were not compared."
             )
             print(
-                f"Upload bytes matched. {database_check} No service was switched; "
+                f"Upload bytes matched. {database_check} "
+                "Recovery database credential file (private): "
+                f"{receipt['credential_file']}. "
+                "No service was switched; "
                 "manually review the private receipt, keep writers stopped "
                 "and old instances "
                 "drained, and rotate JWT_SECRET_KEY before switching. "
@@ -1237,6 +1309,14 @@ def main() -> None:
     parser.add_argument("--expect-volume")
     parser.add_argument("--confirm-legacy-backup", action="store_true")
     parser.add_argument(
+        "--confirm-offline-source-lost",
+        action="store_true",
+        help=(
+            "Confirm the recorded source stack is unavailable and restore only "
+            "into new isolated resources."
+        ),
+    )
+    parser.add_argument(
         "--confirm-all-writers-stopped",
         action="store_true",
         help=(
@@ -1247,15 +1327,28 @@ def main() -> None:
     args = parser.parse_args()
     if args.confirm_legacy_backup and args.action != "restore":
         parser.error("--confirm-legacy-backup is only valid for restore")
+    if args.confirm_offline_source_lost and args.action != "restore":
+        parser.error("--confirm-offline-source-lost is only valid for restore")
     if args.action == "backup" and not args.confirm_all_writers_stopped:
         parser.error(
             "Backup requires --confirm-all-writers-stopped for the entire backup window"
         )
-    info = target(args.project)
-    print(json.dumps(info, ensure_ascii=False), flush=True)
+    if args.confirm_offline_source_lost:
+        info = {"project": args.project}
+        info.update(
+            (key, value)
+            for key in ("user", "database", "volume")
+            if (value := getattr(args, "expect_" + key)) is not None
+        )
+    else:
+        info = target(args.project)
+        print(json.dumps(info, ensure_ascii=False), flush=True)
     if args.action == "target":
         return
-    if not args.directory or any(
+    if args.confirm_offline_source_lost:
+        if not args.directory:
+            parser.error("Provide a backup directory")
+    elif not args.directory or any(
         getattr(args, "expect_" + key) != info[key]
         for key in ("user", "database", "volume")
     ):
@@ -1269,7 +1362,12 @@ def main() -> None:
     if args.action == "backup":
         backup(dest, info)
     else:
-        restore(dest, info, allow_legacy=args.confirm_legacy_backup)
+        restore(
+            dest,
+            info,
+            allow_legacy=args.confirm_legacy_backup,
+            confirm_offline_source_lost=args.confirm_offline_source_lost,
+        )
     if args.action == "backup":
         print("Backup completed; validate the backup before restarting writers.")
 
