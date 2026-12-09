@@ -247,12 +247,28 @@ def test_0004_rejects_later_rule_versions(kind: str, active: bool) -> None:
         ).fetchone() == (5, 5)
 
 
+def _load_schema_sql(path: Path, *, seen: set[Path] | None = None) -> str:
+    resolved = path.resolve()
+    visited = set() if seen is None else set(seen)
+    if resolved in visited:
+        raise ValueError(f"Circular \\ir include detected: {resolved}")
+    visited.add(resolved)
+    parts: list[str] = []
+    for line in resolved.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("\\ir "):
+            include_rel = stripped[4:].strip().strip("'\"")
+            parts.append(_load_schema_sql(resolved.parent / include_rel, seen=visited))
+        elif stripped.startswith("\\"):
+            continue
+        else:
+            parts.append(line)
+    return "\n".join(parts)
+
+
 def test_schema_then_seed_in_same_session() -> None:
     raw = _url("seed")
-    schema = (ROOT / "src/database/schema.sql").read_text(encoding="utf-8")
-    schema = "\n".join(
-        line for line in schema.splitlines() if not line.startswith("\\")
-    )
+    schema = _load_schema_sql(ROOT / "src/database/schema.sql")
     seed = (ROOT / "src/database/seed.sql").read_text(encoding="utf-8")
     tickets_query = "SELECT id, ticket_no FROM public.fault_tickets ORDER BY ticket_no"
     scopes_query = (
